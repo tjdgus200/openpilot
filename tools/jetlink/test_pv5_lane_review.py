@@ -80,9 +80,18 @@ class GeometryTest(unittest.TestCase):
 
 class WorkerTest(unittest.TestCase):
   def test_color_request_modes_no_extra_invocation_stale_cancellation_and_timing(self):
+    from types import SimpleNamespace
+    from jetlink.server.control import ControlServer
+    from jetlink.server.session import FrameStats
+
     now = [1_000_000_000]
     predictor = mock.Mock(gpu_ms=7.25)
     w = LaneReview(lambda: predictor, lambda: now[0])
+    control = object.__new__(ControlServer)
+    control.host = SimpleNamespace(loaded=SimpleNamespace(sha256='a' * 64), session=SimpleNamespace(_lane_review=w),
+                                   frame_stats=FrameStats())
+    def sample():
+      return control._cmd_display_stats(None, {})['display_stats']
     output = np.ones(536, np.float32)
     warped = np.zeros((2, 6, 128, 256), np.uint8)
 
@@ -94,8 +103,10 @@ class WorkerTest(unittest.TestCase):
       self.assertEqual(len(road), 6 * 128 * 256)
       return {direction: (direction + 2, .9) for direction, _, _ in boundaries}
 
-    with mock.patch('pv5_lane_worker.classify_boundaries', side_effect=detect) as classify:
+    with (mock.patch('pv5_lane_worker.classify_boundaries', side_effect=detect) as classify,
+          mock.patch('pv5_lane_worker.time.perf_counter', side_effect=lambda: now[0] / 1e9)):
       try:
+        self.assertIsNone(sample())
         submit(10, 3)
         self.assertTrue(w.ready.wait(2))
         for frame, side, left, right in ((11, 3, 3, 4), (12, 1, 3, 0), (13, 2, 0, 4), (14, 3, 0, 4)):
@@ -106,15 +117,26 @@ class WorkerTest(unittest.TestCase):
           self.assertTrue(w.slot.acquire(timeout=2))
           w.slot.release()
           self.assertEqual(w.latest_color(), (frame, side, left, right, .9 if left else 0., .9 if right else 0., 7.25))
+          self.assertEqual(w.latest_display_timing(0), (now[0] / 1e9, 7.25))
           self.assertIsNone(w.latest())
         self.assertEqual(classify.call_count, 4)
-        now[0] += RESULT_TTL_NS
+        last = now[0] / 1e9
+        now[0] += 1_000_000_000
         self.assertIsNone(w.latest_color())
+        self.assertEqual(w.latest_display_timing(0), (last, 7.25))
+        control.host.frame_stats.samples.append((now[0] / 1e9, 4000, 2000))
+        summary = sample()
+        self.assertEqual((summary['lane_finished_s'], summary['lane_gpu_ms']), (last, 7.25))
+        self.assertIsNone(w.latest_display_timing(last + .1))
+        now[0] += 1_000_000_000
+        self.assertIsNone(w.latest_display_timing(0))
+        self.assertNotIn('lane_gpu_ms', sample())
         predictor.gpu_ms = float('nan')
         submit(15, 3)
         self.assertTrue(w.slot.acquire(timeout=2))
         w.slot.release()
         self.assertIsNone(w.latest_color())
+        self.assertIsNone(w.latest_display_timing(0))
         w.set_side(1, 16)
         self.assertIsNone(w.latest_color())
         submit(17, 3)
@@ -139,16 +161,18 @@ class WorkerTest(unittest.TestCase):
     warped[1] = 253
 
     class Fake:
+      gpu_ms = 4.
       def close(self): pass
-    def detect(road, side, yz, p, forward):
+    def detect(road, boundaries, forward):
+      side, yz, _ = boundaries[0]
       entered.set()
       release.wait(4.)
       planes = np.frombuffer(road, np.uint8).reshape(6, 128, 256)
       received.append((planes[:, 0, 0].tolist(), side, tuple(yz[0])))
-      return 2, .95
+      return {side: (2, .95)}
 
     w = LaneReview(Fake, lambda: now[0])
-    with mock.patch('pv5_lane_worker.classify_color', detect):
+    with mock.patch('pv5_lane_worker.classify_boundaries', detect):
       try:
         def submit(frame):
           w.set_side(1, frame)
@@ -170,6 +194,7 @@ class WorkerTest(unittest.TestCase):
           time.sleep(.001)
         self.assertEqual(received, [([0, 0, 0, 0, 49, 208], 1, tuple(LEFT.astype(np.float32)[0]))])
         self.assertIsNone(w.latest())
+        self.assertIsNone(w.latest_display_timing(0.))
         w.result = w.generation, now[0], (5, 2, 0, .9)
         self.assertIsNotNone(w.latest())
         now[0] += RESULT_TTL_NS
@@ -185,6 +210,37 @@ class WorkerTest(unittest.TestCase):
         if w.thread:
           w.thread.join(2.)
           self.assertFalse(w.thread.is_alive())
+
+  def test_legacy_single_side_preserves_marking_without_timing_and_does_not_reuse_skipped_sample(self):
+    class Legacy:
+      def close(self): pass
+    predictor = Legacy()
+    now = [1_000_000_000]
+    w = LaneReview(lambda: predictor, lambda: now[0])
+    warped, output = np.zeros((2, 6, 128, 256), np.uint8), np.ones(536, np.float32)
+    def submit(frame):
+      w.set_side(1, frame)
+      w.offer(frame, now[0], warped, SLICES, output, True)
+    with mock.patch('pv5_lane_worker.classify_boundaries', side_effect=[{1: (2, .95)}, {1: (2, .95)}, {}]):
+      try:
+        submit(0)
+        self.assertTrue(w.ready.wait(2))
+        for frame in range(1, 4):
+          now[0] += SAMPLE_NS
+          if frame == 2:
+            predictor.gpu_ms = 7.1
+          submit(frame)
+          self.assertTrue(w.slot.acquire(timeout=2))
+          w.slot.release()
+          self.assertEqual(w.latest(), (frame, 1, 3, .95) if frame < 3 else (frame, 1, -1, 0.))
+          if frame == 2:
+            self.assertEqual(w.latest_display_timing(0.)[1], 7.1)
+          else:
+            self.assertIsNone(w.latest_display_timing(0.))
+      finally:
+        w.close()
+        if w.thread:
+          w.thread.join(2)
 
   def test_late_or_failed_response_cannot_start_worker(self):
     w = LaneReview(self.fail, lambda: 200_000_000)

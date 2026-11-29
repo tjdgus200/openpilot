@@ -187,14 +187,17 @@ class HealthRenderer(ClusterUiRenderer):
     return self._runtime_footer.sample()
 
   def _draw_runtime_line(self, segments, right_x, y, max_width, size, key):
+    # The four timing readouts share one row. Use the font's native advances
+    # there so normal two-digit durations fit at 18px in both panel layouts.
+    spacing = 0 if key == 'comma-infer' else 1
     if not hasattr(self, '_runtime_line_layouts'):
       self._runtime_line_layouts = {}
     cached = self._runtime_line_layouts.get(key)
     if cached is None or cached[0] != segments:
-      widths = [self._measure_text(text, size)[0] for text, _ in segments]
+      widths = [self._measure_text(text, size, spacing)[0] for text, _ in segments]
       while sum(widths) > max_width and size > 12:
         size -= 1
-        widths = [self._measure_text(text, size)[0] for text, _ in segments]
+        widths = [self._measure_text(text, size, spacing)[0] for text, _ in segments]
       self._runtime_line_layouts[key] = segments, size, widths
     _, size, widths = self._runtime_line_layouts[key]
     width = sum(widths)
@@ -202,7 +205,7 @@ class HealthRenderer(ClusterUiRenderer):
     # Stable contrast for white/amber/red values in both light and dark themes.
     rl.draw_rectangle(int(x - 4), int(y - size * .7), int(width + 8), int(size * 1.4 + 2), rl_color((0, 0, 0), 205))
     for (text, color), advance in zip(segments, widths, strict=True):
-      self._draw_text(text, x, y, size, color)
+      rl.draw_text_ex(self._font_for_text(text), text, rl.Vector2(x, y - size * .5), size, spacing, rl_color(color))
       x += advance
 
   def _draw_status_footer(self, state, *, include_core_usage=True):

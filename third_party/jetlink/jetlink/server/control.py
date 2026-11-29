@@ -461,6 +461,11 @@ class ControlServer:
         if max(self._display_since, labels.timing_since) <= started <= finished:
           summary['yolo_finished_s'] = finished
           summary['yolo_ms'] = (finished - started) * 1000.
+      lane = getattr(session, '_lane_review', None)
+      if lane is not None:
+        sample = lane.latest_display_timing(self._display_since)
+        if sample is not None:
+          summary['lane_finished_s'], summary['lane_gpu_ms'] = sample
       if include_samples:
         summary['sample_session'] = f'{loaded.sha256}:{self._display_since:.9f}'
     return {'display_stats': summary}

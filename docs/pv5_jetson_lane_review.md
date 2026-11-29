@@ -61,6 +61,11 @@ class 8 does not request orange. Native warnings take priority. The side's
 original dashed pattern may change while the orange code is displayed.
 The display request has no effect on lane-change admission.
 
+On the Jetson HUD, `LANE` in the timing strip shows the lane observer's most
+recent GPU inference time in milliseconds. The HUD reads the local timing
+summary once per second. Samples expire after two seconds and show `-- ms`
+until a new measurement arrives. This display lifetime applies only to timing.
+
 During a supported Jetson package update, the candidate probe prepares and
 checks a local TensorRT plan while the inference service is stopped. A Jetson
 without a validated plan does not advertise lane review. Turning on the web

@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from pv5_color_lane import UNKNOWN, classify_boundaries, classify_color
+from pv5_color_lane import UNKNOWN, classify_boundaries
 
 PROCESS_SLOT = threading.Lock()
 SAMPLE_NS = 250_000_000
@@ -23,6 +23,7 @@ class LaneReview:
     self.color_mode = False
     self.visible = 0
     self.result = None
+    self.display_timing = None
     self.next_sample = 0
     self.last_frame = None
     self.mail = queue.Queue(maxsize=1)
@@ -58,6 +59,15 @@ class LaneReview:
 
   def latest_color(self):
     return self._latest() if self.color_mode else None
+
+  def latest_display_timing(self, since):
+    # The HUD samples at 1 Hz. Only its GPU timing gets a longer display lifetime.
+    sample = self.display_timing
+    if sample is not None:
+      generation, started, finished, gpu_ms = sample
+      if generation == self.generation and since <= started <= finished and 0 <= time.perf_counter() - finished < 2.:
+        return finished, gpu_ms
+    return None
 
   def _latest(self):
     entry = self.result
@@ -123,6 +133,7 @@ class LaneReview:
       self.mail.put_nowait((self.generation, self.side, self.color_mode, frame, stamp, road, boundaries))
     except Exception:
       self.result = None
+      self.display_timing = None
       self.slot.release()
 
   def close(self):
@@ -155,25 +166,31 @@ class LaneReview:
           if generation != self.generation or self.clock() - stamp >= RESULT_TTL_NS:
             continue
           row = None
+          started = time.perf_counter()
+          results = classify_boundaries(road, boundaries, predictor)
+          # Empty targets skip the GPU and leave the predictor's previous value intact.
+          gpu_ms = getattr(predictor, 'gpu_ms', None) if results else None
+          valid_ms = (isinstance(gpu_ms, (int, float)) and not isinstance(gpu_ms, bool)
+                      and 0 < gpu_ms < RESULT_TTL_NS / 1e6)
           if color_mode:
-            results = classify_boundaries(road, boundaries, predictor)
-            if results and predictor.gpu_ms is not None and 0 < predictor.gpu_ms < RESULT_TTL_NS / 1e6:
+            if valid_ms:
               left, lc = results.get(1, UNKNOWN)
               right, rc = results.get(2, UNKNOWN)
-              row = frame, side, left, right, lc, rc, predictor.gpu_ms
+              row = frame, side, left, right, lc, rc, gpu_ms
           else:
-            direction, yz, probability = boundaries[0]
-            marking, confidence = classify_color(road, direction, yz, probability, predictor)
+            marking, confidence = results.get(side, UNKNOWN)
             # Codes 0 and 1 are reserved for results from the older grayscale model.
             kind = marking + 1 if 1 <= marking <= 10 else -1
             row = frame, side, kind, confidence
           if generation == self.generation and 0 <= self.clock() - stamp < RESULT_TTL_NS:
             self.result = (generation, stamp, row) if row is not None else None
+            self.display_timing = (generation, started, time.perf_counter(), gpu_ms) if valid_ms else None
         finally:
           self.slot.release()
     except Exception:
       self.failed = True
       self.result = None
+      self.display_timing = None
     finally:
       self.ready.clear()
       try:

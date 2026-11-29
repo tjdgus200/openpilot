@@ -207,19 +207,26 @@ def inference_segments(host, *, comma_ms=None, comma_drops=None, include_comma=F
     result.append((f' B:{SHORT_NAMES[best]}', NORMAL))
   if include_comma:
     # The control socket and HUD share the Jetson's monotonic performance clock.
+    now = time.perf_counter()
     finished = timing.get('yolo_finished_s') if timing else None
     ms = timing.get('yolo_ms') if timing else None
-    fresh = (type(finished) in (int, float) and 0 <= time.perf_counter() - finished < 2.
+    fresh = (type(finished) in (int, float) and 0 <= now - finished < 2.
              and type(ms) in (int, float) and 0 <= ms <= 10000)
+    lane_finished = timing.get('lane_finished_s') if timing else None
+    lane_ms = timing.get('lane_gpu_ms') if timing else None
+    lane_fresh = (type(lane_finished) in (int, float) and 0 <= now - lane_finished < 2.
+                  and type(lane_ms) in (int, float) and 0 < lane_ms < 300)
     valid_ms = type(comma_ms) in (int, float) and math.isfinite(comma_ms) and 0 < comma_ms <= 10000
     valid_drops = type(comma_drops) is int and 0 <= comma_drops <= 0xffffffff
     result.extend(((' | ', TEXT),
                    (f'YOLO {ms:.1f} ms' if fresh else 'YOLO -- ms', TEXT if fresh else UNKNOWN),
                    (' | ', TEXT),
+                   (f'LANE {lane_ms:.1f} ms' if lane_fresh else 'LANE -- ms', TEXT if lane_fresh else UNKNOWN),
+                   (' | ', TEXT),
                    (f"COMMA {comma_ms:.1f} ms" if valid_ms else 'COMMA -- ms',
                     metric_color(round(comma_ms, 1) if valid_ms else None, 'comma_infer')),
                    (' | ', TEXT), ('DROP 1s:', NORMAL),
-                   (str(comma_drops) if valid_drops else '--', HIGH if valid_drops else UNKNOWN)))
+                   (str(comma_drops), HIGH if comma_drops > 0 else NORMAL) if valid_drops else ('--', UNKNOWN)))
   return tuple(result)
 
 

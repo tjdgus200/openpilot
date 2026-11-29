@@ -118,9 +118,24 @@ def test_sampler_accepts_real_top_level_control_reply_and_skips_events():
 
 def test_timing_readout_separates_host_window_from_latest_comma_sample():
   text = ''.join(text for text, _ in inference_segments({'timing': timing()}, comma_ms=48.9, include_comma=True))
-  assert text == 'JETSON TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms | YOLO -- ms | COMMA 48.9 ms | DROP 1s:--'
+  assert text == 'JETSON TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms | YOLO -- ms | LANE -- ms | COMMA 48.9 ms | DROP 1s:--'
   text = ''.join(text for text, _ in inference_segments({}, include_comma=True))
-  assert text == 'JETSON TRT 10s AVG:-- P99:-- MAX:-- ms | YOLO -- ms | COMMA -- ms | DROP 1s:--'
+  assert text == 'JETSON TRT 10s AVG:-- P99:-- MAX:-- ms | YOLO -- ms | LANE -- ms | COMMA -- ms | DROP 1s:--'
+
+
+@pytest.mark.parametrize('ms,finished,expected', [
+  (7.26, 49., '7.3'), (7.26, 48., '--'), (7.26, 51., '--'),
+  (None, 49., '--'), (True, 49., '--'), (float('nan'), 49., '--'),
+  (0., 49., '--'), (300., 49., '--'), (7.26, None, '--'),
+])
+def test_lane_gpu_duration_requires_an_independent_fresh_measurement(monkeypatch, ms, finished, expected):
+  import hud_runtime_stats as stats
+  monkeypatch.setattr(stats.time, 'perf_counter', lambda: 50.)
+  host = {'timing': {**timing(), 'lane_gpu_ms': ms, 'lane_finished_s': finished,
+                     'yolo_ms': 3., 'yolo_finished_s': 50.}}
+  parts = inference_segments(host, include_comma=True)
+  assert (f'LANE {expected} ms', UNKNOWN if expected == '--' else stats.TEXT) in parts
+  assert ('YOLO 3.0 ms', stats.TEXT) in parts
 
 
 def test_jetson_yolo_sample_expires_without_affecting_driving_stats(monkeypatch):
@@ -158,10 +173,10 @@ def test_invalid_comma_timing_is_unknown_and_invalid_loss_never_looks_like_zero(
   assert ('COMMA -- ms', UNKNOWN) in parts and parts[-2:] == (('DROP 1s:', NORMAL), ('--', UNKNOWN))
 
 
-@pytest.mark.parametrize('count', [0, 1, 20, 0xffffffff])
-def test_drop_caption_white_and_zero_or_positive_number_red(count):
+@pytest.mark.parametrize('count,color', [(0, NORMAL), (1, HIGH), (20, HIGH), (0xffffffff, HIGH)])
+def test_drop_caption_and_zero_white_positive_number_red(count, color):
   parts = inference_segments({}, comma_drops=count, include_comma=True)
-  assert parts[-2:] == (('DROP 1s:', NORMAL), (str(count), HIGH))
+  assert parts[-2:] == (('DROP 1s:', NORMAL), (str(count), color))
 
 
 @pytest.mark.parametrize('count', [None, -1, True, 1.5, float('nan'), 0x100000000])
