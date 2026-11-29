@@ -39,6 +39,7 @@ class DesireHelper:
     self.pv5_oem_lane_check = pv5_oem_lane_check
     self.pv5_lane_review = Pv5LaneReview() if pv5_oem_lane_check else None
     self.pv5_vision_boundary = Pv5VisionBoundary() if pv5_oem_lane_check else None
+    self._pv5_lane_policy_wait_neutral = False
     self._pv5_lane_review_inputs_valid = False
     self.boundary_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_enabled = False
@@ -125,6 +126,8 @@ class DesireHelper:
     self.blinkerLatchedTurn = 0.0  # m/s, 0 = off
     self.laneChangeLeverWait = False
     self.lane_change_wait_reason = ''
+    self._using_vision_lane_change = False
+    self._legacy_lane_change_settings = None
 
     # misc
     self.prev_desire_enabled = False
@@ -156,12 +159,32 @@ class DesireHelper:
     if self.frame == 1 and self.pv5_oem_lane_check and self.params.get_int("LaneLineCheck") == 1:
       self.laneLineCheck = 1
     if self.frame % 100 == 0:
-      self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
-      self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
-      self.laneLineCheck = self.params.get_int("LaneLineCheck")
-      self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
-      self.blinkerLatchedTurn = self.params.get_int("BlinkerLatchedTurn") * CV.KPH_TO_MS
-      self.laneChangeLeverWait = self.params.get_bool("LaneChangeLeverWait")
+      self._read_lane_change_settings()
+      self._legacy_lane_change_settings = None
+
+  def _read_lane_change_settings(self):
+    self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
+    self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
+    self.laneLineCheck = self.params.get_int("LaneLineCheck")
+    self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
+    self.blinkerLatchedTurn = self.params.get_int("BlinkerLatchedTurn") * CV.KPH_TO_MS
+    self.laneChangeLeverWait = self.params.get_bool("LaneChangeLeverWait")
+
+  def _sync_vision_lane_change(self, vision):
+    if vision == self._using_vision_lane_change:
+      return
+    self._using_vision_lane_change = vision
+    if vision:
+      if self.frame % 100 != 0:
+        # Keep the original polling semantics if vision is turned off again
+        # before the normal settings refresh.
+        self._legacy_lane_change_settings = (self.laneChangeNeedTorque, self.laneChangeBsd, self.laneLineCheck,
+                                             self.laneChangeDelay, self.blinkerLatchedTurn, self.laneChangeLeverWait)
+        self._read_lane_change_settings()
+    elif self._legacy_lane_change_settings is not None:
+      (self.laneChangeNeedTorque, self.laneChangeBsd, self.laneLineCheck, self.laneChangeDelay,
+       self.blinkerLatchedTurn, self.laneChangeLeverWait) = self._legacy_lane_change_settings
+      self._legacy_lane_change_settings = None
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
     desire_state = modeldata.meta.desireState
@@ -442,6 +465,16 @@ class DesireHelper:
              vision_lane_change=False, vision_inputs_valid=False, vision_lane_result=None):
     self.frame += 1
     self._update_params_periodic()
+    vision = self.pv5_oem_lane_check and vision_lane_change
+    if vision != self._using_vision_lane_change and (
+      self.lane_change_state != LaneChangeState.off or
+      (self.maneuver_type != "turn" and (self.prev_desire_enabled or self.driver_blinker_state)) or
+      (self.frame == 1 and (carstate.leftBlinker or carstate.rightBlinker))
+    ):
+      # An already signalled request must not change its source of permission.
+      self._pv5_lane_policy_wait_neutral = True
+      self.queued_lane_change = BLINKER_NONE
+    self._sync_vision_lane_change(vision)
     if self.boundary_indicator_supported:
       indicator_now = time.monotonic()
       self.boundary_indicator.update(indicator_now, carstate, modeldata,
@@ -470,7 +503,6 @@ class DesireHelper:
     lever_decided_turn = False
 
     # per-side compute (좌/우 모두)
-    vision = self.pv5_oem_lane_check and vision_lane_change
     boot_ns = 0
     if vision and vision_inputs_valid:
       boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
@@ -498,6 +530,10 @@ class DesireHelper:
     stalk_press = self._update_stalk(carstate)
     stalk_press = self.boundary_indicator.filter_lamp(stalk_press)
     lever = getattr(carstate, "blinkerLever", 0)
+    policy_wait = self._pv5_lane_policy_wait_neutral
+    if (policy_wait and carstate.canValid and not carstate.canTimeout
+        and not (carstate.leftBlinker or carstate.rightBlinker or lever)):
+      self._pv5_lane_policy_wait_neutral = False
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
@@ -564,7 +600,7 @@ class DesireHelper:
       self.turn_direction = TurnDirection.none
       self.maneuver_type = "none"
 
-    elif self.desire_disable_count > 0:
+    elif self.desire_disable_count > 0 or (policy_wait and self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange)):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.turn_direction = TurnDirection.none
@@ -721,7 +757,7 @@ class DesireHelper:
           # ~1.5 s past the crossing, so waiting for laneChangeFinishing missed them (2026-10-05 drive: 4/4 next-lane
           # presses came 0.1-1.1 s after the crossing, all still in laneChangeStarting).
           since_crossing = self.crossing.update(modeldata, self.lane_change_direction == LaneChangeDirection.left)
-          if stalk_press != BLINKER_NONE and since_crossing >= 0.0:
+          if not policy_wait and stalk_press != BLINKER_NONE and since_crossing >= 0.0:
             self.queued_lane_change = stalk_press
           self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
           if lane_change_prob < 0.02 and self.lane_change_ll_prob < 0.01:
@@ -731,12 +767,12 @@ class DesireHelper:
         elif self.lane_change_state == LaneChangeState.laneChangeFinishing:
           self.finishing_timer += DT_MDL
           crossed = self.crossing.since >= 0.0  # the crossing was seen during laneChangeStarting
-          if stalk_press != BLINKER_NONE and (crossed or self.finishing_timer >= STALK_QUEUE_GUARD_S):
+          if not policy_wait and stalk_press != BLINKER_NONE and (crossed or self.finishing_timer >= STALK_QUEUE_GUARD_S):
             self.queued_lane_change = stalk_press
           self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
           if self.lane_change_ll_prob > 0.99:
             self.lane_change_direction = LaneChangeDirection.none
-            if desire_enabled:
+            if desire_enabled and not policy_wait:
               self.lane_change_state = LaneChangeState.preLaneChange
               # Holding the blinker through the change still needs torque for the next one; a lever press
               # made during finishing (same side as the lamp) is an explicit request and does not.

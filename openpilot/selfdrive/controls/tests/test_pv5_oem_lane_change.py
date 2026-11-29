@@ -31,13 +31,21 @@ def lane_change(monkeypatch):
   command_reader.read.return_value = None
   monkeypatch.setattr(desire_helper, "CommandReader", lambda _scope: command_reader)
 
-  def setup(mode=1, *, pv5_oem_lane_check=True, right_last_lane=False, warmup=24):
+  def setup(mode=1, *, pv5_oem_lane_check=True, right_last_lane=False, warmup=24, saved=None):
     helper = desire_helper.DesireHelper(pv5_oem_lane_check=pv5_oem_lane_check)
     if mode is None:
-      helper.params.get_int.side_effect = lambda key: int(key == "LaneLineCheck")
+      saved = {"LaneLineCheck": 1} if saved is None else saved
+      for getter in (helper.params.get_int, helper.params.get_float, helper.params.get_bool):
+        getter.side_effect = lambda key: saved.get(key, 0)
     else:
       monkeypatch.setattr(helper, "_update_params_periodic", lambda: None)
       helper.laneLineCheck = mode
+      helper.params.get_int.side_effect = lambda key: {
+        "LaneLineCheck": helper.laneLineCheck, "LaneChangeNeedTorque": helper.laneChangeNeedTorque,
+        "LaneChangeBsd": helper.laneChangeBsd, "BlinkerLatchedTurn": 0,
+      }[key]
+      helper.params.get_float.side_effect = lambda _key: helper.laneChangeDelay * 10
+      helper.params.get_bool.side_effect = lambda _key: helper.laneChangeLeverWait
     helper.laneChangeNeedTorque = 0
     helper.laneChangeBsd = 0
     helper.laneChangeDelay = 0.0
@@ -447,6 +455,49 @@ def test_vision_preserves_configured_delay_after_confirmation(lane_change):
   assert helper.lane_change_state == STATE.preLaneChange
   step(12, vision=True)
   assert helper.lane_change_state == STATE.laneChangeStarting
+
+
+def test_vision_loads_saved_mode_two_before_the_first_periodic_poll(lane_change):
+  helper, car, _, _, step = lane_change(None, saved={"LaneLineCheck": 2})
+  assert helper.laneLineCheck == 0 and helper.frame < 100
+  car.leftBlinker = True
+  step(10, vision=True, paint=(1, 2))
+  assert helper.laneLineCheck == 2 and helper.lane_change_state == STATE.preLaneChange
+  car.steeringPressed = True
+  car.steeringTorque = 1.0
+  step(2, vision=True, paint=(1, 2))
+  assert helper.lane_change_state == STATE.laneChangeStarting
+
+
+def test_vision_reactivation_refreshes_torque_and_delay_for_a_fresh_request(lane_change):
+  saved = {"LaneLineCheck": 0}
+  helper, car, _, _, step = lane_change(None, saved=saved)
+  step(2, vision=True)
+  step(2, vision=False)
+
+  saved.update(LaneChangeNeedTorque=1, LaneChangeDelay=10)
+  step(1, vision=True)
+  car.leftBlinker = True
+  step(3, vision=True)
+  assert helper.laneChangeNeedTorque == 1 and helper.lane_change_delay > 0
+  car.steeringPressed = True
+  car.steeringTorque = 1.0
+  step(10, vision=True)
+  assert helper.lane_change_state == STATE.preLaneChange
+  car.steeringPressed = False
+  step(10, vision=True)
+  assert helper.lane_change_state == STATE.preLaneChange and helper.lane_change_delay == 0
+  car.steeringPressed = True
+  step(1, vision=True)
+  assert helper.frame < 100 and helper.lane_change_state == STATE.laneChangeStarting
+
+
+def test_vision_disable_restores_the_settings_seen_by_the_oem_path(lane_change):
+  helper, _, _, _, step = lane_change(None, saved={"LaneLineCheck": 2, "LaneChangeNeedTorque": 1, "LaneChangeDelay": 10})
+  step(1, vision=True)
+  assert (helper.laneLineCheck, helper.laneChangeNeedTorque, helper.laneChangeDelay) == (2, 1, 1.0)
+  step(1, vision=False)
+  assert (helper.laneLineCheck, helper.laneChangeNeedTorque, helper.laneChangeDelay) == (0, 0, 0.0)
 
 
 def test_vision_real_cadence_expiry_skip_and_session_reset(lane_change):
