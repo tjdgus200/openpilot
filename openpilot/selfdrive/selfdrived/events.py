@@ -118,6 +118,12 @@ class Events:
           # Static alerts are shared objects in EVENTS. Translate a copy so the
           # canonical English text remains available when the language changes.
           alert = copy.copy(alert)
+          # The PV5 sound pack maps warningSoft to the standard critical.wav.
+          # Select the tone on the published alert so web audio follows it too.
+          if alert.audible_alert == AudibleAlert.stopStop and alert.alert_status == AlertStatus.critical and callback_args:
+            cp = callback_args[0]
+            if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+              alert.audible_alert = AudibleAlert.warningSoft
           alert.alert_text_1 = tr(alert.alert_text_1)
           alert.alert_text_2 = tr(alert.alert_text_2)
 

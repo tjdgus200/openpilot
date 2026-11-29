@@ -89,10 +89,35 @@ def test_actual_profile_selection_and_legacy_fallback(language, fingerprint, val
   assert sound.pv5_profile == expected
   assert sound.loaded_sounds is (sound.pv5_sounds if expected else sound.legacy_sounds)
   assert sound.critical_gains is (sound.pv5_gains if expected else sound.legacy_gains)
-  # Navigation/voice, readiness and FCW's Carrot stopStop cue stay unchanged.
+  # These legacy cues remain available for events that explicitly select them.
   for name in ('stopStop', 'systemReady', 'radarCutin', 'audio5', 'trafficSignGreen'):
     alert = getattr(A, name)
     assert sound.pv5_sounds[alert] is sound.legacy_sounds[alert]
+
+
+@pytest.mark.parametrize('name', ['aeb', 'stockAeb', 'fcw'])
+def test_pv5_emergency_stop_publishes_and_plays_generic_critical(name):
+  from openpilot.selfdrive.selfdrived.tests.test_pv5_collision_risk_ui import production_ui
+  from openpilot.selfdrive.selfdrived.tests.test_pv5_scc_warning import sound_state
+
+  ui = production_ui()
+  events = ui.Events()
+  events.add(getattr(log.OnroadEvent.EventName, name))
+  sound = engine()
+  sound.update_sound_profile(ProfileSM())
+  alert, = events.create_alerts([ui.ET.PERMANENT], [ProfileSM().cp])
+  assert alert.audible_alert == A.warningSoft
+  assert alert.alert_status == ui.AlertStatus.critical and alert.alert_size == ui.AlertSize.full
+  assert alert.priority == ui.Priority.HIGHEST and alert.duration == 200
+  sound.get_audible_alert(sound_state(alert.alert_type, alert.audible_alert))
+  with wave.open(str(ASSETS / 'critical.wav')) as wav:
+    pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16).astype(np.float32)
+  expected = pcm / np.max(np.abs(pcm))
+  for _ in range(2):
+    np.testing.assert_allclose(sound.get_sound_data(len(pcm)), expected, atol=1e-7)
+  for cp in (ProfileSM('OTHER').cp, ProfileSM(not_car=True).cp, None):
+    legacy, = events.create_alerts([ui.ET.PERMANENT], [cp])
+    assert legacy.audible_alert == A.stopStop
 
 
 def test_preloaded_arrays_share_aliases_and_switch_only_between_tones(monkeypatch):
