@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-onnx250-fairy-tale-v1-1-20261129-17bf01a2",
-  "source_commit": "17bf01a2c811d32304336986561ca3a0e7e46ce9",
+  "profile": "jetson-pv5-oem-lanes-fairy-tale-v1-1-20261129-f7c76433",
+  "source_commit": "f7c76433a113da2bdb2acfcb64a953b7f10c12f0",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-onnx250-fairy-tale-v1-1-20261129-17bf01a2/host.tar.gz",
-    "sha256": "642a2462bb0250f85a3069737a5b071002425089827d7b0db513029e0bdae20e",
-    "size": 70190946
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-fairy-tale-v1-1-20261129-f7c76433/host.tar.gz",
+    "sha256": "1a73977c4bd731a22a7fefaab008478b25a7fd6d44ffd2466487594b964e7860",
+    "size": 70194376
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",

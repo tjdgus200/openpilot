@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-onnx250-ctv3m-20261129-bd953339",
-  "source_commit": "bd9533396de2635391a5835e0cc6f0e150dd406c",
+  "profile": "jetson-pv5-oem-lanes-ctv3m-20261129-774e2f28",
+  "source_commit": "774e2f28b6d0df8e213590298b44c592fb19e64d",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-onnx250-ctv3m-20261129-bd953339/host.tar.gz",
-    "sha256": "602295fc085f51d62e0b796ce24953607d6321e91e851406a6ddcb11e31603c9",
-    "size": 70190924
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-ctv3m-20261129-774e2f28/host.tar.gz",
+    "sha256": "b7329f7e3a2de6872971f38f36b0ec93a2454de5815d29e3c1b5094c0b8404c3",
+    "size": 70194333
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",

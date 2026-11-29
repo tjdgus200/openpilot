@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-onnx250-light-speed-20261129-b15d3219",
-  "source_commit": "b15d32191d51fb25dbc19958b5f74f325feef08e",
+  "profile": "jetson-pv5-oem-lanes-light-speed-20261129-23cc46db",
+  "source_commit": "23cc46dbf6ef6feee11434ae49f045bfab7fe676",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-onnx250-light-speed-20261129-b15d3219/host.tar.gz",
-    "sha256": "62c8bce9df94c5dcbcf230876f5cad8f8104d002fe68705bc22f37305ca84f5f",
-    "size": 70190931
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-light-speed-20261129-23cc46db/host.tar.gz",
+    "sha256": "955af2493924f033a9530c10ef6d7f580559c1a574fb5a63945bab98afa0902d",
+    "size": 70194346
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
