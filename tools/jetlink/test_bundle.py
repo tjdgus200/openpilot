@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import tarfile
 import pytest
 
 import build_host_bundle as bundle
+import pv5_lane_runtime as lane
 
 
 def test_bundle_tracks_exact_commit_and_refuses_uncommitted_sources(tmp_path, monkeypatch):
@@ -43,3 +45,56 @@ def test_bundle_tracks_exact_commit_and_refuses_uncommitted_sources(tmp_path, mo
   (repo / 'host/new.py').write_text('uncommitted\n')
   with pytest.raises(RuntimeError, match='untracked'):
     bundle.main()
+
+
+def test_private_lane_weight_cannot_leak_from_committed_tree():
+  data = io.BytesIO()
+  with tarfile.open(fileobj=data, mode='w') as source:
+    bundle.add_bytes(source, bundle.LANE_MODEL_MEMBER, b'private')
+  data.seek(0)
+  with (tarfile.open(fileobj=data) as source, tarfile.open(fileobj=io.BytesIO(), mode='w') as target,
+        pytest.raises(ValueError, match='private-lane-model')):
+    bundle.export_members(source, target)
+
+
+def test_private_lane_option_requires_pv5_catalog(tmp_path, monkeypatch):
+  monkeypatch.setattr(sys, 'argv', ['build_host_bundle.py', str(tmp_path / 'host.tar.gz'),
+                                   '--private-lane-model', str(tmp_path / 'private.onnx')])
+  with pytest.raises(SystemExit) as error:
+    bundle.main()
+  assert error.value.code == 2
+
+
+def test_pv5_bundle_includes_owner_weight_only_when_explicit(tmp_path, monkeypatch):
+  spec_dir = 'openpilot/selfdrive/modeld/model_catalog'
+  model_spec = spec_dir + '/n16.json'
+  repo = tmp_path / 'repo'
+  (repo / spec_dir).mkdir(parents=True)
+  (repo / model_spec).write_bytes((bundle.ROOT / model_spec).read_bytes())
+  (repo / spec_dir / 'catalog.json').write_text(json.dumps({'n16': {'jetson_spec': 'n16.json'}}))
+  (repo / spec_dir / 'pv5-usb-n16.json').touch()
+  git = ['git', '-C', str(repo)]
+  subprocess.run([*git, 'init', '-q'], check=True)
+  subprocess.run([*git, 'add', '.'], check=True)
+  subprocess.run([*git, '-c', 'user.name=Bundle Test', '-c', 'user.email=bundle@example.invalid',
+                  '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture'], check=True)
+
+  monkeypatch.syspath_prepend(str(bundle.ROOT / 'third_party/jetlink'))
+  monkeypatch.setattr(bundle, 'ROOT', repo)
+  monkeypatch.setattr(bundle, 'PATHS', [spec_dir])
+  monkeypatch.setattr(bundle, 'radar_runtime_members', lambda _: {})
+  private_input = tmp_path / 'local.onnx'
+  private_input.write_bytes(b'test owner-supplied model')
+  monkeypatch.setattr(lane, 'MODEL_BYTES', private_input.stat().st_size)
+  monkeypatch.setattr(lane, 'MODEL_SHA', hashlib.sha256(private_input.read_bytes()).hexdigest())
+  for private in (False, True):
+    out = tmp_path / ('private.tar.gz' if private else 'public.tar.gz')
+    args = ['build_host_bundle.py', str(out), '--model-spec', model_spec, '--radar-runtime-dir', str(repo)]
+    if private:
+      args.extend(['--private-lane-model', str(private_input)])
+    monkeypatch.setattr(sys, 'argv', args)
+    bundle.main()
+    with tarfile.open(out) as archive:
+      assert (bundle.LANE_MODEL_MEMBER in archive.getnames()) == private
+      if private:
+        assert archive.extractfile(bundle.LANE_MODEL_MEMBER).read() == private_input.read_bytes()

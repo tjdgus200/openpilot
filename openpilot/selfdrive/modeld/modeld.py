@@ -24,6 +24,7 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_lane_review import Pv5LaneColorObservation
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, WARP_INPUTS, POLICY_INPUTS
@@ -503,6 +504,8 @@ def main(demo=False):
   lane_review_supported = (DH.pv5_oem_lane_check and use_extra_client and not (main_wide_camera or demo or SIMULATION)
                            and hasattr(model, 'lane_review_request'))
   lane_review_enabled = False
+  lane_color_test = False
+  lane_color = Pv5LaneColorObservation() if lane_review_supported else None
   nav_input = MapInput()
 
 
@@ -573,6 +576,10 @@ def main(demo=False):
           enabled = params.get_bool("Pv5JetsonLaneReview")
         except UnknownKeyName:
           enabled = False
+        try:
+          lane_color_test = params.get_bool("Pv5JetsonLaneColorTest")
+        except UnknownKeyName:
+          lane_color_test = False
         if lane_review_enabled and not enabled:
           DH.pv5_lane_review.reset()
           model.lane_review_request = None
@@ -678,22 +685,36 @@ def main(demo=False):
 
     inference_started = time.monotonic()
     lane_inputs_valid = False
+    review_side = 0
+    color_available = False
     if lane_review_supported:
       model.lane_review_request = None
-    if lane_review_enabled and getattr(getattr(model, 'client', None), 'lane_review_available', False):
-      radar_errors = sm['radarState'].radarErrors
-      lane_inputs_valid = (not prepare_only and live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
-                           and sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
-                           and not (radar_errors.canError or radar_errors.radarFault or radar_errors.wrongConfig
-                                    or radar_errors.radarUnavailableTemporary)
-                           and all(sm.valid[k] and sm.alive[k] and 0 <= inference_started - sm.recv_time[k] < .25
-                                   for k in ('carState', 'radarState')))
-      side = DH.pv5_lane_review.request_direction
-      cs = sm['carState']
-      signal = int(cs.leftBlinker) + 2 * int(cs.rightBlinker)
-      eligible = (lane_inputs_valid and side and signal == side and cs.pv5OemBlindspotValid
-                  and not (cs.pv5OemBlindspotLeft if side == 1 else cs.pv5OemBlindspotRight))
-      model.lane_review_request = (side, meta_main.timestamp_sof) if eligible else None
+      client = getattr(model, 'client', None)
+      color_available = (lane_color_test or lane_review_enabled) and getattr(client, 'lane_color_available', False)
+      legacy_available = lane_review_enabled and getattr(client, 'lane_review_available', False)
+      if color_available or legacy_available:
+        cs = sm['carState']
+        camera_valid = (not prepare_only and live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
+                        and sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
+                        and sm.valid['carState'] and sm.alive['carState'] and 0 <= inference_started - sm.recv_time['carState'] < .25)
+        if lane_review_enabled:
+          radar_errors = sm['radarState'].radarErrors
+          lane_inputs_valid = (camera_valid and sm.valid['radarState'] and sm.alive['radarState']
+                               and 0 <= inference_started - sm.recv_time['radarState'] < .25
+                               and not (radar_errors.canError or radar_errors.radarFault or radar_errors.wrongConfig
+                                        or radar_errors.radarUnavailableTemporary))
+          side = DH.pv5_lane_review.request_direction
+          signal = int(cs.leftBlinker) + 2 * int(cs.rightBlinker)
+          if (lane_inputs_valid and side and signal == side and cs.pv5OemBlindspotValid
+              and not (cs.pv5OemBlindspotLeft if side == 1 else cs.pv5OemBlindspotRight)):
+            review_side = side
+        if color_available:
+          model.lane_review_request = lane_color.request(cs, meta_main.timestamp_sof, valid=camera_valid,
+                                                        enabled=lane_review_enabled, test=lane_color_test)
+        elif review_side:
+          model.lane_review_request = (review_side, meta_main.timestamp_sof)
+      if not color_available and lane_color.side:
+        lane_color.request(sm['carState'], meta_main.timestamp_sof, valid=False, enabled=False, test=False)
     mt1 = time.perf_counter()
     camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
     if diagnostics.enabled:
@@ -779,15 +800,19 @@ def main(demo=False):
       indicator_valid = modelv2_send.valid and all(
         sm.valid[k] and sm.alive[k] and 0 <= indicator_now-sm.recv_time[k] < .35
         for k in ('carState', 'carControl'))
+      review = model_output.pop('_pv5_lane_review', None)
+      if color_available and lane_color.side and modelv2_send.valid and getattr(model, 'active', False):
+        review = lane_color.publish(modelv2_send.modelV2.meta, int(indicator_now * 1e9),
+                                    model_output.pop('_pv5_color_review', None), review_side=review_side)
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
                 indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,
-                lane_review=model_output.pop('_pv5_lane_review', None),
+                lane_review=review,
                 lane_review_inputs_valid=bool(lane_inputs_valid and modelv2_send.valid and indicator_valid
-                                              and getattr(model, 'active', False)
-                                              and getattr(getattr(model, 'client', None), 'lane_review_available', False)))
+                                              and getattr(model, 'active', False)))
       if lane_review_enabled and DH.pv5_lane_review.decision != 'idle':
         modelv2_send.modelV2.meta.pv5LaneReview = DH.pv5_lane_review.decision
         modelv2_send.modelV2.meta.pv5LaneReviewSide = DH.pv5_lane_review.signal_direction
+        modelv2_send.modelV2.meta.pv5LaneReviewClass = DH.pv5_lane_review.marking_class
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot

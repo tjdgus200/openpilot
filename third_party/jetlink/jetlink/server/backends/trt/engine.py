@@ -260,6 +260,21 @@ class TrtEngine:
     self.load_inputs(values)
     return self.run()
 
+  def run_timed_observer(self, start, end):
+    """Independent static observer with GPU timing around execution, excluding transfers."""
+    if self.graph_exec is not None or self.device_state is not None or self.image_fusion is not None:
+      raise RuntimeError('Timed observer requires an independent static engine')
+    for b in self.inputs.values():
+      cudart.memcpy_h2d_async(b.device_ptr, b.host_ptr, b.nbytes, self.stream)
+    cudart.event_record(start, self.stream)
+    if not self.context.execute_async_v3(self.stream):
+      raise RuntimeError('execute_async_v3 failed')
+    cudart.event_record(end, self.stream)
+    for b in self.outputs.values():
+      cudart.memcpy_d2h_async(b.host_ptr, b.device_ptr, b.nbytes, self.stream)
+    cudart.stream_sync(self.stream)
+    return {name: b.host for name, b in self.outputs.items()}, cudart.event_elapsed_ms(start, end)
+
   # No __del__: host_input() hands out views over cudaHostAlloc memory with no
   # reference back here, so a GC-driven close would free pages someone is still
   # writing into. Whoever swaps an engine out closes it.

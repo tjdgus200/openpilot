@@ -92,11 +92,59 @@ def sample_deceleration_popup(sm, started_frame: int, now: float, set_speed_kph:
                                   plan.cruiseTarget, plan.aTarget)
 
 
-def _draw_feedback(rect, font, data: DrivingFeedback, compact: bool) -> None:
+def _lane_inference_sample(sm, started_frame: int, now: float):
+  if not _fresh(sm, 'modelV2', started_frame, now, .25):
+    return None
+  meta = sm['modelV2'].meta
+  stamp = meta.pv5LaneColorMonoTime
+  if stamp <= 0 or not 0 <= int(now * 1e9) - stamp <= 250_000_000:
+    return None
+  ms = meta.pv5LaneInferMs
+  if not math.isfinite(ms) or ms <= 0:
+    return None
+  colors = (meta.pv5LaneColorLeft, meta.pv5LaneColorRight) if meta.pv5LaneColorTest else ()
+  return ms, colors
+
+
+# The pinned UNetMultiLane ONNX demo uses 8 for mixed white/yellow.
+_WHITE_PAINT = ('백색', (rl.WHITE,))
+_YELLOW_PAINT = ('황색', (AMBER,))
+_PAINT = (_WHITE_PAINT, _WHITE_PAINT, _YELLOW_PAINT, _YELLOW_PAINT, _WHITE_PAINT,
+          _YELLOW_PAINT, _YELLOW_PAINT, ('백·황', (rl.WHITE, AMBER)), _WHITE_PAINT, _WHITE_PAINT)
+
+
+def _draw_lane_inference(sample, font, x, bottom, width):
+  ms, classes = sample
+  unit = width / 320
+  height = (72 if classes else 36) * unit
+  y = bottom - height
+  rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .16, 8, rl.Color(6, 11, 17, 230))
+
+  def label(text, cx, cy, color):
+    draw_text_ui_style(text, cx, cy, 21 * unit, color, font=font, align='center',
+                       border_width=0, shadow_offset=0, y_offset=0)
+
+  label(f'차선 GPU {ms:.1f} ms', x + width * .5, y + 18 * unit, rl.WHITE)
+  for side, kind in enumerate(classes):
+    name, paint = _PAINT[kind - 1] if 1 <= kind <= len(_PAINT) else ('?', ())
+    cx = x + width * (.25 if side == 0 else .75)
+    label(('좌 ' if side == 0 else '우 ') + name, cx, y + 52 * unit, rl.WHITE if paint else MUTED)
+    # Small paint swatches flank the labels. A missing boundary has no swatch.
+    sign = 1 if side == 0 else -1
+    px = x + (15 * unit if side == 0 else width - 15 * unit)
+    for i, color in enumerate(paint):
+      base = px + sign * i * 7 * unit
+      rl.draw_line_ex(rl.Vector2(base, y + 64 * unit), rl.Vector2(base + sign * 6 * unit, y + 39 * unit),
+                      4 * unit, color)
+
+
+def _draw_feedback(rect, font, data: DrivingFeedback, compact: bool, lane_sample=None) -> None:
   width, row, size = (204, 25, 17) if compact else (348, 46, 29)
   pad = 10 if compact else 18
   x = rect.x + rect.width - width - (20 if compact else 36)
   y = rect.y + max(104 if compact else 250, rect.height * 0.26)
+  if lane_sample is not None:
+    _draw_lane_inference(lane_sample, font, x, y - 4, width)
   rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, row * 4 + pad * 2), 0.16, 8, rl.Color(6, 11, 17, 220))
   x += pad
   y += pad
@@ -132,7 +180,7 @@ def _draw_feedback(rect, font, data: DrivingFeedback, compact: bool) -> None:
   bar(data.center, BLUE, signed=True)
 
 
-def _draw_large_feedback(rect, font, data: DrivingFeedback, compact: bool, right_reserved: int) -> None:
+def _draw_large_feedback(rect, font, data: DrivingFeedback, compact: bool, right_reserved: int, lane_sample=None) -> None:
   """Match the Jetson layout with two vertical gauges and the correction bar below."""
   scale = min(rect.height / 490, rect.width / 900, 1.0 if compact else 1.30)
   vertical = min(scale, rect.height / 850) if compact else scale
@@ -143,6 +191,8 @@ def _draw_large_feedback(rect, font, data: DrivingFeedback, compact: bool, right
   gauge_height = 206 * vertical
   gap = 7 * vertical
   inset = 10 * scale
+  if lane_sample is not None:
+    _draw_lane_inference(lane_sample, font, cx - 153 * scale, top - 85 * vertical - 4 * scale, 306 * scale)
 
   def label(text, x, y, size, color):
     draw_text_ui_style(text, x, y, size * scale, color, font=font,
@@ -227,10 +277,11 @@ class Pv5DrivingFeedbackOverlay:
       self._started_frame = ui_state.started_frame
       self._sampled = now
       self._data = sample_driving_feedback(ui_state.sm, self._started_frame, now, ui_state.CP.maxLateralAccel)
+    lane_sample = _lane_inference_sample(ui_state.sm, self._started_frame, now)
     if self.large:
-      _draw_large_feedback(rect, font, self._data, self.compact, right_reserved)
+      _draw_large_feedback(rect, font, self._data, self.compact, right_reserved, lane_sample)
     else:
-      _draw_feedback(rect, font, self._data, self.compact)
+      _draw_feedback(rect, font, self._data, self.compact, lane_sample)
 
   def draw_popup(self, rect, font, ui_state, set_speed_kph: float | None) -> None:
     if not self._pv5_started(ui_state):

@@ -105,6 +105,14 @@ def event_create():
   return check(_rt.cudaEventCreateWithFlags(1 | 2))
 
 
+def timing_event_create():
+  return check(_rt.cudaEventCreateWithFlags(0))
+
+
+def event_elapsed_ms(start, end) -> float:
+  return float(check(_rt.cudaEventElapsedTime(start, end)))
+
+
 def event_record(event, stream: int, *, external=False) -> None:
   # External records a graph node during capture. It is invalid in a plain
   # warm/enqueue run on Orin; use the default event flag outside capture.

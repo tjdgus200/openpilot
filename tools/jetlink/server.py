@@ -109,6 +109,7 @@ class CarrotSession(Session):
           self._lane_device = None
           self._lane_review = LaneReview(lambda: Predictor(*plan, device=self._lane_device))
           self.lane_review_result = self._lane_review.latest
+          self.lane_color_result = self._lane_review.latest_color
           self.lane_review_offer = self._offer_lane_review
       except (ImportError, OSError, RuntimeError):
         pass
@@ -176,6 +177,7 @@ class CarrotSession(Session):
       if host == 'jetson':
         if getattr(self, '_lane_review', None) is not None and self.t.protocol_version == 2:
           obj[P.LANE_REVIEW_CAPABILITY] = True
+          obj[P.LANE_COLOR_CAPABILITY] = True
         if getattr(self, 'labels_supported', False) and self.t.protocol_version == 2:
           obj[P.WIDE_LABELS_CAPABILITY] = True
           obj[P.WIDE_YOLO_PREVIEW_CAPABILITY] = True
@@ -378,7 +380,10 @@ class CarrotSession(Session):
         self._lane_device = getattr(loaded.engine, 'label_device', None)
         if self.t.protocol_version != 2 or flags & P.Flag.RESET_QUEUES or self._lane_device is None:
           request = 0
-        review.set_side(1 if request == P.LANE_LEFT_FLAG else 2 if request == P.LANE_RIGHT_FLAG else 0, frame)
+        if flags & P.LANE_COLOR_FLAG:
+          review.set_color_side(request // P.LANE_LEFT_FLAG, frame)
+        else:
+          review.set_side(1 if request == P.LANE_LEFT_FLAG else 2 if request == P.LANE_RIGHT_FLAG else 0, frame)
       if flags & deferred_map.FLAG:
         from jetlink.block_codec import FLAG as LZ4_FLAG
         if (not self.deferred_negotiated or self.t.protocol_version != 2 or

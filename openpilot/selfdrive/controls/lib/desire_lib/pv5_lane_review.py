@@ -1,4 +1,4 @@
-"""Shadow review of a fresh OEM marking loss after a driver signal."""
+"""PV5 lane marking observations for display and OEM-loss diagnostics."""
 
 from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_LANE_MARKING_MAX_AGE_NS
 
@@ -16,6 +16,55 @@ _DASH_CONFIDENCE_MIN = 0.85
 
 def _fresh(stamp, now_ns, max_age_ns):
   return stamp > 0 and 0 <= now_ns - stamp <= max_age_ns
+
+
+class Pv5LaneColorObservation:
+  """Keep a color result only for the active request and its original camera time."""
+  def __init__(self):
+    self.side = 0
+    self.start_sof = 0
+    self.frame_sof = 0
+    self.result = None
+
+  def request(self, carstate, sof, *, valid, enabled, test):
+    side = 0
+    if valid and sof > 0 and carstate.canValid and not carstate.canTimeout:
+      if test:
+        side = 3
+      elif enabled and carstate.leftBlinker != carstate.rightBlinker:
+        side = 1 if carstate.leftBlinker else 2
+    if side != self.side or not 0 < sof - self.frame_sof <= _VISUAL_MAX_AGE_NS:
+      self.start_sof = sof
+      self.result = None
+    self.side = side
+    self.frame_sof = sof
+    return (side, sof) if side else None
+
+  def publish(self, meta, now_ns, result, *, review_side=0):
+    if not self.side or not _fresh(self.frame_sof, now_ns, _VISUAL_MAX_AGE_NS):
+      self.result = None
+      return None
+    if result is not None:
+      sof, side, left, right, left_conf, right_conf, ms = result
+      if (side == self.side and self.start_sof <= sof <= self.frame_sof
+          and _fresh(sof, now_ns, _VISUAL_MAX_AGE_NS) and (self.result is None or sof > self.result[0])
+          and left in range(11) and right in range(11) and 0 <= left_conf <= 1 and 0 <= right_conf <= 1
+          and 0 < ms <= 300):
+        self.result = result
+    if self.result is None or not _fresh(self.result[0], now_ns, _VISUAL_MAX_AGE_NS):
+      self.result = None
+      return None
+    sof, side, left, right, left_conf, right_conf, ms = self.result
+    meta.pv5LaneColorLeft = left if side != 2 else 0
+    meta.pv5LaneColorRight = right if side != 1 else 0
+    meta.pv5LaneInferMs = ms
+    meta.pv5LaneColorTest = side == 3
+    meta.pv5LaneColorMonoTime = sof
+    if review_side in (1, 2) and side in (review_side, 3):
+      kind, confidence = (left, left_conf) if review_side == 1 else (right, right_conf)
+      # The diagnostic observer independently enforces its OEM, side and SOF gates.
+      return sof, review_side, kind + 1 if kind else -1, confidence
+    return None
 
 
 def _contradicts_dashed(marking, direction, now_ns, boot_ns):
@@ -51,6 +100,7 @@ class Pv5LaneReview:
     self._visual_dash_count = 0
     self.request_direction = 0
     self.decision = "idle"
+    self.marking_class = 0
 
   @property
   def signal_direction(self):
@@ -100,11 +150,14 @@ class Pv5LaneReview:
       self._clear()
       return
     self._camera_stamp = stamp
-    if self.decision == "visualSolid":
+    if not _fresh(self._visual_stamp, now_ns, _VISUAL_MAX_AGE_NS):
+      self.marking_class = 0
+    if self.decision in ("visualSolid", "visualOtherMarking"):
       return
 
     if code == PV5_CLUSTER_DASHED:
       self._review_since = self._visual_stamp = self._visual_dash_count = 0
+      self.marking_class = 0
       self.request_direction = 0
       self.decision = "waitingForOemLoss"
       return
@@ -119,16 +172,19 @@ class Pv5LaneReview:
     sof, side, kind, confidence = visual
     if (side != raw_direction or not _fresh(sof, now_ns, _VISUAL_MAX_AGE_NS)
         or sof < self._review_since or sof <= self._visual_stamp
-        or kind not in (-1, 0, 1) or not 0 <= confidence <= 1):
+        or kind not in range(-1, 12) or not 0 <= confidence <= 1):
       return
     continuous = sof - self._visual_stamp <= _VISUAL_CONTINUITY_NS
     self._visual_stamp = sof
-    if kind == 1:
+    self.marking_class = kind - 1 if kind >= 2 else 0
+    # Of the color classes, only a single white dashed marking can corroborate
+    # the preceding OEM dashed report. Keep yellow dashed and mixed lines distinct.
+    if kind == 1 or self.marking_class not in (0, 2):
       # One fresh contrary visual observation retires the episode until signal-off.
       self.request_direction = 0
       self._visual_dash_count = 0
-      self.decision = "visualSolid"
-    elif kind == 0 and confidence >= _DASH_CONFIDENCE_MIN:
+      self.decision = "visualSolid" if kind == 1 or self.marking_class in (1, 3, 5, 6, 8) else "visualOtherMarking"
+    elif (kind == 0 or self.marking_class == 2) and confidence >= _DASH_CONFIDENCE_MIN:
       self._visual_dash_count = min(2, self._visual_dash_count + 1) if continuous else 1
       self.decision = "visualDashed" if self._visual_dash_count == 2 else "waitingForVisual"
     else:

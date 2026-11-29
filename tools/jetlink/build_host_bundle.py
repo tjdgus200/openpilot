@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tarfile
 
+from pv5_lane_runtime import MODEL_MEMBER as LANE_MODEL_MEMBER, read_model as read_lane_model
+
 ROOT = Path(__file__).resolve().parents[2]
 PATHS = ['LICENSE', 'opendbc_repo/LICENSE', 'openpilot/__init__.py', 'openpilot/common', 'openpilot/cereal',
          'openpilot/selfdrive/carrot/cluster', 'openpilot/selfdrive/carrot/carrot_navi.py',
@@ -16,7 +18,6 @@ PATHS = ['LICENSE', 'opendbc_repo/LICENSE', 'openpilot/__init__.py', 'openpilot/
          'openpilot/selfdrive/carrot/signal_display.py', 'openpilot/selfdrive/carrot/signal_mode.py',
          'openpilot/selfdrive/carrot/lead_brake_lights.py', 'openpilot/selfdrive/carrot/obd_battery.py',
          'openpilot/selfdrive/carrot/obd_debug.py',
-         'openpilot/selfdrive/carrot/xiaoge/assets/lane.onnx',
          'openpilot/selfdrive/navigation/preview.py',
          'openpilot/selfdrive/controls/lib', 'openpilot/selfdrive/modeld/constants.py',
          'openpilot/selfdrive/modeld/model_catalog', 'openpilot/selfdrive/modeld/jetlink/cinque_v2.json',
@@ -141,6 +142,8 @@ def export_members(source, target, model_spec=None):
     from jetlink.spec import ModelSpec
     ModelSpec.from_dict(json.load(source.extractfile(model_spec)))
   for member in source:
+    if member.name == LANE_MODEL_MEMBER:
+      raise ValueError('Supply the optional UNetMultiLane weight only via --private-lane-model')
     if (model_spec is not None and member.name in (legacy, selected)
         or member.name == legacy and selected in source.getnames()):
       data = source.extractfile(model_spec or selected).read()
@@ -155,9 +158,14 @@ def main():
   parser.add_argument('output', type=Path)
   parser.add_argument('--model-spec', help='Committed catalog spec for this model-specific bundle')
   parser.add_argument('--radar-runtime-dir', type=Path, help='Verified native PV5 radar release assets')
+  parser.add_argument('--private-lane-model', type=Path,
+                      help='Owner-supplied pinned UNetMultiLane ONNX for private PV5 bundles only')
   args = parser.parse_args()
   if args.radar_runtime_dir is None and is_pv5_catalog_spec(ROOT, args.model_spec):
     parser.error('--radar-runtime-dir is required for a PV5 model-paired host bundle')
+  if args.private_lane_model and not is_pv5_catalog_spec(ROOT, args.model_spec):
+    parser.error('--private-lane-model requires a PV5 model-paired host bundle')
+  lane_model = read_lane_model(args.private_lane_model) if args.private_lane_model else None
   sys.path.insert(0, str(ROOT))
   runtime = radar_runtime_members(args.radar_runtime_dir) if args.radar_runtime_dir is not None else {}
   git = ['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT)]
@@ -173,6 +181,8 @@ def main():
   with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as source, tarfile.open(args.output, 'w:gz') as target:
     export_members(source, target, args.model_spec)
     export_radar_runtime(source, target, runtime)
+    if lane_model is not None:
+      add_bytes(target, LANE_MODEL_MEMBER, lane_model)
     add_bytes(target, 'SOURCE_COMMIT', commit)
   sha = hashlib.sha256()
   with args.output.open('rb') as bundle:

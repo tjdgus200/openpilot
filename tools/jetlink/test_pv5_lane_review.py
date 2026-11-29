@@ -79,6 +79,53 @@ class GeometryTest(unittest.TestCase):
 
 
 class WorkerTest(unittest.TestCase):
+  def test_color_request_modes_no_extra_invocation_stale_cancellation_and_timing(self):
+    now = [1_000_000_000]
+    predictor = mock.Mock(gpu_ms=7.25)
+    w = LaneReview(lambda: predictor, lambda: now[0])
+    output = np.ones(536, np.float32)
+    warped = np.zeros((2, 6, 128, 256), np.uint8)
+
+    def submit(frame, side):
+      w.set_color_side(side, frame)
+      w.offer(frame, now[0], warped, SLICES, output, True)
+
+    def detect(road, boundaries, forward):
+      self.assertEqual(len(road), 6 * 128 * 256)
+      return {direction: (direction + 2, .9) for direction, _, _ in boundaries}
+
+    with mock.patch('pv5_lane_worker.classify_boundaries', side_effect=detect) as classify:
+      try:
+        submit(10, 3)
+        self.assertTrue(w.ready.wait(2))
+        for frame, side, left, right in ((11, 3, 3, 4), (12, 1, 3, 0), (13, 2, 0, 4), (14, 3, 0, 4)):
+          now[0] += SAMPLE_NS
+          if frame == 14:
+            output[531] = -5
+          submit(frame, side)
+          self.assertTrue(w.slot.acquire(timeout=2))
+          w.slot.release()
+          self.assertEqual(w.latest_color(), (frame, side, left, right, .9 if left else 0., .9 if right else 0., 7.25))
+          self.assertIsNone(w.latest())
+        self.assertEqual(classify.call_count, 4)
+        now[0] += RESULT_TTL_NS
+        self.assertIsNone(w.latest_color())
+        predictor.gpu_ms = float('nan')
+        submit(15, 3)
+        self.assertTrue(w.slot.acquire(timeout=2))
+        w.slot.release()
+        self.assertIsNone(w.latest_color())
+        w.set_side(1, 16)
+        self.assertIsNone(w.latest_color())
+        submit(17, 3)
+        self.assertEqual(classify.call_count, 5)
+        submit(18, 0)
+        self.assertIsNone(w.latest_color())
+      finally:
+        w.close()
+        if w.thread:
+          w.thread.join(2)
+
   def test_single_slot_expiry_cancellation_and_no_byte_alias(self):
     now = [1_000_000_000]
     entered, release = threading.Event(), threading.Event()
@@ -87,18 +134,21 @@ class WorkerTest(unittest.TestCase):
     output[:264].reshape(4, 33, 2)[1] = LEFT
     output[531] = 3.
     warped = np.zeros((2, 6, 128, 256), np.uint8)
+    warped[0, 4] = 49
+    warped[0, 5] = 208
     warped[1] = 253
 
     class Fake:
       def close(self): pass
-    def detect(y, side, yz, p, forward):
+    def detect(road, side, yz, p, forward):
       entered.set()
       release.wait(4.)
-      received.append((y.max(), side, tuple(yz[0])))
-      return 0, .95
+      planes = np.frombuffer(road, np.uint8).reshape(6, 128, 256)
+      received.append((planes[:, 0, 0].tolist(), side, tuple(yz[0])))
+      return 2, .95
 
     w = LaneReview(Fake, lambda: now[0])
-    with mock.patch('pv5_lane_worker.classify', detect):
+    with mock.patch('pv5_lane_worker.classify_color', detect):
       try:
         def submit(frame):
           w.set_side(1, frame)
@@ -118,7 +168,7 @@ class WorkerTest(unittest.TestCase):
         deadline = time.monotonic() + 2.
         while not received and time.monotonic() < deadline:
           time.sleep(.001)
-        self.assertEqual(received, [(0, 1, tuple(LEFT.astype(np.float32)[0]))])
+        self.assertEqual(received, [([0, 0, 0, 0, 49, 208], 1, tuple(LEFT.astype(np.float32)[0]))])
         self.assertIsNone(w.latest())
         w.result = w.generation, now[0], (5, 2, 0, .9)
         self.assertIsNotNone(w.latest())
@@ -177,21 +227,46 @@ class WorkerTest(unittest.TestCase):
 
 
 class InstallTest(unittest.TestCase):
-  def test_matching_bench_plan_auto_enables_and_respects_host_override(self):
+  def test_wrong_or_missing_private_weight_never_builds(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      model = root / runtime.MODEL_NAME
+      (root / 'SOURCE_COMMIT').write_text('a' * 40)
+      stopped = mock.Mock(stdout='LoadState=loaded\nActiveState=inactive')
+      with (mock.patch.object(runtime, 'ROOT', root), mock.patch.object(runtime, 'MODEL', model),
+            mock.patch.object(runtime, 'PV5_PACKAGE', root / 'SOURCE_COMMIT'),
+            mock.patch.object(runtime.subprocess, 'run', return_value=stopped) as process,
+            mock.patch.object(runtime, 'MODEL_BYTES', 4), mock.patch.object(runtime, '_build') as build):
+        self.assertFalse(runtime.prepare_optional(root, time.monotonic() + 20))
+        process.assert_not_called()
+        for data in (b'abc', b'bad!'):
+          model.write_bytes(data)
+          with self.assertRaises(ValueError):
+            runtime.prepare(root / 'cache')
+        build.assert_not_called()
+        self.assertIsNone(runtime.installed_plan(root / 'cache'))
+
+  def test_only_validated_color_plan_auto_enables_and_respects_host_override(self):
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       (root / 'SOURCE_COMMIT').write_text('a' * 40)
-      (root / runtime.PLAN).write_bytes(b'test plan')
       sha = hashlib.sha256(b'test plan').hexdigest()
-      (root / 'validated.json').write_text(json.dumps({'release': 'a' * 40, 'bytes': 9, 'plan': sha, 'model': runtime.MODEL_SHA}))
+      plan = root / (sha + '.plan')
+      plan.write_bytes(b'test plan')
+      marker = {'release': 'a' * 40, 'bytes': 9, 'plan': sha, 'model': runtime.MODEL_SHA}
       with (mock.patch.object(runtime, 'ROOT', root), mock.patch.object(runtime, 'PV5_PACKAGE', root / 'SOURCE_COMMIT'),
             mock.patch.dict(os.environ, {'PV5_LANE_REVIEW': '0'})):
         runtime.configure_installed(root)
         self.assertEqual(os.environ['PV5_LANE_REVIEW'], '0')
         del os.environ['PV5_LANE_REVIEW']
+        for stale in (marker, dict(marker, format=2), dict(marker, format=3, model='f' * 64)):
+          (root / 'validated.json').write_text(json.dumps(stale))
+          runtime.configure_installed(root)
+          self.assertNotIn('PV5_LANE_REVIEW', os.environ)
+        (root / 'validated.json').write_text(json.dumps(dict(marker, format=3)))
         runtime.configure_installed(root)
         self.assertEqual(os.environ.pop('PV5_LANE_REVIEW'), '1')
-        self.assertEqual(runtime.installed_plan(root), (root / runtime.PLAN, sha))
+        self.assertEqual(runtime.installed_plan(root), (plan, sha))
         (root / 'SOURCE_COMMIT').write_text('b' * 40)
         self.assertIsNone(runtime.installed_plan(root))
         runtime.configure_installed(root)
@@ -207,18 +282,21 @@ class InstallTest(unittest.TestCase):
       sha = hashlib.sha256(model.read_bytes()).hexdigest()
       stopped = mock.Mock(stdout='LoadState=loaded\nActiveState=inactive')
       def build(onnx, path):
-        self.assertEqual(onnx, model.read_bytes())
+        self.assertEqual(onnx, b'lane model fixture')
         path.write_bytes(b'synthetic plan')
       def smoke(path, digest):
         self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
       with (mock.patch.object(runtime, 'ROOT', root), mock.patch.object(runtime, 'MODEL', model),
-            mock.patch.object(runtime, 'MODEL_SHA', sha), mock.patch.object(runtime.subprocess, 'run', return_value=stopped),
+            mock.patch.object(runtime, 'MODEL_SHA', sha), mock.patch.object(runtime, 'MODEL_BYTES', model.stat().st_size),
+            mock.patch.object(runtime.subprocess, 'run', return_value=stopped),
             mock.patch.object(runtime, '_build', side_effect=build) as builds, mock.patch.object(runtime, '_smoke', side_effect=smoke) as check):
         commit.write_text('a' * 40)
         runtime.prepare(cache)
         first = runtime.installed_plan(cache)
         self.assertIsNotNone(first)
         self.assertEqual(first[0].read_bytes(), b'synthetic plan')
+        self.assertEqual((cache / runtime.MODEL_NAME).read_bytes(), model.read_bytes())
+        model.unlink()  # Next public release has no private weights in its bundle.
         commit.write_text('b' * 40)
         self.assertIsNone(runtime.installed_plan(cache))
         runtime.prepare(cache)
@@ -243,10 +321,13 @@ class InstallTest(unittest.TestCase):
         with mock.patch.object(runtime.subprocess, 'run', side_effect=states), self.assertRaises(RuntimeError):
           runtime.prepare(cache)
       paired = cache / 'provenance.json'
-      with mock.patch.object(runtime.subprocess, 'run') as proc, mock.patch.object(runtime, 'PV5_PACKAGE', paired):
+      model = cache / 'model.onnx'
+      with (mock.patch.object(runtime.subprocess, 'run') as proc, mock.patch.object(runtime, 'PV5_PACKAGE', paired),
+            mock.patch.object(runtime, 'MODEL', model)):
         self.assertFalse(runtime.prepare_optional(cache, time.monotonic() + 5))
         proc.assert_not_called()
         paired.touch()
+        model.touch()
         self.assertFalse(runtime.prepare_optional(cache, time.monotonic() - 1))
         proc.assert_not_called()
         proc.side_effect = runtime.subprocess.TimeoutExpired('optional lane check', 1)

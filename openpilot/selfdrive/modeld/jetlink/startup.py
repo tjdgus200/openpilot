@@ -136,13 +136,19 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
           wifi.send(client)
         client.state()
       with bulk_scheduling():
+        from tools.jetlink.pv5_color_source import register as register_lane_source  # noqa: TID251
         options = {'resume': True} if peer.get(RESUME_CAPABILITY) is True else {}
+        cache = Path('/data/jetson-usb-cache')
+        main_registered = False
+        def progress(state, fraction):
+          report({'state': state, 'fraction': fraction, 'integrity': 'sha256'})
         while True:
           wait_for_permission(permission, connected, waiting, sleep)
           try:
-            upload(client, manifest, Path('/data/jetson-usb-cache'), allowed,
-                   lambda state, fraction: report({'state': state, 'fraction': fraction, 'integrity': 'sha256'}),
-                   **options)
+            if not main_registered:
+              upload(client, manifest, cache, allowed, progress, **options)
+              main_registered = True
+            register_lane_source(client, manifest, cache, allowed, progress, **options)
             break
           except PermissionLost:
             # Permission loss is not a reason to tear down/re-enumerate USB.

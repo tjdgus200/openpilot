@@ -30,8 +30,32 @@ LANE_REVIEW_CAPABILITY = 'pv5_lane_review_v1'
 LANE_LEFT_FLAG = 1 << 10
 LANE_RIGHT_FLAG = 1 << 11
 LANE_MASK = LANE_LEFT_FLAG | LANE_RIGHT_FLAG
+LANE_COLOR_CAPABILITY = 'pv5_lane_color_v1'
+LANE_COLOR_FLAG = 1 << 12  # explicitly selects the color result layout
+COLOR_RESULT = struct.Struct('<IBBBfff')  # frame, requested sides, left/right class and confidence, GPU ms
+NO_COLOR_RESULT = COLOR_RESULT.pack(0, 0, 0, 0, 0., 0., 0.)
+
+
+def valid_color_result(frame, side, left, right, left_confidence, right_confidence, gpu_ms):
+  return (side in (1, 2, 3) and 0 <= frame <= 0xffffffff
+          and left in range(11) and right in range(11)
+          and 0 <= left_confidence <= 1 and 0 <= right_confidence <= 1 and 0 < gpu_ms <= 300
+          and (left != 0 or left_confidence == 0) and (right != 0 or right_confidence == 0)
+          and (side & 1 or not left) and (side & 2 or not right))
+
+
+def pack_color_result(value):
+  try:
+    if value is not None and valid_color_result(*value):
+      return COLOR_RESULT.pack(*value)
+  except (TypeError, ValueError, OverflowError, struct.error):
+    pass
+  return NO_COLOR_RESULT
+
 # Negotiated shadow result follows the drive vector and precedes optional JSON.
 LANE_RESULT = struct.Struct('<IBbf')
+# -1 unknown, 0/1 legacy dashed/solid, 2..11 UNetMultiLane class ID + 1.
+LANE_RESULT_KINDS = range(-1, 12)
 NO_LANE_RESULT = LANE_RESULT.pack(0, 0, -1, 0.0)
 
 
@@ -39,7 +63,7 @@ def pack_lane_result(value):
   if value is not None:
     try:
       frame, side, kind, confidence = value
-      if side in (1, 2) and kind in (-1, 0, 1) and 0 <= confidence <= 1:
+      if side in (1, 2) and kind in LANE_RESULT_KINDS and 0 <= confidence <= 1:
         return LANE_RESULT.pack(frame, side, kind, confidence)
     except (TypeError, ValueError, OverflowError, struct.error):
       pass

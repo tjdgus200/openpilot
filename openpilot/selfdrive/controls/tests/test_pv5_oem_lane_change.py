@@ -284,14 +284,15 @@ def test_other_vehicles_keep_legacy_behavior(lane_change, mode, legacy_line, cam
 
 
 @pytest.mark.parametrize("side", SIDES)
-def test_visual_dashed_never_substitutes_for_live_oem_gate(lane_change, side):
+@pytest.mark.parametrize("kind", [0, 3])  # legacy dashed or fresh single white dashed
+def test_visual_dashed_never_substitutes_for_live_oem_gate(lane_change, side, kind):
   helper, car, _, _, step = lane_change()
   step(review_inputs_valid=True)
   setattr(car, f"{side}Blinker", True)
   setattr(car.pv5LaneMarking, f"{side}CameraCode", 0)
   step(review_inputs_valid=True)
   assert helper.pv5_lane_review.request_direction == (1 if side == "left" else 2)
-  step(2, review_inputs_valid=True, visual_kind=0)
+  step(2, review_inputs_valid=True, visual_kind=kind)
   assert helper.pv5_lane_review.decision == "visualDashed"
   assert helper.lane_change_state == STATE.preLaneChange
   assert helper.desire == log.Desire.none

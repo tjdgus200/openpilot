@@ -910,7 +910,13 @@ class Session:
     projected = projected and status == P.Status.OK
     parts = [P.pack_infer_resp(frame_id, status, loaded.engine.last_gpu_us, queue_us, total_us),
              out32[:projection.COUNT] if projected else out32]
-    if flags & P.LANE_MASK:
+    if flags & P.LANE_COLOR_FLAG:
+      latest = getattr(self, 'lane_color_result', None)
+      try:
+        parts.append(P.pack_color_result(latest()) if latest is not None else P.NO_COLOR_RESULT)
+      except Exception:
+        parts.append(P.NO_COLOR_RESULT)
+    elif flags & P.LANE_MASK:
       latest = getattr(self, 'lane_review_result', None)
       try:
         parts.append(P.pack_lane_result(latest()) if latest is not None else P.NO_LANE_RESULT)

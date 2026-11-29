@@ -19,6 +19,10 @@ class DownloadUnavailable(ConnectionError):
   """A temporary HTTP failure, separate from a failed USB exchange."""
 
 
+class RegistrationRejected(ValueError):
+  """The receiver replied in sequence and declined this registration."""
+
+
 def require_permission(allowed):
   if not allowed():
     raise PermissionLost('USB update requires offroad or fresh Park/zero-speed state and USB connection')
@@ -123,7 +127,7 @@ def exchange(client, kind, payload, allowed, raw=False, timeout=30):
     raise ValueError('Invalid USB update acknowledgement')
   if value.get('ok') is not True:
     stage = {BEGIN: 'begin', BEGIN_RESUME: 'begin', CHECK: 'check', CHUNK: 'transfer', FINISH: 'verify'}[kind]
-    raise ValueError(f'Jetson rejected USB update [{stage}]')
+    raise RegistrationRejected(f'Jetson rejected USB update [{stage}]')
   return value
 
 
@@ -133,7 +137,7 @@ def available(client, manifest, connected):
   return exchange(client, CHECK, manifest, connected, timeout=120).get('complete') is True
 
 
-def upload(client, manifest, cache, allowed, progress, *, resume=False):
+def upload(client, manifest, cache, allowed, progress, *, resume=False, prepare_asset=None):
   validate(manifest)
   def request(kind, payload, **kwargs):
     require_permission(allowed)
@@ -152,8 +156,9 @@ def upload(client, manifest, cache, allowed, progress, *, resume=False):
   paths = []
   # Never leave the receiver between bundle/model while fetching a large model.
   # Verified cached files still get hash checks; registered packages use BEGIN only.
+  prepare_asset = prepare_asset or asset
   for kind, size, offset in zip(KINDS, sizes, offsets, strict=True):
-    paths.append(None if offset == size else asset(manifest[kind], Path(cache), allowed,
+    paths.append(None if offset == size else prepare_asset(manifest[kind], Path(cache), allowed,
                                                   progress=lambda stage, count, base=prepared: progress(stage, (base + count) / total)))
     prepared += size
   progress('transferring', sent / total)

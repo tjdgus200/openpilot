@@ -1191,6 +1191,12 @@ struct ModelDataV2 {
     laneChangeWaitReason @35 :Text; # Display only.
     pv5LaneReview @36 :Text; # Shadow result only; empty when inactive.
     pv5LaneReviewSide @37 :LaneChangeDirection;
+    pv5LaneReviewClass @38 :UInt8; # Fresh UNetMultiLane author class ID 1..10, 0 unknown/legacy.
+    pv5LaneColorLeft @39 :UInt8;
+    pv5LaneColorRight @40 :UInt8;
+    pv5LaneInferMs @41 :Float32;
+    pv5LaneColorTest @42 :Bool;
+    pv5LaneColorMonoTime @43 :UInt64; # Matching source camera SOF, monotonic ns
 
 
     deprecated :group {

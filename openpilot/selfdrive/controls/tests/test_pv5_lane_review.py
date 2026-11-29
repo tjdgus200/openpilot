@@ -2,7 +2,86 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.controls.lib.desire_lib.pv5_lane_review import Pv5LaneReview
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_lane_review import Pv5LaneColorObservation, Pv5LaneReview
+
+
+@pytest.mark.parametrize("enabled,test", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("signal", [0, 1, 2, 3])
+def test_color_observer_triggers_on_single_blinker_or_bilateral_test_without_oem_loss(enabled, test, signal):
+  color = Pv5LaneColorObservation()
+  cs = SimpleNamespace(canValid=True, canTimeout=False, leftBlinker=bool(signal & 1), rightBlinker=bool(signal & 2))
+  side = 3 if test else signal if enabled and signal in (1, 2) else 0
+  sof = 10_000_000_000
+  assert color.request(cs, sof, valid=True, enabled=enabled, test=test) == ((side, sof) if side else None)
+  assert color.request(cs, sof + 1, valid=False, enabled=enabled, test=test) is None
+  for cs.canValid, cs.canTimeout in ((False, False), (True, True)):
+    assert color.request(cs, sof + 2, valid=True, enabled=enabled, test=test) is None
+
+
+def test_color_cache_uses_original_time_and_clears_on_test_signal_fault_and_reversal():
+  color = Pv5LaneColorObservation()
+  cs = SimpleNamespace(canValid=True, canTimeout=False, leftBlinker=True, rightBlinker=False)
+  sof = 10_000_000_000
+  color.request(cs, sof, valid=True, enabled=False, test=True)
+  result = (sof, 3, 2, 4, .91, .88, 13.75)
+  meta = SimpleNamespace()
+  assert color.publish(meta, sof + 100_000_000, result, review_side=1) == (sof, 1, 3, .91)
+  assert (meta.pv5LaneColorLeft, meta.pv5LaneColorRight, meta.pv5LaneInferMs, meta.pv5LaneColorTest,
+          meta.pv5LaneColorMonoTime) == (2, 4, 13.75, True, sof)
+  color.request(cs, sof + 200_000_000, valid=True, enabled=False, test=True)
+  assert color.publish(meta, sof + 250_000_000, None, review_side=2) == (sof, 2, 5, .88)
+  fresh_meta = SimpleNamespace()
+  assert color.publish(fresh_meta, sof + 250_000_001, None) is None
+  assert vars(fresh_meta) == {}
+  later = sof + 300_000_000
+  color.request(cs, later, valid=True, enabled=True, test=False)
+  assert color.publish(fresh_meta, later, (later, 3, 4, 2, .9, .9, 12)) is None
+  assert vars(fresh_meta) == {}
+  color.publish(fresh_meta, later, (later, 1, 4, 2, .9, .9, 12))
+  assert (fresh_meta.pv5LaneColorLeft, fresh_meta.pv5LaneColorRight, fresh_meta.pv5LaneColorTest) == (4, 0, False)
+  cs.leftBlinker, cs.rightBlinker = False, True
+  color.request(cs, later + 1, valid=True, enabled=True, test=False)
+  assert color.result is None
+  color.publish(SimpleNamespace(), later + 2, (later, 2, 1, 2, .9, .9, 12))
+  assert color.result is None
+  color.publish(SimpleNamespace(), later + 2, (later + 1, 2, 1, 2, .9, .9, 12))
+  assert color.result is not None
+  color.request(cs, later + 3, valid=False, enabled=True, test=False)
+  assert color.result is None
+
+
+@pytest.mark.parametrize("left,right,conf,ms,age", [
+  (11, 2, .9, 4, 0), (1, -1, .9, 4, 0), (1, 2, float('nan'), 4, 0),
+  (1, 2, .9, float('nan'), 0), (1, 2, .9, float('inf'), 0), (1, 2, .9, -1, 0),
+  (1, 2, .9, 0, 0), (1, 2, .9, 301, 0),
+  (1, 2, .9, 25, -1), (1, 2, .9, 25, 250_000_001),
+])
+def test_invalid_color_reply_does_not_publish(left, right, conf, ms, age):
+  color = Pv5LaneColorObservation()
+  cs = SimpleNamespace(canValid=True, canTimeout=False, leftBlinker=False, rightBlinker=False)
+  sof = 10_000_000_000
+  color.request(cs, sof, valid=True, enabled=False, test=True)
+  meta = SimpleNamespace()
+  color.publish(meta, sof + age, (sof, 3, left, right, conf, .9, ms))
+  assert vars(meta) == {}
+
+
+def test_modelv2_roundtrip_for_empty_and_fresh_color_results():
+  from openpilot.cereal import log
+  color = Pv5LaneColorObservation()
+  cs = SimpleNamespace(canValid=True, canTimeout=False, leftBlinker=False, rightBlinker=False)
+  sof = 10_000_000_000
+  color.request(cs, sof, valid=True, enabled=False, test=True)
+  for result, expected in [
+    (None, (0, 0, 0., False, 0)),
+    ((sof, 3, 7, 1, .90, .85, 3.25), (7, 1, 3.25, True, sof)),
+  ]:
+    model = log.ModelDataV2.new_message()
+    color.publish(model.meta, sof + 1, result)
+    with log.ModelDataV2.from_bytes(model.to_bytes()) as decoded:
+      meta = decoded.meta
+      assert (meta.pv5LaneColorLeft, meta.pv5LaneColorRight, meta.pv5LaneInferMs, meta.pv5LaneColorTest,
+              meta.pv5LaneColorMonoTime) == expected
 
 
 class ReviewTimeline:
@@ -32,6 +111,25 @@ class ReviewTimeline:
     self.observer.update(self.carstate, now_ns=self.now, boot_ns=boot_ns, inputs_valid=valid,
                          driver_direction=direction, target_clear=target_clear, visual=visual)
     return self.observer.request_direction, self.observer.decision
+
+
+@pytest.mark.parametrize("marking", range(1, 11))
+def test_color_results_log_exact_class_and_only_single_white_dash_corroborates(marking):
+  timeline = ReviewTimeline(2)
+  timeline.sample(8, signal=False)
+  timeline.sample(1)
+  kind = marking + 1
+  timeline.sample(1, kind=kind)
+  assert timeline.observer.marking_class == marking
+  request, decision = timeline.sample(1, kind=kind)
+  if marking == 2:
+    assert (request, decision) == (2, "visualDashed")
+  else:
+    assert request == 0
+    assert decision == ("visualSolid" if marking in (1, 3, 5, 6, 8) else "visualOtherMarking")
+  timeline.sample(1, elapsed=220)
+  timeline.sample(1, elapsed=100)
+  assert timeline.observer.marking_class == 0
 
 
 @pytest.mark.parametrize("side", [1, 2])

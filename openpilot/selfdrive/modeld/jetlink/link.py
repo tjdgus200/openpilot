@@ -16,7 +16,8 @@ from openpilot.selfdrive.modeld.jetlink import VENDOR  # noqa: F401
 from openpilot.common.jetlink_status import badge  # noqa: F401
 from jetlink.spec import ModelSpec
 from jetlink.protocol import WIDE_LABELS_CAPABILITY, WIDE_YOLO_PREVIEW_CAPABILITY
-from jetlink.protocol import LANE_REVIEW_CAPABILITY, LANE_RESULT
+from jetlink.protocol import LANE_REVIEW_CAPABILITY, LANE_RESULT, LANE_RESULT_KINDS
+from jetlink.protocol import LANE_COLOR_CAPABILITY, COLOR_RESULT, valid_color_result
 from jetlink import output_projection as projection, deferred_map
 from openpilot.selfdrive.modeld.jetlink.contracts import DEFAULT_SPEC, validate_model_spec
 
@@ -31,6 +32,7 @@ WIDE_LABELS_IPC_FLAG = 8
 WIDE_YOLO_PREVIEW_IPC_FLAG = 16
 LANE_LEFT_IPC = 32
 LANE_RIGHT_IPC = 64
+LANE_COLOR_IPC = 128
 
 
 def read_exact(sock, size, deadline=None):
@@ -155,8 +157,10 @@ class Client:
       self.spec = validate_model_spec(ModelSpec.from_dict(hello['spec']))
       self.wide_labels_available = hello.get(WIDE_LABELS_CAPABILITY) is True
       self.lane_review_available = hello.get(LANE_REVIEW_CAPABILITY) is True
+      self.lane_color_available = hello.get(LANE_COLOR_CAPABILITY) is True
       self.lane_origins = deque(maxlen=12)
       self.last_lane_review = None
+      self.last_color_review = None
       self.wide_yolo_preview_available = self.wide_labels_available and hello.get(WIDE_YOLO_PREVIEW_CAPABILITY) is True
       self.project_output = (os.getenv('JETLINK_COMPACT_REPLY', '1') != '0' and
                              not os.getenv('SEND_RAW_PRED') and projection.eligible(self.spec) and
@@ -171,7 +175,7 @@ class Client:
       self.sock.close()
       raise
     self.timings = (0, 0, 0)
-    self.reader = PacketReader(REPLY.size + self.spec.output_nbytes + LANE_RESULT.size)
+    self.reader = PacketReader(REPLY.size + self.spec.output_nbytes + COLOR_RESULT.size)
 
   def image_buffer(self):
     return self.shared.begin() if self.shared is not None else None
@@ -194,12 +198,18 @@ class Client:
     deadline = time.monotonic() + self.timeout
     self.sock.settimeout(self.timeout)
     request_flags = int(reset) | (projection.IPC_FLAG if self.project_output else 0)
-    side = lane_review[0] if lane_review and self.lane_review_available and not reset else 0
+    side = lane_review[0] if lane_review and not reset else 0
+    color = side in (1, 2, 3) and self.lane_color_available
+    if not color and (not self.lane_review_available or side not in (1, 2)):
+      side = 0
     self.last_lane_review = None
+    self.last_color_review = None
     if self.lane_origins and (not side or self.lane_origins[-1][1] != side):
       self.lane_origins.clear()
-    if side in (1, 2):
-      request_flags |= LANE_LEFT_IPC if side == 1 else LANE_RIGHT_IPC
+    if side:
+      request_flags |= side * LANE_LEFT_IPC
+      if color:
+        request_flags |= LANE_COLOR_IPC
       self.lane_origins.append((frame, side, lane_review[1]))
     if wide_labels and self.wide_labels_available:
       request_flags |= WIDE_LABELS_IPC_FLAG
@@ -218,17 +228,23 @@ class Client:
     reply = self.reader.receive(self.sock, deadline)
     count = projection.COUNT if self.project_output else self.spec.output_nelem
     end = REPLY.size + count * 4
-    if len(reply) != end + (LANE_RESULT.size if side else 0):
+    trailer = COLOR_RESULT if color else LANE_RESULT
+    if len(reply) != end + (trailer.size if side else 0):
       raise ValueError('invalid inference reply size')
     fid, *self.timings = REPLY.unpack_from(reply)
     if fid != frame:
       raise ValueError('stale inference reply')
     if side:
-      origin, observed_side, kind, confidence = LANE_RESULT.unpack_from(reply, end)
-      if side == observed_side and kind in (-1, 0, 1) and 0 <= confidence <= 1:
+      row = trailer.unpack_from(reply, end)
+      origin, observed_side = row[:2]
+      valid = valid_color_result(*row) if color else row[2] in LANE_RESULT_KINDS and 0 <= row[3] <= 1
+      if side == observed_side and valid:
         for candidate, _, sof in reversed(self.lane_origins):
           if candidate == origin:
-            self.last_lane_review = (sof, side, kind, confidence)
+            if color:
+              self.last_color_review = (sof, side, *row[2:])
+            else:
+              self.last_lane_review = (sof, side, *row[2:])
             break
     output = np.frombuffer(reply, np.float32, count, REPLY.size).copy()
     if not np.all(np.isfinite(output)):

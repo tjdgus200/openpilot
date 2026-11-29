@@ -204,6 +204,10 @@ test("PV5 Jetson lane marking observation is a standalone, default-off toggle", 
   assert.ok(model.getItemEntriesForGroup(assist.id).some((entry) => entry.item.name === item.name));
   assert.deepEqual([item.control, item.min, item.max, item.default], ["toggle", 0, 1, 0]);
   assert.ok(keys.includes('{"Pv5JetsonLaneReview", {PERSISTENT, BOOL, "0"}}'));
+  const testSwitch = items.find((entry) => entry.name === "Pv5JetsonLaneColorTest");
+  assert.ok(model.getItemEntriesForGroup(assist.id).some((entry) => entry.item.name === testSwitch.name));
+  assert.deepEqual([testSwitch.control, testSwitch.min, testSwitch.max, testSwitch.default], ["toggle", 0, 1, 0]);
+  assert.ok(keys.includes('{"Pv5JetsonLaneColorTest", {PERSISTENT, BOOL, "0"}}'));
 });
 
 
