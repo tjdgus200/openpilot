@@ -6,7 +6,7 @@ from opendbc.car.hyundai.scalar import clip_float
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
-from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_LANE_MARKING_MAX_AGE_NS, boot_time_ns
+from opendbc.car.hyundai.lane_line_time import PV5_LANE_MARKING_MAX_AGE_NS, boot_time_ns
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
@@ -913,12 +913,12 @@ def _select_cluster_background(cruise_enabled, lat_active, paddle_pressed, paddl
   return 1 if cruise_enabled else 3 if lat_active else 7
 
 
-def _apply_pv5_bsd_cluster_guide(values, out, frame):
+def _apply_pv5_bsd_cluster_guide(values, out, frame, *, stock_lane_highlight=False):
   if not _cluster_bsd_warning(out):
     return
   # Existing 20Hz 0x161 cadence samples a 200ms-on/200ms-off cue (2.5Hz).
   # Only display fields change; retain stronger original indications on the off phase.
-  if (frame // 20) % 2 == 0:
+  if not stock_lane_highlight and (frame // 20) % 2 == 0:
     values["LANE_HIGHLIGHT"] = 5
   if out.leftBlinker and out.leftBlindspot:
     values["BCA_LEFT"] = 2
@@ -926,14 +926,14 @@ def _apply_pv5_bsd_cluster_guide(values, out, frame):
     values["BCA_RIGHT"] = 2
 
 
-def _pv5_stock_cluster_lanes_fresh(CS, camera_bus, now_ns):
+def _pv5_stock_cluster_lanes_fresh(CS, camera_bus, now_ns, addr, template):
   """Validate the original camera template for display using controller time."""
   parser = getattr(CS, "cp_cam", None)
   if not CS.out.canValid or CS.out.canTimeout or now_ns is None or parser is None or parser.bus != camera_bus:
     return False
-  state = parser.message_states.get(0x161)
+  state = parser.message_states.get(addr)
   if (state is None or not state.timestamps or state.ignore_checksum or state.ignore_counter or state.counter_fail
-      or len(parser.dat.get(0x161, b"")) != 32 or CS.adrv_0x161 is not parser.vl.get(0x161)):
+      or len(parser.dat.get(addr, b"")) != 32 or template is not parser.vl.get(addr)):
     return False
   stamp = state.timestamps[-1]
   # Reject a cached sample superseded by a bad frame, a regressed clock, or
@@ -943,27 +943,7 @@ def _pv5_stock_cluster_lanes_fresh(CS, camera_bus, now_ns):
           and stamp == max(state.timestamps) and state.timestamps.count(stamp) == 1)
 
 
-_CLUSTER_WARNING_FIELDS = ("ALERTS_1", "ALERTS_2", "ALERTS_3", "ALERTS_4", "ALERTS_5",
-                           "SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4", "BCA_LEFT", "BCA_RIGHT",
-                           "FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "DAW_ICON")
-_YELLOW_PAINT_CLASSES = (3, 4, 6, 7)
 _REPLAY = "REPLAY" in os.environ
-
-
-def _apply_pv5_test_lane_paint(values, stock, meta, boot_now_ns):
-  # The observer has already matched the class to this side and source SOF.
-  stamp = meta.pv5LaneColorMonoTime
-  if (stamp <= 0 or not 0 <= boot_now_ns - stamp <= PV5_LANE_MARKING_MAX_AGE_NS
-      or stock["LANE_HIGHLIGHT"] >= 4 or values["LANE_HIGHLIGHT"] >= 4
-      or stock["BACKGROUND"] in (4, 5, 6) or values["BACKGROUND"] in (4, 5, 6)
-      or any(stock[key] for key in _CLUSTER_WARNING_FIELDS)):
-    return
-  # 0x161 combines pattern and color. Recolor only recognizable ordinary
-  # visible lines; retain hidden, unknown and OEM warning codes verbatim.
-  if meta.pv5LaneColorLeft in _YELLOW_PAINT_CLASSES and stock["LANELINE_LEFT"] in (2, PV5_CLUSTER_DASHED):
-    values["LANELINE_LEFT"] = 4
-  if meta.pv5LaneColorRight in _YELLOW_PAINT_CLASSES and stock["LANELINE_RIGHT"] in (2, PV5_CLUSTER_DASHED):
-    values["LANELINE_RIGHT"] = 4
 
 
 def _apply_cluster_lane_lines(values, CS, lat_active, desire):
@@ -1125,8 +1105,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
     if frame % 5 == 0:
       lat_active = CC.latActive
 
+      pv5_cluster = getattr(CP, "carFingerprint", None) == CAR.KIA_PV5
+      real_pv5 = pv5_cluster and not getattr(CP, "notCar", False)
+      lane_now = (now_ns if _REPLAY else boot_time_ns()) if real_pv5 else None
       if CS.adrv_0x161 is not None:
-        pv5_cluster = getattr(CP, "carFingerprint", None) == CAR.KIA_PV5
         main_enabled = CS.out.cruiseState.available
         cruise_enabled = CC.enabled
         lat_enabled = CS.out.latEnabled
@@ -1181,7 +1163,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             lane_stamp = hud_control.pv5CcncLaneMonoTime
             lane_fresh = lane_stamp > 0 and 0 <= now_ns - lane_stamp <= PLAN_MAX_AGE_NS
             lane_visible = hud_control.leftLaneVisible or hud_control.rightLaneVisible
-            if lane_fresh and lat_active and lane_visible and not bsd_warning and not CS.trailer_connected and highlight in (1, 3, 4, 5):
+            if not real_pv5 and lane_fresh and lat_active and lane_visible and not bsd_warning and not CS.trailer_connected and highlight in (1, 3, 4, 5):
               values["LANE_HIGHLIGHT"] = highlight
           if pv5_display.traffic_mode:
             stationary = (CS.out.standstill and abs(CS.out.vEgo) <= 0.1 and abs(CS.out.vEgoRaw) <= 0.1
@@ -1196,8 +1178,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           bsd_warning=bsd_warning, turn_background=7 if pv5_cluster else 6, signal_background=signal_background,
         )
         if pv5_cluster:
-          _apply_pv5_bsd_cluster_guide(values, CS.out, frame)
-        values["CENTERLINE"] = 1 if HDA_CntrlModSta > 0 else 0
+          _apply_pv5_bsd_cluster_guide(values, CS.out, frame, stock_lane_highlight=real_pv5)
+        if not real_pv5:
+          values["CENTERLINE"] = 1 if HDA_CntrlModSta > 0 else 0
         values["CAR_CIRCLE"] = 2 if hdp_active else 1 if cruise_enabled else 0
 
         values["NAV_ICON"] = 2 if nav_icon_available and cruise_enabled else 1 if main_enabled and nav_icon_available else 0
@@ -1228,19 +1211,11 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         _suppress_trailer_mode_warning(values, CS)
 
         trailer_lane_change_blocked = CS.trailer_connected
-        real_pv5 = pv5_cluster and not getattr(CP, "notCar", False)
         if real_pv5:
-          test_paint = md is not None and getattr(md.meta, "pv5LaneColorTest", False)
-          # Live camera SOF and CAN RX use BOOTTIME; replay supplies the recorded CAN clock.
-          lane_now = boot_time_ns() if test_paint and not _REPLAY else now_ns
-          if not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now):
+          if not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now, 0x161, CS.adrv_0x161):
             values["LANELINE_LEFT"] = values["LANELINE_RIGHT"] = 0
             values["LANELINE_LEFT_POSITION"] = values["LANELINE_RIGHT_POSITION"] = 0
             values["LANELINE_CURVATURE"] = values["LANELINE_CURVATURE_DIRECTION"] = 0
-          elif (test_paint and not desire and not trailer_lane_change_blocked and not bsd_warning
-                and not (left_lane_warning or right_lane_warning or hud_control.leftLaneDepart or hud_control.rightLaneDepart)
-                and str(hud_control.visualAlert) == "none" and hud_control.driverMonitoringAlert == 0):
-            _apply_pv5_test_lane_paint(values, CS.adrv_0x161, md.meta, lane_now)
         else:
           curvature = round(CS.out.steeringAngleDeg / 3)
           values["LANELINE_CURVATURE"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0
@@ -1272,18 +1247,18 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             else:
               values["LANELINE_RIGHT"] = lane_color if hud_control.rightLaneVisible else 0
 
-        values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
-        values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0
+          values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
+          values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0
 
-        if trailer_lane_change_blocked:
-          values["LCA_LEFT_ICON"] = 1 if lat_active else 0
-          values["LCA_RIGHT_ICON"] = 1 if lat_active else 0
-        else:
-          values["LCA_LEFT_ICON"] = (1 if CS.out.leftBlindspot else 2) if lat_active else 0
-          values["LCA_RIGHT_ICON"] = (1 if CS.out.rightBlindspot else 2) if lat_active else 0
+          if trailer_lane_change_blocked:
+            values["LCA_LEFT_ICON"] = 1 if lat_active else 0
+            values["LCA_RIGHT_ICON"] = 1 if lat_active else 0
+          else:
+            values["LCA_LEFT_ICON"] = (1 if CS.out.leftBlindspot else 2) if lat_active else 0
+            values["LCA_RIGHT_ICON"] = (1 if CS.out.rightBlindspot else 2) if lat_active else 0
 
-        values["LANE_LEFT"] = 0 if trailer_lane_change_blocked else 1 if desire in (1, 3) else 0
-        values["LANE_RIGHT"] = 0 if trailer_lane_change_blocked else 1 if desire in (2, 4) else 0
+          values["LANE_LEFT"] = 0 if trailer_lane_change_blocked else 1 if desire in (1, 3) else 0
+          values["LANE_RIGHT"] = 0 if trailer_lane_change_blocked else 1 if desire in (2, 4) else 0
 
         _apply_driver_monitoring_alert(values, hud_control, CS.adrv_0x161)
         ret.append(packer.make_can_msg("ADRV_0x161", CAN.ECAN, values, rx_counter = rx_counter))
@@ -1305,7 +1280,12 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         values['LEFT_BLINK_HOLD'] = 1 if hold == 3 else 0
         values['RIGHT_BLINK_HOLD'] = 1 if hold == 4 else 0
 
-        _apply_cluster_lane_lines(values, CS, lat_active, desire)
+        if not real_pv5:
+          _apply_cluster_lane_lines(values, CS, lat_active, desire)
+        elif not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now, 0x1ea, CS.adrv_0x1ea):
+          values["LANELINE_CURVATURE"] = values["LANELINE_CURVATURE_DIRECTION"] = 0
+          values["LANELINE_LEFT_POSITION"] = values["LANELINE_RIGHT_POSITION"] = 0
+          values["LANE_CHANGING"] = values["LANE_LEFT"] = values["LANE_RIGHT"] = 0
         _normalize_cluster_corner_objects(values)
 
         ret.append(packer.make_can_msg("ADRV_0x1ea", CAN.ECAN, values, rx_counter = rx_counter))

@@ -98,7 +98,7 @@ class RemoteSubMaster:
     self.alive = dict.fromkeys(services, False)
     self.recv_time = dict.fromkeys(services, 0.)
     self.logMonoTime = dict.fromkeys(services, 0)
-    self.source_log_mono_time = dict.fromkeys(services, 0)
+    self.source_boot_offset_ns = None
     self.generations = {}
     self.last_received = 0.
     self.label_radar = None
@@ -127,6 +127,8 @@ class RemoteSubMaster:
       return
     self.last_received = received
     shift = received - value['sent']
+    boot_ns = value.get('camera_boot_ns')
+    self.source_boot_offset_ns = boot_ns - round(received * 1e9) if type(boot_ns) is int and boot_ns > 0 else None
     for name in self.services:
       if name not in SERVICES:
         continue
@@ -134,6 +136,9 @@ class RemoteSubMaster:
       self.alive[name] = bool(value['alive'].get(name, False))
       self.recv_time[name] = value['received'].get(name, 0.) + shift
       mono = value['mono'].get(name, 0)
+      if name == 'modelV2' and name not in value['events'] and mono != self.generations.get(name):
+        self.valid[name] = False
+        continue
       self.logMonoTime[name] = int(mono + shift * 1e9)
       if mono == self.generations.get(name) or name not in value['events']:
         continue
@@ -141,8 +146,6 @@ class RemoteSubMaster:
       with self.log.Event.from_bytes(raw) as reader:
         if reader.which() != name:
           raise ValueError('display service identity mismatch')
-        # Embedded CAN observation timestamps remain in the sender's clock.
-        self.source_log_mono_time[name] = reader.logMonoTime
         self.data[name] = reader.as_builder()
       if name == 'liveTracks' and self.label_radar is not None:
         self.label_radar.observe(self.data[name])

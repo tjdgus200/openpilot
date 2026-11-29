@@ -67,6 +67,39 @@ class Pv5LaneColorObservation:
     return None
 
 
+class Pv5VisionBoundary:
+  """Confirm the same single white marking in two distinct bilateral road frames."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.stamp = 0
+    self.previous = (0, 0)
+    self.confirmed = (0, 0)
+
+  def update(self, result, now_ns):
+    if result is None:
+      # The 4 Hz sampler and 250 ms SOF TTL leave normal gaps in a 20 Hz
+      # consumer. No current sample can authorize a start during this interval.
+      # Only the previous comparison sample survives a bounded response delay.
+      self.confirmed = (0, 0)
+      if not _fresh(self.stamp, now_ns, _VISUAL_CONTINUITY_NS + _VISUAL_MAX_AGE_NS):
+        self.reset()
+      return
+    stamp, sides, left, right, left_conf, right_conf, _ = result
+    if sides != 3 or not _fresh(stamp, now_ns, _VISUAL_MAX_AGE_NS) or stamp < self.stamp:
+      self.reset()
+      return
+    if stamp == self.stamp:
+      return
+    current = tuple(kind if kind in (1, 2) and _DASH_CONFIDENCE_MIN <= confidence <= 1 else 0
+                    for kind, confidence in ((left, left_conf), (right, right_conf)))
+    continuous = 0 < stamp - self.stamp <= _VISUAL_CONTINUITY_NS
+    self.confirmed = tuple(kind if continuous and kind == prev else 0 for kind, prev in zip(current, self.previous, strict=True))
+    self.previous = current
+    self.stamp = stamp
+
+
 def _contradicts_dashed(marking, direction, now_ns, boot_ns):
   if direction == 1:
     lane_type = getattr(marking, "leftType", -1)

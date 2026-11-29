@@ -63,11 +63,14 @@ def lane_change(monkeypatch):
                             leadsLeft=(), leadsRight=())
     nav = SimpleNamespace(atcType="", carrotCmdIndex=0, carrotCmd="", carrotArg="")
 
-    def step(count=1, lane_change_prob=0.5, *, review_inputs_valid=False, visual_kind=None, radar_block=None, bsd_age=0):
+    model.roadEdgeStds = [0.1, 0.1]
+
+    def step(count=1, lane_change_prob=0.5, *, review_inputs_valid=False, visual_kind=None, radar_block=None, bsd_age=0,
+             vision=False, vision_inputs_valid=True, paint=(2, 2), confidence=0.95, sample_age_ms=50, mask=3, radar_list=()):
       nonlocal now
       for _ in range(count):
         visual = None
-        if review_inputs_valid:
+        if review_inputs_valid or vision:
           now += 50_000_000
           car.pv5LaneMarking.cameraMonoTime = now
           car.pv5OemBlindspotMonoTime = now - bsd_age * 1_000_000
@@ -75,8 +78,11 @@ def lane_change(monkeypatch):
             visual = (now - 10_000_000, 1 if car.leftBlinker else 2, visual_kind, 0.95)
         if radar_block is not None:
           setattr(radar, f"lead{radar_block.title()}", SimpleNamespace(status=True, dRel=3.0))
+        radar.leadsLeft = radar_list
+        color = ((now - sample_age_ms * 1_000_000, mask, *paint, confidence, confidence, 25.0) if paint else None)
         helper.update(car, model, True, lane_change_prob, nav, radar,
-                      lane_review=visual, lane_review_inputs_valid=review_inputs_valid)
+                      lane_review=visual, lane_review_inputs_valid=review_inputs_valid,
+                      vision_lane_change=vision, vision_lane_result=color, vision_inputs_valid=vision_inputs_valid)
 
     step(warmup)
     return helper, car, model, nav, step
@@ -346,3 +352,130 @@ def test_capability_loss_discards_off_blinker_snapshot(lane_change):
   step(review_inputs_valid=True)
   assert helper.pv5_lane_review.request_direction == 0
   assert helper.pv5_lane_review.decision == "idle"
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("mode,kind,torque,allowed", [
+  (0, 1, False, True), (0, 2, False, True), (1, 1, True, False), (1, 2, False, True),
+  (2, 1, False, False), (2, 1, True, True), (2, 2, False, True),
+  *((0, kind, True, False) for kind in (0, 3, 4, 5, 6, 7, 8, 9, 10)),
+])
+def test_vision_lane_independent_of_oem_and_respects_carrot_policy(lane_change, side, mode, kind, torque, allowed):
+  helper, car, _, _, step = lane_change(mode)
+  setattr(car.pv5LaneMarking, f"{side}CameraCode", 0)
+  setattr(car.pv5LaneMarking, f"{side}Type", -1)
+  setattr(car, f"{side}LaneLine", -1)
+  setattr(car, f"{side}Blinker", True)
+  car.steeringPressed = torque
+  car.steeringTorque = 1.0 if side == "left" else -1.0
+  paint = (kind, 3) if side == "left" else (3, kind)
+  step(12, vision=True, paint=paint)
+  assert helper.lane_change_state == (STATE.laneChangeStarting if allowed else STATE.preLaneChange)
+
+
+@pytest.mark.parametrize("problem", [
+  "noPaint", "old", "future", "partial", "lowConfidence", "staleSensor", "noBsd", "oldBsd", "rawBsd",
+  "heldBsd", "radar", "sideList", "gear", "vehicleSensors", "lostOuter", "edgeOnly", "wrongSide", "uncertainEdge",
+  "needTorque", "opposingTorque", "navOnly", "noDriver", "trailer", "slow",
+])
+def test_vision_lane_never_uses_oem_torque_or_nav_as_fallback(lane_change, problem):
+  helper, car, model, nav, step = lane_change(0)
+  car.leftBlinker = problem != "navOnly"
+  nav.atcType = "fork left"
+  car.steeringPressed = problem != "needTorque"
+  car.steeringTorque = -1.0 if problem == "opposingTorque" else 1.0
+  options = {}
+  if problem == "noPaint":
+    options['paint'] = None
+  elif problem in ("old", "future"):
+    options['sample_age_ms'] = 251 if problem == "old" else -1
+  elif problem == "partial":
+    options['mask'] = 1
+  elif problem == "lowConfidence":
+    options['confidence'] = 0.849
+  elif problem == "staleSensor":
+    options['vision_inputs_valid'] = False
+  elif problem == "noBsd":
+    car.pv5OemBlindspotValid = False
+  elif problem == "oldBsd":
+    options['bsd_age'] = 151
+  elif problem == "rawBsd":
+    car.pv5OemBlindspotLeft = True
+  elif problem == "heldBsd":
+    helper.laneChangeBsd = -1
+    car.leftBlindspot = True
+    step(1, vision=True)
+    car.leftBlindspot = False
+  elif problem == "radar":
+    options['radar_block'] = "left"
+  elif problem == "sideList":
+    options['radar_list'] = [SimpleNamespace(status=True, radarTrackId=4, dRel=2.0, vLead=20.0, vRel=0.0)]
+  elif problem == "gear":
+    car.gearShifter = "neutral"
+  elif problem == "vehicleSensors":
+    car.vehicleSensorsInvalid = True
+  elif problem == "lostOuter":
+    model.laneLineProbs[0] = 0.0
+  elif problem == "edgeOnly":
+    model.laneLines[0] = _line(-2.6)
+  elif problem == "wrongSide":
+    model.laneLines[0] = _line(1.8)
+  elif problem == "uncertainEdge":
+    model.roadEdgeStds[0] = float("nan")
+  elif problem == "needTorque":
+    helper.laneChangeNeedTorque = 1
+  elif problem == "noDriver":
+    helper.laneChangeNeedTorque = -1
+  elif problem == "trailer":
+    car.trailerConnected = True
+  elif problem == "slow":
+    car.vEgo = 1.0
+  step(12, vision=True, **options)
+  assert helper.lane_change_state != STATE.laneChangeStarting
+  reasons = {"noPaint": "laneBoundary", "rawBsd": "blindspot", "sideList": "adjacentVehicle",
+             "lostOuter": "adjacentLaneUnavailable", "noBsd": "laneSensorsUnavailable", "staleSensor": "laneSensorsUnavailable"}
+  if problem in reasons:
+    assert helper.lane_change_wait_reason == reasons[problem]
+
+
+def test_vision_preserves_configured_delay_after_confirmation(lane_change):
+  helper, car, _, nav, step = lane_change(0)
+  helper.laneChangeDelay = 1.0
+  car.leftBlinker = True
+  nav.atcType = "fork left"
+  step(12, vision=True)
+  assert helper.lane_change_state == STATE.preLaneChange
+  step(12, vision=True)
+  assert helper.lane_change_state == STATE.laneChangeStarting
+
+
+def test_vision_real_cadence_expiry_skip_and_session_reset(lane_change):
+  helper, car, _, _, step = lane_change()
+  # 20 Hz consumer, 4 Hz sampler, 100 ms response time. No driver request yet.
+  for age in (100, 150, 200, 250):
+    step(vision=True, sample_age_ms=age)
+    assert not helper.lane_change_available_left
+  step(vision=True, paint=None)
+  step(vision=True, sample_age_ms=100)
+  assert helper.lane_change_available_left
+  for age in (150, 200, 250):
+    step(vision=True, sample_age_ms=age)
+    assert helper.lane_change_available_left
+  # A missed producer sample creates a 500 ms SOF gap.
+  step(6, vision=True, paint=None)
+  assert not helper.lane_change_available_left
+  step(vision=True, sample_age_ms=100)
+  assert not helper.lane_change_available_left
+  step(vision=True, vision_inputs_valid=False)
+  step(vision=True)
+  assert not helper.lane_change_available_left
+  car.leftBlinker = True
+  step(2, vision=True)
+  assert helper.lane_change_state == STATE.laneChangeStarting
+
+
+def test_other_vehicle_ignores_pv5_vision_option(lane_change):
+  helper, car, _, _, step = lane_change(pv5_oem_lane_check=False)
+  car.leftBlinker = True
+  step(8, vision=True, paint=None)
+  assert helper.lane_change_state == STATE.laneChangeStarting

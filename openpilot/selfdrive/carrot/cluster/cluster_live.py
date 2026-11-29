@@ -315,13 +315,11 @@ class OpenpilotLiveSource:
         onroad_state = self.onroad_state()
         if onroad_state is not None:
             self.parser.trip_report_tracker.set_onroad(onroad_state)
-        source_times = getattr(self.sm, "source_log_mono_time", None)
-        source_car_mono_ns = source_times["carState"] if source_times is not None else None
-        lane_codes = pv5_lane_display_codes(self.sm, source_event_mono_ns=source_car_mono_ns)
+        lane_codes = pv5_lane_display_codes(self.sm)
         if self._service_alive("carState"):
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
+            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t, use_oem_lane_styles=lane_codes is None)
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
@@ -623,6 +621,7 @@ class OpenpilotLiveSource:
             "adjacentVehicle": "옆 차선 차량",
             "adjacentLaneUnavailable": "옆 차선 확인 안 됨",
             "laneBoundary": "차선 경계 조건 미충족",
+            "laneSensorsUnavailable": "차선변경 센서 정보 대기",
         }.get(str(safe_get(meta, "laneChangeWaitReason")))
         if direction and reason:
             return ClusterAlert(text1=f"{direction} 차선 변경 대기", text2=reason,

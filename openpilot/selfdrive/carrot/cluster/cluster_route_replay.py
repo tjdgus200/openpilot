@@ -1675,7 +1675,7 @@ class RouteLogParser:
 
         return frames
 
-    def _frame_from_car_state(self, car_state: Any, event_t: float) -> RouteReplayFrame:
+    def _frame_from_car_state(self, car_state: Any, event_t: float, *, use_oem_lane_styles: bool = True) -> RouteReplayFrame:
         speed_mps = max(0.0, safe_float(car_state, "vEgo", 0.0))
         speed_kph = clamp(speed_mps * 3.6, 0.0, MAX_SPEED_KPH)
         self.current_speed_kph = speed_kph
@@ -1712,7 +1712,8 @@ class RouteLogParser:
             self.speed_limit_kph = None
             self.speed_limit_source = None
 
-        self._update_lane_styles_from_car_state(car_state)
+        if use_oem_lane_styles:
+            self._update_lane_styles_from_car_state(car_state)
         lane_values = self._lane_values()
         left_signal = bool(safe_get(car_state, "leftBlinker", False))
         right_signal = bool(safe_get(car_state, "rightBlinker", False))
@@ -3699,7 +3700,7 @@ class RouteLogParser:
 def frame_to_state(
     frame: RouteReplayFrame,
     *,
-    pv5_lane_codes: tuple[int, int] | None = None,
+    pv5_lane_codes: tuple[int, int] | tuple[()] | None = None,
 ) -> ClusterUiState:
     lane_width_m = clamp(frame.lane_width_m, 2.4, 4.6)
     observed_ego_lane_offset = 0.0
@@ -4085,7 +4086,7 @@ def pv5_lane_marking(code: int) -> tuple[tuple[int, int, int], str]:
     if code < 0:
         return MUTED, "unknown"
     color, marking_type = divmod(code, 10)
-    return PV5_LANE_COLORS[color], "dashed" if marking_type in (0, 5) else "solid"
+    return PV5_LANE_COLORS[color], {0: "dashed", 1: "solid"}.get(marking_type, "unknown")
 
 
 def lanes_for_frame(
@@ -4093,8 +4094,10 @@ def lanes_for_frame(
     lane_grid_offset: float = 0.0,
     use_animated_lane_grid: bool = False,
     *,
-    pv5_lane_codes: tuple[int, int] | None = None,
+    pv5_lane_codes: tuple[int, int] | tuple[()] | None = None,
 ) -> tuple[LaneMarking, ...]:
+    if pv5_lane_codes == ():
+        return ()
     left_inner_color = frame.left_lane_color or BLUE
     right_inner_color = frame.right_lane_color or BLUE
     left_outer_color = WHITE
@@ -4122,8 +4125,8 @@ def lanes_for_frame(
         left_code, right_code = pv5_lane_codes
         left_inner_color, left_inner_style = pv5_lane_marking(left_code)
         right_inner_color, right_inner_style = pv5_lane_marking(right_code)
-        left_inner_visible = left_inner_visible and left_code >= 0
-        right_inner_visible = right_inner_visible and right_code >= 0
+        left_inner_visible = frame.left_lane_visible
+        right_inner_visible = frame.right_lane_visible
     road_edge_shift = lane_grid_offset if use_animated_lane_grid else 0.0
     left_road_edge_offset = shifted_optional_offset(frame.left_road_edge_offset, road_edge_shift)
     right_road_edge_offset = shifted_optional_offset(frame.right_road_edge_offset, road_edge_shift)
@@ -4188,7 +4191,8 @@ def lanes_for_frame(
             visible = True
             width = 5
         if pv5_lane_codes is not None and index not in (1, 2):
-            visible = False
+            color, style = MUTED, "unknown"
+            visible = frame.extra_left_lane_visible if index == 0 else frame.extra_right_lane_visible if index == 3 else False
         visible = visible and lane_offset_inside_road_edges(
             offset,
             left_road_edge_offset,
@@ -4211,7 +4215,7 @@ def lanes_for_frame(
                 ),
             )
         )
-    if markings:
+    if markings or pv5_lane_codes is not None:
         return tuple(markings)
 
     if pv5_lane_codes is None and use_animated_lane_grid and frame.lane_change == "left":

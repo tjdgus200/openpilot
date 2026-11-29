@@ -267,12 +267,12 @@ def test_negative_lane_type_keeps_model_geometry_visible(model_renderer_module, 
 
 
 @pytest.mark.parametrize('lane_code,rgb,dashed', [
-  (0, (184, 190, 197), True),
-  (11, (255, 255, 255), False),
-  (25, (218, 202, 37), True),
-  (31, (64, 156, 255), False),
+  (0, (184, 190, 197), False),
+  (1, (255, 255, 255), False),
+  (4, (218, 202, 37), True),
+  (3, (218, 202, 37), False),
 ])
-def test_pv5_draws_only_confirmed_adjacent_markings(model_renderer_module, monkeypatch, lane_code, rgb, dashed):
+def test_pv5_draws_current_model_geometry_regardless_of_oem_visibility(model_renderer_module, monkeypatch, lane_code, rgb, dashed):
   module = model_renderer_module
   renderer = object.__new__(module.ModelRenderer)
   renderer._carrot_show_lane_info = 1
@@ -295,12 +295,14 @@ def test_pv5_draws_only_confirmed_adjacent_markings(model_renderer_module, monke
     valid = {'modelV2': True, 'carState': True, 'carParams': True}
     alive = valid
     logMonoTime = dict.fromkeys(valid, now)
+    source_boot_offset_ns = 0
 
   marking = SimpleNamespace(displayMonoTime=now, leftDisplayCode=-1, rightDisplayCode=lane_code)
   car_state = SimpleNamespace(leftLaneLine=24, rightLaneLine=20, canValid=True, canTimeout=False, pv5LaneMarking=marking)
-  renderer._draw_lane_lines_carrot(SM(carState=car_state, carParams=SimpleNamespace(carFingerprint='KIA_PV5', notCar=False)))
+  model = SimpleNamespace(meta=SimpleNamespace(pv5LaneColorMonoTime=now, pv5LaneColorLeft=0, pv5LaneColorRight=lane_code))
+  renderer._draw_lane_lines_carrot(SM(carState=car_state, modelV2=model, carParams=SimpleNamespace(carFingerprint='KIA_PV5', notCar=False)))
 
-  assert {int(points[0, 1]) for points, _ in draws} == {2}
+  assert {int(points[0, 1]) for points, _ in draws} == {0, 1, 2, 3}
   right = [(points, color) for points, color in draws if points[0, 1] == 2]
   assert len(right) == (3 if dashed else 1)
   assert all((color.r, color.g, color.b) == rgb for _, color in right)

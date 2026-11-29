@@ -1,7 +1,7 @@
 # PV5 Jetson lane-marking replay and shadow mode
 
 The shadow decision is recorded in `modelV2.meta.pv5LaneReview` with its side in
-`pv5LaneReviewSide`. Steering admission continues to use the existing OEM policy.
+`pv5LaneReviewSide`. With the vision lane-change switch off, steering admission uses the existing OEM policy.
 Previously installed Jetson packages do not advertise this capability.
 
 A fresh OEM camera code 8 immediately before a physical turn signal can arm a
@@ -28,7 +28,7 @@ Values 2 through 11 encode the author's class ID plus one. Older Commas ignore
 these new types. On current Commas, `modelV2.meta.pv5LaneReviewClass` records
 the fresh class (0 means unknown or legacy). Only class 2, single white dashed,
 can corroborate a dashed observation. Yellow dashed and mixed markings cannot.
-The inference result is for observation only.
+This shadow verdict is diagnostic. The opt-in lane-change policy below evaluates the bilateral color observations separately.
 
 Model inputs and class IDs follow the
 [author's deployment](https://github.com/cqu20160901/UNetMultiLane_onnx_tensorRT_rknn_horizon).
@@ -52,14 +52,24 @@ A private bundle can also supply the verified source with `--private-lane-model 
 Under **Settings → PV5 → Driving Assist**, **Jetson Lane Marking Observation
 (Experimental)** requests the indicated side while a single turn signal is on.
 The independent **Jetson 차선 색 상시 테스트** switch requests both sides even
-with the signals off. Both switches default to off. Requests require a calibrated
-camera and recent valid CAN state. The optional PV5 driving panel on comma shows
-fresh GPU time and, in test mode, left/right paint colors. On the stock PV5
-cluster, the test uses orange display code 4 for each visible boundary that
-the observer classifies as pure yellow (IDs 3, 4, 6 or 7). White/yellow mixed
-class 8 does not request orange. Native warnings take priority. The side's
-original dashed pattern may change while the orange code is displayed.
-The display request has no effect on lane-change admission.
+with the signals off. Both observation switches default to off. They can display fresh GPU timing and
+paint classifications on comma. The stock PV5 cluster receives the original
+camera's lane information, including while the continuous test is enabled.
+
+The separate **Jetson 차선 인식 기반 차선 변경 (실험)** switch defaults to off.
+Enabling it requests both ego boundaries continuously from a color-capable
+Jetson. Both sides share one inference on the existing road image. Camera
+calibration, frame freshness and the worker's existing load budget still apply.
+When the switched-on observer is unavailable, that lane change must wait.
+
+The vision policy uses the marking on the requested side and the existing
+Carrot lane-check selection. In color-only mode eligible markings include
+single white dashed and single white solid. Paint color cannot establish
+permission to cross a marking. A fresh clear BSD report, radar and a
+sufficiently wide, observed adjacent lane are required independently. Yellow,
+mixed, unclassified and expired results do not authorize a start. Turning the
+switch off restores the OEM-based admission policy. Neither observation-only
+switch enables this policy.
 
 On the Jetson HUD, `LANE` in the timing strip shows the lane observer's most
 recent GPU inference time in milliseconds. The HUD reads the local timing

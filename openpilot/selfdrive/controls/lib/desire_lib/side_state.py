@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from collections import deque
+import math
 
 import numpy as np
 from openpilot.common.realtime import DT_MDL
@@ -83,6 +84,7 @@ class SideState:
   lane_change_available: bool = False
   lane_change_available_last: bool = False
   lane_change_available_released: bool = False
+  vision_wait_reason: str = ""
   lane_width_sum: float = 0.0
 
   def update_lane_geometry(self,
@@ -279,6 +281,20 @@ class SideState:
 
     # Same-speed adjacent vehicles still need a basic speed-scaled gap.
     return d_rel < min_gap and v_rel < 1.0
+
+  def vision_lane_radar_clear(self, v_ego, primary, targets):
+    # The primary selection omits nearby and off-centre returns. Check every
+    # reported target on this side, including non-corner front-radar tracks.
+    if primary is None or targets is None:
+      return False
+    for obj in (primary, *targets):
+      if not obj.status:
+        continue
+      if not all(math.isfinite(self._lead_float(obj, key, math.nan)) for key in ("dRel", "vRel", "vLead")):
+        return False
+      if obj.dRel <= SIDE_LEAD_CLOSE_DREL or self._side_lead_is_unsafe(v_ego, obj):
+        return False
+    return True
 
   def compute_lane_change_available(self, lane_line_info_lt_20: bool, ignore_bsd: bool):
     # geometric availability

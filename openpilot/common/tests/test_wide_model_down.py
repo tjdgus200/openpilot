@@ -73,7 +73,8 @@ def live_loop(fingerprint='KIA_PV5', not_car=False, dual=True):
     DEVICE_CAMERAS=DEVICE_CAMERAS, get_warp_matrix=get_warp_matrix, wider_model_warp=wider_model_warp,
     wide_model_pitch=wide_model_pitch, parse_wide_model_down=parse_wide_model_down,
     WIDE_MODEL_FOV_CHOICES=WIDE_MODEL_FOV_CHOICES, WIDE_MODEL_DOWN_MAX=WIDE_MODEL_DOWN_MAX,
-    CP=NS(carFingerprint=fingerprint, notCar=not_car), sm=sm, params=NS(get_int=settings.__getitem__, get=settings.__getitem__),
+    CP=NS(carFingerprint=fingerprint, notCar=not_car), sm=sm, DH=NS(pv5_oem_lane_check=fingerprint == 'KIA_PV5' and not not_car),
+    params=NS(get_int=settings.__getitem__, get=settings.__getitem__, get_bool=lambda _: False),
     loop_start=10., next_wide_fov_poll=0., wide_fov_index=0, wide_model_down=0,
     lane_review_supported=False, wide_yolo_supported=False, radar_label_marker=None,
     camera_yaw_trim_deg=0., main_wide_camera=False, use_extra_client=dual)

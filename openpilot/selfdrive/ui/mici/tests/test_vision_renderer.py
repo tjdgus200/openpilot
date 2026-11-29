@@ -81,10 +81,12 @@ def test_mici_pv5_dashes_clear_without_new_model_frame(mici_modules, monkeypatch
     valid = {'carState': True, 'radarState': False, 'carParams': True, 'modelV2': True}
     alive = valid
     logMonoTime = dict.fromkeys(valid, NOW)
+    source_boot_offset_ns = 0
 
   marking = SimpleNamespace(displayMonoTime=NOW, leftDisplayCode=35, rightDisplayCode=11)
   car_state = SimpleNamespace(leftLaneLine=24, rightLaneLine=20, canValid=True, canTimeout=False, pv5LaneMarking=marking)
-  state = SM(carState=car_state, modelV2=None, carOutput=SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=0)),
+  model = SimpleNamespace(meta=SimpleNamespace(pv5LaneColorMonoTime=NOW, pv5LaneColorLeft=4, pv5LaneColorRight=1))
+  state = SM(carState=car_state, modelV2=model, carOutput=SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=0)),
              carParams=SimpleNamespace(carFingerprint='KIA_PV5', notCar=False),
              liveCalibration=SimpleNamespace(height=[]), selfdriveState=SimpleNamespace(experimentalMode=False))
   monkeypatch.setattr(module, 'ui_state', SimpleNamespace(sm=state, started_frame=1, show_radar_info=0, status=module.UIStatus.DISENGAGED))
@@ -95,9 +97,9 @@ def test_mici_pv5_dashes_clear_without_new_model_frame(mici_modules, monkeypatch
   rect = module.rl.Rectangle(0, 0, 476, 240)
 
   renderer._paint(rect)
-  assert draws.count((1, (64, 156, 255))) > 1
+  assert draws.count((1, (218, 202, 37))) > 1
   assert draws.count((2, (255, 255, 255))) == 1
-  assert {index for index, _ in draws} == {1, 2}
+  assert {index for index, _ in draws} == {0, 1, 2, 3}
   draws.clear()
   renderer._paint(rect)
   assert not draws

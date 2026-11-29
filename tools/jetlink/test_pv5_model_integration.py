@@ -65,7 +65,9 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
                    wider_model_warp=wider_model_warp, WIDE_MODEL_FOV_CHOICES=WIDE_MODEL_FOV_CHOICES,
                    wide_model_pitch=wide_model_pitch, parse_wide_model_down=parse_wide_model_down, WIDE_MODEL_DOWN_MAX=WIDE_MODEL_DOWN_MAX,
                    CP=NS(carFingerprint='KIA_PV5', notCar=False), wide_model_down=0,
-                   sm=sm, params=NS(get_int=setting.__getitem__, get=setting.__getitem__), loop_start=100., next_wide_fov_poll=0.,
+                   sm=sm, DH=NS(pv5_oem_lane_check=True),
+                   params=NS(get_int=setting.__getitem__, get=setting.__getitem__, get_bool=lambda _: False),
+                   loop_start=100., next_wide_fov_poll=0.,
                    wide_fov_index=0, camera_yaw_trim_deg=0., main_wide_camera=False, use_extra_client=True,
                    lane_review_supported=False, wide_yolo_supported=False, radar_label_marker=None,
                    model=NS(vision_input_names=['img', 'big_img']))

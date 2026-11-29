@@ -42,6 +42,16 @@ def adjacent_lane(cs, md, direction, now):
     # dashed yellow), road edge/barrier and undecided types never admit a request.
     if line not in (10, 11, 14, 15, 17):
       return False
+    return bounded_adjacent_lane(md, direction)
+  except (AttributeError, IndexError, TypeError, ValueError):
+    return False
+
+
+def bounded_adjacent_lane(md, direction):
+  """Require model support for a full adjacent lane at three longitudinal samples."""
+  try:
+    if direction not in (1, 2):
+      return False
     inner, outer, edge = (1, 0, 0) if direction == 1 else (2, 3, 1)
     if not math.isfinite(md.laneLineProbs[outer]) or md.laneLineProbs[outer] <= .5:
       return False

@@ -75,9 +75,9 @@ def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(
   assert not remote.valid['modelV2'] and not remote.alive['modelV2']
 
 
-def test_pv5_hud_oem_lane_markings_follow_existing_snapshot_and_expire(monkeypatch):
+def test_pv5_hud_model_markings_survive_oem_hide_and_expire(monkeypatch):
   import hud
-  from cluster_config import BLUE, WHITE, YELLOW
+  from cluster_config import BLUE, MUTED, WHITE, YELLOW
   from cluster_live import OpenpilotLiveSource, live_route_parser, standby_state
   from cluster_scene import build_cluster_scene, rgba
   from openpilot.cereal import log
@@ -97,26 +97,28 @@ def test_pv5_hud_oem_lane_markings_follow_existing_snapshot_and_expire(monkeypat
   monkeypatch.setattr(hud.time, 'monotonic_ns', lambda: round(local_time * 1e9))
   monkeypatch.setattr(hud, 'read_snapshot', lambda: (received, packet) if packet is not None else None)
 
-  def relay_update(sender_time, camera_time, fingerprint='KIA_PV5', left=21, right=35):
+  def relay_update(sender_time, camera_time, fingerprint='KIA_PV5', left=3, right=2):
     nonlocal received
     received = local_time
     stamp = round(sender_time * 1e9)
     car_state = log.Event.new_message(logMonoTime=stamp, valid=True, carState={
-      'canValid': True, 'gearShifter': 'drive', 'vEgo': 10.0, 'leftLaneLine': left, 'rightLaneLine': right,
+      'canValid': True, 'gearShifter': 'drive', 'vEgo': 10.0, 'leftLaneLine': -1 if fingerprint == 'KIA_PV5' else 21, 'rightLaneLine': -1 if fingerprint == 'KIA_PV5' else 31,
       'pv5LaneMarking': {
-        'displayMonoTime': round(camera_time * 1e9), 'leftDisplayCode': left, 'rightDisplayCode': right,
+        'displayMonoTime': round(camera_time * 1e9), 'leftDisplayCode': -1, 'rightDisplayCode': -1,
       },
     })
     car_params = log.Event.new_message(logMonoTime=stamp, valid=True, carParams={
       'brand': 'hyundai', 'carFingerprint': fingerprint,
     })
     model = log.Event.new_message(logMonoTime=stamp, valid=True, modelV2={
+      'meta': {'pv5LaneColorMonoTime': round((camera_time + 55) * 1e9) if camera_time else 0,
+               'pv5LaneColorLeft': left, 'pv5LaneColorRight': right},
       'laneLineProbs': [.9, .9, .9, .9],
       'laneLines': [{'x': [0., 20., 50.], 'y': [y, y, y]} for y in (-5.4, -1.8, 1.8, 5.4)],
     })
     events = dict(zip(services, (car_state, car_params, model), strict=True))
     return json.loads(p.encode_snapshot({
-      'version': 1, 'sent': sender_time, 'events': {
+      'version': 1, 'sent': sender_time, 'camera_boot_ns': stamp + 55_000_000_000, 'events': {
         name: base64.b64encode(event.to_bytes()).decode() for name, event in events.items()
       }, 'params': {}, 'mono': dict.fromkeys(services, stamp),
       'received': dict.fromkeys(services, sender_time),
@@ -126,23 +128,23 @@ def test_pv5_hud_oem_lane_markings_follow_existing_snapshot_and_expire(monkeypat
   packet = relay_update(1200., 1199.98)
   fresh = source.update()
   left, right = fresh.lanes[1:3]
-  assert not fresh.lanes[0].visible and not fresh.lanes[3].visible
+  assert all(line.visible for line in fresh.lanes)
   assert (left.style, left.color, left.visible) == ('solid', YELLOW, True)
-  assert (right.style, right.color, right.visible) == ('dashed', BLUE, True)
+  assert (right.style, right.color, right.visible) == ('dashed', WHITE, True)
   assert source.sm.logMonoTime['carState'] == 25_000_000_000
-  assert source.sm.source_log_mono_time['carState'] == 1_200_000_000_000
+  assert source.sm.source_boot_offset_ns == 1_230_000_000_000
   mesh_colors = {strip.color for strip in build_cluster_scene(fresh).lane_markings}
-  assert {rgba(YELLOW), rgba(BLUE)} <= mesh_colors
+  assert {rgba(YELLOW), rgba(WHITE), rgba(MUTED)} <= mesh_colors
 
   local_time += .3
   expired = source.update()
-  assert all(marking.style == 'unknown' and not marking.visible for marking in expired.lanes[1:3])
+  assert not expired.lanes
   assert not {rgba(YELLOW), rgba(BLUE)} & {strip.color for strip in build_cluster_scene(expired).lane_markings}
 
   local_time += .7
   packet = relay_update(1201., 1199.98)
   stale = source.update()
-  assert stale.lanes == expired.lanes
+  assert len(stale.lanes) == 4 and all(mark.visible and mark.color == MUTED and mark.style == 'unknown' for mark in stale.lanes)
   assert [lane.model_points for lane in stale.lanes] == [lane.model_points for lane in fresh.lanes]
 
   local_time += 1.
@@ -151,9 +153,9 @@ def test_pv5_hud_oem_lane_markings_follow_existing_snapshot_and_expire(monkeypat
   assert old_sender.lanes == stale.lanes
 
   local_time += 1.
-  packet = relay_update(1203., 1203., left=12, right=10)
+  packet = relay_update(1203., 1203., left=0, right=2)
   one_side = source.update()
-  assert not one_side.lanes[1].visible
+  assert one_side.lanes[1].visible and one_side.lanes[1].color == MUTED
   assert (one_side.lanes[2].style, one_side.lanes[2].color, one_side.lanes[2].visible) == ('dashed', WHITE, True)
 
   packet = None

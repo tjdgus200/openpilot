@@ -506,6 +506,9 @@ def main(demo=False):
                            and hasattr(model, 'lane_review_request'))
   lane_review_enabled = False
   lane_color_test = False
+  vision_lane_change_enabled = False
+  vision_lane_session = None
+  vision_lane_valid_from = 0
   lane_color = Pv5LaneColorObservation() if lane_review_supported else None
   nav_input = MapInput()
 
@@ -572,6 +575,11 @@ def main(demo=False):
     wide_fov_changed = False
     if loop_start >= next_wide_fov_poll:
       next_wide_fov_poll = loop_start + 0.25
+      if DH.pv5_oem_lane_check:
+        try:
+          vision_lane_change_enabled = params.get_bool("Pv5VisionLaneChange")
+        except UnknownKeyName:
+          vision_lane_change_enabled = False
       if lane_review_supported:
         try:
           enabled = params.get_bool("Pv5JetsonLaneReview")
@@ -691,19 +699,21 @@ def main(demo=False):
     if lane_review_supported:
       model.lane_review_request = None
       client = getattr(model, 'client', None)
-      color_available = (lane_color_test or lane_review_enabled) and getattr(client, 'lane_color_available', False)
+      continuous_color = lane_color_test or vision_lane_change_enabled
+      color_available = (continuous_color or lane_review_enabled) and getattr(client, 'lane_color_available', False)
       legacy_available = lane_review_enabled and getattr(client, 'lane_review_available', False)
       if color_available or legacy_available:
         cs = sm['carState']
         camera_valid = (not prepare_only and live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
                         and sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
                         and sm.valid['carState'] and sm.alive['carState'] and 0 <= inference_started - sm.recv_time['carState'] < .25)
-        if lane_review_enabled:
+        if lane_review_enabled or vision_lane_change_enabled:
           radar_errors = sm['radarState'].radarErrors
           lane_inputs_valid = (camera_valid and sm.valid['radarState'] and sm.alive['radarState']
                                and 0 <= inference_started - sm.recv_time['radarState'] < .25
                                and not (radar_errors.canError or radar_errors.radarFault or radar_errors.wrongConfig
                                         or radar_errors.radarUnavailableTemporary))
+        if lane_review_enabled:
           side = DH.pv5_lane_review.request_direction
           signal = int(cs.leftBlinker) + 2 * int(cs.rightBlinker)
           if (lane_inputs_valid and side and signal == side and cs.pv5OemBlindspotValid
@@ -711,7 +721,7 @@ def main(demo=False):
             review_side = side
         if color_available:
           model.lane_review_request = lane_color.request(cs, meta_main.timestamp_sof, valid=camera_valid,
-                                                        enabled=lane_review_enabled, test=lane_color_test)
+                                                        enabled=lane_review_enabled, test=continuous_color)
         elif review_side:
           model.lane_review_request = (review_side, meta_main.timestamp_sof)
       if not color_available and lane_color.side:
@@ -802,11 +812,31 @@ def main(demo=False):
         sm.valid[k] and sm.alive[k] and 0 <= indicator_now-sm.recv_time[k] < .35
         for k in ('carState', 'carControl'))
       review = model_output.pop('_pv5_lane_review', None)
+      vision_lane_result = None
+      vision_inputs_valid = False
+      next_vision_session = None
       if color_available and lane_color.side and modelv2_send.valid and getattr(model, 'active', False):
-        review = lane_color.publish(modelv2_send.modelV2.meta, boot_time_ns(),
+        decision_ns = boot_time_ns()
+        review = lane_color.publish(modelv2_send.modelV2.meta, decision_ns,
                                     model_output.pop('_pv5_color_review', None), review_side=review_side)
+        if (vision_lane_change_enabled and lane_color.side == 3 and client is model.client
+            and lane_inputs_valid and indicator_valid
+            and all(stamp > 0 and 0 <= decision_ns - stamp <= 250_000_000
+                    for stamp in (meta_main.timestamp_sof, meta_extra.timestamp_sof))
+            and all(0 <= indicator_now - sm.recv_time[k] < .25 for k in ('radarState', 'carState', 'carControl'))):
+          # A skipped loop (park, dropped camera, no model output), client change
+          # or new request epoch retires all earlier lane-change evidence.
+          next_vision_session = (client, lane_color.start_sof, frame)
+          vision_inputs_valid = vision_lane_session == (client, lane_color.start_sof, frame - 1)
+          if not vision_inputs_valid:
+            vision_lane_valid_from = meta_main.timestamp_sof
+          elif lane_color.result is not None and lane_color.result[0] >= vision_lane_valid_from:
+            vision_lane_result = lane_color.result
+      vision_lane_session = next_vision_session
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
                 indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,
+                vision_lane_change=vision_lane_change_enabled, vision_lane_result=vision_lane_result,
+                vision_inputs_valid=vision_inputs_valid,
                 lane_review=review,
                 lane_review_inputs_valid=bool(lane_inputs_valid and modelv2_send.valid and indicator_valid
                                               and getattr(model, 'active', False)))

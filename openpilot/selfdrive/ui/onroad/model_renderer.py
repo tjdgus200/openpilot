@@ -887,7 +887,8 @@ class ModelRenderer(Widget):
   def _draw_lane_lines_carrot(self, sm):
     if self._carrot_show_lane_info < 1:
       return
-    if not sm.valid['modelV2'] or not sm.valid['carState']:
+    pv5_codes = pv5_lane_display_codes(sm)
+    if pv5_codes == () or not sm.valid['modelV2'] or (pv5_codes is None and not sm.valid['carState']):
       return
 
     car_state = sm['carState']
@@ -903,7 +904,6 @@ class ModelRenderer(Widget):
 
     max_distance = float(np.clip(lane_zero[-1, 0], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE))
     max_idx = self._get_path_length_idx(lane_zero[:, 0], max_distance)
-    pv5_codes = pv5_lane_display_codes(sm)
     left_lane_line, right_lane_line = (car_state.leftLaneLine, car_state.rightLaneLine) if pv5_codes is None else pv5_codes
     lane_codes = (-1, left_lane_line, right_lane_line, -1)
     draw_double_left = pv5_codes is None and left_lane_line % 10 == 4
@@ -918,7 +918,7 @@ class ModelRenderer(Widget):
       # zero. They cannot affect the framebuffer, so avoid both the projection
       # work and the draw call while preserving the > 0.3 visibility threshold.
       lane_code = lane_codes[i]
-      if not lane_line_visible[i] or (pv5_codes is not None and lane_code < 0):
+      if not lane_line_visible[i]:
         lane_vertices.append([])
         continue
 
@@ -953,8 +953,8 @@ class ModelRenderer(Widget):
       alpha = 220
       lane_code = lane_codes[i]
       stroke = 1.0 if i == 1 and yellow_left else 0.0
-      if pv5_codes is not None and lane_code >= 0:
-        color = rl.Color(*PV5_LANE_MARKING_RGB[lane_code // 10], alpha)
+      if pv5_codes is not None:
+        color = rl.Color(*PV5_LANE_MARKING_RGB[max(0, lane_code) // 10], alpha)
       elif lane_code >= 20:
         color = rl.Color(218, 202, 37, alpha)
       else:

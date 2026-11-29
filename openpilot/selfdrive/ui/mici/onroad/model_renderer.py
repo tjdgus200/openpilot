@@ -308,7 +308,7 @@ class ModelRenderer(Widget):
     if pv5_lane_codes is None:
       lane_codes = (car_state.leftLaneLine, car_state.rightLaneLine) if car_state else (-1, -1)
     else:
-      lane_codes = pv5_lane_codes
+      lane_codes = pv5_lane_codes or (-1, -1)
     self._lane_marking_codes = [-1, *lane_codes, -1]
     for i in (1, 2):
       self._lane_marking_segments[i] = []
@@ -472,6 +472,8 @@ class ModelRenderer(Widget):
           draw_polygon(self._rect, points, color)
         continue
       if self._pv5_lane_codes is not None:
+        if self._pv5_lane_codes and self._lane_line_probs[i] > 0.3 and lane_line.projected_points.size:
+          draw_polygon(self._rect, lane_line.projected_points, rl.Color(*PV5_LANE_MARKING_RGB[0], 220))
         continue
       if lane_line.projected_points.size == 0:
         continue
