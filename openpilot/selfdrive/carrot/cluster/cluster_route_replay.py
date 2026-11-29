@@ -29,6 +29,7 @@ from cluster_config import (
     MAX_SPEED_KPH,
     MAX_STEERING_ANGLE_DEG,
     MODEL_DIRECT_LANE_RECENTER_SECONDS,
+    MUTED,
     RADAR_TO_CAMERA_M,
     ROAD_CURVE_M_PER_M2,
     WHITE,
@@ -1674,7 +1675,7 @@ class RouteLogParser:
 
         return frames
 
-    def _frame_from_car_state(self, car_state: Any, event_t: float) -> RouteReplayFrame:
+    def _frame_from_car_state(self, car_state: Any, event_t: float, *, use_legacy_lane_codes: bool = True) -> RouteReplayFrame:
         speed_mps = max(0.0, safe_float(car_state, "vEgo", 0.0))
         speed_kph = clamp(speed_mps * 3.6, 0.0, MAX_SPEED_KPH)
         self.current_speed_kph = speed_kph
@@ -1711,7 +1712,8 @@ class RouteLogParser:
             self.speed_limit_kph = None
             self.speed_limit_source = None
 
-        self._update_lane_styles_from_car_state(car_state)
+        if use_legacy_lane_codes:
+            self._update_lane_styles_from_car_state(car_state)
         lane_values = self._lane_values()
         left_signal = bool(safe_get(car_state, "leftBlinker", False))
         right_signal = bool(safe_get(car_state, "rightBlinker", False))
@@ -3695,7 +3697,7 @@ class RouteLogParser:
         self.lane_change_recenter_start_progress = 1.0
 
 
-def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
+def frame_to_state(frame: RouteReplayFrame, *, oem_codes: tuple[int, int] | tuple[()] | None = None) -> ClusterUiState:
     lane_width_m = clamp(frame.lane_width_m, 2.4, 4.6)
     observed_ego_lane_offset = 0.0
     if frame.lane_center_offset_m is not None:
@@ -3770,7 +3772,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         surround_yaw_deg=0.0,
         surround_pitch_deg=0.0,
         surround_view_active=False,
-        lanes=lanes_for_frame(frame, lane_grid_offset, use_animated_lane_grid),
+        lanes=lanes_for_frame(frame, lane_grid_offset, use_animated_lane_grid, oem_codes=oem_codes),
         extra_left_lane_visible=frame.extra_left_lane_visible,
         extra_right_lane_visible=frame.extra_right_lane_visible,
         left_road_edge_offset=left_road_edge_offset,
@@ -4077,7 +4079,11 @@ def lanes_for_frame(
     frame: RouteReplayFrame,
     lane_grid_offset: float = 0.0,
     use_animated_lane_grid: bool = False,
+    *,
+    oem_codes: tuple[int, int] | tuple[()] | None = None,
 ) -> tuple[LaneMarking, ...]:
+    if oem_codes == ():
+        return ()
     left_inner_color = frame.left_lane_color or BLUE
     right_inner_color = frame.right_lane_color or BLUE
     left_outer_color = WHITE
@@ -4162,6 +4168,13 @@ def lanes_for_frame(
             style = model_lane_style_for_index(index)
             visible = True
             width = 5
+        if oem_codes is not None:
+            # Only the two boundaries of the ego lane have OEM classifications.
+            code = oem_codes[index - 1] if index in (1, 2) else -1
+            if code in (0, 1):
+                style, color = ("dashed" if code == 0 else "solid"), WHITE
+            else:
+                style, color, width = "unknown", MUTED, 3
         visible = visible and lane_offset_inside_road_edges(
             offset,
             left_road_edge_offset,
@@ -4184,7 +4197,7 @@ def lanes_for_frame(
                 ),
             )
         )
-    if markings:
+    if markings or oem_codes is not None:
         return tuple(markings)
 
     if use_animated_lane_grid and frame.lane_change == "left":

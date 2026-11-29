@@ -1,5 +1,6 @@
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.lane_line_time import publish_pv5_display_marking
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_CAR, \
                                                    CANFD_UNSUPPORTED_LONGITUDINAL_CAR, \
                                                    UNSUPPORTED_LONGITUDINAL_CAR, HyundaiSafetyFlags, HyundaiExtFlags, \
@@ -36,6 +37,8 @@ class CarInterface(CarInterfaceBase):
       # Unknown is not itself a common wrongGear event. Preserve all existing
       # CAN checks and use their NO_ENTRY/IMMEDIATE_DISABLE path as well.
       ret.canValid = False
+    if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CP.notCar:
+      publish_pv5_display_marking(ret, self.can_parsers[Bus.cam], self.CS.adrv_0x161)
     return ret
 
   @staticmethod

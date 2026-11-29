@@ -73,3 +73,99 @@ def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(
   monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
   remote.update()
   assert not remote.valid['modelV2'] and not remote.alive['modelV2']
+
+
+def test_pv5_oem_lane_styles_over_jetlink(monkeypatch):
+  import hud
+  from dataclasses import replace
+  from cluster_config import MUTED, RED, WHITE, YELLOW
+  from cluster_live import OpenpilotLiveSource, live_route_parser, standby_state
+  from cluster_scene import build_cluster_scene, rgba
+  from openpilot.cereal import log
+
+  services = ('carState', 'carParams', 'modelV2')
+  source = object.__new__(OpenpilotLiveSource)
+  source.services, source.sm = services, hud.RemoteSubMaster(services)
+  source.parser, source._standby_state = live_route_parser(), standby_state()
+  source.profile_enabled, source.timeout_ms, source.frames = False, 0, 0
+  source._with_debug_state = source._with_live_hud_state = lambda state: state
+  local_ns = 25_000_000_000
+  snapshot = None
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: local_ns / 1e9)
+  monkeypatch.setattr(hud.time, 'monotonic_ns', lambda: local_ns)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: snapshot)
+
+  def relay(left, right, *, offset_ns=0, valid=True, can_valid=True, blinker=False,
+            maneuver='off', fingerprint='KIA_PV5', not_car=False, old_sender=False):
+    nonlocal local_ns, snapshot
+    local_ns += 50_000_000
+    # The Jetson booted independently; the embedded observation uses comma time.
+    source_ns = local_ns + 900_000_000_000
+    sent = source_ns / 1e9
+    values = {
+      'carState': {
+        'canValid': can_valid, 'gearShifter': 'drive', 'leftBlinker': blinker,
+        'vEgo': 12., 'leftLaneLine': 21, 'rightLaneLine': 20,
+        **({} if old_sender else {'pv5LaneMarking': {
+          'displayMonoTime': source_ns + offset_ns, 'leftDisplayCode': left, 'rightDisplayCode': right,
+        }}),
+      },
+      'carParams': {'brand': 'hyundai', 'carFingerprint': fingerprint, 'notCar': not_car},
+      'modelV2': {
+        'meta': {'laneChangeState': maneuver, 'laneChangeDirection': 'left' if blinker else 'none',
+                 'pv5LaneColorLeft': 3, 'pv5LaneColorRight': 4, 'pv5LaneColorMonoTime': source_ns},
+        'position': {'x': [0., 20., 50.], 'y': [0., 0., 0.]},
+        'laneLines': [{'x': [0., 20., 50.], 'y': [y, y, y]} for y in (-5.4, -1.8, 1.8, 5.4)],
+        'laneLineProbs': [.9] * 4,
+      },
+    }
+    flags = dict.fromkeys(services, True)
+    flags['carState'] = valid
+    packet = json.loads(p.encode_snapshot({
+      'version': 1, 'sent': sent, 'params': {}, 'mono': dict.fromkeys(services, source_ns),
+      'received': dict.fromkeys(services, sent), 'valid': flags, 'alive': dict.fromkeys(services, True),
+      'events': {name: base64.b64encode(log.Event.new_message(valid=flags[name], logMonoTime=source_ns,
+                                                              **{name: value}).to_bytes()).decode()
+                 for name, value in values.items()},
+    }))
+    snapshot = local_ns / 1e9, packet
+    return source.update()
+
+  fresh = relay(0, 1)
+  expected_pts = [line.model_points for line in fresh.lanes]
+  assert all(line.visible for line in fresh.lanes)
+  assert [(line.style, line.color) for line in fresh.lanes] == [
+    ('unknown', MUTED), ('dashed', WHITE), ('solid', WHITE), ('unknown', MUTED)]
+  assert {rgba(MUTED), rgba(WHITE)} <= {strip.color for strip in build_cluster_scene(fresh).lane_markings}
+  for maneuver in ('preLaneChange', 'laneChangeStarting', 'laneChangeFinishing'):
+    active = relay(1, 0, blinker=True, maneuver=maneuver)
+    assert [line.style for line in active.lanes] == ['unknown', 'solid', 'dashed', 'unknown']
+    assert [line.model_points for line in active.lanes] == expected_pts
+  one_side = relay(-1, 0)
+  assert [line.style for line in one_side.lanes] == ['unknown', 'unknown', 'dashed', 'unknown']
+  # BSD keeps its warning red. A model-only boundary is still thinner than an
+  # OEM solid boundary, including when the lane-change background is lit.
+  def bsd_width(state):
+    scene = build_cluster_scene(replace(state, lanes=(replace(state.lanes[1], offset=-.5),),
+                                        left_blindspot=True, highlight_lane='left', highlight_lane_offset=-1.))
+    strip, = (s for s in scene.lane_markings if s.color == rgba(RED))
+    return max(abs(r.x - l.x) for l, r in zip(strip.left, strip.right, strict=True))
+  assert 0 < bsd_width(one_side) < bsd_width(relay(1, 0))
+  for faults in ({'offset_ns': -250_000_001}, {'offset_ns': 1}, {'valid': False},
+                 {'can_valid': False}, {'old_sender': True}):
+    unknown = relay(1, 0, **faults)
+    assert all(line.visible and line.style == 'unknown' and line.color == MUTED for line in unknown.lanes)
+    assert [line.model_points for line in unknown.lanes] == expected_pts
+    assert unknown.model_path == fresh.model_path
+  classified = relay(0, 1, offset_ns=-150_000_000)
+  assert classified.lanes[1].style == 'dashed'
+  local_ns += 110_000_000  # Cached packet: OEM expires before model geometry.
+  assert all(line.style == 'unknown' for line in source.update().lanes)
+  local_ns += 160_000_000
+  assert not source.update().lanes
+  snapshot = None
+  assert not source.update().lanes
+
+  for other in ({'fingerprint': 'KIA_EV6'}, {'not_car': True}):
+    legacy = relay(0, 1, **other)
+    assert [(line.style, line.color) for line in legacy.lanes[1:3]] == [('solid', YELLOW), ('dashed', YELLOW)]

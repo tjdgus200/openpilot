@@ -100,6 +100,7 @@ class RemoteSubMaster:
     self.logMonoTime = dict.fromkeys(services, 0)
     self.generations = {}
     self.last_received = 0.
+    self.source_monotonic_offset_ns = 0
     self.label_radar = None
     if 'liveTracks' in services and os.environ.get('PV5_RADAR_LABELS') == '1':
       from hud_track_classes import HUD_RADAR
@@ -126,12 +127,14 @@ class RemoteSubMaster:
       return
     self.last_received = received
     shift = received - value['sent']
+    # Embedded carState timestamps still use the comma's monotonic clock.
+    self.source_monotonic_offset_ns = -round(shift * 1e9)
     for name in self.services:
       if name not in SERVICES:
         continue
       self.valid[name] = bool(value['valid'].get(name, False))
       self.alive[name] = bool(value['alive'].get(name, False))
-      self.recv_time[name] = value['received'].get(name, 0.) + shift
+      self.recv_time[name] = received + (value['received'].get(name, 0.) - value['sent'])
       mono = value['mono'].get(name, 0)
       if name == 'modelV2' and name not in value['events'] and mono != self.generations.get(name):
         self.valid[name] = False

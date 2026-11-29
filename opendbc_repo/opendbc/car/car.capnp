@@ -295,7 +295,7 @@ struct CarState {
   # Read-only original camera SCC evidence for the OFF-cruise display warning.
   # Never consumed by the actuator controller or engagement state machine.
   pv5CollisionWarning @113 :CollisionWarning;
-  pv5LaneMarking @114 :Pv5LaneMarking; # Retained for earlier PV5 recordings.
+  pv5LaneMarking @114 :Pv5LaneMarking; # OEM display fields. Historical control fields are retained for older logs.
   # Raw PV5 OEM BSD for the manual indicator tone.
   pv5OemBlindspotValid @115 :Bool;
   pv5OemBlindspotLeft @116 :Bool;

@@ -46,6 +46,27 @@ def update(ci, now, *frames):
   return ci.update([(now, list(frames))])
 
 
+def test_pv5_camera_lane_display_follows_live_rx_without_a_lane_change(make_state, monkeypatch):
+  from opendbc.car.hyundai import lane_line_time
+  ci, packer, now = make_state()
+  ci.CS.controls_ready_count = 121
+  ci.can_parsers[Bus.cam].controls_ready = True  # Set by normal discovery on ready tick 50.
+  camera = ci.can_parsers[Bus.cam].bus
+  for counter, (left, right) in enumerate(((8, 2), (8, 2), (0, 8)), 1):
+    stamp = now + 50_000_000 * counter
+    monkeypatch.setattr(lane_line_time, 'boot_time_ns', lambda: stamp)
+    ret = update(ci, stamp, frame(ci, packer, counter=counter), packer.make_can_msg('ADRV_0x161', camera, {
+      'COUNTER': counter - 1, 'LANELINE_LEFT': left, 'LANELINE_RIGHT': right}))
+    # First sighting registers the optional 0x161 parser; the next accepted frame supplies the pattern.
+    if counter > 1:
+      assert ci.CS.adrv_0x161 is not None
+      assert ret.canValid and not ret.canTimeout
+      assert not ret.leftBlinker and not ret.rightBlinker
+      assert ret.pv5LaneMarking.displayMonoTime > 0
+      assert (ret.pv5LaneMarking.leftDisplayCode, ret.pv5LaneMarking.rightDisplayCode) == (
+        (0, 1) if counter == 2 else (-1, 0))
+
+
 @pytest.mark.parametrize("gear69", [False, True])
 @pytest.mark.parametrize("raw,expected", [(0, Gear.park), (5, Gear.drive), (6, Gear.neutral), (7, Gear.reverse)])
 def test_first_real_frame_sets_exact_gear_without_readiness_delay(make_state, gear69, raw, expected):

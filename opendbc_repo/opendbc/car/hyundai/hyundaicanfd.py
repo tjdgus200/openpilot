@@ -6,7 +6,7 @@ from opendbc.car.hyundai.scalar import clip_float
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
-from opendbc.car.hyundai.lane_line_time import PV5_LANE_MARKING_MAX_AGE_NS, boot_time_ns
+from opendbc.car.hyundai.lane_line_time import boot_time_ns, stock_camera_template_stamp
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
@@ -931,16 +931,7 @@ def _pv5_stock_cluster_lanes_fresh(CS, camera_bus, now_ns, addr, template):
   parser = getattr(CS, "cp_cam", None)
   if not CS.out.canValid or CS.out.canTimeout or now_ns is None or parser is None or parser.bus != camera_bus:
     return False
-  state = parser.message_states.get(addr)
-  if (state is None or not state.timestamps or state.ignore_checksum or state.ignore_counter or state.counter_fail
-      or len(parser.dat.get(addr, b"")) != 32 or template is not parser.vl.get(addr)):
-    return False
-  stamp = state.timestamps[-1]
-  # Reject a cached sample superseded by a bad frame, a regressed clock, or
-  # an ambiguous batch. No display validity is fed back to lane control.
-  return (state.last_invalid_nanos < stamp <= parser._last_update_nanos
-          and 0 <= now_ns - stamp <= PV5_LANE_MARKING_MAX_AGE_NS
-          and stamp == max(state.timestamps) and state.timestamps.count(stamp) == 1)
+  return bool(stock_camera_template_stamp(parser, addr, template, now_ns))
 
 
 _REPLAY = "REPLAY" in os.environ

@@ -276,6 +276,7 @@ def test_carrot_params_failed_refresh_retries(monkeypatch):
 
 def test_lane_draw_reuses_cached_raw_points():
   renderer = object.__new__(model_renderer.ModelRenderer)
+  renderer._pv5_lane_codes = None
   renderer._carrot_show_lane_info = 1
   renderer._lane_line_probs = np.ones(4, dtype=np.float32)
   renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
@@ -318,6 +319,7 @@ def test_lane_draw_reuses_cached_raw_points():
 
 def test_lane_draw_builds_cached_optional_geometry():
   renderer = object.__new__(model_renderer.ModelRenderer)
+  renderer._pv5_lane_codes = None
   renderer._carrot_show_lane_info = 2
   renderer._lane_line_probs = np.ones(4, dtype=np.float32)
   renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
@@ -383,7 +385,7 @@ def test_render_stale_data_skips_overlays(monkeypatch):
   renderer._overlay = SimpleNamespace(draw=lambda rect, callback, key, **kwargs: callback(rect))
   renderer._display_clock = SimpleNamespace(tick=lambda: None)
   renderer._draw_carrot_overlays = lambda _: calls.append("overlays")
-  sm = SimpleNamespace(recv_frame={"liveCalibration": 0, "modelV2": 0})
+  sm = SimpleNamespace(valid={}, recv_frame={"liveCalibration": 0, "modelV2": 0})
   monkeypatch.setattr(model_renderer.ui_state, "sm", sm, raising=False)
   monkeypatch.setattr(model_renderer.ui_state, "started_frame", 1, raising=False)
 

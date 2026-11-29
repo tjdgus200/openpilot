@@ -799,11 +799,11 @@ def lane_marking_segments_for_marking(
                     centerline,
                     start_m,
                 )
-            if marking.style == "solid":
+            if marking.style in ("solid", "unknown"):
                 return (centerline,)
             return dashed_centerline_segments(centerline)
 
-    if marking.style == "solid":
+    if marking.style in ("solid", "unknown"):
         return (lane_centerline(marking.offset, steering, lane_width_m, start_m, end_m, STATIC_LINE_STEPS, 0.0),)
 
     segments: list[tuple[Vec3, ...]] = []
@@ -901,7 +901,7 @@ def lane_marking_strip_groups_from_centerline(
     heights = tuple(height_m for _, _, height_m in specs)
     left_groups: list[list[Vec3]] = [[] for _ in specs]
     right_groups: list[list[Vec3]] = [[] for _ in specs]
-    if style == "solid":
+    if style in ("solid", "unknown"):
         append_lane_marking_segment_strip_groups(centerline, half_widths, heights, left_groups, right_groups)
         return finish_lane_marking_strip_groups(left_groups, right_groups, specs)
 
@@ -1296,7 +1296,7 @@ def cached_lane_offset_strip_groups(
         return cached
 
     placeholder_specs = model_line_placeholder_specs(geometry_specs)
-    if style == "solid":
+    if style in ("solid", "unknown"):
         centerline = lane_centerline(
             cache_offset,
             cache_steering,

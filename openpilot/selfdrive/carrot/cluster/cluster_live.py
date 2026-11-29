@@ -47,6 +47,7 @@ if OPENPILOT_ROOT is not None:
 from openpilot.common.hud_driving_feedback import (
     angle_steering_demand, driving_notice_events, lead_brake_sample, lane_line_probabilities, pv5_steering_warning,
 )
+from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
 )
@@ -314,14 +315,16 @@ class OpenpilotLiveSource:
         onroad_state = self.onroad_state()
         if onroad_state is not None:
             self.parser.trip_report_tracker.set_onroad(onroad_state)
+        oem_codes = self._pv5_oem_markings()
         if self._service_alive("carState"):
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
+            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t,
+                                                     use_legacy_lane_codes=oem_codes is None)
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
-            state = frame_to_state(frame)
+            state = frame_to_state(frame, oem_codes=oem_codes)
             self._profile_add("source.live.frame_to_state", profile_stage)
 
             self.last_state = self._with_live_hud_state(self._with_debug_state(state))
@@ -329,11 +332,24 @@ class OpenpilotLiveSource:
             return self.last_state
 
         profile_stage = self._profile_start()
-        state = self._standby_state
+        state = self._standby_state if oem_codes is None else replace(self._standby_state, lanes=())
         self._profile_add("source.live.standby_state", profile_stage)
 
         self.last_state = self._with_live_hud_state(self._with_debug_state(state))
         return self.last_state
+
+    def _pv5_oem_markings(self) -> tuple[int, int] | tuple[()] | None:
+        cp = self._service_data("carParams")
+        if safe_get(cp, "carFingerprint") != "KIA_PV5" or safe_get(cp, "notCar", True):
+            return None
+        now_ns = time.monotonic_ns()
+        now = now_ns / 1e9
+        if not self._service_is_fresh("modelV2", now, .25):
+            return ()
+        if not self._service_valid("carParams") or not self._service_is_fresh("carState", now, .25):
+            return (-1, -1)
+        source_now_ns = now_ns + getattr(self.sm, "source_monotonic_offset_ns", 0)
+        return pv5_oem_lane_codes(self.sm["carState"], source_now_ns)
 
     def _with_live_hud_state(self, state: ClusterUiState) -> ClusterUiState:
         now = time.monotonic()

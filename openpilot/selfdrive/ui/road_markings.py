@@ -1,13 +1,27 @@
 """Lane dashes and blindspot geometry shared by c3 and mici displays."""
 
 import math
+import time
 
 import numpy as np
 
+from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.system.ui.lib import native_draw, native_geometry
 
 LANE_DASH_LENGTH_M = 5.2
 LANE_DASH_GAP_M = 4.2
+UNKNOWN_LANE_COLOR = (170, 170, 170)
+
+
+def pv5_display_lane_codes(cp, sm) -> tuple[int, int] | None:
+  """Read OEM markings for a real PV5. None selects the legacy renderer."""
+  if sm.valid.get('carParams', False):
+    cp = sm['carParams']
+  if cp is None or cp.notCar or cp.carFingerprint != 'KIA_PV5':
+    return None
+  if not sm.valid['carState'] or not sm.alive['carState']:
+    return -1, -1
+  return pv5_oem_lane_codes(sm['carState'], time.monotonic_ns())
 
 
 def lane_dash_segments(line: np.ndarray, max_distance: float) -> list[np.ndarray]:

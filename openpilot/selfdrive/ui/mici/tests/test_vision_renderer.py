@@ -157,3 +157,56 @@ def test_mici_status_card_clears_speed_and_gear(mici_modules, monkeypatch):
   # Match the approved DM/vision column at x=382 with a 10px right margin.
   assert card.x + card.width <= 476 - 10
   assert card.y + card.height <= 240 - 18
+
+
+def test_mici_refreshes_pv5_oem_style_without_a_new_model_frame(mici_modules, monkeypatch):
+  module, _ = mici_modules
+  renderer = object.__new__(module.ModelRenderer)
+  line = np.array([[0, 0, 0], [40, 0, 0]], dtype=np.float32)
+  renderer._lane_lines = [module.ModelPoints(raw_points=line + [0, i, 0]) for i in range(4)]
+  renderer._road_edges = []
+  renderer._path = module.ModelPoints(raw_points=line)
+  renderer._lane_line_probs = np.ones(4, dtype=np.float32)
+  renderer._lane_marking_segments = [[] for _ in range(4)]
+  renderer._map_line_to_polygon = lambda points, *_args, **_kwargs: points[:, :2]
+  renderer._display_clock = SimpleNamespace(tick=lambda: None, update_filter=lambda *_args: None)
+  renderer._torque_filter = renderer._acceleration_x_filter = renderer._acceleration_x_filter2 = None
+  renderer._acceleration_x = []
+  renderer._params_frame = renderer._radar_frame = renderer._model_frame = 1
+  renderer._transform_dirty = renderer._longitudinal_control = False
+  renderer._last_pv5_lane_codes = None
+  renderer._draw_blindspots = lambda _sm: None
+  renderer._rect = module.rl.Rectangle(0, 0, 640, 480)
+  renderer._overlay_state = SimpleNamespace(key=0, enabled=True, urgent=False)
+
+  class SM(dict):
+    valid = {"carState": True, "radarState": False, "carParams": True}
+    alive = {"carState": True}
+    recv_frame = dict.fromkeys(("liveCalibration", "carParams", "radarState", "modelV2"), 1)
+
+  sm = SM(carOutput=SimpleNamespace(actuatorsOutput=SimpleNamespace(torque=0)),
+          carParams=SimpleNamespace(notCar=False, carFingerprint="KIA_PV5"),
+          selfdriveState=SimpleNamespace(experimentalMode=False), liveCalibration=SimpleNamespace(height=[]), modelV2=None,
+          carState=SimpleNamespace(canValid=True, canTimeout=False, leftLaneLine=24, rightLaneLine=20,
+                                   pv5LaneMarking=SimpleNamespace(displayMonoTime=NOW, leftDisplayCode=1, rightDisplayCode=0)))
+  monkeypatch.setattr(module, "ui_state", SimpleNamespace(CP=None, sm=sm, started_frame=1, show_radar_info=0,
+                                                         status=module.UIStatus.DISENGAGED))
+  draws, keys = [], []
+  monkeypatch.setattr(module, "draw_polygon",
+                      lambda _rect, polygon, color: draws.append((int(polygon[0, 1]), (color.r, color.g, color.b))))
+
+  def draw(rect, callback, key, **_kwargs):
+    keys.append(key)
+    callback(rect)
+
+  renderer._overlay = SimpleNamespace(draw=draw)
+  monkeypatch.setattr(module.time, "monotonic_ns", lambda: NOW)
+  renderer._render(renderer._rect)
+  assert draws.count((1, (255, 255, 255))) == 1
+  assert draws.count((2, (255, 255, 255))) > 1
+
+  draws.clear()
+  monkeypatch.setattr(module.time, "monotonic_ns", lambda: NOW + 250_000_001)
+  renderer._render(renderer._rect)
+  assert keys[1] != keys[0]
+  assert draws == [(side, module.UNKNOWN_LANE_COLOR) for side in range(4)]

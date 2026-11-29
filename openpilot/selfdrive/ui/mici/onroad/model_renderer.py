@@ -9,7 +9,9 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
-from openpilot.selfdrive.ui.road_markings import lane_dash_segments, project_blindspot_barrier, blindspot_barrier_quads
+from openpilot.selfdrive.ui.road_markings import (
+  UNKNOWN_LANE_COLOR, lane_dash_segments, project_blindspot_barrier, blindspot_barrier_quads, pv5_display_lane_codes,
+)
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
@@ -71,6 +73,7 @@ class ModelRenderer(Widget):
     super().__init__()
     self._overlay = OverlayLayer(0)
     self._overlay_state = None
+    self._pv5_lane_codes = self._last_pv5_lane_codes = None
     self._display_clock = DisplayClock()
     self._model_frame = -1
     self._radar_frame = -1
@@ -124,7 +127,9 @@ class ModelRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle):
     state = self._overlay_state
-    self._overlay.draw(rect, self._paint, state.key if state else None,
+    self._pv5_lane_codes = pv5_display_lane_codes(ui_state.CP, ui_state.sm)
+    key = (state.key, self._pv5_lane_codes) if state else None
+    self._overlay.draw(rect, self._paint, key,
                        enabled=state is not None and state.enabled, urgent=state is not None and state.urgent)
 
   def _paint(self, rect: rl.Rectangle):
@@ -159,7 +164,8 @@ class ModelRenderer(Widget):
 
     # Update model data when needed
     model_updated = sm.recv_frame['modelV2'] != self._model_frame
-    if model_updated or sm.recv_frame['radarState'] != self._radar_frame or self._transform_dirty:
+    lane_style_changed = self._pv5_lane_codes != self._last_pv5_lane_codes
+    if model_updated or sm.recv_frame['radarState'] != self._radar_frame or self._transform_dirty or lane_style_changed:
       self._radar_frame = sm.recv_frame['radarState']
       if model_updated:
         self._model_frame = sm.recv_frame['modelV2']
@@ -169,8 +175,11 @@ class ModelRenderer(Widget):
       if path_x_array.size == 0:
         return
 
-      car_state = sm['carState'] if sm.valid['carState'] and sm.alive['carState'] else None
-      self._update_model(lead_one, path_x_array, car_state)
+      car_state = None
+      if self._pv5_lane_codes is None and sm.valid['carState'] and sm.alive['carState']:
+        car_state = sm['carState']
+      self._update_model(lead_one, path_x_array, car_state, pv5_lane_codes=self._pv5_lane_codes)
+      self._last_pv5_lane_codes = self._pv5_lane_codes
       if render_lead_indicator:
         self._update_leads_carrot(radar_state, path_x_array)
         
@@ -292,14 +301,17 @@ class ModelRenderer(Widget):
       else:
         self._lead_pt_filt[0] = None
         
-  def _update_model(self, lead, path_x_array, car_state=None):
+  def _update_model(self, lead, path_x_array, car_state=None, *, pv5_lane_codes=None):
     """Update model visualization data based on model message"""
     max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
     max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
     # Update lane lines using raw points
     line_width_factor = 0.12
-    self._lane_marking_codes = [-1, car_state.leftLaneLine if car_state else -1, car_state.rightLaneLine if car_state else -1, -1]
+    lane_codes = pv5_lane_codes
+    if lane_codes is None:
+      lane_codes = (car_state.leftLaneLine, car_state.rightLaneLine) if car_state is not None else (-1, -1)
+    self._lane_marking_codes = (-1, *lane_codes, -1)
     for i, lane_line in enumerate(self._lane_lines):
       if i in (1, 2):
         line_width_factor = 0.16
@@ -440,7 +452,8 @@ class ModelRenderer(Widget):
     """Two closest lines should be green (lane line or road edges)"""
     for i, lane_line in enumerate(self._lane_lines):
       code = self._lane_marking_codes[i]
-      if code >= 0 and self._lane_line_probs[i] > 0.3:
+      prob = float(self._lane_line_probs[i])
+      if code >= 0 and prob > 0.3:
         color = rl.Color(218, 202, 37, 220) if code >= 20 else rl.Color(255, 255, 255, 220)
         for points in self._lane_marking_segments[i]:
           draw_polygon(self._rect, points, color)
@@ -448,7 +461,12 @@ class ModelRenderer(Widget):
       if lane_line.projected_points.size == 0:
         continue
 
-      color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1))
+      if self._last_pv5_lane_codes is not None:
+        if not prob > 0.3:
+          continue
+        color = rl.Color(*UNKNOWN_LANE_COLOR, int(min(prob, 0.7) * 255))
+      else:
+        color = self._get_ll_color(prob, i in (1, 2), i in (0, 1))
       draw_polygon(self._rect, lane_line.projected_points, color)
 
     for i, road_edge in enumerate(self._road_edges):

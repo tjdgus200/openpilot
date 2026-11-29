@@ -276,6 +276,38 @@ def test_ccnc_pv5_forwards_stock_display_codes_per_side(stock_lanes, stock_lane_
   assert (values['LANELINE_LEFT'], values['LANELINE_RIGHT']) == (left, right)
 
 
+@pytest.mark.parametrize('left,right', ((8, 2), (2, 8), (0, 8), (2, 4), (4, 0), (15, 15)))
+def test_camera_to_pv5_screen_patterns(stock_lanes, monkeypatch, left, right):
+  from opendbc.car.hyundai import lane_line_time
+  from openpilot.common.pv5_lane_display import DISPLAY_MAX_AGE_NS, pv5_oem_lane_codes
+
+  assert DISPLAY_MAX_AGE_NS == lane_line_time.PV5_LANE_MARKING_MAX_AGE_NS
+  stamp = stock_lanes.stamp
+  parser = stock_lanes.parser
+  parser.update([(stamp, [stock_lanes.packet(LANELINE_LEFT=left, LANELINE_RIGHT=right)])])
+  now = 600_000_000
+  monkeypatch.setattr(lane_line_time, 'boot_time_ns', lambda: stamp + 50_000_000)
+  monkeypatch.setattr(lane_line_time.time, 'monotonic_ns', lambda: now)
+  for blinker in (False, True):
+    state = structs.CarState(canValid=True, leftBlinker=blinker, leftLaneLine=20, rightLaneLine=11)
+    lane_line_time.publish_pv5_display_marking(state, parser, parser.vl[0x161])
+    with structs.CarState.from_bytes(state.to_bytes()) as decoded:
+      source = now - 50_000_000
+      assert decoded.pv5LaneMarking.displayMonoTime == source
+      assert (decoded.leftLaneLine, decoded.rightLaneLine) == (20, 11)
+      expected = {2: 1, 8: 0}
+      for when in (source, now, source + DISPLAY_MAX_AGE_NS):
+        assert pv5_oem_lane_codes(decoded, when) == (expected.get(left, -1), expected.get(right, -1))
+      for when in (source - 1, source + DISPLAY_MAX_AGE_NS + 1):
+        assert pv5_oem_lane_codes(decoded, when) == (-1, -1)
+
+  addr, data, bus = stock_lanes.packet(counter=2)
+  parser.update([(stamp + 1, [(addr, bytes([data[0] ^ 1]) + data[1:], bus)])])
+  state = structs.CarState(canValid=True)
+  lane_line_time.publish_pv5_display_marking(state, parser, parser.vl[0x161])
+  assert state.pv5LaneMarking.displayMonoTime == 0
+
+
 def test_pv5_native_curvature_and_maneuver_follow_fresh_second_camera_template(monkeypatch, stock_lane_sender):
   rx = CANPacker('hyundai_canfd_generated')
   tx = CANPacker('hyundai_canfd_generated')
