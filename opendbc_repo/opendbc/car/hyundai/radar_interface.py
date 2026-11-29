@@ -15,7 +15,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.radar_lead_filter import RadarLeadFilter
-from opendbc.car.hyundai.values import DBC, HyundaiFlags, HyundaiExtFlags
+from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags, HyundaiExtFlags
 from openpilot.common.params import Params
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.radar_group3 import Group3Object, Group3TrackIds
@@ -570,6 +570,7 @@ class RadarInterface(RadarInterfaceBase):
     self.params = Params()
     self.radar_track_mode = self.params.get_int("EnableRadarTracks")
     self.radar_tracks = self.radar_track_mode >= 1
+    self.pv5_front_tracks = self.radar_tracks and self.canfd and CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar
     self.bosch = None
     self._bosch_objects = ()
     self._bosch_now_ns = 0
@@ -814,7 +815,10 @@ class RadarInterface(RadarInterfaceBase):
 
     scc_ready = (not self.radar_tracks or self.bosch is not None) and self.frame % 5 == 0 and self.rcp_scc is not None
 
+    pv5_front_scan_ns = 0
     if track_ready and self.rcp_tracks is not None:
+      if self.pv5_front_tracks:
+        pv5_front_scan_ns = self._pv5_front_scan_time()
       self._update(self.updated_tracks)
       self.updated_tracks.clear()
 
@@ -884,8 +888,30 @@ class RadarInterface(RadarInterfaceBase):
         (self.rcp_corner_objects_180 is not None and not self.rcp_corner_objects_180.can_valid) or
         (self.rcp_corner_objects_430 is not None and not self.rcp_corner_objects_430.can_valid)):
       ret.errors.canError = True
+    if self.pv5_front_tracks and not (ret.errors.canError or ret.errors.wrongConfig):
+      if self.bosch is not None:
+        # _finish_scan reports incomplete, malformed and unsupported sweeps as errors.
+        # Periodic publications between sweeps carry the original CAN timestamp.
+        pv5_front_scan_ns = self.bosch.last_scan_timestamp_ns or 0
+      ret.pv5FrontScanMonoTime = pv5_front_scan_ns
     ret.points = [point for point in self.pts.values() if point.measured]
     return ret
+
+  def _pv5_front_scan_time(self):
+    parser = self.rcp_tracks
+    if parser.bus_timeout or not parser.addresses.issubset(self.updated_tracks):
+      return 0
+    oldest = newest = None
+    for addr in parser.addresses:
+      state = parser.message_states[addr]
+      stamp = state.timestamps[-1]
+      if (stamp <= 0 or state.last_invalid_nanos >= stamp or state.counter_fail or
+          len(parser.dat[addr]) != parser.dbc.addr_to_msg[addr].size):
+        return 0
+      oldest = stamp if oldest is None else min(oldest, stamp)
+      newest = stamp if newest is None else max(newest, stamp)
+    # Every required slot must come from within one 20 Hz scan interval.
+    return oldest if oldest is not None and newest - oldest < 50_000_000 else 0
 
   def _update(self, updated_messages):
     if self.radar_group3:

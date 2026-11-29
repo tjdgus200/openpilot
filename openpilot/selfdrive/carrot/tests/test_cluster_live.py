@@ -322,3 +322,26 @@ def test_live_alert_reports_startup_wait_after_five_seconds(monkeypatch) -> None
     status=0,
     alert_type="clusterSelfdriveStartup",
   )
+
+
+def test_live_lane_sensor_wait_alert_respects_freshness_and_existing_alert_priority(monkeypatch) -> None:
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = SimpleNamespace(recv_time={"selfdriveState": 100., "modelV2": 100.})
+  source._service_updated = lambda service: service == "selfdriveState"
+  source._service_alive = source._service_valid = lambda service: service in source.sm.recv_time
+  meta = SimpleNamespace(laneChangeState="preLaneChange", laneChangeDirection="left",
+                         laneChangeWaitReason="laneSensorsUnavailable")
+  source._service_data = {"modelV2": SimpleNamespace(meta=meta)}.get
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 100.)
+
+  assert source._live_cluster_alert(None, True) == ClusterAlert(
+    "왼쪽 차선 변경 대기",
+    "사각지대·전방 레이더 수신 확인 중",
+    size=3,
+    status=0,
+    alert_type="clusterLaneChangeWait",
+  )
+  critical = ClusterAlert("TAKE CONTROL IMMEDIATELY", "", size=3, status=2)
+  assert source._live_cluster_alert(critical, True) is critical
+  source.sm.recv_time["modelV2"] = 99.49
+  assert source._live_cluster_alert(None, True) is None

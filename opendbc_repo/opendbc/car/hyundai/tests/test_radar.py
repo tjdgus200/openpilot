@@ -170,6 +170,50 @@ class TestMandoRadar:
 
 
 class TestCanfdGroup2Radar:
+  def test_pv5_scan_stamp_only_after_a_complete_current_sweep(self, monkeypatch):
+    settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))
+    monkeypatch.setattr(radar_interface_module, "Params", lambda: settings)
+    monkeypatch.setattr(hyundaicanfd, "Params", lambda: settings)
+    cp = structs.CarParams(carFingerprint=CAR.KIA_PV5, flags=int(HyundaiFlags.CANFD),
+                          safetyConfigs=[structs.CarParams.SafetyConfig()])
+    interface = RadarInterface(cp)
+    interface.rcp_scc = None
+    parser = interface.rcp_tracks
+    frames = [(addr, bytes(parser.dbc.addr_to_msg[addr].size), parser.bus) for addr in sorted(parser.addresses)]
+    stamp = 1_000_000_000
+    assert interface.update([stamp, frames[:-1]]) is None
+    result = interface.update([stamp + 3_000_000, frames[-1:]])
+    assert result.pv5FrontScanMonoTime == stamp and not result.points
+    assert interface.update([stamp + 50_000_000, frames[-1:]]).pv5FrontScanMonoTime == 0
+    assert interface.update([stamp + 100_000_000, frames[:-1]]) is None
+    assert interface.update([stamp + 150_000_000, frames[-1:]]).pv5FrontScanMonoTime == 0
+    addr, data, bus = frames[0]
+    wrong_size = [(addr, data + b'\x00', bus), *frames[1:]]
+    assert interface.update([stamp + 200_000_000, wrong_size]).pv5FrontScanMonoTime == 0
+    assert interface.update([stamp + 250_000_000, frames]).pv5FrontScanMonoTime == stamp + 250_000_000
+
+  def test_pv5_bosch_scan_source_time_is_not_renewed_by_publication(self, monkeypatch):
+    settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))
+    monkeypatch.setattr(radar_interface_module, "Params", lambda: settings)
+    monkeypatch.setattr(hyundaicanfd, "Params", lambda: settings)
+    cp = structs.CarParams(carFingerprint=CAR.KIA_PV5, flags=int(HyundaiFlags.CANFD),
+                          extFlags=int(HyundaiExtFlags.BOSCH_RADAR), safetyConfigs=[structs.CarParams.SafetyConfig()])
+    interface = RadarInterface(cp)
+    inactive = radar_interface_module.BOSCH_INACTIVE_WORD.to_bytes(4, "little") * 2
+    stamps = {}
+    for i in range(20):
+      now = 1_000_000_000 + i * 10_000_000
+      frames = []
+      if i in (0, 10):
+        # The second sweep loses one mandatory slot. SCC polling continues at 20 Hz.
+        frames = [(addr, inactive, interface.bosch.bus) for addr in range(0x602 + int(i == 10), 0x612)]
+        frames.append((0x612, b'\x00' + i.to_bytes(3, 'little') + bytes(4), interface.bosch.bus))
+      interface.set_bosch_context(now)
+      data = interface.update([(now, frames)])
+      if data is not None:
+        stamps[i] = data.pv5FrontScanMonoTime
+    assert stamps == {4: 1_000_000_000, 9: 1_000_000_000, 14: 0, 19: 0}
+
   @staticmethod
   def parse(dat):
     name = "RADAR_TRACK_3ac"

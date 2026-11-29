@@ -19,6 +19,7 @@ from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
 )
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   RadarMotionPredictor,
+  NOMINAL_LANE_WIDTH_M,
   _scoped_motion_points,
   _visible_scoped_motion_points,
   project_to_model_path,
@@ -60,6 +61,7 @@ from openpilot.selfdrive.carrot.radar_motion.trajectory_cutin import (
 from openpilot.selfdrive.carrot.radar_motion.trajectory_cutout import TrajectoryCutOutTracker
 from openpilot.selfdrive.carrot.radar_motion.stationary_lane import StoppingLaneCornerTracker
 from openpilot.selfdrive.carrot.radar_motion.in_lane import InLaneCornerTracker
+from openpilot.selfdrive.controls.lib.desire_lib.side_gap import side_lead_unsafe
 
 
 # modelV2 is polled at 20 Hz while liveTracks may arrive just before or after
@@ -480,6 +482,7 @@ class DPathRadarOutput:
   leads_left2: tuple[dict[str, Any], ...]
   leads_right2: tuple[dict[str, Any], ...]
   lead_cutin_risk: dict[str, Any] | None
+  pv5_lane_radar_blocked: tuple[bool, bool] | None = None
 
 
 class RadarLeadDynamics:
@@ -1513,6 +1516,22 @@ class DPathRadarController:
       front_scoped_motion_points = _scoped_motion_points(
         front_motion_points, path,
       )
+    pv5_lane_radar_blocked = None
+    if (self.pv5_refinements and self.enable_radar_tracks > 0 and math.isfinite(v_ego) and v_ego >= 0.
+        and abs(radar_to_model_time_s) <= RADAR_MOTION_MAX_TIME_SKEW_S
+        and len(path) == len(model.position.x) == len(model.position.y)
+        and abs(path[0][0]) <= 5. and path[-1][0] >= max(5., v_ego * 1.5)
+        and all(path[i][0] > path[i - 1][0] for i in range(1, len(path)))):
+      # The existing projection includes measured points within the three-lane span.
+      # A nearer display object must not hide another closing front-radar track.
+      left_blocked = right_blocked = False
+      for point, d_rel, projection in front_scoped_motion_points:
+        if abs(projection.d_path) >= NOMINAL_LANE_WIDTH_M * 0.5 and side_lead_unsafe(v_ego, d_rel, point.v_rel):
+          if projection.d_path > 0.:
+            left_blocked = True
+          else:
+            right_blocked = True
+      pv5_lane_radar_blocked = left_blocked, right_blocked
     primary_track_id = (
       int(lead_one.get("radarTrackId", -1))
       if lead_one is not None and lead_one.get("radar")
@@ -1749,4 +1768,5 @@ class DPathRadarController:
       leads_left2=self._pick_two(leads_left),
       leads_right2=self._pick_two(leads_right),
       lead_cutin_risk=lead_cutin_risk,
+      pv5_lane_radar_blocked=pv5_lane_radar_blocked,
     )

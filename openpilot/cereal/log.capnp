@@ -751,6 +751,9 @@ struct RadarState @0x9a185389d6fdd05f {
   leadCutInRisk @22 : LeadData;
   leadCutInAssist @23 :LeadData; # retired staged assist; old-log compatibility only
   pv5CutInAssistStage @24 :UInt8; # retired; stays zero
+  pv5FrontScanMonoTime @25 :UInt64; # source CAN boot ns for the associated front-radar assessment; zero is unknown
+  pv5LeftLaneRadarBlocked @26 :Bool;
+  pv5RightLaneRadarBlocked @27 :Bool;
 
   struct LeadData {
     dRel @0 :Float32;

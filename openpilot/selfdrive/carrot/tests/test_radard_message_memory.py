@@ -109,3 +109,25 @@ def test_publication_replaces_lists_leads_errors_and_validity():
   with log.Event.from_bytes(published[0]) as first:
     assert first.radarState.leadOne.dRel == 10.0
     assert len(first.radarState.leadsLeft) == 3
+
+
+def test_pv5_scan_time_and_hazards_are_forwarded_together():
+  radar, output, sm, rr, _ = publisher_fixture()
+  output.pv5_lane_radar_blocked = (True, False)
+  stamp = rr.pv5FrontScanMonoTime = sm["modelV2"].timestampEof
+  for age in (0, 50_000_000, 150_000_000, 150_000_001):
+    sm["modelV2"].timestampEof = stamp + age
+    sm.logMonoTime['modelV2'] = stamp + age + 10_000_000
+    radar.update(sm, rr)
+    current = age <= 150_000_000
+    assert radar.radar_state.pv5FrontScanMonoTime == (stamp if current else 0)
+    assert radar.radar_state.pv5LeftLaneRadarBlocked == current
+    assert not radar.radar_state.pv5RightLaneRadarBlocked
+  sm["modelV2"].timestampEof = stamp
+  rr.errors.wrongConfig = True
+  radar.update(sm, rr)
+  assert radar.radar_state.pv5FrontScanMonoTime == 0
+  rr.errors.wrongConfig = False
+  output.pv5_lane_radar_blocked = None
+  radar.update(sm, rr)
+  assert radar.radar_state.pv5FrontScanMonoTime == 0

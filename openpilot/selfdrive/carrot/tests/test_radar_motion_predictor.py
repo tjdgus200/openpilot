@@ -1269,6 +1269,35 @@ def test_controller_filters_same_row_proximity_without_projected_entry() -> None
   assert output.lead_cutin_risk is None
 
 
+@pytest.mark.parametrize("side", (1., -1.))
+@pytest.mark.parametrize("corner", (False, True))
+def test_pv5_adjacent_front_hazard_precedes_display_occlusion(side, corner):
+  controller = DPathRadarController(pv5_refinements=True, prefer_corner_radar=corner)
+  points = (Point(32, 8., side * 3.2, v_rel=3.), Point(33, 13., side * 3.2, v_rel=-12.),
+            Point(34, 4., -side * 7.0))
+  if corner:
+    points += (Point(237, 8., side * 3.2, v_rel=3., source="corner235"),)
+  output = controller.update(1., 20., points, model_with_lead(30., 0., 20.))
+  assert output.pv5_lane_radar_blocked == (side > 0., side < 0.)
+  assert all(obj.track_id != 33 for obj in visible_motion_points(points, STRAIGHT_PATH))
+  if corner:
+    assert all(obj["radarTrackId"] != 33 for obj in output.leads_left + output.leads_right)
+  clear = controller.update(1.05, 20., tuple(p for p in points if p.track_id != 33), model_with_lead(30., 0., 20.))
+  assert clear.pv5_lane_radar_blocked == (False, False)
+
+
+@pytest.mark.parametrize("xs,mode,skew,expected", [
+  ((0., 100.), 1, 0., (False, False)), ((0., 100.), -2, 0., None), ((0., 100.), 1, .151, None),
+  ((), 1, 0., None), ((0., 0.), 1, 0., None), ((0., 4.), 1, 0., None), ((0., 20., 10., 90.), 1, 0., None),
+])
+def test_pv5_empty_front_assessment_requires_usable_geometry_and_alignment(xs, mode, skew, expected):
+  controller = DPathRadarController(pv5_refinements=True, enable_radar_tracks=mode)
+  model = model_with_lead(30., 0., 20.)
+  model.position.x, model.position.y = xs, (0.,) * len(xs)
+  output = controller.update(1., 20., (), model, radar_to_model_time_s=skew)
+  assert output.pv5_lane_radar_blocked == expected
+
+
 def test_occluded_point_keeps_history_but_is_not_exposed_until_visible() -> None:
   predictor = RadarMotionPredictor()
   prediction = None

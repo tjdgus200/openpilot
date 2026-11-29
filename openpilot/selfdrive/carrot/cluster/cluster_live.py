@@ -617,6 +617,7 @@ class OpenpilotLiveSource:
         reason = {
             "blindspot": "사각지대 차량",
             "adjacentVehicle": "옆 차선 차량",
+            "laneSensorsUnavailable": "사각지대·전방 레이더 수신 확인 중",
             "adjacentLaneUnavailable": "옆 차선 확인 안 됨",
             "laneBoundary": "차선 경계 조건 미충족",
         }.get(str(safe_get(meta, "laneChangeWaitReason")))

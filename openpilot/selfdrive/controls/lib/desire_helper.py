@@ -9,6 +9,7 @@ from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, r
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_blinker_wait_reason
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   LaneChangeState, LaneChangeDirection, TurnDirection,
@@ -351,6 +352,9 @@ class DesireHelper:
                                bsd_hold_sec=2.0, radar_objects=radarState.leadsLeft)
     self.right.update_obstacles(v_ego, radarState.leadRight, carstate.rightBlindspot, ignore_bsd,
                                 bsd_hold_sec=2.0, radar_objects=radarState.leadsRight)
+    if pv5_lane_codes is not None:
+      self.left.update_pv5_driver_holds(carstate.leftBlindspot or carstate.pv5OemBlindspotLeft, radarState.pv5LeftLaneRadarBlocked)
+      self.right.update_pv5_driver_holds(carstate.rightBlindspot or carstate.pv5OemBlindspotRight, radarState.pv5RightLaneRadarBlocked)
 
     # compute available (include BSD+object)
     if self.laneLineCheck >= 1:
@@ -391,7 +395,7 @@ class DesireHelper:
   # main update
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *, indicator_valid=False, indicator_curvature=None,
-             pv5_lane_codes: tuple[int, int] | None = None):
+             pv5_lane_codes: tuple[int, int] | None = None, pv5_sensors_valid=False):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -455,6 +459,14 @@ class DesireHelper:
 
     # 선택된 side (FSM은 이 side만 참고)
     side = self._get_selected_side(blinker_state) if blinker_state in (BLINKER_LEFT, BLINKER_RIGHT) else None
+    pv5_driver_request = pv5_lane_codes is not None and driver_enabled and side is not None
+    pv5_wait = pv5_blinker_wait_reason(side, pv5_sensors_valid) if pv5_driver_request else ''
+    if pv5_driver_request:
+      available = not pv5_wait and not trailer_maneuver_blocked
+      if blinker_state == BLINKER_LEFT:
+        self.lane_change_available_left = available
+      else:
+        self.lane_change_available_right = available
     atc_lane_change_requested = (
       atc_enabled and not self._auto_app_direction and
       self.atc_type in ("fork left", "fork right", "atc left", "atc right")
@@ -608,8 +620,14 @@ class DesireHelper:
             if not desire_enabled or below_lane_change_speed:
               self.lane_change_state = LaneChangeState.off
               self.lane_change_direction = LaneChangeDirection.none
+            elif pv5_driver_request:
+              if driver_changed:
+                self.lane_change_delay = self.laneChangeDelay
+              needs_torque = self.laneChangeNeedTorque > 0 or self.next_lane_change
+              if (not pv5_wait and self.lane_change_delay == 0 and not lever_undecided
+                  and (not needs_torque or torque_applied)):
+                self.lane_change_state = LaneChangeState.laneChangeStarting
             elif pv5_lane_codes is None or side.lane_line_info_raw >= 0:
-              # PV5 requires a fresh marking even on stock navigation and torque override paths.
               # 차선변경 시작 조건:
               # - side.lane_change_available는 BSD+object 포함(요구사항)
               # - 하지만 BSD 중에도 torque override 허용해야 하므로, BSD 분기를 별도로 둠(원본 동작 유지)
@@ -735,7 +753,9 @@ class DesireHelper:
 
     self.lane_change_wait_reason = ''
     if driver_enabled and side is not None and self.lane_change_state == LaneChangeState.preLaneChange:
-      if side.bsd_hold_counter > 0 and self.laneChangeBsd >= 0:
+      if pv5_driver_request:
+        self.lane_change_wait_reason = pv5_wait
+      elif side.bsd_hold_counter > 0 and self.laneChangeBsd >= 0:
         self.lane_change_wait_reason = 'blindspot'
       elif side.side_object_detected:
         self.lane_change_wait_reason = 'adjacentVehicle'

@@ -1,22 +1,14 @@
 from dataclasses import dataclass, field
 from collections import deque
 
-import numpy as np
 from openpilot.common.realtime import DT_MDL
 
 from openpilot.selfdrive.controls.lib.cutin_helpers import is_corner_track_id, is_stable_corner_track_id
 
 from .lane_math import calculate_lane_width
 from .hysteresis import ExistCounter
+from .side_gap import side_lead_unsafe
 
-
-SIDE_LEAD_CLOSE_DREL = 5.0
-SIDE_LEAD_MIN_GAP_BASE = 6.0
-SIDE_LEAD_MIN_GAP_TIME = 0.30
-SIDE_LEAD_MIN_GAP_MAX = 12.0
-SIDE_LEAD_PROJECT_SEC = 1.5
-SIDE_LEAD_TTC_MIN_CLOSING = 0.5
-SIDE_LEAD_TTC_NEAR_MARGIN = 6.0
 
 # A vehicle that just left the blind spot can release the conservative BSD hold
 # only when the same close side-radar track is consistently pulling away.
@@ -84,6 +76,13 @@ class SideState:
   lane_change_available_last: bool = False
   lane_change_available_released: bool = False
   lane_width_sum: float = 0.0
+  pv5_driver_bsd_hold: int = 0
+  pv5_driver_radar_hold: int = 0
+
+  def update_pv5_driver_holds(self, blindspot: bool, radar_blocked: bool):
+    # Manual requests must still honor occupancy when stock navigation ignores BSD.
+    self.pv5_driver_bsd_hold = int(2.0 / DT_MDL) if blindspot else max(0, self.pv5_driver_bsd_hold - 1)
+    self.pv5_driver_radar_hold = round(0.3 / DT_MDL) if radar_blocked else max(0, self.pv5_driver_radar_hold - 1)
 
   def update_lane_geometry(self,
                            lane_outer, lane_outer_prob,
@@ -255,30 +254,7 @@ class SideState:
 
     v_lead = self._lead_float(radar_obj, "vLead", v_ego)
     v_rel = self._lead_float(radar_obj, "vRel", v_lead - v_ego)
-    v_ego = max(0.0, float(v_ego))
-
-    if d_rel <= SIDE_LEAD_CLOSE_DREL:
-      return True
-
-    min_gap = float(np.clip(v_ego * SIDE_LEAD_MIN_GAP_TIME,
-                            SIDE_LEAD_MIN_GAP_BASE,
-                            SIDE_LEAD_MIN_GAP_MAX))
-
-    # Slower side-lane vehicles matter most when ego is closing on them.
-    closing_speed = max(0.0, -v_rel)
-    if closing_speed > SIDE_LEAD_TTC_MIN_CLOSING:
-      ttc = d_rel / closing_speed
-      ttc_limit = float(np.interp(v_ego, [0.0, 15.0, 30.0], [2.0, 3.0, 3.5]))
-      near_enough = d_rel < max(min_gap + SIDE_LEAD_TTC_NEAR_MARGIN, v_ego * 1.2)
-      if near_enough and ttc < ttc_limit:
-        return True
-
-      projected_gap = d_rel + v_rel * SIDE_LEAD_PROJECT_SEC
-      if projected_gap < min_gap:
-        return True
-
-    # Same-speed adjacent vehicles still need a basic speed-scaled gap.
-    return d_rel < min_gap and v_rel < 1.0
+    return side_lead_unsafe(v_ego, d_rel, v_rel)
 
   def compute_lane_change_available(self, lane_line_info_lt_20: bool, ignore_bsd: bool):
     # geometric availability

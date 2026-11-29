@@ -159,6 +159,12 @@ class DPathRadarD:
     self.radar_state.leadCutInRisk = output.lead_cutin_risk or empty_lead()
     self.radar_state.leadsLeft2 = output.leads_left2
     self.radar_state.leadsRight2 = output.leads_right2
+    scan_ns = rr.pv5FrontScanMonoTime
+    if (scan_ns and self.radar_state_valid and output.pv5_lane_radar_blocked is not None
+        and 0 < sm["modelV2"].timestampEof and abs(sm["modelV2"].timestampEof - scan_ns) <= 150_000_000
+        and not (rr.errors.canError or rr.errors.radarFault or rr.errors.wrongConfig or rr.errors.radarUnavailableTemporary)):
+      self.radar_state.pv5FrontScanMonoTime = scan_ns
+      self.radar_state.pv5LeftLaneRadarBlocked, self.radar_state.pv5RightLaneRadarBlocked = output.pv5_lane_radar_blocked
 
   def publish(self, pm: messaging.PubMaster) -> None:
     radar_msg = messaging.new_message("radarState")

@@ -1,4 +1,4 @@
-"""PC contract from a bilateral Jetlink result to the stock Carrot lane input."""
+"""PC contract for Jetlink lane observations and the separate PV5 sensor gate."""
 import ast
 import json
 from pathlib import Path
@@ -11,13 +11,20 @@ from openpilot.selfdrive.carrot.xiaoge.jetson_lane import JetsonLaneObservation,
 from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import apply_xiaoge_vision_result, parse_xiaoge_vision_payload
 
 
-def test_modeld_calls_stock_desire_and_observer_only():
+def test_modeld_calls_desire_with_separate_lane_observation_and_pv5_sensor_gate():
   path = Path(__file__).resolve().parents[1] / 'modeld.py'
   tree = ast.parse(path.read_text(encoding='utf-8'))
   calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
   desire = next(c for c in calls if ast.unparse(c.func) == 'DH.update')
-  assert {k.arg for k in desire.keywords} == {'indicator_valid', 'indicator_curvature', 'pv5_lane_codes'}
+  assert {k.arg for k in desire.keywords} == {'indicator_valid', 'indicator_curvature', 'pv5_lane_codes', 'pv5_sensors_valid'}
   assert ast.unparse(next(k.value for k in desire.keywords if k.arg == 'pv5_lane_codes')) == 'pv5_lane_codes'
+  sensor_gate = next(k.value for k in desire.keywords if k.arg == 'pv5_sensors_valid')
+  if isinstance(sensor_gate, ast.Name):
+    sensor_gate = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                       and any(ast.unparse(t) == sensor_gate.id for t in n.targets))
+  assert {n.id for n in ast.walk(sensor_gate) if isinstance(n, ast.Name)} >= {
+    'indicator_valid', 'pv5_lane_change_sensors_valid',
+  }
   assignments = [ast.unparse(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
                  and any(ast.unparse(t) == 'pv5_lane_codes' for t in n.targets)]
   assert set(assignments) == {'(-1, -1) if pv5_lane_source else None', 'lane_observer.lane_codes(decision_ns, lane_threshold)'}
