@@ -16,8 +16,9 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
+from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
-from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.tests.test_lateral_readiness import Messages
 
@@ -30,7 +31,8 @@ def control_fixture(monotonic=time.monotonic):
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
   names = {'lateral_control_allowed', 'state_control'}
   nodes = [n for n in tree.body + cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
-  ns = {'math': math, 'time': NS(monotonic=monotonic), 'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
+  ns = {'math': math, 'time': NS(monotonic=monotonic, monotonic_ns=lambda: round(monotonic() * 1e9)),
+        'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
@@ -65,7 +67,7 @@ def control_fixture(monotonic=time.monotonic):
                LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
-               steer_limited_by_safety=False, pv5_lane_center=None, pv5_scc_supported=False)
+               steer_limited_by_safety=False, pv5_lane_center=None, pv5_steering_resume=None, pv5_scc_supported=False)
   return control, lambda: ns['state_control'](control)
 
 
@@ -132,6 +134,53 @@ def test_normal_torque_reset_preserves_existing_integral_and_nn_history():
   lac.reset()
   assert lac.pid.i == 0.8
   assert len(lac.roll_deque) == len(lac.error_deque) == len(lac.lateral_accel_desired_deque) == 30
+
+
+@pytest.mark.parametrize('always_lateral', [False, True])
+def test_new_entry_rechecks_after_park_and_preserves_ongoing_lateral_and_longitudinal(always_lateral):
+  now = [1_000_000_000]
+  control, step = control_fixture(monotonic=lambda: now[0] / 1e9)
+  control.pv5_steering_resume = Pv5SteeringResumeGate()
+  cp = control.CP.as_builder()
+  cp.carFingerprint = 'KIA_PV5'
+  cp.steerControlType = 'angle'
+  cp.lateralTuning.init('pid')
+  cp.openpilotLongitudinalControl = True
+  control.CP = cp.as_reader()
+  control.LaC = LatControlAngle(control.CP, control.CI)
+  control.params.get_bool = lambda k: k == 'AlwaysLateral' and always_lateral
+  sm = control.sm
+  sm.logMonoTime = {}
+  state = sm['selfdriveState']
+  state.enabled = True
+  state.active = not always_lateral
+  state.pv5ParkedResumeMonoTime = now[0]
+
+  def advance():
+    now[0] += 50_000_000
+    sm.logMonoTime.update(selfdriveState=now[0], liveParameters=now[0])
+    cc, angle = step()
+    assert cc.longActive
+    assert cc.latActive == angle.active
+    if not cc.latActive:
+      assert cc.actuators.steeringAngleDeg == sm['carState'].steeringAngleDeg
+    return cc.latActive
+
+  for i in range(6):
+    assert advance() == (i == 5)
+    assert control.pv5_steering_resume.waiting == (i < 5)
+  # The incident's invalidity appeared well after a healthy initial resume.
+  for _ in range(1040):
+    assert advance()
+  sm['liveParameters'].valid = sm['liveParameters'].angleOffsetValid = False
+  assert advance()
+  sm['carState'].latEnabled = False
+  assert not advance()
+  sm['carState'].latEnabled = True
+  assert not advance() and control.pv5_steering_resume.waiting
+  sm['liveParameters'].valid = sm['liveParameters'].angleOffsetValid = True
+  for i in range(6):
+    assert advance() == (i == 5)
 
 
 @pytest.mark.parametrize('meb', [False, True])

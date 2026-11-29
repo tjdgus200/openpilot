@@ -313,6 +313,10 @@ msgid "DOWNLOAD"
 msgstr "다운로드"
 
 #: openpilot/selfdrive/selfdrived/events.py
+msgid "Checking steering zero"
+msgstr "조향 영점 확인 중"
+
+#: openpilot/selfdrive/selfdrived/events.py
 msgid "Dashcam Mode"
 msgstr "대시캠 모드"
 

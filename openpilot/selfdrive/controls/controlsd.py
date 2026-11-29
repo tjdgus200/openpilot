@@ -27,7 +27,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
-from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
 from openpilot.selfdrive.controls.lib.pv5_lane_boundary import Pv5LaneBoundary
 
 
@@ -60,6 +60,7 @@ def lateral_control_allowed(selfdrive_active: bool, always_lateral: bool, lat_en
 
 class Controls:
   pv5_lane_center = None
+  pv5_steering_resume = None
   pv5_scc_supported = False
 
   def __init__(self) -> None:
@@ -74,6 +75,8 @@ class Controls:
     self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
     if self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar:
       self.pv5_lane_center = Pv5LaneBoundary(self.params)
+      if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
+        self.pv5_steering_resume = Pv5SteeringResumeGate()
 
     self.sm = messaging.SubMaster(['liveDelay', 'liveParameters', 'liveTorqueParameters', 'modelV2', 'selfdriveState',
                                    'liveCalibration', 'livePose', 'longitudinalPlan', 'carState', 'carOutput',
@@ -178,6 +181,9 @@ class Controls:
     # AlwaysLateral must also stop while manager drains workers for this reboot.
     if self.params.get_bool("ImpactDashcamReboot"):
       CC.enabled = CC.latActive = CC.longActive = False
+
+    if self.pv5_steering_resume is not None:
+      CC.latActive = self.pv5_steering_resume.allow(self.sm, CC.latActive, driving_gear, time.monotonic_ns())
 
     actuators = CC.actuators
 
@@ -511,6 +517,8 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    if self.pv5_steering_resume is not None:
+      cs.pv5SteeringZeroWaiting = self.pv5_steering_resume.waiting
     if self.pv5_lane_center is not None and self.pv5_lane_center.enabled:
       cs.pv5LaneCenterFraction = self.pv5_lane_center.fraction
       status = self.pv5_lane_center.status

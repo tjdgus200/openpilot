@@ -2,6 +2,7 @@ import math
 import time
 
 from opendbc.car.hyundai.rear_gap import REAR_INPUT_MAX_AGE_NS
+from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_CLUSTER_SOLID_DISPLAY
 
 from openpilot.cereal import log
 from openpilot.common.constants import CV
@@ -19,7 +20,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
-from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import bounded_adjacent_lane, fresh_pv5_camera_dashed, fresh_pv5_lane_types
+from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import adjacent_lane_geometry_blocker, fresh_pv5_camera_code, fresh_pv5_lane_types
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 from openpilot.selfdrive.controls.lib.desire_lib.pv5_lane_review import Pv5LaneReview, Pv5VisionBoundary
@@ -409,21 +410,28 @@ class DesireHelper:
                              (carstate.steeringTorque > 0 if direction == BLINKER_LEFT else carstate.steeringTorque < 0))
         marking_allowed = line == 10 or (line == 11 and (self.laneLineCheck == 0 or solid_with_torque))
         outer = 0 if direction == BLINKER_LEFT else 3
-        space_available = (side.lane_available and side.edge_available and 0.5 < side.cur_prob <= 1
-                           and 0.5 < modeldata.laneLineProbs[outer] <= 1 and bounded_adjacent_lane(modeldata, direction))
+        space_blocker = (adjacent_lane_geometry_blocker(modeldata, direction)
+                         if 0.5 < side.cur_prob <= 1 and 0.5 < modeldata.laneLineProbs[outer] <= 1
+                         else "adjacentLaneUnavailable")
+        if not space_blocker and not (side.lane_available and side.edge_available):
+          space_blocker = "adjacentLaneUnavailable"
+        space_available = not space_blocker
         side.lane_change_available_geom = space_available and marking_allowed
         if not sensors_ready:
           side.vision_wait_reason = "laneSensorsUnavailable"
         elif raw_bsd or side.bsd_detected_now or side.bsd_hold_counter > 0:
-          side.vision_wait_reason = "blindspot"
-        elif side.side_object_detected or not side.vision_lane_radar_clear(v_ego, primary, targets):
-          side.vision_wait_reason = "adjacentVehicle"
-        elif not space_available:
-          side.vision_wait_reason = "adjacentLaneUnavailable"
-        elif not marking_allowed:
-          side.vision_wait_reason = "laneBoundary"
+          side.vision_wait_reason = "blindspot" if raw_bsd or side.bsd_detected_now else "blindspotHold"
+        elif side.side_object_detected:
+          side.vision_wait_reason = "adjacentVehicle" if side.object_detected_count > 0 else "adjacentVehicleHold"
         else:
-          side.vision_wait_reason = ""
+          marking_blocker = ""
+          if not marking_allowed:
+            if line == 11:
+              marking_blocker = "laneSolid"
+            else:
+              marking_blocker = ("laneMarkingUnknown" if self.pv5_vision_boundary.has_current_sample
+                                 else "visionLaneStale")
+          side.vision_wait_reason = side.vision_lane_radar_blocker(v_ego, primary, targets) or space_blocker or marking_blocker
         side.lane_change_available = not side.vision_wait_reason
         side.lane_change_available_released = side.lane_change_available and not side.lane_change_available_last
     elif self.laneLineCheck >= 1:
@@ -456,6 +464,37 @@ class DesireHelper:
   @staticmethod
   def _is_last_lane(side: SideState) -> bool:
     return side.lane_exist_count.counter <= 0 and not side.lane_change_available_geom
+
+  def _pv5_lane_wait_reason(self, side, *, vision, lever_undecided, start_gate,
+                            camera_code, solid_line_blocked, bsd_active, needs_torque):
+    if lever_undecided:
+      return "laneLever"
+    if vision:
+      if self.maneuver_type != "lane_change" or self.blinker_ignore:
+        return ""
+      return side.vision_wait_reason or ("laneDelay" if self.lane_change_delay > 0
+                                         else "laneTorque" if needs_torque else "")
+    if camera_code is None:
+      return "oemLaneStale"
+    if camera_code != PV5_CLUSTER_DASHED:
+      return "oemLaneSolid" if camera_code == PV5_CLUSTER_SOLID_DISPLAY else "oemLaneUnknown"
+    if not start_gate:
+      if side.lane_change_available_geom and self.lane_change_delay > 0:
+        return "laneDelay"
+    else:
+      if solid_line_blocked and not (bsd_active and self.laneChangeBsd == 1):
+        return "laneBoundaryTorque"
+      if bsd_active:
+        return "blindspot" if side.bsd_detected_now else "blindspotHold"
+      if needs_torque:
+        return "laneTorque"
+      if side.side_object_detected:
+        return "adjacentVehicle" if side.object_detected_count > 0 else "adjacentVehicleHold"
+    if not (side.lane_available or side.edge_available):
+      return "adjacentLaneUnavailable"
+    if not side.lane_change_available_geom:
+      return "laneMarkingUnknown" if side.lane_line_info_raw == -1 else "laneBoundary"
+    return ""
 
   # ─────────────────────────────────────────────
   # main update
@@ -501,6 +540,7 @@ class DesireHelper:
 
     prev_lane_change_state = self.lane_change_state
     lever_decided_turn = False
+    wait_reason = ""
 
     # per-side compute (좌/우 모두)
     boot_ns = 0
@@ -720,6 +760,13 @@ class DesireHelper:
               signal_ready = (not self.tesla_auto_signals or driver_enabled or
                               (self.auto_signal_request_id != 0 and
                                getattr(carstate, "autoTurnSignalReadyRequestId", 0) == self.auto_signal_request_id))
+              # Evaluate OEM freshness once for both the start decision and the display.
+              camera_code = None
+              if not vision and self.pv5_oem_lane_check and (
+                (start_gate and not lever_undecided and signal_ready) or driver_enabled
+              ):
+                camera_code = fresh_pv5_camera_code(carstate, blinker_state)
+              needs_torque = self.laneChangeNeedTorque > 0 or self.next_lane_change
               if vision:
                 if (driver_enabled and driver_st == blinker_state and not self.blinker_ignore and not lever_undecided
                     and self.maneuver_type == "lane_change" and signal_ready and self.lane_change_delay == 0
@@ -727,7 +774,7 @@ class DesireHelper:
                     and (torque_applied or (self.laneChangeNeedTorque == 0 and not self.next_lane_change))):
                   self.lane_change_state = LaneChangeState.laneChangeStarting
               elif start_gate and not lever_undecided and signal_ready and (
-                not self.pv5_oem_lane_check or fresh_pv5_camera_dashed(carstate, blinker_state)
+                not self.pv5_oem_lane_check or camera_code == PV5_CLUSTER_DASHED
               ):
                 if solid_line_blocked:
                   if atc_line_release or (torque_applied and not (bsd_active and block_lanechange_bsd)):
@@ -735,7 +782,7 @@ class DesireHelper:
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     self.lane_change_state = LaneChangeState.laneChangeStarting
-                elif self.laneChangeNeedTorque > 0 or self.next_lane_change:
+                elif needs_torque:
                   if torque_applied:
                     self.lane_change_state = LaneChangeState.laneChangeStarting
                 elif driver_enabled:
@@ -750,6 +797,13 @@ class DesireHelper:
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
                       self.lane_change_state = LaneChangeState.laneChangeStarting
+
+              if self.pv5_oem_lane_check and driver_enabled and self.lane_change_state == LaneChangeState.preLaneChange:
+                wait_reason = self._pv5_lane_wait_reason(
+                  side, vision=vision, lever_undecided=lever_undecided, start_gate=start_gate,
+                  camera_code=camera_code, solid_line_blocked=solid_line_blocked, bsd_active=bsd_active,
+                  needs_torque=needs_torque and not torque_applied,
+                )
 
         elif self.lane_change_state == LaneChangeState.laneChangeStarting:
           # A press before the car centre crossed the line re-lights this change's lamp and is ignored (never a second
@@ -867,8 +921,8 @@ class DesireHelper:
 
     self.lane_change_wait_reason = ''
     if driver_enabled and side is not None and self.lane_change_state == LaneChangeState.preLaneChange:
-      if vision:
-        self.lane_change_wait_reason = side.vision_wait_reason
+      if self.pv5_oem_lane_check:
+        self.lane_change_wait_reason = wait_reason
       elif side.bsd_hold_counter > 0 and self.laneChangeBsd >= 0:
         self.lane_change_wait_reason = 'blindspot'
       elif side.side_object_detected:

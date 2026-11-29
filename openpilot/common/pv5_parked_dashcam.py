@@ -67,6 +67,8 @@ class ParkedDashcamRequest:
     self.last = None
     self.requested = False
     self.resume_after = start_after
+    # Keep the epoch after model recovery so a restarted controlsd sees it too.
+    self.last_resume = start_after
     self.pause_again_after = 0
 
   def update(self, allowed, now, *, parked_gas=False):
@@ -78,6 +80,7 @@ class ParkedDashcamRequest:
     requested = allowed and not discontinuity and now >= self.pause_again_after
     if self.requested and not requested:
       self.resume_after = max(self.resume_after, now)
+      self.last_resume = self.resume_after
     self.requested = requested
     return self.requested
 

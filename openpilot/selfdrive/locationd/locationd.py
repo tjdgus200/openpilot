@@ -54,6 +54,32 @@ class HandleLogResult(Enum):
   SENSOR_SOURCE_INVALID = 3
 
 
+class ParkedPoseRecovery:
+  """Keep inertial drift accumulated without camera odometry out of the next drive."""
+  def __init__(self):
+    self.last_eof = 0
+    self.resume_ns = 0
+    self.pending = set()
+
+  def new_session(self, odometry):
+    epoch = odometry.parkedDashcamResumeMonoTime
+    # A brief interruption can still be corrected by delayed camera updates.
+    resumed = (0 < self.last_eof < epoch <= odometry.timestampEof and
+               epoch - self.last_eof > int(MAX_FILTER_REWIND_TIME * 1e9))
+    self.last_eof = max(self.last_eof, odometry.timestampEof)
+    if resumed:
+      self.resume_ns = epoch
+      self.pending = {"accelerometer", "gyroscope", "cameraOdometry"}
+    return resumed
+
+  def accepts(self, which, msg):
+    if which == "cameraOdometry":
+      return msg.timestampEof - int(CAM_ODO_POSE_DELAY * 1e9) >= self.resume_ns
+    if which in ("accelerometer", "gyroscope"):
+      return msg.timestamp >= self.resume_ns
+    return True
+
+
 class LocationEstimator:
   def __init__(self, debug: bool):
     self.kf = PoseKalman(GENERATED_DIR, MAX_FILTER_REWIND_TIME)
@@ -71,6 +97,13 @@ class LocationEstimator:
 
   def reset(self, t: float, x_initial: np.ndarray = PoseKalman.initial_x, P_initial: np.ndarray = PoseKalman.initial_P):
     self.kf.init_state(x_initial, covs=P_initial, filter_time=t)
+
+  def resume_parked_odometry(self, resume_ns):
+    # Keep the mounting calibration. Discard the unconstrained inertial state
+    # and camera uncertainty history from before this camera-odometry session.
+    self.reset(resume_ns * 1e-9)
+    self.posenet_stds.fill(POSENET_STD_INITIAL_VALUE)
+    self.camodo_yawrate_distribution[:] = (0.0, 10.0)
 
   def _validate_sensor_source(self, source: log.SensorEventData.SensorSource):
     # some segments have two IMUs, ignore the second one
@@ -336,6 +369,7 @@ def main():
   params = Params()
 
   estimator = LocationEstimator(DEBUG)
+  parked_recovery = ParkedPoseRecovery()
 
   filter_initialized = False
   critcal_services = ["accelerometer", "gyroscope", "cameraOdometry"]
@@ -360,6 +394,9 @@ def main():
 
     acc_msgs, gyro_msgs = (messaging.drain_sock(sock) for sock in sensor_sockets)
 
+    if sm.updated["cameraOdometry"] and parked_recovery.new_session(sm["cameraOdometry"]):
+      estimator.resume_parked_odometry(parked_recovery.resume_ns)
+
     if filter_initialized:
       msgs = []
       for msg in acc_msgs + gyro_msgs:
@@ -373,6 +410,8 @@ def main():
 
       for log_mono_time, valid, which, msg in sorted(msgs, key=lambda x: x[0]):
         if valid:
+          if parked_recovery.resume_ns and not parked_recovery.accepts(which, msg):
+            continue
           t = log_mono_time * 1e-9
           res = estimator.handle_log(t, which, msg)
           if which not in critcal_services:
@@ -387,6 +426,8 @@ def main():
             observation_input_invalid[which] += 1
             last_input_invalid_reason[which] = "sanity check"
           elif res == HandleLogResult.SUCCESS:
+            if parked_recovery.pending:
+              parked_recovery.pending.discard(which)
             observation_input_invalid[which] *= input_invalid_decay[which]
     else:
       filter_initialized = sm.all_checks() and sensor_all_checks(acc_msgs, gyro_msgs, sensor_valid, sensor_recv_time, sensor_alive, SIMULATION)
@@ -399,7 +440,7 @@ def main():
       sensor_invalid_reasons = live_pose_sensors_invalid_reasons(sensor_alive, sensor_valid, sensor_recv_time, SIMULATION)
       last_invalid_print_time = print_live_pose_invalid_reasons(inputs_valid, sensors_valid, input_invalid_reasons, sensor_invalid_reasons, last_invalid_print_time)
 
-      msg = estimator.get_msg(sensors_valid, inputs_valid, filter_initialized)
+      msg = estimator.get_msg(sensors_valid, inputs_valid, filter_initialized and not parked_recovery.pending)
       pm.send("livePose", msg)
 
 

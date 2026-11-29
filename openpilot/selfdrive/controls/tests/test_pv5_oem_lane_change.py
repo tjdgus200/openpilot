@@ -119,6 +119,12 @@ def test_every_pv5_mode_requires_raw_eight_on_the_target_side(lane_change, mode,
   setattr(car, f"{side}Blinker", True)
   step(12)
   assert helper.lane_change_state == (STATE.laneChangeStarting if camera_code == 8 else STATE.preLaneChange)
+  assert helper.lane_change_wait_reason == {
+    8: "", 2: "oemLaneSolid",
+  }.get(camera_code, "oemLaneUnknown")
+  setattr(car, f"{side}Blinker", False)
+  step()
+  assert helper.lane_change_wait_reason == ""
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -139,6 +145,7 @@ def test_target_code_requires_fresh_original_camera_timestamp(lane_change, side,
   setattr(car, f"{side}Blinker", True)
   step(12)
   assert helper.lane_change_state == (STATE.laneChangeStarting if allowed else STATE.preLaneChange)
+  assert helper.lane_change_wait_reason == ("" if allowed else "oemLaneStale")
 
 
 def test_previous_message_with_only_display_markings_has_no_camera_evidence(lane_change):
@@ -156,6 +163,7 @@ def test_previous_message_with_only_display_markings_has_no_camera_evidence(lane
     car.leftBlinker = True
     step(12)
     assert helper.lane_change_state == STATE.preLaneChange
+    assert helper.lane_change_wait_reason == "oemLaneStale"
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -440,10 +448,47 @@ def test_vision_lane_never_uses_oem_torque_or_nav_as_fallback(lane_change, probl
     car.vEgo = 1.0
   step(12, vision=True, **options)
   assert helper.lane_change_state != STATE.laneChangeStarting
-  reasons = {"noPaint": "laneBoundary", "rawBsd": "blindspot", "sideList": "adjacentVehicle",
-             "lostOuter": "adjacentLaneUnavailable", "noBsd": "laneSensorsUnavailable", "staleSensor": "laneSensorsUnavailable"}
+  reasons = {"noPaint": "visionLaneStale", "old": "visionLaneStale", "future": "visionLaneStale",
+             "partial": "visionLaneStale", "lowConfidence": "laneMarkingUnknown", "rawBsd": "blindspot",
+             "heldBsd": "blindspotHold", "sideList": "adjacentVehicle", "lostOuter": "adjacentLaneUnavailable",
+             "edgeOnly": "adjacentLaneWidth", "noBsd": "laneSensorsUnavailable", "staleSensor": "laneSensorsUnavailable",
+             "uncertainEdge": "adjacentLaneUnavailable", "needTorque": "laneTorque",
+             "opposingTorque": "", "noDriver": "", "navOnly": "", "trailer": "", "slow": ""}
   if problem in reasons:
     assert helper.lane_change_wait_reason == reasons[problem]
+
+
+@pytest.mark.parametrize("vision", [False, True])
+def test_display_waits_through_configured_delay_then_torque(lane_change, vision):
+  helper, car, _, _, step = lane_change()
+  helper.laneChangeNeedTorque = 1
+  helper.laneChangeDelay = 1.0
+  step(6, vision=vision)
+  car.leftBlinker = True
+  step(3, vision=vision)
+  assert helper.lane_change_state == STATE.preLaneChange
+  assert helper.lane_change_wait_reason == "laneDelay"
+  step(21, vision=vision)
+  assert helper.lane_change_state == STATE.preLaneChange
+  assert helper.lane_change_wait_reason == "laneTorque"
+  car.steeringPressed = True
+  car.steeringTorque = 1.0
+  step(vision=vision)
+  assert helper.lane_change_state == STATE.laneChangeStarting
+  assert helper.lane_change_wait_reason == ""
+
+
+def test_display_distinguishes_confirmed_vision_solid_from_unknown(lane_change):
+  helper, car, _, _, step = lane_change()
+  step(2, vision=True)
+  car.rightBlinker = True
+  step(3, vision=True, paint=(2, 1))
+  assert helper.lane_change_wait_reason == "laneSolid"
+  step(vision=True, paint=(2, 1), sample_age_ms=251)
+  assert helper.lane_change_wait_reason == "visionLaneStale"
+  car.rightBlinker = False
+  step(vision=True)
+  assert helper.lane_change_wait_reason == ""
 
 
 def test_vision_preserves_configured_delay_after_confirmation(lane_change):

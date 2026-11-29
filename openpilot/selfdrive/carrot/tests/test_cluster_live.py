@@ -322,3 +322,42 @@ def test_live_alert_reports_startup_wait_after_five_seconds(monkeypatch) -> None
     status=0,
     alert_type="clusterSelfdriveStartup",
   )
+
+
+@pytest.mark.parametrize("condition", [
+  "live", "right", "expired", "preOnroad", "future", "dead", "invalid", "oldLog", "unknownReason",
+  "signalOff", "executing", "offroad", "critical",
+])
+def test_pv5_lane_wait_alert_requires_fresh_wait_reason(condition, monkeypatch):
+  from openpilot.cereal import log
+
+  model = log.Event.new_message(modelV2={"meta": {
+    "laneChangeState": {"signalOff": "off", "executing": "laneChangeStarting"}.get(condition, "preLaneChange"),
+    "laneChangeDirection": "right" if condition == "right" else "left",
+  }})
+  if condition != "oldLog":
+    model.modelV2.meta.laneChangeWaitReason = "oemLaneSolid" if condition != "unknownReason" else "futureReason"
+  model.logMonoTime = round({"expired": 99.49, "preOnroad": 99.55, "future": 100.01}.get(condition, 99.95) * 1e9)
+  critical = ClusterAlert("TAKE CONTROL", "", size=3, status=2, alert_type="critical")
+
+  class SubMaster:
+    alive = {"modelV2": condition != "dead"}
+    valid = {"modelV2": condition != "invalid", "carParams": True}
+    recv_time = {"selfdriveState": 99.9, "modelV2": 99.98}
+    logMonoTime = {"modelV2": model.logMonoTime}
+
+    def __getitem__(self, name):
+      return {"modelV2": model.modelV2, "carParams": SimpleNamespace(carFingerprint="KIA_PV5", notCar=False)}[name]
+
+  source = object.__new__(OpenpilotLiveSource)
+  source._alert_onroad = source._selfdrive_seen_onroad = True
+  source._alert_onroad_started_t = 99.6
+  source.sm = SubMaster()
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 100.0)
+
+  wait = {"live": "왼쪽", "right": "오른쪽"}.get(condition)
+  expected = ClusterAlert(f"{wait} 차선 변경 대기", "순정 카메라 실선 표시",
+                          size=3, status=0, alert_type="clusterLaneChangeWait") if wait else None
+  if condition == "critical":
+    expected = critical
+  assert source._live_cluster_alert(critical if condition == "critical" else None, condition != "offroad") == expected

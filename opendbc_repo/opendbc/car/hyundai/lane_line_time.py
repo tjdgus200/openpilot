@@ -4,6 +4,7 @@ import time
 
 PV5_LANE_MARKING_MAX_AGE_NS = 250_000_000
 PV5_CLUSTER_DASHED = 8
+PV5_CLUSTER_SOLID_DISPLAY = 2
 
 
 def boot_time_ns():

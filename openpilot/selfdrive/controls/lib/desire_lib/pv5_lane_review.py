@@ -76,6 +76,7 @@ class Pv5VisionBoundary:
     self.stamp = 0
     self.previous = (0, 0)
     self.confirmed = (0, 0)
+    self.has_current_sample = False
 
   def update(self, result, now_ns):
     if result is None:
@@ -83,6 +84,7 @@ class Pv5VisionBoundary:
       # consumer. No current sample can authorize a start during this interval.
       # Only the previous comparison sample survives a bounded response delay.
       self.confirmed = (0, 0)
+      self.has_current_sample = False
       if not _fresh(self.stamp, now_ns, _VISUAL_CONTINUITY_NS + _VISUAL_MAX_AGE_NS):
         self.reset()
       return
@@ -90,6 +92,7 @@ class Pv5VisionBoundary:
     if sides != 3 or not _fresh(stamp, now_ns, _VISUAL_MAX_AGE_NS) or stamp < self.stamp:
       self.reset()
       return
+    self.has_current_sample = True
     if stamp == self.stamp:
       return
     current = tuple(kind if kind in (1, 2) and _DASH_CONFIDENCE_MIN <= confidence <= 1 else 0

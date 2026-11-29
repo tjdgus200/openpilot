@@ -8,6 +8,7 @@ import pyray as rl
 import pytest
 
 from openpilot.common.hud_scc_popup import draw_scc_info_popup, is_scc_info_popup
+from openpilot.selfdrive.carrot.cluster.cluster_lane_change_wait import pv5_lane_change_wait_text
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -72,6 +73,46 @@ def test_mici_removed_popup_does_not_fade_as_stale_text():
          _draw_scc_popup_text=Mock(), _alpha_filter=NS(x=1, update=Mock()),_alert_y_filter=NS(update=Mock()))
   assert render(obj,obj._rect) is False
   assert obj._prev_alert is None
+
+
+@pytest.mark.parametrize('condition', ['wait', 'signalOff', 'stale', 'critical', 'other'])
+def test_comma_pv5_lane_wait_yields_to_system_alert(condition):
+  from openpilot.cereal import log
+
+  model = log.Event.new_message(modelV2={'meta': {
+    'laneChangeState': 'off' if condition == 'signalOff' else 'preLaneChange',
+    'laneChangeDirection': 'right', 'laneChangeWaitReason': 'blindspotHold',
+  }})
+  selfdrive = log.Event.new_message(selfdriveState={})
+  if condition == 'critical':
+    selfdrive.selfdriveState.alertSize = 'full'
+    selfdrive.selfdriveState.alertStatus = 'critical'
+    selfdrive.selfdriveState.alertType = 'fcw/warning'
+
+  class SubMaster:
+    updated = {'selfdriveState': True}
+    recv_frame = {'selfdriveState': 12}
+    recv_time = {'modelV2': 99.97}
+    logMonoTime = {'modelV2': 99_400_000_000 if condition == 'stale' else 99_950_000_000}
+    alive = valid = {'modelV2': True}
+
+    def __getitem__(self, name):
+      return {'modelV2': model.modelV2, 'selfdriveState': selfdrive.selfdriveState}[name]
+
+  cp = NS(notCar=False, carFingerprint='other' if condition == 'other' else 'KIA_PV5')
+  scope = {
+    'pv5_lane_change_wait_text': pv5_lane_change_wait_text,
+    'messaging': NS(SubMaster=SubMaster), 'ui_state': NS(started=True, started_frame=10, started_time=99., CP=cp),
+    'time': NS(monotonic=lambda: 100.), 'Alert': NS, 'AlertSize': NS(mid=2), 'AlertStatus': NS(normal=0),
+  }
+  get_alert = method('selfdrive/ui/onroad/alert_renderer.py', 'get_alert', scope)
+  shown = get_alert(None, SubMaster())
+  if condition == 'wait':
+    assert (shown.text1, shown.text2, shown.status) == ('오른쪽 차선 변경 대기', '사각지대 경고 해제 대기', 0)
+  elif condition == 'critical':
+    assert (shown.status, shown.alert_type) == (2, 'fcw/warning')
+  else:
+    assert shown is None
 
 
 def test_actual_hud_keeps_critical_full_screen_and_balances_matrix():

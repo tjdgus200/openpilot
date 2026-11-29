@@ -804,6 +804,7 @@ class SelfdriveD:
     if self.parked_dashcam is not None:
       ss.parkedDashcamRequested = self.parked_dashcam.requested
       ss.parkedDashcamBlocking = self.parked_dashcam.requested or self.parked_dashcam.resume_after != 0
+      ss.pv5ParkedResumeMonoTime = self.parked_dashcam.last_resume
     ss.experimentalMode = self.experimental_mode
     ss.personality = self.personality
 
@@ -841,6 +842,10 @@ class SelfdriveD:
     parked_gas = (self.parked_dashcam_enabled and current_car and CS.canValid and not CS.canTimeout
                   and str(CS.gearShifter) == 'park' and CS.gasPressed)
     requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas)
+    if (not requested and 0 < self.parked_dashcam.last_resume < self.sm.logMonoTime['controlsState'] and
+        pv5_parked_dashcam.fresh(self.sm.valid['controlsState'], self.sm.logMonoTime['controlsState'], now) and
+        self.sm['controlsState'].pv5SteeringZeroWaiting):
+      self.events.add(EventName.pv5SteeringZeroChecking)
     if (requested and self.sm['parkedDashcamState'].inferencePaused
         and pv5_parked_dashcam.fresh(self.sm.valid['parkedDashcamState'], self.sm.logMonoTime['parkedDashcamState'], now)):
       self.events.add(EventName.dashcamMode)

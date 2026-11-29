@@ -282,19 +282,19 @@ class SideState:
     # Same-speed adjacent vehicles still need a basic speed-scaled gap.
     return d_rel < min_gap and v_rel < 1.0
 
-  def vision_lane_radar_clear(self, v_ego, primary, targets):
+  def vision_lane_radar_blocker(self, v_ego, primary, targets):
     # The primary selection omits nearby and off-centre returns. Check every
     # reported target on this side, including non-corner front-radar tracks.
     if primary is None or targets is None:
-      return False
+      return "laneSensorsUnavailable"
     for obj in (primary, *targets):
       if not obj.status:
         continue
       if not all(math.isfinite(self._lead_float(obj, key, math.nan)) for key in ("dRel", "vRel", "vLead")):
-        return False
+        return "laneSensorsUnavailable"
       if obj.dRel <= SIDE_LEAD_CLOSE_DREL or self._side_lead_is_unsafe(v_ego, obj):
-        return False
-    return True
+        return "adjacentVehicle"
+    return ""
 
   def compute_lane_change_available(self, lane_line_info_lt_20: bool, ignore_bsd: bool):
     # geometric availability

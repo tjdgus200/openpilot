@@ -488,6 +488,7 @@ def main(demo=False):
     except (ImportError, OSError):
       pass
   parked_paused = False
+  parked_resume_capture_ns = 0
   parked_status_at = 0
   cloudlog.info("modeld got CarParams: %s", CP.brand)
 
@@ -651,6 +652,7 @@ def main(demo=False):
         last_vipc_frame_id = meta_main.frame_id
         continue
       if parked_paused:
+        parked_resume_capture_ns = meta_main.timestamp_sof
         reset_parked_history()
         prev_action = log.ModelDataV2.Action()
         publish_state = PublishState()
@@ -899,6 +901,8 @@ def main(demo=False):
       # pose represents current simulated motion, so timestamp it at publish.
       pose_timestamp_eof = time.monotonic_ns() if SIMULATION else meta_main.timestamp_eof
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, pose_timestamp_eof, live_calib_seen)
+      if parked_resume_capture_ns:
+        posenet_send.cameraOdometry.parkedDashcamResumeMonoTime = parked_resume_capture_ns
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)

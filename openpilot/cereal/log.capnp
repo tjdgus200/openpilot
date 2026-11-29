@@ -171,6 +171,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     pv5SccDecelSilent @134;
     pv5CollisionRisk @135;
     pv5CollisionRiskSilent @136;
+    pv5SteeringZeroChecking @137;
 
     soundsUnavailableDEPRECATED @47;
   }
@@ -846,6 +847,7 @@ struct SelfdriveState {
 
   parkedDashcamRequested @16 :Bool;
   parkedDashcamBlocking @17 :Bool;  # Recording active or awaiting fresh outputs after exit.
+  pv5ParkedResumeMonoTime @18 :UInt64;  # Latest recovery boundary, retained for this onroad session.
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;
@@ -889,6 +891,7 @@ struct ControlsState @0x97ff69c53601abf1 {
   pv5LaneCenterStatus @68 :Pv5LaneCenterStatus;
   pv5LaneCenterFraction @69 :Float32;  # signed sqrt-scaled lookahead push for display; never a control cap
   pv5LaneCenterWaitReason @70 :Pv5LaneCenterWaitReason;
+  pv5SteeringZeroWaiting @71 :Bool;
 
   enum Pv5LaneCenterStatus {
     off @0;
@@ -2528,6 +2531,7 @@ struct CameraOdometry {
   wideFromDeviceEulerStd @7 :List(Float32);
   roadTransformTrans @8 :List(Float32);
   roadTransformTransStd @9 :List(Float32);
+  parkedDashcamResumeMonoTime @10 :UInt64; # first PV5 camera capture after a parked inference pause, ns
 }
 
 struct Sentinel {

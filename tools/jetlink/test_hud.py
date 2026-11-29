@@ -75,6 +75,41 @@ def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(
   assert not remote.valid['modelV2'] and not remote.alive['modelV2']
 
 
+def test_pv5_wait_reason_crosses_the_existing_jetson_snapshot(monkeypatch):
+  import hud
+  from cluster_live import OpenpilotLiveSource
+  from openpilot.cereal import log
+
+  source = object.__new__(OpenpilotLiveSource)
+  services = ['modelV2', 'selfdriveState', 'carParams']
+  source.sm = remote = hud.RemoteSubMaster(services)
+  source._alert_onroad = source._selfdrive_seen_onroad = True
+  source._alert_onroad_started_t = 24.
+  local_time = 25.
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: local_time)
+
+  def relay(sender_time, model_time, state, reason):
+    model = log.Event.new_message(modelV2={'meta': {
+      'laneChangeState': state, 'laneChangeDirection': 'left', 'laneChangeWaitReason': reason,
+    }})
+    car = log.Event.new_message(carParams={'carFingerprint': 'KIA_PV5'})
+    selfdrive = log.Event.new_message(selfdriveState={})
+    record = {'sent': sender_time, 'valid': dict.fromkeys(services, True),
+              'alive': dict.fromkeys(services, True), 'received': dict.fromkeys(services, sender_time),
+              'mono': {**dict.fromkeys(services, round(sender_time * 1e9)), 'modelV2': round(model_time * 1e9)},
+              'events': {name: base64.b64encode(message.to_bytes()).decode()
+                         for name, message in zip(services, (model, selfdrive, car), strict=True)}}
+    monkeypatch.setattr(hud, 'read_snapshot', lambda: (local_time, record))
+    remote.update()
+    return source._live_cluster_alert(None, True)
+
+  assert relay(100., 99.95, 'preLaneChange', 'laneDelay').text2 == '설정한 시작 지연 대기'
+  local_time += .6
+  assert relay(100.6, 99.95, 'preLaneChange', 'laneDelay') is None
+  local_time += .05
+  assert relay(100.65, 100.64, 'off', '') is None
+
+
 def test_pv5_hud_model_markings_survive_oem_hide_and_expire(monkeypatch):
   import hud
   from cluster_config import BLUE, MUTED, WHITE, YELLOW

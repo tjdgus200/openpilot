@@ -64,6 +64,7 @@ def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
   cp.lateralTuning.init('pid')
   sent = {}
   control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None, pv5_lane_center=None,
+               pv5_steering_resume=None,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
                params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False,
                LoC=NS(long_control_state='off', pid=NS(p=0.0, i=0.0, f=0.0)),
@@ -72,6 +73,15 @@ def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
   cc.actuators.longControlState = 'stopping' if enabled else 'off'
   lac_log = log.ControlsState.LateralPIDState.new_message()
   return control, sent, lambda: namespace['publish'](control, cc, lac_log)
+
+
+def test_parked_steering_wait_status_follows_current_control_decision():
+  control, sent, publish = publish_fixture('hyundai', 0, True)
+  for waiting in (True, False):
+    control.pv5_steering_resume = NS(waiting=waiting)
+    publish()
+    with log.Event.from_bytes(sent['controlsState'].to_bytes()) as msg:
+      assert msg.controlsState.pv5SteeringZeroWaiting == waiting
 
 
 @pytest.mark.parametrize('brand,flags,fingerprint', [

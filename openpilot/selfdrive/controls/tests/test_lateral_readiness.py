@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.cereal import car, log
 from openpilot.selfdrive.controls.lib.lateral_readiness import (
-  LATERAL_SERVICES, LateralStartupGate, lateral_inputs_ready, lateral_vehicle_parameters,
+  LATERAL_SERVICES, LateralStartupGate, Pv5SteeringResumeGate, lateral_inputs_ready, lateral_vehicle_parameters,
 )
 
 
@@ -69,6 +69,63 @@ def test_unhealthy_pose_is_rejected(field):
   sm = Messages()
   setattr(sm['livePose'], field, False)
   assert not lateral_inputs_ready(sm, sm['carState'])
+
+
+@pytest.mark.parametrize('bad', ['expired','future','repeat','gap','reverse','old_epoch','park','state_stale',
+                                 'angleOffsetValid','angleOffsetAverageValid','sensorValid','posenetValid',
+                                 'steerRatioValid','stiffnessFactorValid','angleOffsetAverageDeg'])
+def test_resume_estimates_need_continuous_fresh_post_epoch_source_samples(bad):
+  sm = Messages()
+  sm.logMonoTime = {}
+  ss = sm['selfdriveState']
+  step_ns = 50_000_000
+  epoch = ss.pv5ParkedResumeMonoTime = 20 * step_ns
+  gate = Pv5SteeringResumeGate()  # also covers controlsd restart in Drive
+
+  def check(now, stamp, *, state_stamp=None):
+    sm.logMonoTime.update(selfdriveState=now if state_stamp is None else state_stamp, liveParameters=stamp)
+    return gate.allow(sm, True, True, now)
+
+  for i in range(1, 5):
+    assert not check(epoch+i*step_ns, epoch+i*step_ns)
+  now = epoch+5*step_ns
+  stamp = now
+  if bad == 'gap':
+    now = stamp = now+5*step_ns
+  elif bad == 'expired':
+    now += 5*step_ns
+  elif bad == 'future':
+    stamp += 1
+  elif bad == 'repeat':
+    for _ in range(10):
+      assert not check(now, epoch+4*step_ns)
+    now += 5*step_ns
+  elif bad == 'reverse':
+    stamp = epoch+3*step_ns
+  elif bad == 'old_epoch':
+    ss.pv5ParkedResumeMonoTime = now
+  elif bad == 'park':
+    ss.parkedDashcamRequested = True
+  elif bad != 'state_stale':
+    setattr(sm['liveParameters'], bad, math.nan if bad == 'angleOffsetAverageDeg' else False)
+  assert not check(now, stamp, state_stamp=now-5*step_ns if bad == 'state_stale' else now)
+  assert gate.waiting == (bad != 'park')
+
+
+def test_unarmed_pv5_preserves_prior_startup_and_epoch_survives_selfdrive_restart():
+  sm = Messages()
+  gate = Pv5SteeringResumeGate()
+  sm['liveParameters'].valid = False
+  assert gate.allow(sm, True, True, 100)
+  assert not gate.allow(sm, False, True, 101)
+  sm.logMonoTime = dict(selfdriveState=102, liveParameters=102)
+  sm['selfdriveState'].pv5ParkedResumeMonoTime = 101
+  assert not gate.allow(sm, True, True, 102)
+  sm['selfdriveState'].pv5ParkedResumeMonoTime = 0
+  assert not gate.allow(sm, True, True, 103)
+  sm['selfdriveState'].pv5ParkedResumeMonoTime = 2**63
+  assert not gate.allow(sm, True, True, 104)
+  assert gate.epoch == 101  # A corrupt future marker cannot poison the remainder of the drive.
 
 
 @pytest.mark.parametrize('field,value', [('canValid', False), ('steerFaultTemporary', True),

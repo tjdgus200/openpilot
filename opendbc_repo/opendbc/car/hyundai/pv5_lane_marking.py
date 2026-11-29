@@ -4,11 +4,10 @@ from collections import defaultdict
 import math
 
 from opendbc.can import CANParser
-from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_LANE_MARKING_MAX_AGE_NS
+from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_CLUSTER_SOLID_DISPLAY, PV5_LANE_MARKING_MAX_AGE_NS
 
 LANE_MESSAGES = ('CAM_0x2a4', 'CAM_0x362')
 PV5_CAMERA_LANE_ADDRESS = 0x161
-PV5_CLUSTER_SOLID_DISPLAY = 2
 CLUSTER_SOLID_CONFIRM_NS = 150_000_000
 CLUSTER_DISPLAY_MAX_GAP_NS = 125_000_000
 UNKNOWN_DISPLAY = (0, -1, -1)
