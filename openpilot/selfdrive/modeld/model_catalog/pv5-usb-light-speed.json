@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-vision-lane-light-speed-20261129-7770eec4",
-  "source_commit": "7770eec4de43994df614e32e2c7e41b6e30d6832",
+  "profile": "jetson-pv5-lane-wait-light-speed-20261129-5008f3cb",
+  "source_commit": "5008f3cbd414c94e39faba83695d4794fa7488e7",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-vision-lane-light-speed-20261129-7770eec4/host.tar.gz",
-    "sha256": "f2375bf8439c9d52a517a689a2a50547d46a9f3af5fbf8b4da6de9bc9910eced",
-    "size": 70196728
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-lane-wait-light-speed-20261129-5008f3cb/host.tar.gz",
+    "sha256": "767af38500ca0045c6346f41b9d57e2adafec8db7e6dc7e08e797632228cc80a",
+    "size": 70199192
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
