@@ -1,98 +1,143 @@
-"""Exercise modeld's production request, publication and DesireHelper arguments with PC sensor fixtures."""
+"""PC contract from a bilateral Jetlink result to the stock Carrot lane input."""
 import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
 
-from openpilot.selfdrive.controls.lib.desire_lib.pv5_lane_review import Pv5LaneColorObservation
+from openpilot.selfdrive.carrot.xiaoge.jetson_lane import JetsonLaneObservation, MAX_AGE_NS, lane_code, xiaoge_lane_sample
+from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import apply_xiaoge_vision_result, parse_xiaoge_vision_payload
 
 
-@pytest.fixture
-def lane_frame():
+def test_modeld_calls_stock_desire_and_observer_only():
   path = Path(__file__).resolve().parents[1] / 'modeld.py'
-  main = next(n for n in ast.parse(path.read_text(encoding='utf-8')).body if isinstance(n, ast.FunctionDef) and n.name == 'main')
-  loop = next(n for n in ast.walk(main) if isinstance(n, ast.While) and any(ast.unparse(stmt).startswith('inference_started =') for stmt in n.body))
-  publish = next(n for n in loop.body if isinstance(n, ast.If) and ast.unparse(n.test) == 'model_output is not None')
-
-  def statements(body, first, last):
-    start = next(i for i, n in enumerate(body) if ast.unparse(n).startswith(first))
-    stop = next(i for i, n in enumerate(body) if i > start and ast.unparse(n).startswith(last))
-    return compile(ast.Module(body=body[start:stop], type_ignores=[]), str(path), 'exec')
-
-  request = statements(loop.body, 'lane_inputs_valid =', 'mt1 =')
-  decide = statements(publish.body, 'review =', 'if lane_review_enabled')
-  cs = NS(canValid=True, canTimeout=False, leftBlinker=False, rightBlinker=False, pv5OemBlindspotValid=True)
-  sm = type('Messages', (dict,), {})(carState=cs, carControl=NS(latActive=True, actuators=NS(curvature=0)),
-      radarState=NS(radarErrors=NS(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)),
-      liveCalibration=NS(calStatus=1), carrotMan=NS())
-  sm.valid, sm.alive = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
-  client = type('Client', (), {'lane_color_available': True, 'lane_review_available': True})
-  model = NS(client=client(), active=True, lane_review_request=None)
-  meta = NS()
-  helper = NS(pv5_lane_review=NS(request_direction=0), update=Mock())
-  env = dict(model=model, DH=helper, sm=sm, log=NS(LiveCalibrationData=NS(Status=NS(calibrated=1))),
-             lane_change_prob=0., modelv2_send=NS(modelV2=NS(meta=meta), valid=True),
-             live_calib_seen=True, prepare_only=False, lane_review_supported=True, lane_review_enabled=False,
-             lane_color_test=False, lane_color=Pv5LaneColorObservation(), vision_lane_session=None, vision_lane_valid_from=0,
-             indicator_valid=True, vision_lane_change_enabled=True)
-
-  def run(frame, *, sample=True, age=None, wide_age_ns=0, replace_client=False, active=True, color_capable=True, **flags):
-    sof = 10_000_000_000 + frame * 50_000_000
-    now = sof * 1e-9 + .02
-    sm.recv_time = {k: now - (age or {}).get(k, 0) for k in sm}
-    if replace_client:
-      model.client = client()
-    model.active = active
-    model.client.lane_color_available = color_capable
-    env.update(frame=frame, boot_time_ns=lambda: sof + 20_000_000, meta_main=NS(timestamp_sof=sof),
-               meta_extra=NS(timestamp_sof=sof - wide_age_ns), indicator_now=now, inference_started=now, **flags)
-    exec(request, env)
-    side = model.lane_review_request[0] if model.lane_review_request else 0
-    env['model_output'] = {'_pv5_color_review': (sof, side, 2, 4, .95, .97, 10.)} if sample and side else {}
-    exec(decide, env)
-    args = helper.update.call_args.kwargs
-    return side, args['vision_inputs_valid'], args['vision_lane_result']
-
-  return run
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+  desire = next(c for c in calls if ast.unparse(c.func) == 'DH.update')
+  assert {k.arg for k in desire.keywords} == {'indicator_valid', 'indicator_curvature', 'pv5_lane_codes'}
+  assert ast.unparse(next(k.value for k in desire.keywords if k.arg == 'pv5_lane_codes')) == 'pv5_lane_codes'
+  assignments = [ast.unparse(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(ast.unparse(t) == 'pv5_lane_codes' for t in n.targets)]
+  assert set(assignments) == {'(-1, -1) if pv5_lane_source else None', 'lane_observer.lane_codes(decision_ns, lane_threshold)'}
+  assert ast.unparse(desire.args[0]) == "sm['carState']"
+  request = next(c for c in calls if ast.unparse(c.func) == 'lane_observer.request')
+  assert ast.unparse(next(k.value for k in request.keywords if k.arg == 'camera_frame')) == 'meta_main.frame_id'
+  assert any(ast.unparse(c.func) == 'lane_observer.publish' for c in calls)
+  assert not any(isinstance(n, ast.Constant) and n.value in ('Pv5JetsonLaneReview', 'Pv5VisionLaneChange',
+                 'Pv5JetsonLaneColorTest') for n in ast.walk(tree))
 
 
-def test_bilateral_and_test_switch_are_independent(lane_frame):
-  assert lane_frame(1, vision_lane_change_enabled=False) == (0, False, None)
-  assert lane_frame(2, lane_color_test=True) == (3, False, None)
-  assert lane_frame(3, vision_lane_change_enabled=True, lane_color_test=False) == (3, False, None)
-  side, valid, result = lane_frame(4)
-  assert (side, valid, result[1:]) == (3, True, (3, 2, 4, .95, .97, 10.))
-  assert lane_frame(5, vision_lane_change_enabled=False) == (0, False, None)
-  assert lane_frame(6, vision_lane_change_enabled=True, lane_review_supported=False) == (0, False, None)
+def route(frame, *, stamp, now, classes=(2, 3), confidence=(.91, .83), threshold=.25, source=None, valid=True):
+  observer, client = source or (JetsonLaneObservation(), NS(lane_color_available=True))
+  observer.request(client, now, frame, camera_frame=frame, enabled=valid)
+  clock_offset = 1_000_000_000
+  meta = NS(pv5LaneColorMonoTime=0, pv5LaneInferMs=0., pv5LaneColorLeft=0, pv5LaneColorRight=0,
+            pv5LaneConfidenceLeft=0., pv5LaneConfidenceRight=0.)
+  observer.publish(meta, now, (stamp, 3, *classes, *confidence, 6.25) if stamp is not None else None, threshold)
+  sample = xiaoge_lane_sample(meta, now, now - clock_offset)
+  return observer.lane_codes(now, threshold), meta, sample
 
 
-def test_auxiliary_expiry_does_not_reset_healthy_session(lane_frame):
-  lane_frame(1)
-  _, valid, sample = lane_frame(2)
-  assert valid
-  for frame in range(3, 7):
-    assert lane_frame(frame, sample=False) == (3, True, sample)
-  assert lane_frame(7, sample=False) == (3, True, None)
-  _, valid, resumed = lane_frame(8)
-  assert valid and resumed[0] > sample[0]
+@pytest.mark.parametrize(('left', 'right', 'expected'), [
+  (2, 3, (10, 21)), (4, 1, (20, 11)), (5, 6, (11, 21)), (7, 2, (20, 10)), (0, 3, (-1, 21)),
+  (8, 9, (-1, -1)), (10, 1, (-1, 11)), (0, 0, (-1, -1))])
+def test_stock_codes_and_per_side_unknown(left, right, expected):
+  now = 8_000_000_000
+  assert route(1, stamp=now, now=now, classes=(left, right))[0] == expected
 
 
-@pytest.mark.parametrize('flags', [{'color_capable': False}, {'active': False}, {'lane_review_supported': False}])
-def test_unavailable_peer_never_supplies_lane_change_evidence(lane_frame, flags):
-  for frame in range(1, 4):
-    assert lane_frame(frame, **flags)[1:] == (False, None)
+def test_threshold():
+  now = 8_000_000_000
+  assert route(1, stamp=now, now=now, threshold=.9)[0] == (10, -1)
 
 
-@pytest.mark.parametrize('fault', ['radarState', 'carState', 'carControl', 'wide_camera', 'reconnect', 'skipped_loop'])
-def test_hard_faults_reset_vision_history(lane_frame, fault):
-  lane_frame(1)
-  assert lane_frame(2)[1] is True
-  frame = 4 if fault == 'skipped_loop' else 3
-  age = {fault: .26} if fault in ('radarState', 'carState', 'carControl') else {}
-  assert lane_frame(frame, sample=False, age=age, wide_age_ns=300_000_000 if fault == 'wide_camera' else 0,
-                    replace_client=fault == 'reconnect')[1:] == (False, None)
-  # Old cached SOF must never enter a newly rearmed admission session.
-  assert lane_frame(frame + 1, sample=False)[2] is None
-  assert lane_frame(frame + 2, sample=False)[1:] == (True, None)
+@pytest.mark.parametrize(('pv5', 'expected'), [(True, (10, 25)), (False, (15, 25))])
+def test_separate_xiaoge_display_merger_preserves_missing_side_and_bsd(pv5, expected):
+  now = 8_000_000_000
+  codes, _, sample = route(1, stamp=now, now=now, threshold=.9)
+  assert codes == (10, -1)
+  stamp = sample['updatedMonoTimeNanos']
+  decoded = parse_xiaoge_vision_payload(json.dumps({'version': 1, 'type': 'xiaogeVision',
+    'lane': dict(sample, receivedMonoTimeNanos=stamp),
+    'blindspot': {'left': False, 'right': False, 'valid': False, 'receivedMonoTimeNanos': 0}}).encode())
+  cs = NS(leftLaneLine=15, rightLaneLine=25, leftBlindspot=False, rightBlindspot=True)
+  apply_xiaoge_vision_result(cs, decoded, stamp, pv5=pv5)
+  assert (cs.leftLaneLine, cs.rightLaneLine) == expected
+  assert (cs.leftBlindspot, cs.rightBlindspot) == (False, True)
+  assert not apply_xiaoge_vision_result(cs, decoded, stamp + MAX_AGE_NS + 1, pv5=pv5)
+
+
+def test_sparse_per_side_capture_expiry_and_superseding_markings():
+  observer = JetsonLaneObservation()
+  source = observer, NS(lane_color_available=True)
+  start = 7_000_000_000
+  def tick(frame, ms, capture, **kwargs):
+    return route(frame, now=start + ms * 1_000_000, stamp=None if capture is None else start + capture * 1_000_000,
+                 source=source, **kwargs)[0]
+
+  assert tick(1, 0, 0, classes=(2, 2)) == (10, 10)
+  assert tick(2, 50, None) == (10, 10)
+  assert tick(3, 100, 50, classes=(1, 0)) == (11, 10)
+  assert tick(4, 150, 0, classes=(2, 2)) == (11, 10)
+  assert tick(5, 200, 150, classes=(8, 4), confidence=(.9, .1)) == (-1, 10)
+  assert tick(6, 250, None) == (-1, 10)
+  assert observer.lane_codes(start + MAX_AGE_NS + 1, .25) == (-1, -1)
+  assert tick(7, 300, 250, classes=(2, 4)) == (10, 20)
+  assert observer.lane_codes(start + 300_000_000, .9) == (10, -1)
+
+
+def test_sparse_worker_capture_clock_and_peer_replacement():
+  observer = JetsonLaneObservation()
+  first = NS(lane_color_available=True)
+  second = NS(lane_color_available=True)
+  start = 8_000_000_000
+  for frame in range(7):
+    now = start + frame * 50_000_000
+    _, meta, sample = route(frame, stamp=start, now=now, source=(observer, first))
+    if frame <= 5:
+      assert sample['updatedMonoTimeNanos'] == start - 1_000_000_000
+      assert meta.pv5LaneInferMs == 6.25
+    else:
+      assert sample is None
+  assert route(7, stamp=start + 340_000_000, now=start + 350_000_000, source=(observer, second))[2] is None
+  assert route(8, stamp=start + 350_000_000, now=start + 400_000_000, source=(observer, second))[0] == (10, 21)
+
+
+@pytest.mark.parametrize('reason', ['off', 'no-capability', 'skipped', 'future', 'backwards', 'single-side'])
+def test_source_faults_produce_no_sample(reason):
+  observer = JetsonLaneObservation()
+  peer = NS(lane_color_available=True)
+  start = 9_000_000_000
+  observer.request(peer, start, 1, camera_frame=100, enabled=True)
+  observer.publish(NS(), start, (start, 3, 2, 3, .96, .94, 7.), .25)
+  peer.lane_color_available = reason != 'no-capability'
+  stamp = start + 1
+  sof = start - 1 if reason == 'backwards' else start + 50_000_000
+  observer.request(peer, sof, 3 if reason == 'skipped' else 2, camera_frame=101, enabled=reason != 'off')
+  meta = Mock()
+  meta.pv5LaneColorMonoTime = 0
+  observer.publish(meta, sof + 1, (sof+2 if reason == 'future' else stamp, 1 if reason == 'single-side' else 3,
+                                   2, 3, .96, .94, 7.), .25)
+  assert meta.pv5LaneColorMonoTime == 0
+  if reason in ('off', 'no-capability', 'skipped', 'backwards'):
+    assert observer.lane_codes(sof + 1, .25) == (-1, -1)
+  assert lane_code(True) == -1
+
+
+@pytest.mark.parametrize(('old', 'new'), [(13, 13), (13, 0), (13, 15), (0xffffffff, 0)])
+def test_camera_sequence_break_clears_old_result_on_continuous_model_loop(old, new):
+  observer = JetsonLaneObservation()
+  peer = NS(lane_color_available=True)
+  start = 8_000_000_000
+  now = start + 50_000_000
+  observer.request(peer, start, 1, camera_frame=old, enabled=True)
+  result = (start, 3, 2, 2, .95, .95, 7.)
+  observer.publish(NS(), start, result, .25)
+  assert observer.lane_codes(start, .25) == (10, 10)
+  observer.request(peer, now, 2, camera_frame=new, enabled=True)
+  observer.publish(NS(), now, result, .25)
+  assert observer.lane_codes(now, .25) == (-1, -1)
+  observer.publish(NS(), now, (now, *result[1:]), .25)
+  assert observer.lane_codes(now, .25) == (10, 10)

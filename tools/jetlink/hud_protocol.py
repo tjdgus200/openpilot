@@ -345,9 +345,6 @@ class SnapshotBuilder:
     # above. Seal the snapshot after sampling/building so fresh services never
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
-    if self.sm.valid.get('modelV2') and self.sm['modelV2'].meta.pv5LaneColorMonoTime:
-      record['camera_boot_ns'] = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME')
-                                  else time.monotonic_ns())
     parked_brightness = self.parked_brightness(record['sent'])
     if parked_brightness is not None:
       record['parked_brightness'] = parked_brightness
@@ -420,8 +417,6 @@ def encode_snapshot(record):
     return small_scalar(value) or (isinstance(value, dict) and len(value) <= 16
       and all(small_scalar(key) and small_scalar(item) for key, item in value.items()))
 
-  if size > HUD_SNAPSHOT_LIMIT and 'camera_boot_ns' in record:
-    size = without_field(record, 'camera_boot_ns', size)
   if size > HUD_SNAPSHOT_LIMIT:
     # Optional signal metadata must not evict an existing camera or NAV image.
     # Re-encoding the remainder is cheaper than encoding a large removed value

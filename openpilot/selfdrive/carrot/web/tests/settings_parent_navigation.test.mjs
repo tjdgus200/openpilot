@@ -188,30 +188,24 @@ test("PV5 simple authority recovery is a default-off assist toggle", () => {
   assert.match(item.edescr, /PV5 angle steering only/);
 });
 
-test("PV5 Jetson lane marking observation is a standalone, default-off toggle", async () => {
-  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+test("stock ONNX lane settings replace the retired PV5 lane options", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
   const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
   const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
-  const items = assist.params.map((name) => catalog.params.find((entry) => entry.name === name));
-  const item = items.find((entry) => entry.name === "Pv5JetsonLaneReview");
-  const model = createSettingsDerivedModel({
-    catalog: { groups: [], categories: [], items_by_group: { PV5_ASSIST: items } },
-    language: "ko", favorites: [], profiles: [],
-  });
+  for (const retired of ["Pv5JetsonLaneReview", "Pv5JetsonLaneColorTest", "Pv5VisionLaneChange"]) {
+    assert.ok(!assist.params.includes(retired));
+    assert.ok(!catalog.params.some((entry) => entry.name === retired));
+    assert.ok(!keys.includes('{"' + retired + '"'));
+  }
 
-  assert.ok(model.getItemEntriesForGroup(assist.id).some((entry) => entry.item.name === item.name));
-  assert.deepEqual([item.control, item.min, item.max, item.default], ["toggle", 0, 1, 0]);
-  assert.ok(keys.includes('{"Pv5JetsonLaneReview", {PERSISTENT, BOOL, "0"}}'));
-  const testSwitch = items.find((entry) => entry.name === "Pv5JetsonLaneColorTest");
-  assert.ok(model.getItemEntriesForGroup(assist.id).some((entry) => entry.item.name === testSwitch.name));
-  assert.deepEqual([testSwitch.control, testSwitch.min, testSwitch.max, testSwitch.default], ["toggle", 0, 1, 0]);
-  assert.ok(keys.includes('{"Pv5JetsonLaneColorTest", {PERSISTENT, BOOL, "0"}}'));
-  const vision = items.find((entry) => entry.name === "Pv5VisionLaneChange");
-  assert.ok(model.getItemEntriesForGroup(assist.id).some((entry) => entry.item.name === vision.name));
-  assert.deepEqual([vision.control, vision.min, vision.max, vision.default, vision.risk], ["toggle", 0, 1, 0, "high"]);
-  assert.ok(keys.includes('{"Pv5VisionLaneChange", {PERSISTENT, BOOL, "0"}}'));
+  const onnx = catalog.params.find((entry) => entry.name === "ShareData");
+  assert.deepEqual([onnx.control, onnx.min, onnx.max, onnx.default], ["toggle", 0, 1, 0]);
+  assert.match(onnx.edescr, /PV5 detects lane color and type on a connected Jetson/);
+  const mode = catalog.params.find((entry) => entry.name === "LaneLineCheck");
+  assert.deepEqual([mode.min, mode.max, mode.default], [0, 2, 0]);
+  assert.ok(keys.includes('{"ShareData", {PERSISTENT, INT, "0"}}'));
+  assert.ok(keys.includes('{"LaneLineCheck", {PERSISTENT, INT, "0"}}'));
 });
 
 

@@ -195,6 +195,7 @@ class Car:
     self.card_diag_slow_loop = 0
     self.card_diag_slow_process = 0
     self.card_diag_can_timeouts = 0
+    self.pv5_xiaoge_lane = self.CP.carFingerprint == "KIA_PV5" and not self.CP.notCar
     self.xiaoge_vision_result: XiaogeVisionResult | None = None
     self.xiaoge_blindspot_sources = (False, False, False, False)
     self.xiaoge_blindspot_sources_published = None
@@ -273,7 +274,7 @@ class Car:
     CS.leftBlindspotOnnx = left_vision
     CS.rightBlindspotOnnx = right_vision
     CS.blindspotSplitSourcesValid = True
-    apply_xiaoge_vision_result(CS, self.xiaoge_vision_result, sm_done_ns)
+    apply_xiaoge_vision_result(CS, self.xiaoge_vision_result, sm_done_ns, pv5=self.pv5_xiaoge_lane)
     #self.t1 = time.monotonic()
 
     can_rcv_valid = len(can_strs) > 0

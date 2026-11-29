@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from cluster_config import BLUE, DEFAULT_LANE_WIDTH_M, SHOW_PLOT_MODE_PARAM
-from cluster_lane_change_wait import pv5_lane_change_wait_text
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -48,7 +47,6 @@ if OPENPILOT_ROOT is not None:
 from openpilot.common.hud_driving_feedback import (
     angle_steering_demand, driving_notice_events, lead_brake_sample, lane_line_probabilities, pv5_steering_warning,
 )
-from openpilot.common.pv5_lane_display import pv5_lane_display_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
 )
@@ -316,15 +314,14 @@ class OpenpilotLiveSource:
         onroad_state = self.onroad_state()
         if onroad_state is not None:
             self.parser.trip_report_tracker.set_onroad(onroad_state)
-        lane_codes = pv5_lane_display_codes(self.sm)
         if self._service_alive("carState"):
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t, use_oem_lane_styles=lane_codes is None)
+            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
-            state = frame_to_state(frame, pv5_lane_codes=lane_codes)
+            state = frame_to_state(frame)
             self._profile_add("source.live.frame_to_state", profile_stage)
 
             self.last_state = self._with_live_hud_state(self._with_debug_state(state))
@@ -332,7 +329,7 @@ class OpenpilotLiveSource:
             return self.last_state
 
         profile_stage = self._profile_start()
-        state = replace(self._standby_state, lanes=()) if lane_codes is not None else self._standby_state
+        state = self._standby_state
         self._profile_add("source.live.standby_state", profile_stage)
 
         self.last_state = self._with_live_hud_state(self._with_debug_state(state))
@@ -609,15 +606,6 @@ class OpenpilotLiveSource:
                 )
         if current_alert is not None and current_alert.size > 0:
             return current_alert
-        cp = self._service_data("carParams")
-        if safe_get(cp, "carFingerprint") == "KIA_PV5":
-            if not self._service_valid("carParams") or safe_get(cp, "notCar", True):
-                return current_alert
-            wait_text = pv5_lane_change_wait_text(self.sm, now, started_t)
-            if wait_text is not None:
-                return ClusterAlert(text1=wait_text[0], text2=wait_text[1],
-                                    size=3, status=0, alert_type="clusterLaneChangeWait")
-            return current_alert
         model_received = self._service_receive_time("modelV2")
         if (model_received is None or not 0 <= now - model_received <= 0.5
                 or not self._service_alive("modelV2") or not self._service_valid("modelV2")):
@@ -631,7 +619,6 @@ class OpenpilotLiveSource:
             "adjacentVehicle": "옆 차선 차량",
             "adjacentLaneUnavailable": "옆 차선 확인 안 됨",
             "laneBoundary": "차선 경계 조건 미충족",
-            "laneSensorsUnavailable": "차선변경 센서 정보 대기",
         }.get(str(safe_get(meta, "laneChangeWaitReason")))
         if direction and reason:
             return ClusterAlert(text1=f"{direction} 차선 변경 대기", text2=reason,

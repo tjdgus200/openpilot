@@ -1199,7 +1199,9 @@ struct ModelDataV2 {
     pv5LaneColorRight @40 :UInt8;
     pv5LaneInferMs @41 :Float32;
     pv5LaneColorTest @42 :Bool;
-    pv5LaneColorMonoTime @43 :UInt64; # Matching source camera SOF, monotonic ns
+    pv5LaneColorMonoTime @43 :UInt64; # Matching source camera SOF, BOOTTIME ns
+    pv5LaneConfidenceLeft @44 :Float32;
+    pv5LaneConfidenceRight @45 :Float32;
 
 
     deprecated :group {

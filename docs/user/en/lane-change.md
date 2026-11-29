@@ -104,7 +104,7 @@ Vehicle BSD is an assistive signal. It cannot cover every fast-closing vehicle, 
 
 Enable **Carrot Web → Settings → Driving → Steering → ONNX Lane & BSD → ONNX Lane and BSD Detection**. This setting runs the lane-type ONNX. Camera BSD has a separate `OnnxBsdEnabled` switch in the detail screen and defaults to off; an existing saved `ShareData` value is preserved. The service starts after onroad initialization and model/CAN/Panda readiness have settled for 0.5 seconds. Engaging cruise is not required. It stops offroad and waits again at the next onroad start.
 
-- **`ShareData` on:** the comma device continues lane-type classification. Inference does not run on the phone.
+- **`ShareData` on:** PV5 uses a compatible Jetson driving-model package to classify lane-marking colors and types from the road image already sent to Jetson. PV5 uses only the latest eligible ONNX classification for the requested side to start an automated lane change. A capture before the turn signal qualifies for up to 250 ms from capture. A disabled classifier, unavailable peer or expired observation leaves a new lane change waiting. Other vehicles continue lane-type classification on comma.
 - **`OnnxBsdEnabled` on:** the wide-camera BSD ONNX runs in addition to lane classification. It alternates across configured sides whose model-estimated lane width is at least 2 m; speed and lane-change direction do not gate detection.
 - **`OnnxBsdEnabled` off:** the BSD ONNX network is unloaded, so BSD inference and use of its result stop while lane classification continues. The visual service and camera subscription remain for lane detection and snapshots. Vehicle-provided BSD is unaffected.
 - **Off:** the vision service stops. Its last results expire after their validity period; vehicle-provided lane information and BSD remain available. The setting and mici status display update within a few seconds.
@@ -115,7 +115,7 @@ The detail screen exposes these persistent device settings:
 |---|---:|---|
 | Vision BSD `OnnxBsdEnabled` | On/off · off | Independently enables wide-camera ONNX BSD inference |
 | Lane confidence `OnnxLaneThreshold` | 0–100% · 25% | Accept lane classifications at or above this confidence |
-| Lane interval `OnnxLaneIntervalMs` | 50–2000ms · 400ms | Shorter intervals update more often but may increase device load |
+| Lane interval `OnnxLaneIntervalMs` | 50–2000ms · 400ms | Applies to comma inference. Shorter intervals can increase device load. The Jetson package sets PV5 inference timing |
 | BSD confidence `OnnxBsdThreshold` | 0–100% · 94% | Activate camera BSD when the near-vehicle class reaches this confidence |
 | BSD hold time `OnnxBsdSmoothingMs` | 100–500ms · 200ms | Smooth confidence; once active, BSD clears 15 percentage points below the activation threshold |
 | BSD interval `OnnxBsdIntervalMs` | 50–1000ms · 250ms | Shorter intervals check more often but may increase device load |

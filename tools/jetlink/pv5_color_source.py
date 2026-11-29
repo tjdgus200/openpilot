@@ -14,8 +14,16 @@ DESCRIPTOR_BYTES = 259
 
 
 def source_manifest(release):
-  if release.get('delivery') != 'usb' or not str(release.get('profile', '')).startswith('jetson-pv5-color-'):
+  profile = release.get('profile', '')
+  if release.get('delivery') != 'usb' or not isinstance(profile, str) or not profile.startswith('jetson-pv5-'):
     return None
+  if not profile.startswith('jetson-pv5-color-'):
+    # Feature names in release tags change with each HUD update. Current
+    # model-paired packages all ship the observer; resolve the actual pins.
+    from openpilot.common import big_model_catalog as catalog
+    if not any(catalog.usb_release(key) == release for key, entry in catalog.catalog().items()
+               if not entry.get('retired')):
+      return None
   return {'format': 2, 'delivery': 'usb', 'integrity': 'sha256', 'profile': PROFILE, 'source_commit': UPSTREAM_COMMIT,
           'runtime': release['runtime'], 'storage_format': 1,
           'bundle': {'size': DESCRIPTOR_BYTES, 'sha256': DESCRIPTOR_SHA,

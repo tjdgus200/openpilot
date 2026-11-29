@@ -4,7 +4,6 @@ import pyray as rl
 from dataclasses import dataclass
 from openpilot.cereal import messaging, log
 from openpilot.common.hud_attention_icon import DriverAttentionIcon, draw_driver_attention_icon
-from openpilot.selfdrive.carrot.cluster.cluster_lane_change_wait import pv5_lane_change_wait_text
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.hardware import TICI
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
@@ -120,17 +119,12 @@ class AlertRenderer(Widget):
             return ALERT_CRITICAL_TIMEOUT
           return ALERT_CRITICAL_REBOOT
 
-    # Don't get old alert
-    if recv_frame < ui_state.started_frame:
+    # No alert if size is none
+    if ss.alertSize == 0:
       return None
 
-    if ss.alertSize == 0:
-      cp = ui_state.CP
-      if ui_state.started and cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
-        wait_text = pv5_lane_change_wait_text(sm, time.monotonic(), ui_state.started_time)
-        if wait_text is not None:
-          return Alert(text1=wait_text[0], text2=wait_text[1], size=AlertSize.mid,
-                       status=AlertStatus.normal, alert_type='clusterLaneChangeWait')
+    # Don't get old alert
+    if recv_frame < ui_state.started_frame:
       return None
 
     # Return current alert
@@ -171,7 +165,7 @@ class AlertRenderer(Widget):
                                  icon_height * icon_scale)
       text_rect.width -= text_left - text_rect.x
       text_rect.x = text_left
-    self._draw_text(text_rect, alert, fit_width=avoid_speed_panel or alert.alert_type == 'clusterLaneChangeWait')
+    self._draw_text(text_rect, alert, fit_width=avoid_speed_panel)
 
   def _draw_scc_popup_text(self, box, text):
     padding = box.width * 0.04

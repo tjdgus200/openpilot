@@ -98,7 +98,6 @@ class RemoteSubMaster:
     self.alive = dict.fromkeys(services, False)
     self.recv_time = dict.fromkeys(services, 0.)
     self.logMonoTime = dict.fromkeys(services, 0)
-    self.source_boot_offset_ns = None
     self.generations = {}
     self.last_received = 0.
     self.label_radar = None
@@ -127,8 +126,6 @@ class RemoteSubMaster:
       return
     self.last_received = received
     shift = received - value['sent']
-    boot_ns = value.get('camera_boot_ns')
-    self.source_boot_offset_ns = boot_ns - round(received * 1e9) if type(boot_ns) is int and boot_ns > 0 else None
     for name in self.services:
       if name not in SERVICES:
         continue
