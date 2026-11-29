@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import OFFICIAL_SOUND_FILES, load_official_sound_pack
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -41,7 +42,8 @@ def production_class(text=None):
   mapping = next(n.value for n in source.body if isinstance(n, ast.AnnAssign) and getattr(n.target, 'id', '') == 'sound_list')
   scope['sound_list'] = eval(compile(ast.Expression(mapping), 'actual-sound-map', 'eval'), scope)
   cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Soundd')
-  methods = {'load_sounds', 'update_sound_profile', 'get_sound_data', 'update_alert', 'get_audible_alert', 'update_carrot_alert', 'update_manual_bsd_audio'}
+  methods = {'load_sounds', 'update_sound_profile', 'get_sound_data', 'update_alert', 'get_audible_alert',
+             'update_carrot_alert', 'update_language', 'update_manual_bsd_audio'}
   cls.body = [n for n in cls.body if isinstance(n, ast.Assign) or isinstance(n, ast.FunctionDef) and n.name in methods]
   exec(compile(ast.Module(body=[cls], type_ignores=[]), 'actual-sound-methods', 'exec'), scope)
   return scope['Soundd']
@@ -51,6 +53,7 @@ def engine(language='ko'):
   cls = production_class()
   sound = cls()
   sound.lang = language
+  sound.manual_bsd = ManualBsd()
   sound.current_alert, sound.current_alert_type = A.none, ''
   sound.current_sound_frame, sound.current_volume, sound.carrot_count_down = 0, 1.0, 100
   sound.load_sounds()
@@ -254,3 +257,63 @@ def test_manual_bsd_one_shot_private_gain_and_existing_alert_priority():
   state.alertStatus = log.SelfdriveState.AlertStatus.critical
   sound.update_manual_bsd_audio(state, True)
   assert sound.current_alert == A.none
+
+
+@pytest.mark.parametrize('frames_played', [1, 3])
+def test_adjacent_vehicle_chime_hands_off_to_native_bsd_preserving_priority(frames_played):
+  sound = production_class()()
+  sound.manual_bsd = ManualBsd()
+  sound.manual_bsd.eligible = True
+  sound.current_alert, sound.current_alert_type = A.none, ''
+  sound.current_sound_frame, sound.current_volume, sound.carrot_count_down = 0, 1.0, 100
+  bsd_pcm = np.array([0.25, 0.5, 0.75], dtype=np.float32)
+  sound.loaded_sounds = {A.bsdWarning: bsd_pcm, A.warningImmediate: bsd_pcm}
+  state = NS(alertSound=NS(raw=A.none), alertType='', alertStatus=log.SelfdriveState.AlertStatus.normal)
+  sound.update_manual_bsd_audio(state, True)
+  np.testing.assert_allclose(sound.get_sound_data(frames_played), bsd_pcm[:frames_played] * 0.5)
+
+  class SM(dict):
+    updated = {'selfdriveState': True, 'carrotMan': False}
+
+  sm = SM(selfdriveState=state, carrotMan=NS(leftSec=100))
+  state.alertSound.raw = A.bsdWarning
+  state.alertType = 'laneChangeBlocked/warning'
+  sound.get_audible_alert(sm)
+  sound.update_manual_bsd_audio(state, False)
+  assert sound.current_alert_type == state.alertType
+  assert sound.current_sound_frame == (1 if frames_played == 1 else 0)
+  expected = [0.5, 0.75, 0.25] if frames_played == 1 else bsd_pcm
+  np.testing.assert_allclose(sound.get_sound_data(3), expected)
+
+  state.alertType = 'driverUnresponsive3/permanent'
+  state.alertSound.raw = A.warningImmediate
+  state.alertStatus = log.SelfdriveState.AlertStatus.critical
+  sound.get_audible_alert(sm)
+  sound.update_manual_bsd_audio(state, True)
+  assert sound.current_alert == A.warningImmediate
+
+
+@pytest.mark.parametrize('saved,expected', [(None, True), (False, False), (True, True)])
+def test_turn_signal_warning_uses_native_default_and_honors_saved_off(saved, expected):
+  sound = production_class()()
+  sound.manual_bsd = ManualBsd()
+  sound.lang = 'ko'
+  sound.next_language_check_time = 0.0
+  catalog = json.loads((ROOT / 'openpilot/selfdrive/carrot_settings.json').read_text(encoding='utf-8'))
+  param_default = next(p['default'] for p in catalog['params'] if p['name'] == 'Pv5ManualBsdSound')
+  native = (ROOT / 'openpilot/common/params_keys.h').read_text(encoding='utf-8')
+  assert f'{{"Pv5ManualBsdSound", {{PERSISTENT, BOOL, "{param_default}"}}}}' in native
+
+  def get(key, *, return_default=False):
+    if key == 'Pv5ManualBsdSound':
+      assert return_default
+      return bool(param_default) if saved is None else saved
+    if key == 'Pv5ManualBsdVolume':
+      assert return_default
+      return 0
+    return 'ko'
+
+  sound.params = NS(get=get)
+  sound.update_language()
+  assert sound.manual_bsd.enabled is expected
+  assert sound.manual_bsd.gain == (0.0 if expected else 0.5)

@@ -483,6 +483,7 @@ class DPathRadarOutput:
   leads_right2: tuple[dict[str, Any], ...]
   lead_cutin_risk: dict[str, Any] | None
   pv5_lane_radar_blocked: tuple[bool, bool] | None = None
+  pv5_lane_radar_occupied: tuple[bool, bool] = (False, False)
 
 
 class RadarLeadDynamics:
@@ -1517,6 +1518,7 @@ class DPathRadarController:
         front_motion_points, path,
       )
     pv5_lane_radar_blocked = None
+    pv5_lane_radar_occupied = (False, False)
     if (self.pv5_refinements and self.enable_radar_tracks > 0 and math.isfinite(v_ego) and v_ego >= 0.
         and abs(radar_to_model_time_s) <= RADAR_MOTION_MAX_TIME_SKEW_S
         and len(path) == len(model.position.x) == len(model.position.y)
@@ -1524,14 +1526,16 @@ class DPathRadarController:
         and all(path[i][0] > path[i - 1][0] for i in range(1, len(path)))):
       # The existing projection includes measured points within the three-lane span.
       # A nearer display object must not hide another closing front-radar track.
-      left_blocked = right_blocked = False
+      occupied = [False, False]
+      blocked = [False, False]
       for point, d_rel, projection in front_scoped_motion_points:
-        if abs(projection.d_path) >= NOMINAL_LANE_WIDTH_M * 0.5 and side_lead_unsafe(v_ego, d_rel, point.v_rel):
-          if projection.d_path > 0.:
-            left_blocked = True
-          else:
-            right_blocked = True
-      pv5_lane_radar_blocked = left_blocked, right_blocked
+        if d_rel > 0. and abs(projection.d_path) >= NOMINAL_LANE_WIDTH_M * 0.5:
+          side = 0 if projection.d_path > 0. else 1
+          occupied[side] = True
+          if side_lead_unsafe(v_ego, d_rel, point.v_rel):
+            blocked[side] = True
+      pv5_lane_radar_blocked = blocked[0], blocked[1]
+      pv5_lane_radar_occupied = occupied[0], occupied[1]
     primary_track_id = (
       int(lead_one.get("radarTrackId", -1))
       if lead_one is not None and lead_one.get("radar")
@@ -1769,4 +1773,5 @@ class DPathRadarController:
       leads_right2=self._pick_two(leads_right),
       lead_cutin_risk=lead_cutin_risk,
       pv5_lane_radar_blocked=pv5_lane_radar_blocked,
+      pv5_lane_radar_occupied=pv5_lane_radar_occupied,
     )

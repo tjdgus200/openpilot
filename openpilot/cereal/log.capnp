@@ -754,6 +754,9 @@ struct RadarState @0x9a185389d6fdd05f {
   pv5FrontScanMonoTime @25 :UInt64; # source CAN boot ns for the associated front-radar assessment; zero is unknown
   pv5LeftLaneRadarBlocked @26 :Bool;
   pv5RightLaneRadarBlocked @27 :Bool;
+  # Display/audio advisory from measured front tracks on the timestamped scan above.
+  pv5LeftLaneRadarOccupied @28 :Bool;
+  pv5RightLaneRadarOccupied @29 :Bool;
 
   struct LeadData {
     dRel @0 :Float32;

@@ -165,6 +165,7 @@ class DPathRadarD:
         and not (rr.errors.canError or rr.errors.radarFault or rr.errors.wrongConfig or rr.errors.radarUnavailableTemporary)):
       self.radar_state.pv5FrontScanMonoTime = scan_ns
       self.radar_state.pv5LeftLaneRadarBlocked, self.radar_state.pv5RightLaneRadarBlocked = output.pv5_lane_radar_blocked
+      self.radar_state.pv5LeftLaneRadarOccupied, self.radar_state.pv5RightLaneRadarOccupied = output.pv5_lane_radar_occupied
 
   def publish(self, pm: messaging.PubMaster) -> None:
     radar_msg = messaging.new_message("radarState")

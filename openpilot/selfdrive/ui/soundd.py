@@ -274,7 +274,7 @@ class Soundd:
       return
     self.next_language_check_time = now + 1.0
 
-    self.manual_bsd.enabled = self.params.get_bool('Pv5ManualBsdSound')
+    self.manual_bsd.enabled = bool(self.params.get('Pv5ManualBsdSound', return_default=True))
     if self.manual_bsd.enabled:
       try:
         percentage = int(self.params.get('Pv5ManualBsdVolume', return_default=True))
@@ -335,13 +335,16 @@ class Soundd:
       cloudlog.error(f"soundd received unsupported alert {new_alert}")
       new_alert = AudibleAlert.none
 
-    if getattr(self, 'current_alert_type', '') == self.manual_bsd_type and new_alert == self.current_alert and alert_type != self.manual_bsd_type:
-      restart = True  # The existing assisted BSD alert uses the same WAV.
     current_alert_played_once = (
       self.current_alert == AudibleAlert.none or
       self.current_alert not in self.loaded_sounds or
       self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     )
+    if getattr(self, 'current_alert_type', '') == self.manual_bsd_type and new_alert == self.current_alert and alert_type != self.manual_bsd_type:
+      # Use the same cursor for an overlapping native BSD alert. A later alert
+      # starts at the beginning and retains its ordinary volume and repetitions.
+      restart = restart or alert_type != 'laneChangeBlocked/warning' or current_alert_played_once
+
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
         or (new_alert != AudibleAlert.none and (restart or critical and not self.current_alert_critical))):
       self.current_alert = new_alert
@@ -435,7 +438,7 @@ class Soundd:
     # sounddevice must be imported after forking processes
     import sounddevice as sd
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'carrotMan', *STEERING_WARNING_SERVICES])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'carrotMan', 'radarState', *STEERING_WARNING_SERVICES])
     cruise_main_toggle = CruiseMainOpenpilotToggle(ButtonType.mainCruise)
 
     with self.get_stream(sd) as stream:

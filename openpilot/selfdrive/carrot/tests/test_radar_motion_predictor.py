@@ -1284,6 +1284,19 @@ def test_pv5_adjacent_front_hazard_precedes_display_occlusion(side, corner):
     assert all(obj["radarTrackId"] != 33 for obj in output.leads_left + output.leads_right)
   clear = controller.update(1.05, 20., tuple(p for p in points if p.track_id != 33), model_with_lead(30., 0., 20.))
   assert clear.pv5_lane_radar_blocked == (False, False)
+  assert clear.pv5_lane_radar_occupied == (side > 0., side < 0.)
+
+
+def test_pv5_presence_chime_uses_measured_adjacent_front_tracks_only():
+  controller = DPathRadarController(pv5_refinements=True)
+  model = model_with_lead(30., 0., 20.)
+  other = (Point(32, 30., 0.), Point(33, 30., -7.), Point(34, 30., 3.2, measured=False),
+           Point(235, 30., -3.2, source="corner235"), Point(37, -2., -3.2))
+  assert controller.update(1., 20., other, model).pv5_lane_radar_occupied == (False, False)
+  points = other + (Point(35, 45., -3.2, v_rel=2.), Point(36, 55., 3.2, v_rel=2.))
+  result = controller.update(1.05, 20., points, model)
+  assert result.pv5_lane_radar_occupied == (True, True)
+  assert result.pv5_lane_radar_blocked == (False, False)
 
 
 @pytest.mark.parametrize("xs,mode,skew,expected", [
