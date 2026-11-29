@@ -155,18 +155,18 @@ def stock_lane_sender(monkeypatch, stock_lanes):
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
 
-  def send(when, frame=5):
+  def send(when, frame=5, *, warnings=(False, False), paddle_mode=0):
     original = stock.copy()
     (addr, data, bus), = hyundaicanfd.create_ccnc_messages(
       cp, packer, SimpleNamespace(ECAN=0, CAM=2), frame, control, state, control.hudControl,
-      0, False, False, 0, False, 0, 0, now_ns=when)
+      0, *warnings, 0, False, 0, paddle_mode, now_ns=when)
     assert (addr, bus) == (0x161, 0)
     assert stock == original
     values = {key: get_raw_value(data, sig) for key, sig in definition.sigs.items()}
     assert values['CHECKSUM'] == hyundaicanfd.hkg_can_fd_checksum(addr, None, bytearray(data))
     return values
 
-  return SimpleNamespace(state=state, control=control, send=send)
+  return SimpleNamespace(state=state, control=control, cp=cp, send=send)
 
 
 @pytest.mark.parametrize('fingerprint,not_car,preserve_stock', (
@@ -272,6 +272,89 @@ def test_ccnc_pv5_forwards_stock_display_codes_per_side(stock_lanes, stock_lane_
   stock_lanes.parser.update([(stamp, [stock_lanes.packet(LANELINE_LEFT=left, LANELINE_RIGHT=right)])])
   values = stock_lane_sender.send(stamp)
   assert (values['LANELINE_LEFT'], values['LANELINE_RIGHT']) == (left, right)
+
+
+@pytest.mark.parametrize('left,right,expected', (
+  (3, 1, (4, 2)), (4, 2, (4, 2)), (6, 5, (4, 2)), (7, 8, (4, 2)),
+  (0, 3, (8, 4)), (1, 4, (8, 4)), (9, 6, (8, 4)), (10, 7, (8, 4)),
+  (3, 7, (4, 4)), (8, 0, (8, 2)), (255, 11, (8, 2)),
+))
+def test_pv5_test_paint_recolors_only_matching_yellow_side(monkeypatch, stock_lanes, stock_lane_sender, left, right, expected):
+  stamp = stock_lanes.stamp
+  stock_lanes.parser.update([(stamp, [stock_lanes.packet()])])
+  meta = stock_lane_sender.state.modelV2.meta
+  meta.pv5LaneColorLeft, meta.pv5LaneColorRight = left, right
+  meta.pv5LaneColorMonoTime = stamp
+  stock = stock_lane_sender.send(stamp)
+  meta.pv5LaneColorTest = True
+  # A suspended PC/device can have a large BOOTTIME / MONOTONIC offset.
+  monkeypatch.setattr(hyundaicanfd, '_REPLAY', False)
+  monkeypatch.setattr(hyundaicanfd, 'boot_time_ns', lambda: stamp + 250_000_000)
+  paint = stock_lane_sender.send(stamp - 900_000_000)
+  assert (paint['LANELINE_LEFT'], paint['LANELINE_RIGHT']) == expected
+  assert all(paint[key] == value for key, value in stock.items()
+             if key not in ('LANELINE_LEFT', 'LANELINE_RIGHT', 'COUNTER', 'CHECKSUM'))
+  assert paint['COUNTER'] == (stock['COUNTER'] + 1) % 256
+
+
+@pytest.mark.parametrize('original', (0, 1, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15))
+def test_pv5_test_paint_preserves_hidden_warning_and_unknown_stock_codes(monkeypatch, stock_lanes, stock_lane_sender, original):
+  stamp = stock_lanes.stamp
+  stock_lanes.parser.update([(stamp, [stock_lanes.packet(LANELINE_LEFT=original)])])
+  meta = stock_lane_sender.state.modelV2.meta
+  meta.pv5LaneColorTest, meta.pv5LaneColorMonoTime = True, stamp
+  meta.pv5LaneColorLeft = meta.pv5LaneColorRight = 3
+  monkeypatch.setattr(hyundaicanfd, '_REPLAY', True)
+  values = stock_lane_sender.send(stamp)
+  assert (values['LANELINE_LEFT'], values['LANELINE_RIGHT']) == (original, 4)
+
+
+@pytest.mark.parametrize('reason', (
+  'late_paint', 'future_paint', 'zero_paint', 'late_stock', 'invalid_can', 'timeout', 'toggle_off',
+  'model_missing', 'not_car', 'other_car', 'bsd', 'bsd_off_phase', 'paddle', 'departure', 'lane_warn',
+  'visual', 'dm', 'trailer', 'maneuver', 'stock_popup', 'stock_audio', 'stock_bca', 'stock_highlight',
+  'stock_background', 'stock_fca', 'stock_daw',
+))
+def test_pv5_test_paint_yields_to_source_faults_and_vehicle_warnings(monkeypatch, stock_lanes, stock_lane_sender, reason):
+  stamp = stock_lanes.stamp
+  state, control = stock_lane_sender.state, stock_lane_sender.control
+  stock_warn = dict(stock_popup={'ALERTS_2': 1}, stock_audio={'SOUNDS_1': 3}, stock_bca={'BCA_RIGHT': 1},
+                    stock_highlight={'LANE_HIGHLIGHT': 4}, stock_background={'BACKGROUND': 6},
+                    stock_fca={'FCA_ALT_ICON': 3}, stock_daw={'DAW_ICON': 1})
+  stock_lanes.parser.update([(stamp, [stock_lanes.packet(**stock_warn.get(reason, {}))])])
+  now = stamp + 250_000_001 if reason == 'late_stock' else stamp
+  meta = state.modelV2.meta
+  meta.pv5LaneColorMonoTime = {'future_paint': now + 1, 'late_paint': now - 250_000_001, 'zero_paint': 0}.get(reason, now)
+  meta.pv5LaneColorLeft = meta.pv5LaneColorRight = 7
+  frame = 20 if reason == 'bsd_off_phase' else 5
+  if reason in ('bsd', 'bsd_off_phase'):
+    state.out.leftBlinker = state.out.leftBlindspot = True
+  elif reason == 'not_car':
+    stock_lane_sender.cp.notCar = True
+  elif reason == 'other_car':
+    stock_lane_sender.cp.carFingerprint = CAR.KIA_EV9
+  elif reason == 'model_missing':
+    state.modelV2 = None
+  elif reason == 'maneuver':
+    meta.desire = 3
+  elif reason == 'visual':
+    control.hudControl.visualAlert = 'fcw'
+  elif reason == 'dm':
+    control.hudControl.driverMonitoringAlert = 3
+  control.hudControl.rightLaneDepart = reason == 'departure'
+  state.out.canValid = reason != 'invalid_can'
+  state.out.canTimeout = reason == 'timeout'
+  state.trailer_connected = reason == 'trailer'
+  state.paddle_button_prev = int(reason == 'paddle')
+  monkeypatch.setattr(hyundaicanfd, '_REPLAY', True)
+  kwargs = dict(warnings=(reason == 'lane_warn', False), paddle_mode=int(reason == 'paddle'))
+  before = stock_lane_sender.send(now, frame, **kwargs)
+  meta.pv5LaneColorTest = reason != 'toggle_off'
+  after = stock_lane_sender.send(now, frame, **kwargs)
+  assert all(after[key] == value for key, value in before.items() if key not in ('CHECKSUM', 'COUNTER'))
+  assert (after['LANELINE_LEFT'], after['LANELINE_RIGHT']) == (
+    (0, 0) if reason in ('late_stock', 'invalid_can', 'timeout') else
+    (2, 2) if reason in ('not_car', 'other_car') else (8, 2))
 
 
 @pytest.mark.parametrize('reason', ('departure', 'bsd', 'boundary', 'available', 'stock_warning'))

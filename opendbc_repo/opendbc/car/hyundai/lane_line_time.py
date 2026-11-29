@@ -1,7 +1,16 @@
 """Timing for original OEM lane observations."""
 
+import time
+
 PV5_LANE_MARKING_MAX_AGE_NS = 250_000_000
 PV5_CLUSTER_DASHED = 8
+
+
+def boot_time_ns():
+  """AGNOS timestamps both incoming CAN and camera exposure in CLOCK_BOOTTIME."""
+  if hasattr(time, 'CLOCK_BOOTTIME'):
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+  return time.monotonic_ns()
 
 
 def lane_line_time(parsers, selected):

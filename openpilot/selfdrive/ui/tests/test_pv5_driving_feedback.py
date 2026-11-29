@@ -173,24 +173,26 @@ def test_stale_and_previous_drive_samples_are_not_displayed():
     assert data.center_label == '차선 보정 --'
 
 
-def test_jetson_lane_preview_uses_camera_age_and_test_selection():
+def test_jetson_lane_preview_uses_camera_age_and_test_selection(monkeypatch):
   sm = DrivingMessages()
   meta = sm['modelV2'].meta
+  # The camera clock includes five seconds of suspend; message receipt does not.
+  monkeypatch.setattr(feedback, 'boot_time_ns', lambda: 105_000_000_000)
 
   def sample():
     return feedback._lane_inference_sample(sm, 10, 100.)
 
   assert sample() is None
-  meta.pv5LaneColorMonoTime = 99_750_000_000
+  meta.pv5LaneColorMonoTime = 104_750_000_000
   meta.pv5LaneInferMs = 9.25
   meta.pv5LaneColorLeft, meta.pv5LaneColorRight = 2, 8
   assert sample() == (9.25, ())
   meta.pv5LaneColorTest = True
   assert sample() == (9.25, (2, 8))
-  for stamp in (0, 99_749_999_999, 100_000_000_001):
+  for stamp in (0, 104_749_999_999, 105_000_000_001):
     meta.pv5LaneColorMonoTime = stamp
     assert sample() is None
-  meta.pv5LaneColorMonoTime = 100_000_000_000
+  meta.pv5LaneColorMonoTime = 105_000_000_000
   for ms in (0., -1., float('nan'), float('inf')):
     meta.pv5LaneInferMs = ms
     assert sample() is None

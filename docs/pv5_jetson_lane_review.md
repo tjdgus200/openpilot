@@ -54,8 +54,12 @@ Under **Settings → PV5 → Driving Assist**, **Jetson Lane Marking Observation
 The independent **Jetson 차선 색 상시 테스트** switch requests both sides even
 with the signals off. Both switches default to off. Requests require a calibrated
 camera and recent valid CAN state. The optional PV5 driving panel on comma shows
-fresh GPU time and, in test mode, left/right paint colors. The stock cluster's
-combined line-style and warning codes continue to come from its existing source.
+fresh GPU time and, in test mode, left/right paint colors. On the stock PV5
+cluster, the test uses orange display code 4 for each visible boundary that
+the observer classifies as pure yellow (IDs 3, 4, 6 or 7). White/yellow mixed
+class 8 does not request orange. Native warnings take priority. The side's
+original dashed pattern may change while the orange code is displayed.
+The display request has no effect on lane-change admission.
 
 During a supported Jetson package update, the candidate probe prepares and
 checks a local TensorRT plan while the inference service is stopped. A Jetson

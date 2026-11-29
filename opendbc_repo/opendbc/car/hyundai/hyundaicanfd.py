@@ -1,11 +1,12 @@
 import copy
 import math
+import os
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
-from opendbc.car.hyundai.lane_line_time import PV5_LANE_MARKING_MAX_AGE_NS
+from opendbc.car.hyundai.lane_line_time import PV5_CLUSTER_DASHED, PV5_LANE_MARKING_MAX_AGE_NS, boot_time_ns
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
@@ -942,6 +943,29 @@ def _pv5_stock_cluster_lanes_fresh(CS, camera_bus, now_ns):
           and stamp == max(state.timestamps) and state.timestamps.count(stamp) == 1)
 
 
+_CLUSTER_WARNING_FIELDS = ("ALERTS_1", "ALERTS_2", "ALERTS_3", "ALERTS_4", "ALERTS_5",
+                           "SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4", "BCA_LEFT", "BCA_RIGHT",
+                           "FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "DAW_ICON")
+_YELLOW_PAINT_CLASSES = (3, 4, 6, 7)
+_REPLAY = "REPLAY" in os.environ
+
+
+def _apply_pv5_test_lane_paint(values, stock, meta, boot_now_ns):
+  # The observer has already matched the class to this side and source SOF.
+  stamp = meta.pv5LaneColorMonoTime
+  if (stamp <= 0 or not 0 <= boot_now_ns - stamp <= PV5_LANE_MARKING_MAX_AGE_NS
+      or stock["LANE_HIGHLIGHT"] >= 4 or values["LANE_HIGHLIGHT"] >= 4
+      or stock["BACKGROUND"] in (4, 5, 6) or values["BACKGROUND"] in (4, 5, 6)
+      or any(stock[key] for key in _CLUSTER_WARNING_FIELDS)):
+    return
+  # 0x161 combines pattern and color. Recolor only recognizable ordinary
+  # visible lines; retain hidden, unknown and OEM warning codes verbatim.
+  if meta.pv5LaneColorLeft in _YELLOW_PAINT_CLASSES and stock["LANELINE_LEFT"] in (2, PV5_CLUSTER_DASHED):
+    values["LANELINE_LEFT"] = 4
+  if meta.pv5LaneColorRight in _YELLOW_PAINT_CLASSES and stock["LANELINE_RIGHT"] in (2, PV5_CLUSTER_DASHED):
+    values["LANELINE_RIGHT"] = 4
+
+
 def _apply_cluster_lane_lines(values, CS, lat_active, desire):
   curvature = round(CS.out.steeringAngleDeg / 3)
   mag = min(abs(curvature), 15)
@@ -1206,12 +1230,17 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         trailer_lane_change_blocked = CS.trailer_connected
         real_pv5 = pv5_cluster and not getattr(CP, "notCar", False)
         if real_pv5:
-          # Fresh camera display fields are already in the copied template.
-          # Keep warnings in their separate fields instead of replacing the OEM pattern.
-          if not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, now_ns):
+          test_paint = md is not None and getattr(md.meta, "pv5LaneColorTest", False)
+          # Live camera SOF and CAN RX use BOOTTIME; replay supplies the recorded CAN clock.
+          lane_now = boot_time_ns() if test_paint and not _REPLAY else now_ns
+          if not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now):
             values["LANELINE_LEFT"] = values["LANELINE_RIGHT"] = 0
             values["LANELINE_LEFT_POSITION"] = values["LANELINE_RIGHT_POSITION"] = 0
             values["LANELINE_CURVATURE"] = values["LANELINE_CURVATURE_DIRECTION"] = 0
+          elif (test_paint and not desire and not trailer_lane_change_blocked and not bsd_warning
+                and not (left_lane_warning or right_lane_warning or hud_control.leftLaneDepart or hud_control.rightLaneDepart)
+                and str(hud_control.visualAlert) == "none" and hud_control.driverMonitoringAlert == 0):
+            _apply_pv5_test_lane_paint(values, CS.adrv_0x161, md.meta, lane_now)
         else:
           curvature = round(CS.out.steeringAngleDeg / 3)
           values["LANELINE_CURVATURE"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0

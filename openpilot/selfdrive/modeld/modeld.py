@@ -10,6 +10,7 @@ from openpilot.cereal import car, log
 from openpilot.cereal.messaging import PubMaster, SubMaster
 from msgq.visionipc import VisionIpcClient, VisionStreamType, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
+from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld.egpu_events import log_event
 from openpilot.selfdrive.modeld.internal_daylight import InternalDaylight75, daylight75_crops
@@ -802,7 +803,7 @@ def main(demo=False):
         for k in ('carState', 'carControl'))
       review = model_output.pop('_pv5_lane_review', None)
       if color_available and lane_color.side and modelv2_send.valid and getattr(model, 'active', False):
-        review = lane_color.publish(modelv2_send.modelV2.meta, int(indicator_now * 1e9),
+        review = lane_color.publish(modelv2_send.modelV2.meta, boot_time_ns(),
                                     model_output.pop('_pv5_color_review', None), review_side=review_side)
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
                 indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,

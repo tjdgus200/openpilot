@@ -3,6 +3,7 @@ import time
 from dataclasses import dataclass
 
 import pyray as rl
+from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.common.constants import CV
 from openpilot.common.hud_driving_feedback import (
   DrivingNoticeTracker, DrivingPopupSlide, driving_notice_events, lead_brake_sample, driving_popup_colors,
@@ -97,7 +98,7 @@ def _lane_inference_sample(sm, started_frame: int, now: float):
     return None
   meta = sm['modelV2'].meta
   stamp = meta.pv5LaneColorMonoTime
-  if stamp <= 0 or not 0 <= int(now * 1e9) - stamp <= 250_000_000:
+  if stamp <= 0 or not 0 <= boot_time_ns() - stamp <= 250_000_000:
     return None
   ms = meta.pv5LaneInferMs
   if not math.isfinite(ms) or ms <= 0:
