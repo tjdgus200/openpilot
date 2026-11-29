@@ -24,6 +24,7 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, EmptyAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVENTS, apply_lane_change_popup
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
@@ -815,6 +816,9 @@ class SelfdriveD:
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
+    if (self.AM.current_alert.alert_type in LANE_CHANGE_EVENTS and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+        and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, ss_msg.logMonoTime)):
+      apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start

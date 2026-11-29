@@ -99,9 +99,11 @@ def test_pv5_driver_blink_starts_independent_of_marking(scenario, side, mode, co
   helper, _, _, _, _, step = scenario(side, mode, -1, pv5=True)
   step(codes)
   assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  assert helper.lane_change_wait_reason == 'checkingLaneChange'
   step(codes)
   assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
   assert helper.lane_change_direction == getattr(log.LaneChangeDirection, side)
+  assert helper.lane_change_wait_reason == ''
 
 
 @pytest.mark.parametrize('side', ['left', 'right'])
@@ -124,17 +126,19 @@ def test_pv5_driver_safety_has_no_torque_or_navigation_bypass(scenario, side, ob
 
 
 @pytest.mark.parametrize('side', ['left', 'right'])
-@pytest.mark.parametrize('obstacle,blocked_ticks', [('bsd', 39), ('radar', 4)])
-def test_pv5_driver_respects_obstacle_hold_before_start(scenario, side, obstacle, blocked_ticks):
+@pytest.mark.parametrize('obstacle,blocked_ticks,reason', [('bsd', 39, 'blindspot'), ('radar', 4, 'adjacentVehicle')])
+def test_pv5_driver_respects_obstacle_hold_before_start(scenario, side, obstacle, blocked_ticks, reason):
   helper, car, _, _, radar, step = scenario(side, 1, -1, obstacle=obstacle, pv5=True)
   for _ in range(3):
     step()
     assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.lane_change_wait_reason == reason
   setattr(car, 'pv5OemBlindspot' + side.title(), False)
   setattr(radar, 'lead' + side.title(), SimpleNamespace(status=False))
   for _ in range(blocked_ticks):
     step()
     assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.lane_change_wait_reason == reason + 'Hold'
   step()
   assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
 
@@ -147,6 +151,7 @@ def test_pv5_driver_keeps_stock_signal_delay(scenario):
   for codes in ((10, 10), (11, 11), (20, 20), (-1, -1), (10, 10)):
     step(codes)
     assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.lane_change_wait_reason == 'signalDelay'
   for _ in range(2):
     step()
   assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
@@ -165,7 +170,7 @@ def test_pv5_driver_direction_change_restarts_stock_signal_delay(scenario):
   assert helper.lane_change_state == log.LaneChangeState.preLaneChange
   assert helper.lane_change_direction == log.LaneChangeDirection.right
   assert helper.lane_change_delay == .3
-  assert helper.lane_change_wait_reason == ''
+  assert helper.lane_change_wait_reason == 'signalDelay'
   for _ in range(5):
     step()
     assert helper.lane_change_state == log.LaneChangeState.preLaneChange
@@ -181,8 +186,39 @@ def test_pv5_driver_requires_configured_torque_when_all_sensors_are_clear(scenar
   for _ in range(8):
     step()
     assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.lane_change_wait_reason == 'steeringTorqueRequired'
   car.steeringPressed = True
   car.steeringTorque = 1.
+  step()
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+
+def test_pv5_driver_held_signal_for_next_lane_requires_torque(scenario):
+  helper, car, _, _, _, step = scenario('left', 1, -1, pv5=True)
+  step()
+  step()
+  helper.lane_change_state = log.LaneChangeState.laneChangeFinishing
+  helper.lane_change_ll_prob = .99
+  step()
+  assert helper.next_lane_change
+  step()
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  assert helper.lane_change_wait_reason == 'steeringTorqueRequired'
+  car.steeringPressed, car.steeringTorque = True, 1.
+  step()
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+  assert helper.lane_change_wait_reason == ''
+
+
+def test_pv5_driver_waits_for_undecided_lever(scenario):
+  helper, car, _, _, _, step = scenario('left', 1, -1, pv5=True)
+  helper.blinkerLatchedTurn = 30.
+  car.blinkerLever = 1
+  step()
+  step()
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  assert helper.lane_change_wait_reason == 'leverUndecided'
+  car.blinkerLever = 0
   step()
   assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
 
@@ -205,7 +241,7 @@ def test_pv5_secondary_hazard_keeps_driver_waiting_through_one_clear_scan(scenar
   radar.pv5LeftLaneRadarBlocked = False
   for _ in range(5):
     step()
-    assert helper.lane_change_wait_reason == 'adjacentVehicle'
+    assert helper.lane_change_wait_reason == 'adjacentVehicleHold'
     assert not helper.lane_change_available_left
   step()
   assert helper.lane_change_available_left
@@ -228,6 +264,7 @@ def test_pv5_driver_respects_lateral_engagement(scenario):
   for _ in range(8):
     step(active=False)
     assert helper.lane_change_state == log.LaneChangeState.off
+    assert helper.lane_change_wait_reason == ''
 
 
 @pytest.mark.parametrize('codes,starts', [((-1, -1), False), ((11, 11), False), ((10, 10), True)])

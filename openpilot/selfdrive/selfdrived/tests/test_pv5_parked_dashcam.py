@@ -343,8 +343,9 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
     exec(compile(ast.Module([node], type_ignores=[]), path, 'exec'), namespace)
     return namespace[name]
 
+  from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVENTS
   publish = method('selfdrived/selfdrived.py', 'publish_selfdriveState',
-                   dict(messaging=messaging, ET=events.ET, DT_CTRL=0.01))
+                   dict(messaging=messaging, ET=events.ET, DT_CTRL=0.01, LANE_CHANGE_EVENTS=LANE_CHANGE_EVENTS))
   get_alert = method('ui/onroad/alert_renderer.py', 'get_alert',
                      dict(messaging=messaging, Alert=NS, ui_state=NS(started_frame=1)))
   sm.updated = {'selfdriveState': True}

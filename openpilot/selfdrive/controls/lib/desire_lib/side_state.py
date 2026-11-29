@@ -61,6 +61,7 @@ class SideState:
   # obstacles
   object_detected_count: int = 0
   side_object_detected: bool = False
+  side_object_detected_now: bool = False
 
   # BSD hold (after detection)
   bsd_hold_counter: int = 0
@@ -78,9 +79,13 @@ class SideState:
   lane_width_sum: float = 0.0
   pv5_driver_bsd_hold: int = 0
   pv5_driver_radar_hold: int = 0
+  pv5_driver_bsd_detected_now: bool = False
+  pv5_driver_radar_blocked_now: bool = False
 
   def update_pv5_driver_holds(self, blindspot: bool, radar_blocked: bool):
     # Manual requests must still honor occupancy when stock navigation ignores BSD.
+    self.pv5_driver_bsd_detected_now = blindspot
+    self.pv5_driver_radar_blocked_now = radar_blocked
     self.pv5_driver_bsd_hold = int(2.0 / DT_MDL) if blindspot else max(0, self.pv5_driver_bsd_hold - 1)
     self.pv5_driver_radar_hold = round(0.3 / DT_MDL) if radar_blocked else max(0, self.pv5_driver_radar_hold - 1)
 
@@ -139,6 +144,7 @@ class SideState:
     object_detected = primary_object_detected or any(
       self._side_lead_is_unsafe(v_ego, obj) for obj in corner_objects
     )
+    self.side_object_detected_now = object_detected
     if object_detected:
       self.object_detected_count = max(1, self.object_detected_count + 1)
     else:

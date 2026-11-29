@@ -18,9 +18,9 @@ def pv5_blinker_wait_reason(side, sensors_valid):
   if not sensors_valid:
     return 'laneSensorsUnavailable'
   if side.pv5_driver_bsd_hold > 0 or side.bsd_hold_counter > 0:
-    return 'blindspot'
+    return 'blindspot' if side.pv5_driver_bsd_detected_now else 'blindspotHold'
   if not (side.lane_available or side.edge_available):
     return 'adjacentLaneUnavailable'
   if side.pv5_driver_radar_hold > 0 or side.side_object_detected:
-    return 'adjacentVehicle'
+    return 'adjacentVehicle' if side.pv5_driver_radar_blocked_now or side.side_object_detected_now else 'adjacentVehicleHold'
   return ''

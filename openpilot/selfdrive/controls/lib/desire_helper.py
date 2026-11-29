@@ -424,6 +424,8 @@ class DesireHelper:
 
     prev_lane_change_state = self.lane_change_state
     lever_decided_turn = False
+    lever_undecided = False
+    pv5_torque_pending = False
 
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState, pv5_lane_codes)
@@ -541,7 +543,7 @@ class DesireHelper:
         new_type = "lane_change"
 
       # BlinkerLatchedTurn: the driver's lever replaces the speed/lane-line guess (see lever_maneuver).
-      lever_type, lever_undecided = (None, False)
+      lever_type = None
       if driver_enabled and side is not None:
         lever_type, lever_undecided = lever_maneuver(lever, v_ego, self.blinkerLatchedTurn, forced_turn)
       if lever_type is not None:
@@ -624,6 +626,7 @@ class DesireHelper:
               if driver_changed:
                 self.lane_change_delay = self.laneChangeDelay
               needs_torque = self.laneChangeNeedTorque > 0 or self.next_lane_change
+              pv5_torque_pending = needs_torque and not torque_applied
               if (not pv5_wait and self.lane_change_delay == 0 and not lever_undecided
                   and (not needs_torque or torque_applied)):
                 self.lane_change_state = LaneChangeState.laneChangeStarting
@@ -754,7 +757,16 @@ class DesireHelper:
     self.lane_change_wait_reason = ''
     if driver_enabled and side is not None and self.lane_change_state == LaneChangeState.preLaneChange:
       if pv5_driver_request:
-        self.lane_change_wait_reason = pv5_wait
+        if pv5_wait:
+          self.lane_change_wait_reason = pv5_wait
+        elif lever_undecided:
+          self.lane_change_wait_reason = 'leverUndecided'
+        elif self.lane_change_delay > 0:
+          self.lane_change_wait_reason = 'signalDelay'
+        elif pv5_torque_pending:
+          self.lane_change_wait_reason = 'steeringTorqueRequired'
+        else:
+          self.lane_change_wait_reason = 'checkingLaneChange'
       elif side.bsd_hold_counter > 0 and self.laneChangeBsd >= 0:
         self.lane_change_wait_reason = 'blindspot'
       elif side.side_object_detected:
