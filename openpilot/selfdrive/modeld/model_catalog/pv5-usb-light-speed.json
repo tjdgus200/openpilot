@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-color-light-speed-20261129-23d731b5",
-  "source_commit": "23d731b54f30742f9d3985856c91d4ed85702f3b",
+  "profile": "jetson-pv5-color-hud-light-speed-20261129-591bc138",
+  "source_commit": "591bc1389ad0f6be0ad0d2201796056f79cdb2a7",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-color-light-speed-20261129-23d731b5/host.tar.gz",
-    "sha256": "501b4d16ac1d8fef92cff87921306bf455b0f0ce2d73aed0ad983229e56c8831",
-    "size": 70194579
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-color-hud-light-speed-20261129-591bc138/host.tar.gz",
+    "sha256": "a6470500c372fade386be43ce9b5770901e892a14f6c1d6f0d869f03ed2d3f4b",
+    "size": 70195531
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",

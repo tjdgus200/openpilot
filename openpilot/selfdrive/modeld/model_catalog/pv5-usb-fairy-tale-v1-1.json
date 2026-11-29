@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-color-fairy-tale-v1-1-20261129-cc59b4cb",
-  "source_commit": "cc59b4cb0ae8df8704f7b83651d3e7022b49f22d",
+  "profile": "jetson-pv5-color-hud-fairy-tale-v1-1-20261129-daa9ab56",
+  "source_commit": "daa9ab569f21579caeb898ce235392882cdc3c6e",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-color-fairy-tale-v1-1-20261129-cc59b4cb/host.tar.gz",
-    "sha256": "af5643fa639c03f77f18755e906d42ca30a00e22a1fa2b6b0d51a97d7259d406",
-    "size": 70194526
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-color-hud-fairy-tale-v1-1-20261129-daa9ab56/host.tar.gz",
+    "sha256": "f54b3947413c5ff44f7705f628a00f001f27d3bf405a210e2ee786af19c071ad",
+    "size": 70195501
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",
