@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-slip-fairy-tale-v1-1-20261130-60bf0fa62f-9c2e9a32",
-  "source_commit": "60bf0fa62fc895edc72b23ef0f4279c50d7100f7",
+  "profile": "jetson-pv5-charge-graph-fairy-tale-v1-1-20261130-daf81da7-f659e0",
+  "source_commit": "daf81da73146b327152b3ec50c3a9ef411b9cc77",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-slip-fairy-tale-v1-1-20261130-60bf0fa62f-9c2e9a32/host.tar.gz",
-    "sha256": "9c2e9a32cea0e408e36234b89b6d5204b514720975ebbbd94f17508c58f67bc8",
-    "size": 70209391
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-graph-fairy-tale-v1-1-20261130-daf81da7-f659e0/host.tar.gz",
+    "sha256": "f659e073a61d60cd84826e825fdbd9482f0b210d39650609174e071fa444b805",
+    "size": 70215648
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",

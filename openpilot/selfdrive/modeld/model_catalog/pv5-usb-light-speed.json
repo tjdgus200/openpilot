@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-slip-light-speed-20261130-eb2c024b22-9ff5f7d8",
-  "source_commit": "eb2c024b2237f7a1aa7bbeb3050bcb078b748920",
+  "profile": "jetson-pv5-charge-graph-light-speed-20261130-bc827c30-cf625f",
+  "source_commit": "bc827c30cc90d7f378bf39cbc4c55d86c39966a5",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-slip-light-speed-20261130-eb2c024b22-9ff5f7d8/host.tar.gz",
-    "sha256": "9ff5f7d85e65e93ffc46d6bcda9635af2ac2b6535711948756faba660ca465c9",
-    "size": 70209407
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-graph-light-speed-20261130-bc827c30-cf625f/host.tar.gz",
+    "sha256": "cf625f4a711ca0084db96f8689553b67f68411224d47c656ff567a8ac2e27872",
+    "size": 70215661
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
