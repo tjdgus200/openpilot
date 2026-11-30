@@ -934,6 +934,7 @@ class RadarInterface(RadarInterfaceBase):
         self.pts[32 + addr - self.radar_start_addr] = point
       return
 
+    pv5_group2 = self.pv5_front_tracks and not self.radar_group1
     t_id = 32
     for addr in range(self.radar_start_addr, self.radar_start_addr + self.radar_msg_count):
 
@@ -969,6 +970,19 @@ class RadarInterface(RadarInterfaceBase):
       # require a fresh frame in each radar cycle instead of retaining a valid
       # object from the last cycle if the upper bank stops transmitting.
       valid = valid and not optional_track_stale
+
+      if pv5_group2:
+        # Mandatory slots can retain measured points from the last sweep.
+        # Lane evidence is available only for this sweep's accepted slot frame.
+        point = self.pts[t_id]
+        point.pv5InMyLane = 255
+        point.pv5InMyLaneMonoTime = 0
+        if valid and addr in updated_messages:
+          stamp = self.rcp_tracks.ts_nanos[addr]['IN_MYLANE']
+          state = self.rcp_tracks.message_states[addr]
+          if stamp > state.last_invalid_nanos and not state.counter_fail and len(self.rcp_tracks.dat[addr]) == state.size:
+            point.pv5InMyLane = int(msg['IN_MYLANE'])
+            point.pv5InMyLaneMonoTime = stamp
 
       self.pts[t_id].measured = bool(valid)
       if not valid:

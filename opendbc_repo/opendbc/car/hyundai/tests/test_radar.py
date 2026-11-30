@@ -170,6 +170,67 @@ class TestMandoRadar:
 
 
 class TestCanfdGroup2Radar:
+  @staticmethod
+  def make_interface(monkeypatch, car=CAR.KIA_PV5):
+    settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))
+    monkeypatch.setattr(radar_interface_module, "Params", lambda: settings)
+    monkeypatch.setattr(hyundaicanfd, "Params", lambda: settings)
+    cp = structs.CarParams(carFingerprint=car, flags=int(HyundaiFlags.CANFD),
+                          safetyConfigs=[structs.CarParams.SafetyConfig()])
+    interface = RadarInterface(cp)
+    interface.rcp_scc = None
+    return interface
+
+  @staticmethod
+  def lane_frame(flag):
+    data = bytearray.fromhex("dbc1db5261ff308db8230030be0b400100000000d0020000")
+    data[12] = (data[12] & 0x3f) | (flag << 6)
+    return bytes(data)
+
+  @pytest.mark.parametrize("flag", range(4))
+  def test_pv5_group2_lane_raw_value_and_matching_slot_time(self, monkeypatch, flag):
+    interface = self.make_interface(monkeypatch)
+    bus = interface.rcp_tracks.bus
+    stamp = 1_000_000_000
+    assert interface.update([stamp, [(0x3AC, self.lane_frame(flag), bus)]]) is None
+    result = interface.update([stamp + 3_000_000, [(interface.trigger_msg_tracks, bytes(24), bus)]])
+    point, = result.points
+    assert (point.trackId, point.trackState) == (39, 2)
+    assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (flag, stamp)
+
+  def test_pv5_lane_evidence_clears_on_missing_malformed_or_invalid_slot(self, monkeypatch):
+    interface = self.make_interface(monkeypatch)
+    bus = interface.rcp_tracks.bus
+    trigger = (interface.trigger_msg_tracks, bytes(24), bus)
+    stamp = 1_000_000_000
+    active_frame = self.lane_frame(2)
+
+    point, = interface.update([stamp, [(0x3AC, active_frame, bus), trigger]]).points
+    assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (2, stamp)
+
+    point, = interface.update([stamp + 50_000_000, [trigger]]).points
+    assert point.measured
+    assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+
+    point, = interface.update([stamp + 100_000_000, [(0x3AC, active_frame + b'\x00', bus), trigger]]).points
+    assert point.measured
+    assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+
+    invalid_frame = active_frame[:5] + b'\x00' + active_frame[6:]
+    assert not interface.update([stamp + 150_000_000, [(0x3AC, invalid_frame, bus), trigger]]).points
+    point = interface.pts[39]
+    assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+
+  def test_non_pv5_group2_lane_fields_keep_schema_defaults(self, monkeypatch):
+    interface = self.make_interface(monkeypatch, CAR.KIA_EV6)
+    bus = interface.rcp_tracks.bus
+    frames = [(0x3AC, self.lane_frame(2), bus), (interface.trigger_msg_tracks, bytes(24), bus)]
+    result = interface.update([1_000_000_000, frames])
+    with structs.RadarData.from_bytes(result.to_bytes()) as decoded:
+      point, = decoded.points
+      assert (point.trackId, point.trackState, point.measured) == (39, 2, True)
+      assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+
   def test_pv5_scan_stamp_only_after_a_complete_current_sweep(self, monkeypatch):
     settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))
     monkeypatch.setattr(radar_interface_module, "Params", lambda: settings)

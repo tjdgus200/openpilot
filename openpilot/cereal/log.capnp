@@ -757,6 +757,19 @@ struct RadarState @0x9a185389d6fdd05f {
   # Display/audio advisory from measured front tracks on the timestamped scan above.
   pv5LeftLaneRadarOccupied @28 :Bool;
   pv5RightLaneRadarOccupied @29 :Bool;
+  pv5CutInCandidates @30 :List(Pv5CutInCandidate); # observational, independent of lead selection and warnings
+
+  struct Pv5CutInCandidate {
+    radarTrackId @0 :UInt64;
+    sourceMonoTime @1 :UInt64; # original per-slot CAN boot ns
+    dRel @2 :Float32;
+    yRel @3 :Float32;
+    vRel @4 :Float32;
+    matchesLeadOne @5 :Bool;
+    matchesLeadTwo @6 :Bool;
+    matchesSccTarget @7 :Bool; # unique distance/speed match to a fresh OEM target observation
+    matchesExistingCutIn @8 :Bool; # already in leadsCutIn through the existing classifier
+  }
 
   struct LeadData {
     dRel @0 :Float32;

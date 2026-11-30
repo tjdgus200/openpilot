@@ -1,6 +1,8 @@
 """Vehicle admission, input resets and independent PV5 vision-handover admission."""
 import ast
+import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,7 @@ def test_real_live_constructor_only_opts_in_the_pv5(brand, fingerprint, enabled)
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DPathRadarD")
   init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
   namespace = {"car": SimpleNamespace(CarParams=object), "log": log, "DPathRadarController": DPathRadarController,
+                   "os": os, "time": time,
                    "Params": lambda: SimpleNamespace(get_int=lambda key: 3 if key == "EnableRadarTracks" else 0),
                    "effective_radar_track_mode": effective_radar_track_mode, "corner_radar_enabled": lambda *a: False,
                    "front_radar_distance_delay_s": front_radar_distance_delay_s, "PRODUCTION_CUT_IN_SENSITIVITY": 3}

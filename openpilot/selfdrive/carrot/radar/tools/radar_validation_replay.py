@@ -309,6 +309,7 @@ class RadarFrame:
   stopping_lane_geometry_valid: bool = False
   car_brand: str = ""
   car_fingerprint: str = ""
+  recorded_pv5_cutin_candidates: tuple[dict[str, int | float | bool], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3116,8 +3117,8 @@ def load_frames(log_path: Path, *, radar_track_flip: bool | None = None) -> list
   latest_model_eof_ns = 0
   qcamera_start_eof_ns = 0
   absolute_frames: list[tuple[int, int, int, RadarFrame]] = []
-  recorded_leads_by_model_ns: dict[
-    int, tuple[RecordedLead, RecordedLead]
+  recorded_state_by_model_ns: dict[
+    int, tuple[RecordedLead, RecordedLead, tuple[dict[str, int | float | bool], ...]]
   ] = {}
   corner_tracker = route_replay.StableCornerObjectTracker()
   group2_front_quality: dict[int, tuple[int, int]] = {}
@@ -3399,9 +3400,13 @@ def load_frames(log_path: Path, *, radar_track_flip: bool | None = None) -> list
       radar_state = event.radarState
       model_ns = int(radar_state.mdMonoTime)
       if model_ns > 0:
-        recorded_leads_by_model_ns[model_ns] = (
+        candidates = ()
+        if event.valid and not any(radar_state.radarErrors.to_dict().values()):
+          candidates = tuple(candidate.to_dict() for candidate in getattr(radar_state, "pv5CutInCandidates", ()))
+        recorded_state_by_model_ns[model_ns] = (
           _copy_recorded_lead(radar_state.leadOne),
           _copy_recorded_lead(radar_state.leadTwo),
+          candidates,
         )
 
   if not absolute_frames:
@@ -3409,12 +3414,13 @@ def load_frames(log_path: Path, *, radar_track_flip: bool | None = None) -> list
   origin_ns = absolute_frames[0][1]
   frames = []
   for _, predictor_time_ns, model_ns, frame in absolute_frames:
-    recorded = recorded_leads_by_model_ns.get(model_ns)
+    recorded = recorded_state_by_model_ns.get(model_ns)
     if recorded is not None:
       frame = replace(
         frame,
         recorded_one=recorded[0],
         recorded_two=recorded[1],
+        recorded_pv5_cutin_candidates=recorded[2],
       )
     frames.append(replace(
       frame, time_s=(predictor_time_ns - origin_ns) / 1e9,

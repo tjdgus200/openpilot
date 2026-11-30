@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.selfdrive.carrot.radar.pv5_cutin_candidates import pv5_cutin_candidates
 
 
 LIST_FIELDS = {
@@ -35,7 +36,8 @@ def load_publisher(source=None):
     event.init(service)
     return event
 
-  namespace = {'log': log, 'messaging': SimpleNamespace(new_message=new_message)}
+  namespace = {'log': log, 'messaging': SimpleNamespace(new_message=new_message),
+               'pv5_cutin_candidates': pv5_cutin_candidates}
   exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(path), 'exec'), namespace)
   return namespace['DPathRadarD'], namespace['empty_lead']
 
@@ -57,6 +59,8 @@ def publisher_fixture(source=None):
   output = SimpleNamespace(**{field: [] for field in LIST_FIELDS.values()},
                            **{field: None for field in LEAD_FIELDS.values()})
   radar.controller = SimpleNamespace(update=lambda **kwargs: output)
+  radar.is_pv5 = False
+  radar.candidate_clock = None
   radar.radar_state = log.RadarState.new_message()
   radar.radar_state_valid = False
   return radar, output, Inputs(), car.RadarData.new_message(), empty_lead
@@ -134,3 +138,112 @@ def test_pv5_scan_time_and_hazards_are_forwarded_together():
   output.pv5_lane_radar_blocked = None
   radar.update(sm, rr)
   assert radar.radar_state.pv5FrontScanMonoTime == 0
+
+
+def _front_point(track_id, stamp, **updates):
+  return dict(dict(trackId=track_id, measured=True, radarSource='frontRadar', dRel=20., yRel=1.5, vRel=-4.,
+                   pv5InMyLane=2, pv5InMyLaneMonoTime=stamp), **updates)
+
+
+def _candidate_fixture():
+  radar, output, sm, rr, empty_lead = publisher_fixture()
+  radar.is_pv5 = True
+  sm['carState'] = car.CarState.new_message(vEgo=10., canValid=True)
+  stamp = sm.logMonoTime['liveTracks']
+  target = sm['carState'].pv5CollisionWarning
+  target.version, target.sourceValid, target.targetValid = 1, True, True
+  target.sourceMonoTime, target.distance, target.relativeSpeed = stamp, 20., -4.
+  output.lead_one = dict(empty_lead(), status=True, radar=True, radarTrackId=32)
+  output.lead_two = dict(empty_lead(), status=True, radar=True, radarTrackId=33)
+  output.leads_cutin = [output.lead_two]
+  return radar, output, sm, rr, stamp
+
+
+def test_pv5_candidate_roundtrip_preserves_existing_radar_outputs():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.points = [_front_point(32, stamp), _front_point(33, stamp, dRel=25.)]
+  radar.is_pv5 = False
+  radar.update(sm, rr)
+  baseline = radar.radar_state.to_dict()
+  radar.is_pv5 = True
+  radar.update(sm, rr)
+  messages = []
+  radar.publish(SimpleNamespace(send=lambda service, message: messages.append(message.to_bytes())))
+  with log.Event.from_bytes(messages[0]) as event:
+    values = event.radarState.to_dict()
+    result = values.pop('pv5CutInCandidates')
+    assert values == baseline
+    assert result == [
+      dict(radarTrackId=32, sourceMonoTime=stamp, dRel=20., yRel=1.5, vRel=-4., matchesLeadOne=True,
+           matchesLeadTwo=False, matchesSccTarget=True, matchesExistingCutIn=False),
+      dict(radarTrackId=33, sourceMonoTime=stamp, dRel=25., yRel=1.5, vRel=-4., matchesLeadOne=False,
+           matchesLeadTwo=True, matchesSccTarget=False, matchesExistingCutIn=True),
+    ]
+
+
+def test_pv5_nomination_rejects_old_missing_future_wrong_type_and_invalid_radar_samples():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.points = [
+    _front_point(32, stamp - 50_000_000, dRel=.8),
+    _front_point(33, stamp, dRel=60.),
+    _front_point(34, stamp - 50_000_001),
+    _front_point(35, stamp + 1),
+    _front_point(36, 0),
+    _front_point(37, stamp, measured=False),
+    _front_point(38, stamp, radarSource='scc'),
+    _front_point(39, stamp, pv5InMyLane=1),
+    _front_point(40, stamp, dRel=60.001),
+    _front_point(41, stamp, dRel=.799),
+    _front_point(42, stamp, yRel=float('nan')),
+    _front_point(64, stamp),
+  ]
+  radar.update(sm, rr)
+  assert [item.radarTrackId for item in radar.radar_state.pv5CutInCandidates] == [32, 33]
+  sm.valid = False
+  radar.update(sm, rr)
+  assert not radar.radar_state.pv5CutInCandidates
+  sm.valid = True
+  rr.errors.radarFault = True
+  radar.update(sm, rr)
+  assert not radar.radar_state.pv5CutInCandidates
+
+
+def test_pv5_scc_match_checks_unflagged_rivals_and_source_freshness():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  for age_offset in (0, 25_000_000, 25_000_001, 50_000_000, 50_000_001):
+    rr.points = [_front_point(32, stamp), _front_point(33, stamp - age_offset, dRel=21., pv5InMyLane=0)]
+    radar.update(sm, rr)
+    assert radar.radar_state.pv5CutInCandidates[0].matchesSccTarget == (age_offset > 50_000_000)
+
+  target = sm['carState'].pv5CollisionWarning
+  for version, source_valid, target_valid, scc_stamp in (
+    (0, True, True, stamp), (2, True, True, stamp),
+    (1, False, True, stamp), (1, True, False, stamp),
+    (1, True, True, 0), (1, True, True, stamp + 1), (1, True, True, stamp - 25_000_001),
+  ):
+    target.version, target.sourceValid, target.targetValid = version, source_valid, target_valid
+    target.sourceMonoTime = scc_stamp
+    radar.update(sm, rr)
+    assert not radar.radar_state.pv5CutInCandidates[0].matchesSccTarget
+
+  target.sourceMonoTime = stamp - 25_000_000
+  for age_offset in (25_000_000, 25_000_001, 50_000_000):
+    rr.points = [_front_point(32, stamp - age_offset)]
+    radar.update(sm, rr)
+    assert radar.radar_state.pv5CutInCandidates[0].matchesSccTarget == (age_offset <= 25_000_000)
+
+
+def test_pv5_uses_decision_clock_to_reject_queued_old_samples_and_future_publishers():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.points = [_front_point(32, stamp)]
+  radar.candidate_clock = lambda: stamp + 100_000_000
+  radar.update(sm, rr)
+  assert radar.radar_state.pv5CutInCandidates
+  radar.candidate_clock = lambda: stamp + 100_000_001
+  radar.update(sm, rr)
+  assert not radar.radar_state.pv5CutInCandidates
+  assert radar.radar_state_valid
+  radar.candidate_clock = lambda: stamp + 100_000_000
+  sm.logMonoTime['modelV2'] = stamp + 100_000_001
+  radar.update(sm, rr)
+  assert not radar.radar_state.pv5CutInCandidates

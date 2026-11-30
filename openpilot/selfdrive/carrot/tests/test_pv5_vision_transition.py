@@ -46,7 +46,9 @@ def test_disabling_confirmation_clears_evidence_before_reentry():
 def test_live_radar_constructor_only_enables_pv5_handover(brand, fingerprint):
   # Execute the real constructor without opening messaging sockets or Params.
   import ast
+  import os
   from pathlib import Path
+  import time
   from openpilot.cereal import car, log
   from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
   from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
@@ -58,7 +60,7 @@ def test_live_radar_constructor_only_enables_pv5_handover(brand, fingerprint):
   sensitivity = next(n for n in tree.body if isinstance(n, ast.Assign) and any(
     isinstance(t, ast.Name) and t.id == "PRODUCTION_CUT_IN_SENSITIVITY" for t in n.targets
   ))
-  ns = {"car": SimpleNamespace(CarParams=object), "log": log,
+  ns = {"car": SimpleNamespace(CarParams=object), "log": log, "os": os, "time": time,
             "Params": lambda: SimpleNamespace(get_int=lambda key: 2 if key == "EnableRadarTracks" else 0),
             "DPathRadarController": DPathRadarController, "effective_radar_track_mode": effective_radar_track_mode,
             "corner_radar_enabled": lambda *args: False, "front_radar_distance_delay_s": front_radar_distance_delay_s}
