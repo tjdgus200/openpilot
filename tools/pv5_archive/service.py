@@ -10,12 +10,31 @@ import threading
 
 from openpilot.system.pv5_incidents.archive_protocol import TOKEN, encode
 from tools.pv5_archive.event_diagnostics import is_event_clip
+from tools.pv5_archive.limits import ANALYSIS_OUTPUT_BYTES, SUMMARY_DETAIL_BYTES, SUMMARY_INDEX_BYTES
 
 
-def atomic(path, value):
+def atomic(path, value, *, max_bytes=None):
+  data = encode(value)
+  if max_bytes is not None and len(data) > max_bytes:
+    raise ValueError('analysis_output_budget')
   temporary = path.with_suffix('.tmp')
-  temporary.write_bytes(encode(value))
+  temporary.write_bytes(data)
   temporary.replace(path)
+
+
+def indexed_summary(summary):
+  size = len(encode(summary))
+  if size <= SUMMARY_INDEX_BYTES:
+    return summary
+  if size > SUMMARY_DETAIL_BYTES:
+    raise ValueError('analysis_detail_budget')
+  # SQLite dispatch still receives all legacy fields, including clip facts and
+  # review windows. The PC review files retain the richer diagnostic evidence.
+  index = {key: value for key, value in summary.items() if key != 'fault_context'}
+  if 'review_windows' in index:
+    index['review_windows'] = [{key: value for key, value in window.items() if key != 'driving_context'}
+                               for window in index['review_windows']]
+  return index
 
 
 class AnalysisQueue:
@@ -70,12 +89,12 @@ class AnalysisQueue:
       )
       finally:
         cache_lock.release()
-      if result.returncode or not output.is_file() or output.stat().st_size > 1024**2:
+      if result.returncode or not output.is_file() or output.stat().st_size > ANALYSIS_OUTPUT_BYTES:
         raise ValueError('bounded_analysis_failed')
       summary = json.loads(output.read_bytes())
       summary.pop('samples', None)
       summary.pop('event_markers', None)
-      self.store.analyzed(token, summary)
+      self.store.analyzed(token, indexed_summary(summary))
     except (ValueError, OSError, subprocess.SubprocessError):
       summary = {
         'version': 1,
@@ -147,7 +166,7 @@ def main():
       raise ValueError('invalid_screen_cache_path')
     cache_reused = cache is not None and cache.exists()
     if cache_reused:
-      if cache.stat().st_size > 1024**2:
+      if cache.stat().st_size > ANALYSIS_OUTPUT_BYTES:
         raise ValueError('screen_cache_budget')
       result = json.loads(cache.read_bytes())
     else:
@@ -159,14 +178,14 @@ def main():
         if not result['vehicle_pv5'] or result['missing_services'] or result['source_commit'] is None:
           result['status'] = 'insufficient_data'
       if cache is not None:
-        atomic(cache, result)
+        atomic(cache, result, max_bytes=ANALYSIS_OUTPUT_BYTES)
   result['data_screen_cache_reused'] = bool(rlogs) and cache_reused
   result['road_video_present'] = any(name.startswith(('fcamera.', 'ecamera.', 'qcamera.')) for name in job['files'])
   if not result['road_video_present'] and not event_clip:
     result['awaiting_media'] = bool(rlogs)
     if result.get('status') not in ('review_candidates', 'no_threshold_candidate'):
       result['status'] = 'insufficient_data'
-  atomic(args.output, result)
+  atomic(args.output, result, max_bytes=ANALYSIS_OUTPUT_BYTES)
 
 
 if __name__ == '__main__':

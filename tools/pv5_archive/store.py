@@ -26,6 +26,7 @@ from openpilot.system.pv5_incidents.archive_protocol import (
   manifest,
 )
 from tools.pv5_archive.event_diagnostics import CLIP_GLOB, clip_name, is_event_clip
+from tools.pv5_archive.limits import SUMMARY_INDEX_BYTES
 
 
 GIB = 1024**3
@@ -264,7 +265,7 @@ class Store:
 
   def analyzed(self, token, summary):
     data = encode(summary)
-    if len(data) > 8192:
+    if len(data) > SUMMARY_INDEX_BYTES:
       raise ValueError('analysis_result_budget')
     with self.lock, self.db() as db:
       db.execute('INSERT OR REPLACE INTO results VALUES(?,?,?,0)', (token, data.decode(), time.time()))

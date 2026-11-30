@@ -2,6 +2,10 @@
 
 import os
 
+ANALYSIS_OUTPUT_BYTES = 2 * 1024**2
+SUMMARY_DETAIL_BYTES = 32 * 1024
+SUMMARY_INDEX_BYTES = 8 * 1024
+
 _job = None
 
 

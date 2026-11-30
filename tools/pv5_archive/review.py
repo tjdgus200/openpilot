@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from openpilot.system.pv5_incidents.archive_protocol import TOKEN
+from tools.pv5_archive.limits import ANALYSIS_OUTPUT_BYTES, SUMMARY_DETAIL_BYTES
 
 
 def selected_samples(value, index):
@@ -41,7 +42,7 @@ def main():
     raise ValueError('invalid_review_request')
   root = Path(policy['archive']['root']) / 'analysis'
   path = root / (args.digest + ('.summary.json' if args.window is None else '.json'))
-  if path.is_symlink() or path.stat().st_size > (32 * 1024 if args.window is None else 1024**2):
+  if path.is_symlink() or path.stat().st_size > (SUMMARY_DETAIL_BYTES if args.window is None else ANALYSIS_OUTPUT_BYTES):
     raise ValueError('review_file_budget')
   value = json.loads(path.read_bytes())
   result = value if args.window is None else selected_samples(value, args.window)
