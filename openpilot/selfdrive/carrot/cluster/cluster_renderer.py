@@ -26,7 +26,10 @@ from openpilot.common.hud_driving_feedback import (
 from openpilot.selfdrive.carrot.deceleration_source import navigation_status_presentation
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
-from cluster_battery import BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile, panel_labels
+from cluster_battery import (
+    BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
+    format_module_temperature, module_temperature_profile, panel_labels,
+)
 
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
@@ -4290,7 +4293,6 @@ class ClusterUiRenderer:
         theme = self._current_theme()
         ko = self.language == 'ko'
         title = '108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
-        self._draw_text(title, left, title_y, 20, theme.text)
 
         plot_left, plot_right = left + 67, right - 8
         plot_top, plot_bottom = title_y + 23, 420
@@ -4328,6 +4330,7 @@ class ClusterUiRenderer:
             chart = self._cell_voltage_chart = volts, geometry, profile, points, minimum_point
         _, _, profile, points, minimum_point = chart
 
+        title_size, summary_size = 20, 18
         if profile is None:
             summary = '최저 -- · 최대-최소 -- mV' if ko else 'Min -- / Max-min -- mV'
             bms_delta = data.value('cell_delta_mv') if show_bms_fallback else None
@@ -4338,9 +4341,15 @@ class ClusterUiRenderer:
             minimum = f'#{profile.lowest_slot:03d}'
             if ties:
                 minimum += f' 외 {ties}' if ko else f' (+{ties} tied)'
-            spread = f'{profile.spread_mv:.0f} mV'
-            summary = f'최저 {minimum} · 최대-최소 {spread}' if ko else f'Min {minimum} / Max-min {spread}'
-        self._draw_text(summary, right, title_y, 18, theme.text, anchor='right')
+            voltage, spread = f'{profile.lowest_v:.3f} V', f'{profile.spread_mv:.0f} mV'
+            summary = (f'최저 {minimum} {voltage} · 최대-최소 {spread}' if ko else
+                       f'Min {minimum} {voltage} / Max-min {spread}')
+            if ties and not ko and right - left < 900:
+                # Keep the complete slot, tie count and voltage on the narrower
+                # driving panel at the largest representable voltage spread.
+                title_size, summary_size = 16, 17
+        self._draw_text(title, left, title_y, title_size, theme.text)
+        self._draw_text(summary, right, title_y, summary_size, theme.text, anchor='right')
 
         limit = profile.limit_mv if profile is not None else 20
         for py, label in ((plot_top, f'+{limit}'), (plot_mid, '0'), (plot_bottom, f'-{limit}')):
@@ -4407,6 +4416,21 @@ class ClusterUiRenderer:
         self._draw_text(number('min_temp_c', suffix='°C'), minimum_x, 121, 66, battery_temperature_color(minimum), anchor='center')
         spread = f'{maximum - minimum:.0f}°C' if maximum is not None and minimum is not None else '--°C'
         self._draw_text(f"{labels['spread']} {spread}", separator + 16, 169, 20, theme.muted)
+        sensors = data.value('module_temps_c')
+        sensor_cache = getattr(self, '_module_temperature_cache', None)
+        if sensor_cache is None or sensor_cache[0] != sensors:
+            sensor_cache = self._module_temperature_cache = sensors, module_temperature_profile(sensors)
+        _, sensor_profile = sensor_cache
+        ko = self.language == 'ko'
+        if sensor_profile is None:
+            sensor_summary = '15센서 요약 --' if ko else '15-sensor summary --'
+        else:
+            median_c = format_module_temperature(sensor_profile.median_c)
+            hottest_c = format_module_temperature(sensor_profile.hottest_c)
+            hottest = f'T{sensor_profile.hottest_slot:02d} {hottest_c}'
+            sensor_summary = (f'15센서 중앙 {median_c} · 최고 {hottest}' if ko else
+                              f'15 med. {median_c} / Max {hottest}')
+        self._draw_text(sensor_summary, x + width * .48, 169, 15, theme.muted, anchor='center')
         power = data.value('pack_power_kw')
         power_text = '-- kW' if power is None else f'{power:.1f} kW'
         power_label = (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else

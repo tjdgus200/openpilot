@@ -159,6 +159,7 @@ class CellVoltageProfile:
     spread_mv: float
     lowest_slot: int
     lowest_count: int
+    lowest_v: float
 
 
 def cell_voltage_profile(values):
@@ -172,7 +173,27 @@ def cell_voltage_profile(values):
     limit = next(limit for limit in (20, 50, 100, 200, 500, 1000, 2000, 5000) if extent <= limit)
     lowest = min(values)
     return CellVoltageProfile(deviations, limit, (max(values) - lowest) * 1000,
-                              values.index(lowest) + 1, values.count(lowest))
+                              values.index(lowest) + 1, values.count(lowest), lowest)
+
+
+def format_module_temperature(value):
+    shown = f'{value:.1f}'.removesuffix('.0')
+    return f'{shown}°C'
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleTemperatureProfile:
+    median_c: float
+    hottest_slot: int
+    hottest_c: float
+
+
+def module_temperature_profile(values):
+    """Temperatures in sensor-channel order, with ties resolved to the first slot."""
+    if not valid_value('module_temps_c', values) or None in values:
+        return None
+    hottest = max(values)
+    return ModuleTemperatureProfile(median(values), values.index(hottest) + 1, hottest)
 
 
 def heat_color(value, reference, name):
@@ -218,7 +239,8 @@ class HeatmapLabels:
                 number, text = f'{i+1:03d}', f'{value:.2f}' if value is not None else '--'
             else:
                 number = ''
-                text = f'T{i+1:02d}  {value:.0f}°C' if value is not None else f'T{i+1:02d}  --'
+                temperature = format_module_temperature(value) if value is not None else '--'
+                text = f'T{i+1:02d}  {temperature}'
             cells.append((color, ink, number, text))
         plan = spread, tuple(cells)
         self._plans[name] = key, plan

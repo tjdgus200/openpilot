@@ -422,7 +422,7 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     assert positions == sorted(positions) and positions[1] - positions[0] == pytest.approx(positions[2] - positions[1])
     panel_x = ui._information_panel_x(renderer.NAVI_LIVE_PANEL_X)
     assert panel_x < positions[0] < positions[2] < panel_x + renderer.NAVI_LIVE_PANEL_W
-    details = [(text, args) for text, args, _ in texts if args[1] == 169]
+    details = [(text, args) for text, args, _ in texts if args[1:3] == (169, 20)]
     assert len(details) == 1 and details[0][1][2] == 20
     expected_spread = f'{maximum-minimum}°C' if maximum is not None and minimum is not None else '--°C'
     assert details[0][0].endswith(expected_spread)
@@ -452,3 +452,37 @@ def test_battery_update_does_not_invalidate_the_driving_scene_cache():
     state = standby_state()
     battery = panel_from_wire(packet_from_metrics({'max_temp_c': (32, 10)}, 10))
     assert cluster_scene_state_key(state) == cluster_scene_state_key(replace(state, battery=battery))
+
+
+@pytest.mark.parametrize('stationary', [False, True])
+@pytest.mark.parametrize('language,expected,unknown', [
+    ('ko', '15센서 중앙 15.5°C · 최고 T07 17.5°C', '15센서 요약 --'),
+    ('en', '15 med. 15.5°C / Max T07 17.5°C', '15-sensor summary --'),
+])
+def test_complete_sensor_statistics_in_battery_panel_and_expire_independently(monkeypatch, stationary, language, expected, unknown):
+    ui = renderer.ClusterUiRenderer(language=language, screen_mode=CLUSTER_SCREEN_MODE_BATTERY)
+    ui._charging_dashboard_active = stationary
+    drawn = []
+    monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *args: None)
+    ui._rounded_rect = lambda *args: None
+    ui._ellipsize_text = lambda text, *args: text
+    ui._draw_text = lambda text, *args, **kwargs: drawn.append(text)
+    temperatures = [15.5] * 15
+    temperatures[6] = temperatures[11] = 17.5
+
+    def draw(values, stamp, elapsed):
+        data = panel_from_wire(packet_from_metrics(
+            {'module_temps_c': (values, stamp), 'max_temp_c': (41., 70.), 'min_temp_c': (1., 70.)}, 70.), elapsed)
+        drawn.clear()
+        ui._draw_battery_panel(replace(standby_state(), battery=data))
+        assert '41°C' in drawn
+
+    draw(temperatures, 10., 0.)
+    assert drawn.count(expected) == 1
+    cached = ui._module_temperature_cache
+    draw(list(temperatures), 11., 0.)
+    assert ui._module_temperature_cache is cached
+    draw(temperatures, 10., .001)
+    assert expected not in drawn and unknown in drawn
+    draw([None, *temperatures[1:]], 70., 0.)
+    assert expected not in drawn and unknown in drawn

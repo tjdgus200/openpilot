@@ -7,7 +7,9 @@ from types import SimpleNamespace as NS
 import pytest
 
 import hud_protocol as protocol
-from cluster_battery import HeatmapLabels, cell_voltage_profile, heat_color, packet_from_metrics, panel_from_wire
+from cluster_battery import (
+  HeatmapLabels, cell_voltage_profile, heat_color, module_temperature_profile, packet_from_metrics, panel_from_wire,
+)
 
 
 @pytest.fixture
@@ -186,6 +188,7 @@ def test_voltage_profile_keeps_cell_order_median_and_stable_axis(value, limit):
   assert profile.deviations_mv[0] == profile.deviations_mv[2] == 0
   assert profile.limit_mv == limit
   assert profile.spread_mv == pytest.approx((3.9 - value) * 1000)
+  assert profile.lowest_v == value
   assert (profile.lowest_slot, profile.lowest_count) == ((1, 108) if value == 3.9 else (2, 2))
   # The middle two slots of an even-sized sample define the median.
   split = cell_voltage_profile([3.88] * 54 + [3.9] * 54)
@@ -225,7 +228,7 @@ def test_cell_voltage_trace_is_batched_cached_and_clears_on_expiry(monkeypatch):
   assert len(traces) == 1 and len(traces[0][0]) == 108
   assert traces[0][0][0] == (1215., 364.5)
   assert traces[0][0][-1] == markers[-1] == (1884., 420.)
-  assert ('Min #108 / Max-min 100 mV', (1892, 286, 18, renderer._current_theme().text),
+  assert ('Min #108 3.800 V / Max-min 100 mV', (1892, 286, 18, renderer._current_theme().text),
           {'anchor': 'right'}) in texts
   assert {'+100', '-100', '1', '27', '54', '81', '108'} <= {t[0] for t in texts}
 
@@ -261,3 +264,14 @@ def test_cell_voltage_trace_is_batched_cached_and_clears_on_expiry(monkeypatch):
   texts.clear()
   renderer._draw_battery_panel(NS(battery=battery([None] * 108)))
   assert 'Min -- / Max-min -- mV · BMS 31 mV' in {t[0] for t in texts}
+
+
+def test_module_profile_preserves_half_degrees_and_first_hottest_sensor():
+  temperatures = [15.5] * 15
+  temperatures[6] = temperatures[11] = 17.5
+  profile = module_temperature_profile(temperatures)
+  assert (profile.median_c, profile.hottest_slot, profile.hottest_c) == (15.5, 7, 17.5)
+  assert module_temperature_profile([None] + temperatures[1:]) is None
+  assert module_temperature_profile(temperatures[:-1]) is None
+  _, tiles = HeatmapLabels().get('module_temps_c', temperatures)
+  assert [tiles[i][-1] for i in (0, 6, 11)] == ['T01  15.5°C', 'T07  17.5°C', 'T12  17.5°C']

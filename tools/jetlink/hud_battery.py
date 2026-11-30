@@ -1,6 +1,6 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages come from a receive-only CAN broadcast. Optional scalar
+PV5 cell voltages and module temperatures come from a receive-only CAN broadcast. Optional scalar
 UDS replies still require a validated profile; the worker sends no diagnostic
 requests or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
@@ -24,7 +24,8 @@ CELL_ADDRESS = 0x215
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
-CELL_MAX_AGE_S = 2.5
+TEMP_MAX_PAGE_GAP_S = 0.85
+CAN_ARRAY_MAX_AGE_S = 2.5
 SOURCE_LIMITS = {
     'pack_voltage_v': (0.0, 1500.0), 'pack_current_a': (-2000.0, 2000.0),
     'max_cell_v': (0.0, 5.0), 'min_cell_v': (0.0, 5.0),
@@ -208,14 +209,16 @@ class PassiveDecoder:
         return packet_from_metrics({k: v for k, v in self.metrics.items() if k not in SOURCE_LIMITS}, now, 'receiving')
 
 
-class CellSweeps:
+class BatterySweeps:
     """Assemble complete PV5 broadcast sweeps using the CAN event's clock."""
     def __init__(self, admitted_at):
         self.admitted_at = admitted_at
         self.last_event_stamp = -1.
         self.first_stamp = None
         self.pages = {}
-        self.latest = None
+        self.cell_sample = None
+        self.temp_first = None
+        self.temp_sample = None
 
     def consume(self, event, now):
         stamp = event.logMonoTime / 1e9
@@ -230,8 +233,14 @@ class CellSweeps:
                 self.feed(bytes(frame.dat), stamp)
 
     def feed(self, data, stamp):
-        if len(data) != 32 or data[3] != 1:
+        if len(data) != 32:
             return
+        if data[3] == 1:
+            self._feed_cells(data, stamp)
+        elif data[3] == 2:
+            self._feed_temps(data, stamp)
+
+    def _feed_cells(self, data, stamp):
         start = data[4]
         if start == CELL_STARTS[0]:
             self.first_stamp = stamp
@@ -252,17 +261,38 @@ class CellSweeps:
             return
         self.pages[start] = tuple(value / 1000 for value in cells_mv)
         if len(self.pages) == len(CELL_STARTS):
-            self.latest = (tuple(value for page in sorted(self.pages) for value in self.pages[page]),
-                           self.first_stamp, stamp)
+            cells = tuple(value for page in sorted(self.pages) for value in self.pages[page])
+            self.cell_sample = cells, self.first_stamp, stamp
             self.first_stamp = None
             self.pages.clear()
+
+
+    def _feed_temps(self, data, stamp):
+        start = data[4]
+        first, self.temp_first = self.temp_first, None
+        if start == 1:
+            count = 13
+        elif start == 14 and first is not None and 0 < stamp - first[1] <= TEMP_MAX_PAGE_GAP_S:
+            count = 2
+        else:
+            return
+        raw = [int.from_bytes(data[i:i+2], 'little') for i in range(5, 5 + count * 2, 2)]
+        # The PV5 capture verifies positive centi-degrees. Reject words that
+        # could encode unverified signed values instead of guessing below zero.
+        if any(value > 9000 for value in raw):
+            return
+        values = tuple(value / 100 for value in raw)
+        if start == 1:
+            self.temp_first = values, stamp
+        else:
+            self.temp_sample = first[0] + values, first[1], stamp
 
 
 class BatteryPublisher:
     def __init__(self, profile_path=PROFILE_PATH):
         self.path = profile_path
         self._can_connection = None
-        self.cells = None
+        self.sweeps = None
         self.vehicle = None
         self.next_profile = self.next_report = self.next_power_report = 0.0
         self.decoder = self.socket = None
@@ -282,7 +312,7 @@ class BatteryPublisher:
     def close(self, *, keep_can=False):
         if not keep_can:
             self._can_connection = None
-        self.cells = None
+        self.sweeps = None
         self.socket = self.decoder = self.messaging = None
         self.report = self.profile_bytes = None
         self.vehicle = None
@@ -357,7 +387,7 @@ class BatteryPublisher:
         self.messaging, self.socket = self._can_connection
 
     def _drain_can(self, now, clock):
-        if self.cells is not None and self.socket is None:
+        if self.sweeps is not None and self.socket is None:
             self._open_can()
         started = time.monotonic()
         for _ in range(16):
@@ -366,27 +396,33 @@ class BatteryPublisher:
             event = self.messaging.recv_one_or_none(self.socket)
             if event is None:
                 break
-            observed_now = clock() if self.cells is not None and clock is not None else now
-            if self.cells is not None:
-                self.cells.consume(event, observed_now)
+            observed_now = clock() if self.sweeps is not None and clock is not None else now
+            if self.sweeps is not None:
+                self.sweeps.consume(event, observed_now)
             if self.decoder is not None:
                 self.decoder.consume(event, observed_now)
-        return clock() if self.cells is not None and clock is not None else now
+        return clock() if self.sweeps is not None and clock is not None else now
 
-    def _with_cells(self, report, now):
-        if self.cells is None or self.cells.latest is None:
+    def _with_sweeps(self, report, now):
+        if self.sweeps is None:
             return report
-        values, first, last = self.cells.latest
-        if not 0 <= now - last <= now - first <= CELL_MAX_AGE_S:
+        observed = {}
+        for name, sample in (('cell_voltages_v', self.sweeps.cell_sample),
+                             ('module_temps_c', self.sweeps.temp_sample)):
+            if sample is not None:
+                values, first, last = sample
+                if 0 <= now - last <= now - first <= CAN_ARRAY_MAX_AGE_S:
+                    observed[name] = {'value': values, 'age_s': now - first}
+        if not observed:
             return report
         # Rebase the original scalar ages when the last sweep arrived between
         # scalar reports. Publication never renews the oldest CAN observation.
         elapsed = now - report['sampled_at']
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
                   for name, item in report['fields'].items()}
-        fields['cell_voltages_v'] = {'value': values, 'age_s': now - first}
+        fields.update(observed)
         result = {**report, 'sampled_at': now, 'status': 'receiving', 'fields': fields}
-        pending = [name for name in result.pop('unverified_fields', []) if name != 'cell_voltages_v']
+        pending = [name for name in result.pop('unverified_fields', []) if name not in observed]
         if pending:
             result['unverified_fields'] = pending
         return result
@@ -399,11 +435,11 @@ class BatteryPublisher:
             self.close(keep_can=True)
             self.vehicle = vehicle
         if vehicle != 'KIA_PV5' or not receive_cells:
-            if self.cells is not None and self.decoder is None:
+            if self.sweeps is not None and self.decoder is None:
                 self.socket = self.messaging = None
-            self.cells = None
-        elif self.cells is None:
-            self.cells = CellSweeps(clock() if clock is not None else now)
+            self.sweeps = None
+        elif self.sweeps is None:
+            self.sweeps = BatterySweeps(clock() if clock is not None else now)
         # Bounded RAM read at 2 Hz; no Bluetooth, subprocess or vehicle requests
         # on the USB HUD worker. BLE connection/response waits run elsewhere.
         from openpilot.selfdrive.carrot.obd_battery import CONFIG, SNAPSHOT, config_id, configuration, read_json
@@ -424,13 +460,13 @@ class BatteryPublisher:
             self.decoder = None
             self.report = None
             self.slow_metrics.clear()
-            if self.cells is not None:
+            if self.sweeps is not None:
                 now = self._drain_can(now, clock)
             else:
                 self.socket = self.messaging = None
                 if clock is not None:
                     now = clock()
-            return self._with_cells(self.ble_packet(self.ble_record, self.ble_identity, now), now)
+            return self._with_sweeps(self.ble_packet(self.ble_record, self.ble_identity, now), now)
         self.ble_metrics.clear()
         self.ble_cells.clear()
         self.ble_unverified.clear()
@@ -444,7 +480,7 @@ class BatteryPublisher:
             except (OSError, ValueError, TypeError):
                 raw, signals = None, None
             if raw != self.profile_bytes or signals is None or self.decoder is None:
-                if self.cells is None:
+                if self.sweeps is None:
                     self.socket = self.messaging = None
                 self.decoder = None
                 self.report = None
@@ -457,7 +493,7 @@ class BatteryPublisher:
                     admitted_at = now if self._can_connection is not None else -1.
                     self._open_can()
                     self.decoder = PassiveDecoder(signals, admitted_at=admitted_at)
-        if self.decoder is not None or self.cells is not None:
+        if self.decoder is not None or self.sweeps is not None:
             now = self._drain_can(now, clock)
         if self.decoder is not None:
             if self.report is None or now >= self.next_report:
@@ -477,4 +513,4 @@ class BatteryPublisher:
         elif self.report is None or now >= self.next_report:
             self.next_report = now + REPORT_INTERVAL_S
             self.report = packet_from_metrics({}, now, 'profile_required')
-        return self._with_cells(self.report, now)
+        return self._with_sweeps(self.report, now)

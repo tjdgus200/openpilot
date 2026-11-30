@@ -194,47 +194,73 @@ try:
  # normal aged HUD packet and stationary selector through HealthRenderer.
  cells=[3.90]*108
  cells[40],cells[83]=3.82,3.96
+ sensors=[15.5]*15
+ sensors[6]=sensors[11]=17.5
  chart_metrics={'cell_voltages_v':(cells,record['sent']),
-     'module_temps_c':([24.]*15,record['sent']), 'soc_percent':(77.,record['sent']),
+     'module_temps_c':(sensors,record['sent']), 'soc_percent':(77.,record['sent']),
      'max_temp_c':(29.,record['sent']), 'min_temp_c':(23.,record['sent']),
      'dc_charge_80_min':(37.,record['sent'])}
  record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
- def capture_chart(chart_state,fname,expected_y):
+ def capture_chart(chart_state,fname,expected_y,lowest_slot,voltage_summary):
   temperature_texts.clear()
   png=Path(sys.argv[2]).with_name(fname)
   with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
    ui.render_to_file(chart_state,png)
   profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
   assert len(profile_calls)==1
-  chart_titles=[args for text,args,_ in temperature_texts if text=='108셀 전압 · 중앙값 기준 (mV)']
-  assert len(chart_titles)==1 and chart_titles[0][1]==expected_y
-  assert any(text=='최저 #041 · 최대-최소 140 mV' for text,_,_ in temperature_texts)
+  ko=ui.language=='ko'
+  chart_title='108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
+  sensor_summary='15센서 중앙 15.5°C · 최고 T07 17.5°C' if ko else '15 med. 15.5°C / Max T07 17.5°C'
+  chart_titles=[args for text,args,_ in temperature_texts if text==chart_title]
+  header,=chart_titles
+  assert header[1]==expected_y
+  voltage_args,=[args for text,args,_ in temperature_texts if text==voltage_summary]
+  title_end=header[0]+ui._measure_text(chart_title,header[2])[0]
+  summary_start=voltage_args[0]-ui._measure_text(voltage_summary,voltage_args[2])[0]
+  assert title_end+8<=summary_start
+  sensor_args,=[args for text,args,_ in temperature_texts if text==sensor_summary]
+  usage,=[args for _,args,_ in temperature_texts if args[1:3]==(169,28)]
+  separator,=[args for text,args,_ in temperature_texts if text=='|' and args[1:3]==(121,66)]
+  half_width=ui._measure_text(sensor_summary,sensor_args[2])[0]*.5
+  assert usage[0]+5<sensor_args[0]-half_width and sensor_args[0]+half_width+6<separator[0]
   assert all('80%' not in text for text,_,_ in temperature_texts)
   points=profile_calls[0].args[0]
-  assert points[0].x<points[80].x<points[214].x
-  marker=(round((points[80].x+points[81].x)/2*ui.width/1920),
-          round((points[80].y+points[81].y)/2*ui.height/480))
+  i=(lowest_slot-1)*2
+  marker=(round((points[i].x+points[i+1].x)/2*ui.width/1920),
+          round((points[i].y+points[i+1].y)/2*ui.height/480))
   assert Image.open(png).convert('RGB').getpixel(marker)==(255,196,79)
- capture_chart(state,'hud-cell-profile-driving.png',286)
+ capture_chart(state,'hud-cell-profile-driving.png',286,41,'최저 #041 3.820 V · 최대-최소 140 mV')
+ ui.set_display_preferences('en',True)
+ capture_chart(state,'hud-cell-profile-driving-en.png',286,41,'Min #041 3.820 V / Max-min 140 mV')
+ tied=[2.]*107+[4.5]
+ record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(tied,record['sent'])},record['sent'])
+ capture_chart(state,'hud-cell-profile-tied-en.png',286,1,'Min #001 (+106 tied) 2.000 V / Max-min 2500 mV')
+ record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
  car_event.carState.gearShifter='park'
  car_event.carState.vEgo=car_event.carState.vEgoRaw=0.
  add_event('carState',car_event)
  parked=replace(state,speed_kph=0.,gear_text='P',pv5_hud_gear='P')
  ui.set_panel_layout(1)
- capture_chart(parked,'hud-cell-profile-stationary.png',222)
+ capture_chart(parked,'hud-cell-profile-stationary-en.png',222,41,'Min #041 3.820 V / Max-min 140 mV')
+ ui.set_display_preferences('ko',True)
+ capture_chart(parked,'hud-cell-profile-stationary.png',222,41,'최저 #041 3.820 V · 최대-최소 140 mV')
  assert any(text.startswith('P   타이어 좌/우') for text,_,_ in temperature_texts)
  assert any(text.startswith('온도 센서 15개') for text,_,_ in temperature_texts)
+ assert {'T01  15.5°C','T07  17.5°C','T12  17.5°C'}<={text for text,_,_ in temperature_texts}
  car_event.carState.gearShifter='drive'
  car_event.carState.vEgo=car_event.carState.vEgoRaw=state.speed_kph/3.6
  add_event('carState',car_event)
  ui.set_panel_layout(0)
  for wire_values,stamp in ((cells[:-1]+[None],record['sent']), (cells,record['sent']-60.001)):
   temperature_texts.clear()
-  record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(wire_values,stamp)},record['sent'])
+  record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(wire_values,stamp),
+      'module_temps_c':(sensors[:-1]+[None],stamp)},record['sent'])
   with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
    ui.render_to_file(state,Path(sys.argv[2]).with_name('hud-cell-profile-unavailable.png'))
   assert not any(call.args[1]==216 for call in strip.call_args_list)
   assert any(text=='최저 -- · 최대-최소 -- mV' for text,_,_ in temperature_texts)
+  assert any(text=='15센서 요약 --' for text,_,_ in temperature_texts)
+  assert any(text=='29°C' for text,_,_ in temperature_texts)
  record.pop('battery_hud',None)
  ui._draw_text=battery_draw
  # A telemetry gap is an in-place unavailable dashboard, never a panel reopen.
@@ -596,7 +622,7 @@ def main(argv=None):
                 continuous_cutin_notices=False, confirmed_cutin_alert=True, legacy_notice_render_compatible=True,
                 deceleration_details=True, driver_attention_icon=True, popup_hold=True, popup_exit=True,
                 condition_driven_popups=True, steering_angle_limit=True,
-                telemetry_gap_in_place=True, cell_voltage_profile=True,
+                telemetry_gap_in_place=True, cell_voltage_profile=True, module_temperature_profile=True,
                 diagnostics_off=True, physical_device_tested=False,
                 fixture_scope='synthetic eligible lane/control state; real schema, remote adapter and native renderer')
   (args.output / 'bundle-check.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
