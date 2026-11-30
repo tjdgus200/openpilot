@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-charge-graph-n16-20261130-96bbb2ee-be049c",
-  "source_commit": "96bbb2ee1522e3fd92d3dfc4460e535aad84c9e9",
+  "profile": "jetson-pv5-charge-panel-n16-20261130-6b5d737d-1f98f4",
+  "source_commit": "6b5d737d0edd0fa1c9308b7fbc94f2a465e7cfdd",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-graph-n16-20261130-96bbb2ee-be049c/host.tar.gz",
-    "sha256": "be049c63f24e5b920cd3b9189d7ad97d9b6cbab509a3cc25e7e3daa62f6af155",
-    "size": 70215866
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-panel-n16-20261130-6b5d737d-1f98f4/host.tar.gz",
+    "sha256": "1f98f4e1ccd926b546eac186eb71e77c9c6ef65fcaf0777235af61bd1061a073",
+    "size": 70219924
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-charge-graph-light-speed-2-20261130-e4eaef6f-d5c814",
-  "source_commit": "e4eaef6f2f0819002c58ec418d52dca78e93a034",
+  "profile": "jetson-pv5-charge-panel-light-speed-2-20261130-58a2db3e-dbd812",
+  "source_commit": "58a2db3e748d7e28a9fda67f506c167ec15bdc07",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-graph-light-speed-2-20261130-e4eaef6f-d5c814/host.tar.gz",
-    "sha256": "d5c8140e9cd807d88cce26f6e0f377a0ec64fdceff7ec8a1430a21ae71bf36c7",
-    "size": 70215657
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-panel-light-speed-2-20261130-58a2db3e-dbd812/host.tar.gz",
+    "sha256": "dbd812c7b2d59d6dc1592417bf4a126c66541173f2bdb03cc50adecea730032c",
+    "size": 70219674
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",

@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-charge-graph-ctv3m-20261130-f1177195-d2e73c",
-  "source_commit": "f11771958961d92309d13f4d6b807576e11dc810",
+  "profile": "jetson-pv5-charge-panel-ctv3m-20261130-c98518e1-c8ceaf",
+  "source_commit": "c98518e1ad797c9791c8305c73c629a206ae508e",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-graph-ctv3m-20261130-f1177195-d2e73c/host.tar.gz",
-    "sha256": "d2e73c628594de71dcc926458af2e7031d9a4191d085b0b9f6cfc9a09149bb58",
-    "size": 70215649
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-panel-ctv3m-20261130-c98518e1-c8ceaf/host.tar.gz",
+    "sha256": "c8ceaffbb5bff571e89da6d869b18bacdda78096301d7212cb3e76c4f3bb4cff",
+    "size": 70219660
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",
