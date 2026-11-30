@@ -203,7 +203,7 @@ try:
      'can_pack_power_kw':(+15.2964,record['sent']), 'can_soc_2fa_percent':(77.5,record['sent']),
      'can_soc_235_percent':(76.1,record['sent'])}
  record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
- def assert_can_readouts(png,soc_2fa,soc_235,power,source='CAN',parked=False):
+ def assert_can_readouts(png,soc_235,power,source='CAN',parked=False):
   with Image.open(png) as frame:
    rgb=frame.convert('RGB')
   def visible(left,right,y):
@@ -215,23 +215,24 @@ try:
    return next((args for shown,args,kwargs in temperature_texts if shown==text and args[1]==y),None)
   panel_left=ui._information_panel_x(hud_health.NAVI_LIVE_PANEL_X)
   temperature_left=panel_left+hud_health.NAVI_LIVE_PANEL_W*.36
-  for identifier,value,y in (('CAN SOC 0x2FA',soc_2fa,111),('CAN SOC 0x235',soc_235,140)):
-   label=observed(identifier,y)
-   digits=observed(value,y)
-   assert label and digits
-   label_end=label[0]+ui._measure_text(identifier,label[2])[0]
-   value_start=digits[0]-ui._measure_text(value,digits[2])[0]
-   assert panel_left<label[0]<label_end+6<value_start<digits[0]<temperature_left
-   assert visible(label[0],label_end,y) and visible(value_start,digits[0],y)
+  identifier='배터리 잔량' if ui.language=='ko' else 'Battery SOC'
+  label=observed(identifier,76)
+  digits=observed(soc_235,76)
+  assert label and digits
+  label_end=label[0]+ui._measure_text(identifier,label[2])[0]
+  value_start=digits[0]-ui._measure_text(soc_235,digits[2])[0]
+  assert panel_left<label[0]<label_end+6<value_start<digits[0]<temperature_left
+  assert visible(label[0],label_end,76) and visible(value_start,digits[0],76)
+  assert not any(text.startswith('CAN SOC ') for text,_,_ in temperature_texts)
   power_y=219 if parked else 201
   power_args=observed(power,power_y)
-  label_text = ('CAN 팩 전력 추정' if ui.language=='ko' else 'Estimated CAN pack power') if source=='CAN' else (
+  label_text = ('실시간 전력' if ui.language=='ko' else 'Live pack power') if source=='CAN' else (
       'OBD 전체 회생 전력' if ui.language=='ko' else 'OBD Total regeneration')
   label_args=observed(label_text,power_y)
   assert power_args and label_args
   assert label_args[0]+ui._measure_text(label_text,label_args[2])[0]+8 < power_args[0]-ui._measure_text(power,power_args[2])[0]
   if source=='CAN':
-   assert observed('-30.5 kW',power_y) is None
+   assert observed('-30.50 kW',power_y) is None
  def capture_chart(chart_state,fname,expected_y,lowest_slot,voltage_summary):
   temperature_texts.clear()
   png=Path(sys.argv[2]).with_name(fname)
@@ -239,8 +240,8 @@ try:
    ui.render_to_file(chart_state,png)
   profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
   assert len(profile_calls)==1
-  assert_can_readouts(png,'77.5%','76.1%','+15.2964 kW',parked=expected_y==222)
-  assert any(text=='77%' and args[1]==76 for text,args,_ in temperature_texts)
+  assert_can_readouts(png,'76.1%','15.30 kW',parked=expected_y==222)
+  assert not any(text in ('77%', '77.5%') and args[1]==76 for text,args,_ in temperature_texts)
   ko=ui.language=='ko'
   chart_title='108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
   sensor_summary='15센서 중앙 15.5°C · 최고 T07 17.5°C' if ko else '15 med. 15.5°C / Max T07 17.5°C'
@@ -300,15 +301,15 @@ try:
      'can_soc_2fa_percent':(77.5,record['sent']-.501)},record['sent'])
  partial_png=Path(sys.argv[2]).with_name('hud-can-battery-partial.png')
  ui.render_to_file(state,partial_png)
- assert_can_readouts(partial_png,'--%','76.53125%','-0.0001 kW')
- assert any(text=='77.125%' and args[1]==76 for text,args,_ in temperature_texts)
+ assert_can_readouts(partial_png,'76.53%','0.00 kW')
+ assert not any(text=='77.125%' and args[1]==76 for text,args,_ in temperature_texts)
  temperature_texts.clear()
  can_estimates=record['battery_hud']['can_estimates']
  can_estimates['can_pack_power_kw']['age_s']=.501
  can_estimates['can_soc_235_percent']['age_s']=.501
  expired_png=Path(sys.argv[2]).with_name('hud-can-battery-expired.png')
  ui.render_to_file(state,expired_png)
- assert_can_readouts(expired_png,'--%','--%','-30.5 kW',source='OBD')
+ assert_can_readouts(expired_png,'--%','-30.50 kW',source='OBD')
  record.pop('battery_hud',None)
  ui._draw_text=battery_draw
  # A telemetry gap is an in-place unavailable dashboard, never a panel reopen.
@@ -671,7 +672,7 @@ def main(argv=None):
                 deceleration_details=True, driver_attention_icon=True, popup_hold=True, popup_exit=True,
                 condition_driven_popups=True, steering_angle_limit=True,
                 telemetry_gap_in_place=True, cell_voltage_profile=True, module_temperature_profile=True,
-                can_soc_candidates=True, can_pack_power_estimate=True,
+                can_soc_235=True, can_live_pack_power=True,
                 diagnostics_off=True, physical_device_tested=False,
                 fixture_scope='synthetic eligible lane/control state; real schema, remote adapter and native renderer')
   (args.output / 'bundle-check.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

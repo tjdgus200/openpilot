@@ -26,6 +26,7 @@ VOLTAGE_ADDRESS = 0x120
 CURRENT_SOC_ADDRESS = 0x2FA
 SECOND_SOC_ADDRESS = 0x235
 BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS))
+POWER_BROADCASTS = frozenset((VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS))
 MAX_POWER_PAIR_GAP_S = 0.1
 CAN_VOLTAGE_RANGE_V = 280, 500
 CAN_CURRENT_LIMIT_DECIAMPS = 10000
@@ -218,8 +219,10 @@ class PassiveDecoder:
 
 class BatterySweeps:
     """Collect PV5 battery broadcasts using the CAN event's clock."""
-    def __init__(self, admitted_at):
+    def __init__(self, admitted_at, *, power_only=False):
         self.admitted_at = admitted_at
+        self.power_only = power_only
+        self.broadcasts = POWER_BROADCASTS if power_only else BATTERY_BROADCASTS
         self.last_event_stamp = -1.
         self.first_stamp = None
         self.pages = {}
@@ -240,7 +243,7 @@ class BatterySweeps:
             if index >= 512:
                 break
             address = frame.address
-            if address not in BATTERY_BROADCASTS or frame.src != 0:
+            if address not in self.broadcasts or frame.src != 0:
                 continue
             data = bytes(frame.dat)
             if address == CELL_ADDRESS:
@@ -259,7 +262,8 @@ class BatterySweeps:
                 self.voltage_sample = None
                 self.scalar_samples.pop('can_pack_power_kw', None)
         elif address == CURRENT_SOC_ADDRESS:
-            self._feed_soc('can_soc_2fa_percent', data[15] * 5, stamp)
+            if not self.power_only:
+                self._feed_soc('can_soc_2fa_percent', data[15] * 5, stamp)
             self.scalar_samples.pop('can_pack_power_kw', None)
             current_raw = int.from_bytes(data[8:10], 'little', signed=True)
             if self.voltage_sample is None or abs(current_raw) > CAN_CURRENT_LIMIT_DECIAMPS:
@@ -505,7 +509,7 @@ class BatteryPublisher:
         if not enabled:
             self.close(keep_can=True)
             return None
-        if vehicle != self.vehicle:
+        if vehicle != self.vehicle or (self.sweeps is not None and self.sweeps.power_only):
             self.close(keep_can=True)
             self.vehicle = vehicle
         if vehicle != 'KIA_PV5' or not receive_cells:
@@ -588,3 +592,13 @@ class BatteryPublisher:
             self.next_report = now + REPORT_INTERVAL_S
             self.report = packet_from_metrics({}, now, 'profile_required')
         return self._with_can_battery(self.report, now)
+
+    def live_power(self, now, *, clock):
+        """Send only fresh CAN power outside screen 8 using the same receive slot."""
+        if self.sweeps is None or not self.sweeps.power_only:
+            self.close(keep_can=True)
+            self.vehicle = 'KIA_PV5'
+            self.sweeps = BatterySweeps(clock(), power_only=True)
+        now = self._drain_can(now, clock)
+        packet = packet_from_metrics(self.sweeps.scalar_samples, now, 'receiving')
+        return packet if 'can_estimates' in packet else None

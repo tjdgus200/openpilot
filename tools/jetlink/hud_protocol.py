@@ -242,23 +242,28 @@ class SnapshotBuilder:
   def battery_snapshot(self, now):
     try:
       from openpilot.selfdrive.carrot.cluster.cluster_config import (
-        CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_PARAM, normalize_cluster_screen_mode,
+        CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI,
+        CLUSTER_SCREEN_MODE_PARAM, normalize_cluster_screen_mode,
       )
-      enabled = normalize_cluster_screen_mode(self.params.get(CLUSTER_SCREEN_MODE_PARAM)) == CLUSTER_SCREEN_MODE_BATTERY
-      if not enabled:
+      mode = normalize_cluster_screen_mode(self.params.get(CLUSTER_SCREEN_MODE_PARAM))
+      details = mode == CLUSTER_SCREEN_MODE_BATTERY
+      cp = self.sm['carParams']
+      vehicle = cp.carFingerprint
+      live_pv5 = (vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False
+                  and getattr(self.sm, 'valid', {}).get('carParams') is True)
+      power_only = live_pv5 and mode not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI) and not details
+      if not (details or power_only):
         if self.battery is not None and self.battery.vehicle is not None:
           # Pause decoding; MSGQ cannot reclaim a reader slot on each toggle.
           self.battery.close(keep_can=True)
         return None
       if now < self.battery_retry_at:
-        return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
+        return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}} if details else None
       if self.battery is None:
         from hud_battery import BatteryPublisher
         self.battery = BatteryPublisher()
-      cp = self.sm['carParams']
-      vehicle = cp.carFingerprint
-      live_pv5 = (vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False
-                  and getattr(self.sm, 'valid', {}).get('carParams') is True)
+      if power_only:
+        return self.battery.live_power(now, clock=time.monotonic)
       return self.battery.update(vehicle, True, now, clock=time.monotonic, receive_cells=live_pv5)
     except Exception:
       # Optional battery telemetry must not expire the other HUD services.

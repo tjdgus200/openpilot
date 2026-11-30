@@ -27,8 +27,8 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    CAN_SOC_FIELDS, BatteryPanelData, ChargeHistory, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
-    format_module_temperature, module_temperature_profile, panel_labels,
+    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
+    format_module_temperature, format_pack_power_kw, format_soc_percent, module_temperature_profile, panel_labels,
 )
 
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
@@ -4315,8 +4315,8 @@ class ClusterUiRenderer:
         self._draw_text('배터리 유입 전력 (kW)' if ko else 'Battery input power (kW)', left, 66, 22, theme.text)
         first_power = history.samples[0].power_kw
         now_power = history.current.power_kw
-        first_power = '--' if first_power is None else f'{first_power:.1f}'
-        now_power = '--' if now_power is None else f'{now_power:.1f}'
+        first_power = format_pack_power_kw(first_power)
+        now_power = format_pack_power_kw(now_power)
         start_label, now_label = ('시작', '현재') if ko else ('Start', 'Now')
         self._draw_text(f'{start_label} {first_power} kW', right - 210, 66, 20, theme.muted, anchor='right')
         self._draw_text(f'{now_label} {now_power} kW', right, 66, 22, power_color, anchor='right')
@@ -4422,7 +4422,7 @@ class ClusterUiRenderer:
         self._rounded_rect(x, 1, width, DESIGN_HEIGHT - 2, 10, theme.panel_bg, theme.faint, 1)
         # The Jetson health overlay may use the top of either panel.
         self._draw_text('충전 요약' if ko else 'Charging summary', left, 91, 30, theme.text)
-        self._draw_text('배터리 유입 기준 추정 · 실차 미검증' if ko else 'Estimated at the battery · Vehicle unverified',
+        self._draw_text('충전량은 배터리 유입 전력을 적산해 계산' if ko else 'Energy integrated from pack input power',
                         left, 123, 20, theme.muted)
 
         def reading(value, unit, spec):
@@ -4431,7 +4431,7 @@ class ClusterUiRenderer:
         accent = (90, 226, 208) if theme.is_dark else (0, 104, 90)
         kpis = (
             ('관측 충전량' if ko else 'Observed energy', reading(history.observed_energy_kwh, 'kWh', '.2f')),
-            ('최대 유입 전력' if ko else 'Peak input power', reading(history.peak_input_kw, 'kW', '.1f')),
+            ('최대 유입 전력' if ko else 'Peak input power', f'{format_pack_power_kw(history.peak_input_kw)} kW'),
         )
         for index, (label, value) in enumerate(kpis):
             card_x = left + index * (card_width + 16)
@@ -4439,17 +4439,16 @@ class ClusterUiRenderer:
             self._draw_text(label, card_x + 18, 174, 22, theme.muted)
             self._draw_text(value, card_x + 18, 222, 46, theme.muted if value.startswith('--') else accent)
 
-        def soc_text(name):
-            value = data.value(name) if history.park_confirmed else None
-            return f"{str(value).removesuffix('.0')}%" if value is not None else '--%'
-
+        soc = data.value(PV5_CAN_SOC_FIELD) if history.park_confirmed else None
+        soc_text = format_soc_percent(soc)
         cells = data.can_cell_voltages_v if history.park_confirmed else None
         cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
         minimum, maximum = history.current.temp_min_c, history.current.temp_max_c
         spread = format_module_temperature(maximum - minimum) if minimum is not None and maximum is not None else '--°C'
         metrics = (
-            ('잔량 추정 A' if ko else 'Estimated SOC A', soc_text(CAN_SOC_FIELDS[0][0])),
-            ('잔량 추정 B' if ko else 'Estimated SOC B', soc_text(CAN_SOC_FIELDS[1][0])),
+            ('배터리 잔량' if ko else 'Battery SOC', soc_text),
+            ('실시간 전력' if ko else 'Live pack power',
+             f"{format_pack_power_kw(data.value('can_pack_power_kw') if history.park_confirmed else None)} kW"),
             ('팩 온도차 (15센서)' if ko else 'Pack temperature spread', spread),
             ('셀 전압차 (108셀)' if ko else 'Cell voltage spread (108 cells)', reading(cell_spread, 'mV', '.0f')),
         )
@@ -4458,7 +4457,10 @@ class ClusterUiRenderer:
             row_y = 273 + (index // 2) * 81
             rl.draw_line_ex(rl.Vector2(card_x, row_y), rl.Vector2(card_x + card_width, row_y), 1, rl_color(theme.faint))
             self._draw_text(label, card_x + 4, row_y + 20, 21, theme.muted)
-            self._draw_text(value, card_x + 4, row_y + 51, 31, theme.muted if value.startswith('--') else theme.text)
+            color = theme.muted if value.startswith('--') else theme.text
+            if index == 1 and value.startswith('-') and value != '-- kW':
+                color = (80, 235, 140) if theme.is_dark else (0, 110, 64)
+            self._draw_text(value, card_x + 4, row_y + 51, 31, color)
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
@@ -4599,33 +4601,19 @@ class ClusterUiRenderer:
         self._rounded_rect(x, 1.0, width, DESIGN_HEIGHT - 2.0, 10.0, theme.panel_bg, theme.faint, 1.0)
         self._draw_text(labels['title'], left, 32, 27, theme.text)
 
-        def number(name, decimals=0, suffix='', signed=False):
+        def number(name, decimals=0, suffix=''):
             value = data.value(name)
             if value is None:
                 return '--' + suffix
-            spec = f'+.{decimals}f' if signed else f'.{decimals}f'
-            return format(value, spec) + suffix
+            return format(value, f'.{decimals}f') + suffix
 
         # Top-right diagnostics can cover the heading. Keep SOC within its own
         # column, alongside temperatures and above the existing trip usage.
         soc_right = x + width * .35
-        soc_rows = (
-            ('soc_percent', labels['soc'], 76, 20, 25.),
-            *((name, f'CAN SOC {address}', y, 17, 20.)
-              for (name, address), y in zip(CAN_SOC_FIELDS, (111, 140), strict=True)),
-        )
-        for name, label, y, label_size, size in soc_rows:
-            soc = data.value(name)
-            # Display native decimal values without rounding or truncating the digits.
-            digits = str(soc) if soc is not None else '--'
-            if name == 'soc_percent':
-                digits = digits.removesuffix('.0')
-            shown = f'{digits}%'
-            if len(shown) > 7:
-                space = soc_right - left - self._measure_text(label, label_size)[0] - 10
-                size *= min(1., space / self._measure_text(shown, size)[0])
-            self._draw_text(label, left, y, label_size, theme.muted)
-            self._draw_text(shown, soc_right, y, size, theme.text, anchor='right')
+        soc = data.value(PV5_CAN_SOC_FIELD)
+        shown = format_soc_percent(soc)
+        self._draw_text(labels['soc'], left, 76, 20, theme.muted)
+        self._draw_text(shown, soc_right, 76, 25., theme.text, anchor='right')
         # Reserve two equal temperature columns; keep the original large type
         # even for signed/three-digit values, separately from SOC/trip usage.
         temperature_left = x + width * 0.36
@@ -4663,13 +4651,12 @@ class ClusterUiRenderer:
         self._draw_text(sensor_summary, x + width * .48, 169, 15, theme.muted, anchor='center')
         power = data.value('can_pack_power_kw')
         if power is not None:
-            power_text = f'{power:+.4f} kW'
             power_label = labels['can_power']
         else:
             power = data.value('pack_power_kw')
-            power_text = '-- kW' if power is None else f'{power:.1f} kW'
             power_label = 'OBD ' + (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else
                                     labels['regeneration'] if power is not None and power < 0 else labels['consumption'])
+        power_text = f'{format_pack_power_kw(power)} kW'
         mode = data.value('thermal_mode')
         mode_text = labels.get(mode, '--')
         rows = (
@@ -4686,7 +4673,7 @@ class ClusterUiRenderer:
             rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1.0, rl_color(theme.faint))
             # Reserve a fixed right column so English/Korean labels cannot overlap values.
             self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
-            color = (80, 235, 140) if index == 0 and power is not None and power < 0 else theme.text
+            color = (80, 235, 140) if index == 0 and power is not None and value.startswith('-') else theme.text
             if index == 1:
                 color = battery_temperature_color(data.value('coolant_inlet_c'))
                 if not theme.is_dark:

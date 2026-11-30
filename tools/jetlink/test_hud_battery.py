@@ -372,7 +372,7 @@ def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypat
     state = replace(standby_state(), battery=panel_from_wire(packet_from_metrics(metrics, 10)))
     ui._draw_battery_panel(state)
     text, args = next((text, args) for text, args in texts if args[1] == 201 and text.endswith(' kW'))
-    assert text == ('-- kW' if power is None else f'{power:.1f} kW')
+    assert text == ('-- kW' if power is None else f'{power:.2f} kW')
     assert (args[3] == (80, 235, 140)) == green
     assert not any('80%' in text for text, _ in texts)
     assert not any('5분' in text for text, _ in texts)

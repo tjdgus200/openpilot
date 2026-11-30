@@ -332,6 +332,38 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(len(self.opens), 1)
         builder.params.get = lambda _: b'0'
         self.assertIsNone(builder.battery_snapshot(100.01))
+        self.assertTrue(self.source.sweeps.power_only)
+
+    def test_non_battery_driving_mode_sends_only_fresh_pack_power(self):
+        builder = SnapshotBuilder.__new__(SnapshotBuilder)
+        builder.battery, builder.battery_retry_at = self.source, 0.
+        builder.params = NS(get=lambda _: b'0')
+        class Source(dict):
+            valid = {'carParams': True}
+        builder.sm = Source(carParams=NS(carFingerprint='KIA_PV5', notCar=False))
+        self.assertIsNone(builder.battery_snapshot(self.now))
+        self.queue.extend((
+            event(100.01, voltage_frame(389), frame(page(1)), second_soc_frame(136)),
+            event(100.02, current_frame(-123, soc=131)),
+        ))
+        self.now = 100.03
+        wire = builder.battery_snapshot(self.now)
+        self.assertFalse(wire['fields'])
+        self.assertEqual(set(wire['can_estimates']), {'can_pack_power_kw'})
+        self.assertEqual(remote_panel((150., {'sent': self.now, 'battery_hud': wire}), 150.).value('can_pack_power_kw'),
+                         -4.7847)
+        self.assertFalse(self.source.sweeps.pages)
+        self.assertEqual(self.source.next_profile, 0.)
+        self.assertEqual(self.source.next_ble_read, 0.)
+        self.now = 100.52
+        self.assertIsNone(builder.battery_snapshot(self.now))
+
+        builder.params.get = lambda _: b'8'
+        builder.battery_snapshot(self.now)
+        self.assertFalse(self.source.sweeps.power_only)
+        self.assertEqual(len(self.opens), 1)
+        builder.params.get = lambda _: b'6'
+        self.assertIsNone(builder.battery_snapshot(self.now))
         self.assertIsNone(self.source.sweeps)
 
     def test_passive_scalars_follow_each_current_at_full_precision(self):
@@ -360,7 +392,7 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(panel.value('can_pack_power_kw'), -4.6827)
         self.assertEqual(panel.value('can_soc_2fa_percent'), 65.)
         self.assertEqual(panel.value('can_soc_235_percent'), 68.)
-        self.assertEqual(panel.status, 'unverified')
+        self.assertEqual(panel.status, 'receiving')
         self.assertIsNone(remote_panel((500., remote_wire), 500.48).value('can_pack_power_kw'))
         self.assertFalse(self.poll(101.3).get('can_estimates', {}))
         self.assertEqual(len(self.opens), 1)

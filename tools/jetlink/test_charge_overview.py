@@ -22,7 +22,7 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   data = BatteryPanelData(
     fields=(('can_soc_2fa_percent', 49., .05), ('can_soc_235_percent', 51.1, .06),
             ('max_temp_c', 68., .25), ('min_temp_c', 60., .25), ('coolant_inlet_c', 4., .25),
-            ('cell_delta_mv', 99., .25), ('soc_percent', 76., .25)),
+            ('cell_delta_mv', 99., .25), ('soc_percent', 76., .25), ('can_pack_power_kw', -58.234, .1)),
     can_cell_voltages_v=(3.901,) * 107 + (3.94,),
   )
   state = replace(standby_state(), battery=data)
@@ -32,13 +32,13 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
 
   ui._draw_charge_overview(state, history())
-  labels = (('충전 요약', '관측 충전량', '최대 유입 전력', '잔량 추정 A', '잔량 추정 B', '팩 온도차 (15센서)', '셀 전압차 (108셀)')
+  labels = (('충전 요약', '관측 충전량', '최대 유입 전력', '배터리 잔량', '실시간 전력', '팩 온도차 (15센서)', '셀 전압차 (108셀)')
             if language == 'ko' else
-            ('Charging summary', 'Observed energy', 'Peak input power', 'Estimated SOC A', 'Estimated SOC B',
+            ('Charging summary', 'Observed energy', 'Peak input power', 'Battery SOC', 'Live pack power',
              'Pack temperature spread', 'Cell voltage spread (108 cells)'))
   assert set(labels).issubset(texts)
-  assert {'4.25 kWh', '63.2 kW', '49%', '51.1%', '3°C', '39 mV'}.issubset(texts)
-  assert not {'58.2 kW', '68°C', '60°C', '21.5°C', '18.5°C', '4°C', '99 mV', '76%'}.intersection(texts)
+  assert {'4.25 kWh', '63.20 kW', '-58.23 kW', '51.1%', '3°C', '39 mV'}.issubset(texts)
+  assert not {'58.2 kW', '68°C', '60°C', '21.5°C', '18.5°C', '4°C', '99 mV', '76%', '49%'}.intersection(texts)
   panel_x = ui._information_panel_x(r.NAVI_LIVE_PANEL_X)
   for x, y, size in texts.values():
     assert panel_x <= x < panel_x + r.NAVI_LIVE_PANEL_W
@@ -46,8 +46,8 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
 
   texts.clear()
   ui._draw_charge_overview(state, history(park_confirmed=False))
-  assert {'4.25 kWh', '63.2 kW', '--%', '--°C', '-- mV'}.issubset(texts)
-  assert not {'49%', '51.1%', '3°C', '39 mV'}.intersection(texts)
+  assert {'4.25 kWh', '63.20 kW', '-- kW', '--%', '--°C', '-- mV'}.issubset(texts)
+  assert not {'49%', '51.1%', '-58.23 kW', '3°C', '39 mV'}.intersection(texts)
 
   texts.clear()
   history_without_inputs = replace(history(), observed_energy_kwh=None, peak_input_kw=None)

@@ -9,7 +9,8 @@ BATTERY_HOLD_S = 60.0
 CAN_MAX_AGE_S = 0.5
 CAN_MODULE_TEMPS_MAX_AGE_S = 2.5
 CAN_CELL_VOLTAGES_MAX_AGE_S = 2.5
-CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), ('can_soc_235_percent', '0x235'))
+PV5_CAN_SOC_FIELD = 'can_soc_235_percent'
+CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235'))
 PASSIVE_CAN_SCALARS = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
 CHARGE_MODES = frozenset(('off', 'ac', 'dc'))
@@ -45,6 +46,20 @@ def finite_number(value):
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     except OverflowError:
         return False
+
+
+def format_pack_power_kw(value):
+    if value is None:
+        return '--'
+    text = f'{value:.2f}'
+    return '0.00' if text == '-0.00' else text
+
+
+def format_soc_percent(value):
+    if value is None:
+        return '--%'
+    digits = f'{value:.2f}'.rstrip('0').rstrip('.')
+    return f'{digits}%'
 
 
 def battery_temperature_color(value):
@@ -147,7 +162,7 @@ def panel_from_wire(record, elapsed_s=0.0):
     if status not in ('waiting', 'profile_required', 'receiving'):
         status = 'waiting'
     if accepted:
-        status = 'unverified' if any(name in PASSIVE_CAN_SCALARS or name in pending for name, _, _ in accepted) else 'receiving'
+        status = 'unverified' if any(name in pending for name, _, _ in accepted) else 'receiving'
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
     return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at,
@@ -500,7 +515,7 @@ def panel_labels(data, language='en'):
     has_can = any(name in PASSIVE_CAN_SCALARS for name, _, _ in data.fields)
     if language == 'ko':
         return {
-            'title': '배터리 종합', 'soc': 'OBD 잔량', 'can_power': 'CAN 팩 전력 추정', 'maximum': '최고 온도',
+            'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '실시간 전력', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 입구',
             'charging_power': '배터리 충전 전력',
@@ -513,7 +528,7 @@ def panel_labels(data, language='en'):
         }
     if language == 'zh':
         return {
-            'title': '电池信息', 'soc': 'OBD 电量', 'can_power': 'CAN 电池组功率估算', 'maximum': '最高温度',
+            'title': '电池信息', 'soc': '电池电量', 'can_power': '实时功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液入口',
             'charging_power': '电池充电功率',
@@ -525,7 +540,7 @@ def panel_labels(data, language='en'):
             'heating': '加热中', 'mixed': '冷却与加热运行',
         }
     return {
-        'title': 'Battery overview', 'soc': 'OBD charge', 'can_power': 'Estimated CAN pack power', 'maximum': 'Maximum temp',
+        'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Live pack power', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant inlet',
         'charging_power': 'Battery charge power',

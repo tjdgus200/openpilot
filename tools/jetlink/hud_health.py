@@ -9,8 +9,9 @@ from host_health import STATUS
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
-from cluster_battery import ChargeSession, remote_panel, StationaryBatteryView, valid_value
-from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO
+from cluster_battery import ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, format_pack_power_kw, remote_panel, valid_value
+from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
+                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
                               TOP_STATUS_CENTER_Y,
@@ -33,8 +34,8 @@ class TripSocUsage:
     self.initial = None
 
   def update(self, data, fresh_vehicle):
-    value = data.value('soc_percent')
-    if not fresh_vehicle or not valid_value('soc_percent', value):
+    value = data.value(PV5_CAN_SOC_FIELD)
+    if not fresh_vehicle or not valid_value(PV5_CAN_SOC_FIELD, value):
       return None
     if self.initial is None:
       self.initial = value
@@ -364,7 +365,7 @@ class HealthRenderer(ClusterUiRenderer):
       self._charge_session = ChargeSession()
     parked = charging_parked(snapshot, now) if battery_screen else False
     history = self._charge_session.update(battery, parked, now)
-    if battery_screen:
+    if battery_screen or battery.value('can_pack_power_kw') is not None or battery.value('pack_power_kw') is not None:
       state = replace(state, battery=battery, charging_history=history)
     if not hasattr(self, '_battery_view'):
       self._battery_view = StationaryBatteryView()
@@ -434,26 +435,28 @@ class HealthRenderer(ClusterUiRenderer):
 
   def _draw_tpms_status(self, state):
     super()._draw_tpms_status(state)
-    if self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY or state.battery is None:
+    if self.screen_mode == CLUSTER_SCREEN_MODE_DEBUG_GRAPH or state.battery is None:
       return
-    if state.battery.value('can_pack_power_kw') is not None:
-      return  # The overview already shows the fresh signed CAN estimate.
-    power = state.battery.value('pack_power_kw')
+    power = state.battery.value('can_pack_power_kw')
+    unit = 'kW'
+    if power is None:
+      power = state.battery.value('pack_power_kw')
+      unit = 'OBD kW'
     if power is None:
       return
 
     # Share the TPMS transform so the reading follows the edge of either driving panel.
     right = TPMS_STATUS_CENTER_X + TPMS_STATUS_ICON_W / 2
     center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
-    unit, unit_size = 'OBD kW', 24
+    unit_size = 24
     unit_width = self._measure_text(unit, unit_size)[0] + 9
-    number = f'{power:.1f}'
+    number = format_pack_power_kw(power)
     width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]
     number_size = SPEED_VALUE_FONT_SIZE * min(1., (258 - unit_width) / max(width, 1.))
     # Move left of the optional lower gauges if the driving panel displays them.
     if state.fuel_gauge is not None or state.urea_gauge is not None:
       right = SIDE_GAUGE_LEFT_CENTER_X - 24
-    color = (80, 235, 140) if power < 0 else WHITE
+    color = (80, 235, 140) if number.startswith('-') else WHITE
     self._draw_text_with_stroke(number, right - unit_width, center_y, number_size,
                                 color, (0, 0, 0), 3, anchor='right')
     self._draw_text_with_stroke(unit, right, center_y + (number_size - unit_size) * .27,

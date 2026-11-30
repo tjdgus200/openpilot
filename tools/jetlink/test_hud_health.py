@@ -120,10 +120,11 @@ def test_park_adds_partial_tpms_and_trip_in_unused_heatmap_row(monkeypatch, layo
 
 
 @pytest.mark.parametrize(('power', 'label', 'color'), [
-  (7.9, '7.9', hud.WHITE),
-  (0., '0.0', hud.WHITE),
-  (-16.4, '-16.4', (80, 235, 140)),
-  (-2000., '-2000.0', (80, 235, 140)),
+  (7.934, '7.93', hud.WHITE),
+  (0., '0.00', hud.WHITE),
+  (-.0001, '0.00', hud.WHITE),
+  (-16.456, '-16.46', (80, 235, 140)),
+  (-500., '-500.00', (80, 235, 140)),
 ])
 @pytest.mark.parametrize('lower_gauge', [None, .42])
 def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, color, lower_gauge):
@@ -132,19 +133,19 @@ def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, col
   monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_tpms_status', lambda *_: calls.append('tpms'))
   renderer._draw_text_with_stroke = lambda *args, **kw: calls.append((args, kw))
   renderer._measure_text = lambda text, size: (len(text) * size * .6, size)
-  state = NS(battery=BatteryPanelData((('pack_power_kw', power, 0.),)),
+  state = NS(battery=BatteryPanelData((('can_pack_power_kw', power, 0.), ('pack_power_kw', -20., 0.))),
              fuel_gauge=lower_gauge, urea_gauge=None)
 
   renderer._draw_tpms_status(state)
 
   assert calls[0] == 'tpms'
   (value, value_anchor), (unit, unit_anchor) = calls[1:]
-  assert [value[0], unit[0]] == [label, 'OBD kW']
+  assert [value[0], unit[0]] == [label, 'kW']
   assert value[4] == unit[4] == color
   assert value_anchor == unit_anchor == {'anchor': 'right'}
   assert unit[1] == (hud.TPMS_STATUS_CENTER_X + hud.TPMS_STATUS_ICON_W / 2 if lower_gauge is None
                      else hud.SIDE_GAUGE_LEFT_CENTER_X - 24)
-  assert value[1] < unit[1] - renderer._measure_text('OBD kW', unit[3])[0]
+  assert value[1] < unit[1] - renderer._measure_text('kW', unit[3])[0]
   assert value[1] - renderer._measure_text(label, value[3])[0] >= unit[1] - 258.01
   tpms_top = hud.TPMS_STATUS_CAR_CENTER_Y - hud.TPMS_STATUS_ICON_H / 2
   for _, _, y, size, _, _, stroke in (value, unit):
@@ -175,22 +176,24 @@ def test_pack_power_shares_battery_panel_snapshot_and_expires(monkeypatch):
   state = standby_state()
 
   renderer.render(state)
-  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.9', 'OBD kW']
+  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.90', 'OBD kW']
 
   draws.clear()
   record['battery_hud']['can_estimates'] = {'can_pack_power_kw': {'value': 0., 'age_s': 0.}}
   renderer.render(state)
-  assert records[-1].value('can_pack_power_kw') == 0. and draws == ['tpms']
+  assert records[-1].value('can_pack_power_kw') == 0. and draws == ['tpms', '0.00', 'kW']
 
   draws.clear()
   record['battery_hud']['can_estimates']['can_pack_power_kw']['age_s'] = .501
   renderer.render(state)
-  assert records[-1].value('can_pack_power_kw') is None and draws == ['tpms', '7.9', 'OBD kW']
+  assert records[-1].value('can_pack_power_kw') is None and draws == ['tpms', '7.90', 'OBD kW']
 
   renderer.set_screen_mode(hud.CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
+  record['battery_hud'] = packet_from_metrics({'can_pack_power_kw': (-12.345, 100.)}, 100.)
   draws.clear()
   renderer.render(state)
-  assert draws == ['tpms']
+  assert draws == ['tpms', '-12.35', 'kW']
+  record['battery_hud'] = packet
 
   renderer.set_screen_mode(hud.CLUSTER_SCREEN_MODE_BATTERY)
   draws.clear()
@@ -255,12 +258,12 @@ def test_reverse_replaces_forward_view_keeps_alert_order_and_releases_on_snapsho
 def test_trip_soc_uses_first_valid_observation_and_survives_missing_data():
   trip = hud.TripSocUsage()
   def panel(value, now=100.):
-    return panel_from_wire(packet_from_metrics({'soc_percent': (value, 100.)}, now))
+    return panel_from_wire(packet_from_metrics({hud.PV5_CAN_SOC_FIELD: (value, 100.), 'soc_percent': (99., 100.)}, now))
   assert trip.update(panel(90.), False) is None and trip.initial is None
   assert trip.update(BatteryPanelData(), True) is None and trip.initial is None
   assert trip.update(panel(77.), True) == 0.
   assert trip.update(panel(74.5), True) == 2.5
-  assert trip.update(panel(74.5, 160.01), True) is None
+  assert trip.update(panel(74.5, 100.51), True) is None
   assert trip.update(BatteryPanelData(), False) is None
   assert trip.initial == 77.
   assert trip.update(panel(73.), True) == 4.
@@ -273,7 +276,7 @@ def test_trip_soc_uses_first_valid_observation_and_survives_missing_data():
 @pytest.mark.parametrize('value', [True, '77', -1., 101., float('nan'), float('inf')])
 def test_invalid_trip_soc_cannot_set_initial_value(value):
   trip = hud.TripSocUsage()
-  assert trip.update(BatteryPanelData((('soc_percent', value, 0.),)), True) is None
+  assert trip.update(BatteryPanelData(((hud.PV5_CAN_SOC_FIELD, value, 0.),)), True) is None
   assert trip.initial is None
 
 
@@ -281,8 +284,8 @@ def test_trip_soc_zero_is_valid_and_renderer_recreation_preserves_session(monkey
   trip = hud.TripSocUsage()
   monkeypatch.setattr(hud.HealthRenderer, '_trip_soc', trip)
   first, second = object.__new__(hud.HealthRenderer), object.__new__(hud.HealthRenderer)
-  assert first._trip_soc.update(BatteryPanelData((('soc_percent', 0., 0.),)), True) == 0.
-  assert second._trip_soc.update(BatteryPanelData((('soc_percent', 1., 0.),)), True) == -1.
+  assert first._trip_soc.update(BatteryPanelData(((hud.PV5_CAN_SOC_FIELD, 0., 0.),)), True) == 0.
+  assert second._trip_soc.update(BatteryPanelData(((hud.PV5_CAN_SOC_FIELD, 1., 0.),)), True) == -1.
   assert trip.initial == 0.
 
 
@@ -317,7 +320,7 @@ def test_trip_soc_renderer_uses_only_valid_fresh_remote_data(monkeypatch):
     return clock[0], {'sent': clock[0], 'received': {'carState': clock[0]-.01},
                       'events': {'carState': 'present'}, 'alive': {'carState': True},
                       'valid': {'carState': True},
-                      'battery_hud': packet_from_metrics({'soc_percent': (soc[0], clock[0])}, clock[0])}
+                      'battery_hud': packet_from_metrics({hud.PV5_CAN_SOC_FIELD: (soc[0], clock[0])}, clock[0])}
   monkeypatch.setattr(hud_protocol, 'read_snapshot', snapshot)
   monkeypatch.setattr(hud.time, 'monotonic', lambda: clock[0])
   monkeypatch.setattr(hud, '_fresh', lambda *args: {})
