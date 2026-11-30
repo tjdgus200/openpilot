@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-battery-detail-light-speed-2-20261130-6fcbbd74",
-  "source_commit": "6fcbbd744fa752ed546da5d52286117dac08a2d9",
+  "profile": "jetson-pv5-can-soc-power-light-speed-2-20261130-0514cf74",
+  "source_commit": "0514cf7406d59c579e349014a7e37956449a0a8a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-light-speed-2-20261130-6fcbbd74/host.tar.gz",
-    "sha256": "81da9c71b2ca5f0f6a1cb02e0824fdaff5c47f4e91aabf075b5e9b31768ba3fa",
-    "size": 70205698
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-can-soc-power-light-speed-2-20261130-0514cf74/host.tar.gz",
+    "sha256": "1c44991a011383d07f149c8496b8151baf2884083826240fc10d47b0194bfef6",
+    "size": 70208191
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",

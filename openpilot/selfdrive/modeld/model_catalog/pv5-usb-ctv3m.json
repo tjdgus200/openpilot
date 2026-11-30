@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-battery-detail-ctv3m-20261130-015c190a",
-  "source_commit": "015c190afcf70c5a5e7a155c7e17e2f9a5a4627a",
+  "profile": "jetson-pv5-can-soc-power-ctv3m-20261130-5488b6fd",
+  "source_commit": "5488b6fd0fdd7add9ea24f42cf55815b0744b52b",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-ctv3m-20261130-015c190a/host.tar.gz",
-    "sha256": "73550f5a9621adb3da9bb21eddc0a9452321c084a6222881890a6a4f3d586cfe",
-    "size": 70205696
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-can-soc-power-ctv3m-20261130-5488b6fd/host.tar.gz",
+    "sha256": "9fd572fa6eb6c76f3674db4162429af6d049560342a34f87fb3b0c60f3e482a1",
+    "size": 70208173
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",
