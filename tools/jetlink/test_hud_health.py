@@ -139,12 +139,12 @@ def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, col
 
   assert calls[0] == 'tpms'
   (value, value_anchor), (unit, unit_anchor) = calls[1:]
-  assert [value[0], unit[0]] == [label, 'kW']
+  assert [value[0], unit[0]] == [label, 'OBD kW']
   assert value[4] == unit[4] == color
   assert value_anchor == unit_anchor == {'anchor': 'right'}
   assert unit[1] == (hud.TPMS_STATUS_CENTER_X + hud.TPMS_STATUS_ICON_W / 2 if lower_gauge is None
                      else hud.SIDE_GAUGE_LEFT_CENTER_X - 24)
-  assert value[1] < unit[1] - renderer._measure_text('kW', unit[3])[0]
+  assert value[1] < unit[1] - renderer._measure_text('OBD kW', unit[3])[0]
   assert value[1] - renderer._measure_text(label, value[3])[0] >= unit[1] - 258.01
   tpms_top = hud.TPMS_STATUS_CAR_CENTER_Y - hud.TPMS_STATUS_ICON_H / 2
   for _, _, y, size, _, _, stroke in (value, unit):
@@ -175,7 +175,18 @@ def test_pack_power_shares_battery_panel_snapshot_and_expires(monkeypatch):
   state = standby_state()
 
   renderer.render(state)
-  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.9', 'kW']
+  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.9', 'OBD kW']
+
+  draws.clear()
+  record['battery_hud']['can_estimates'] = {'can_pack_power_kw': {'value': 0., 'age_s': 0.}}
+  renderer.render(state)
+  assert records[-1].value('can_pack_power_kw') == 0. and draws == ['tpms']
+
+  draws.clear()
+  record['battery_hud']['can_estimates']['can_pack_power_kw']['age_s'] = .501
+  renderer.render(state)
+  assert records[-1].value('can_pack_power_kw') is None and draws == ['tpms', '7.9', 'OBD kW']
+
   renderer.set_screen_mode(hud.CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
   draws.clear()
   renderer.render(state)

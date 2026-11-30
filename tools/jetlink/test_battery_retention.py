@@ -9,23 +9,55 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools/jetlink'), str(ROOT / 'openpilot/selfdrive/carrot/cluster')]
 from openpilot.selfdrive.carrot import obd_battery as obd
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, METRICS, field_max_age_s, packet_from_metrics, panel_from_wire, panel_labels, remote_panel,
+    ARRAYS, METRICS, PASSIVE_CAN_SCALARS, field_max_age_s, packet_from_metrics, panel_from_wire, panel_labels, remote_panel,
 )
 from hud_battery import BatteryPublisher
 
 
 @pytest.mark.parametrize('name', sorted(METRICS))
-def test_every_metric_has_power_five_second_or_other_sixty_second_expiry(name):
+def test_every_metric_expires_at_its_source_specific_deadline(name):
     value = ('idle' if name == 'thermal_mode' else 'off' if name == 'charge_mode' else
              [3.88] * 108 if name == 'cell_voltages_v' else [0] * 15 if name == 'module_temps_c' else
              420. if name == 'pack_voltage_v' else 1.)
-    ttl = 5. if name == 'pack_power_kw' else 60.
+    ttl = .5 if name in PASSIVE_CAN_SCALARS else 5. if name == 'pack_power_kw' else 60.
     assert field_max_age_s(name) == ttl
     packet = packet_from_metrics({name: (value, 100.)}, 100.)
-    assert name in packet_from_metrics({name: (value, 100.)}, 100. + ttl)['fields']
-    assert name not in packet_from_metrics({name: (value, 100.)}, 100. + ttl + .01)['fields']
+    bucket = 'can_estimates' if name in PASSIVE_CAN_SCALARS else 'fields'
+    assert name in packet_from_metrics({name: (value, 100.)}, 100. + ttl)[bucket]
+    assert name not in packet_from_metrics({name: (value, 100.)}, 100. + ttl + .01).get(bucket, {})
     assert panel_from_wire(packet, ttl).value(name) is not None
     assert panel_from_wire(packet, ttl + .01).value(name) is None
+
+
+def test_v1_wire_preserves_legacy_fields_and_pending_names_with_can_extension():
+    legacy = {'cell_voltages_v': ([3.88] * 108, 100.),
+              'module_temps_c': ([20.] * 15, 100.),
+              'soc_percent': (72., 100.), 'pack_power_kw': (-5., 100.)}
+    can = {'can_pack_power_kw': (-.0399, 100.),
+           'can_soc_2fa_percent': (71.5, 100.), 'can_soc_235_percent': (72.3, 100.)}
+    old_packet = packet_from_metrics(legacy, 100., 'receiving', unverified=('soc_percent',))
+    packet = packet_from_metrics(legacy | can, 100., 'receiving', unverified=('soc_percent', *can))
+    assert {name: item for name, item in packet.items() if name != 'can_estimates'} == old_packet
+    assert set(packet['can_estimates']) == set(can)
+    complete = panel_from_wire(packet)
+    assert complete.status == 'unverified'
+    assert complete.value('soc_percent') == 72.
+    assert complete.value('pack_power_kw') == -5.
+    assert complete.value('can_pack_power_kw') == -.0399
+    assert complete.value('can_soc_235_percent') == 72.3
+    assert panel_from_wire(packet, .51) == panel_from_wire(old_packet, .51)
+
+
+@pytest.mark.parametrize('invalid', [
+    [],
+    dict.fromkeys(('one', 'two', 'three', 'four')),
+    {'can_pack_power_kw': {'value': 501., 'age_s': 0.}},
+    {'can_soc_235_percent': {'value': 100.1, 'age_s': 0.}},
+    {'can_soc_2fa_percent': {'value': 25., 'age_s': -1.}},
+])
+def test_invalid_v1_can_extension_preserves_legacy_battery(invalid):
+    base = packet_from_metrics({'soc_percent': (72., 100.)}, 100., 'receiving')
+    assert panel_from_wire(base | {'can_estimates': invalid}) == panel_from_wire(base)
 
 
 @pytest.fixture

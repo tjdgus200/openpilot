@@ -415,6 +415,8 @@ class HealthRenderer(ClusterUiRenderer):
     super()._draw_tpms_status(state)
     if self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY or state.battery is None:
       return
+    if state.battery.value('can_pack_power_kw') is not None:
+      return  # The overview already shows the fresh signed CAN estimate.
     power = state.battery.value('pack_power_kw')
     if power is None:
       return
@@ -422,7 +424,7 @@ class HealthRenderer(ClusterUiRenderer):
     # Share the TPMS transform so the reading follows the edge of either driving panel.
     right = TPMS_STATUS_CENTER_X + TPMS_STATUS_ICON_W / 2
     center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
-    unit, unit_size = 'kW', 28
+    unit, unit_size = 'OBD kW', 24
     unit_width = self._measure_text(unit, unit_size)[0] + 9
     number = f'{power:.1f}'
     width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]

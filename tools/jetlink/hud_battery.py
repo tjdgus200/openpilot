@@ -1,8 +1,8 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages and module temperatures come from a receive-only CAN broadcast. Optional scalar
-UDS replies still require a validated profile; the worker sends no diagnostic
-requests or flow control.
+PV5 cell voltages, module temperatures and provisional power/SOC come from
+receive-only CAN broadcasts. Optional scalar UDS replies still require a validated
+profile; the worker sends no diagnostic requests or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
 worker itself never opens Bluetooth or issues diagnostic requests.
 """
@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, METRICS, field_max_age_s, finite_number, packet_from_metrics, valid_value,
+    ARRAYS, METRICS, PASSIVE_CAN_SCALARS, field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
 PROFILE_PATH = Path('/data/jetlink/pv5-battery-profile.json')
@@ -21,6 +21,13 @@ MAX_MESSAGE_BYTES = 1024
 REPORT_INTERVAL_S = 1.0
 POWER_INTERVAL_S = 0.5
 CELL_ADDRESS = 0x215
+VOLTAGE_ADDRESS = 0x120
+CURRENT_SOC_ADDRESS = 0x2FA
+SECOND_SOC_ADDRESS = 0x235
+BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS))
+MAX_POWER_PAIR_GAP_S = 0.1
+CAN_VOLTAGE_RANGE_V = 280, 500
+CAN_CURRENT_LIMIT_DECIAMPS = 10000
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
@@ -32,7 +39,7 @@ SOURCE_LIMITS = {
 }
 # Arrays and charge enums use dedicated decoders. Scalar profiles must not
 # accept them as arbitrary one-byte signals.
-PRODUCED = (METRICS - {'temp_change_5min_c', 'cell_voltages_v', 'module_temps_c', 'charge_mode'}) | SOURCE_LIMITS.keys()
+PRODUCED = (METRICS - ARRAYS.keys() - PASSIVE_CAN_SCALARS - {'temp_change_5min_c', 'charge_mode'}) | SOURCE_LIMITS.keys()
 
 
 def integer(value, low, high):
@@ -210,7 +217,7 @@ class PassiveDecoder:
 
 
 class BatterySweeps:
-    """Assemble complete PV5 broadcast sweeps using the CAN event's clock."""
+    """Collect PV5 battery broadcasts using the CAN event's clock."""
     def __init__(self, admitted_at):
         self.admitted_at = admitted_at
         self.last_event_stamp = -1.
@@ -219,6 +226,8 @@ class BatterySweeps:
         self.cell_sample = None
         self.temp_first = None
         self.temp_sample = None
+        self.voltage_sample = None
+        self.scalar_samples = {}
 
     def consume(self, event, now):
         stamp = event.logMonoTime / 1e9
@@ -229,8 +238,47 @@ class BatterySweeps:
         for index, frame in enumerate(event.can):
             if index >= 512:
                 break
-            if frame.address == CELL_ADDRESS and frame.src == 0:
-                self.feed(bytes(frame.dat), stamp)
+            address = frame.address
+            if address not in BATTERY_BROADCASTS or frame.src != 0:
+                continue
+            data = bytes(frame.dat)
+            if address == CELL_ADDRESS:
+                self.feed(data, stamp)
+            else:
+                self._feed_scalar_frame(address, data, stamp)
+
+    def _feed_scalar_frame(self, address, data, stamp):
+        if len(data) != 32:
+            return
+        if address == VOLTAGE_ADDRESS:
+            voltage = int.from_bytes(data[16:18], 'little')
+            if CAN_VOLTAGE_RANGE_V[0] <= voltage <= CAN_VOLTAGE_RANGE_V[1]:
+                self.voltage_sample = voltage, stamp
+            else:
+                self.voltage_sample = None
+                self.scalar_samples.pop('can_pack_power_kw', None)
+        elif address == CURRENT_SOC_ADDRESS:
+            self._feed_soc('can_soc_2fa_percent', data[15] * 5, stamp)
+            self.scalar_samples.pop('can_pack_power_kw', None)
+            current_raw = int.from_bytes(data[8:10], 'little', signed=True)
+            if self.voltage_sample is None or abs(current_raw) > CAN_CURRENT_LIMIT_DECIAMPS:
+                return
+            volts, voltage_stamp = self.voltage_sample
+            if voltage_stamp <= stamp <= voltage_stamp + MAX_POWER_PAIR_GAP_S:
+                # Integer product keeps the native 0.1 W resolution. Age from
+                # the older sample keeps both inputs within the freshness limit.
+                self.scalar_samples['can_pack_power_kw'] = volts * current_raw / 10000, voltage_stamp
+        elif address == SECOND_SOC_ADDRESS:
+            fine = data[9] >> 4
+            # Only the high nibble is a fractional SOC count.
+            tenths = data[10] * 5 + fine if fine <= 4 else -1
+            self._feed_soc('can_soc_235_percent', tenths, stamp)
+
+    def _feed_soc(self, name, tenths, stamp):
+        if 0 <= tenths <= 1000:
+            self.scalar_samples[name] = tenths / 10, stamp
+        else:
+            self.scalar_samples.pop(name, None)
 
     def feed(self, data, stamp):
         if len(data) != 32:
@@ -403,9 +451,10 @@ class BatteryPublisher:
                 self.decoder.consume(event, observed_now)
         return clock() if self.sweeps is not None and clock is not None else now
 
-    def _with_sweeps(self, report, now):
+    def _with_can_battery(self, report, now):
         if self.sweeps is None:
             return report
+        estimates = packet_from_metrics(self.sweeps.scalar_samples, now).get('can_estimates')
         observed = {}
         for name, sample in (('cell_voltages_v', self.sweeps.cell_sample),
                              ('module_temps_c', self.sweeps.temp_sample)):
@@ -413,18 +462,22 @@ class BatteryPublisher:
                 values, first, last = sample
                 if 0 <= now - last <= now - first <= CAN_ARRAY_MAX_AGE_S:
                     observed[name] = {'value': values, 'age_s': now - first}
-        if not observed:
+        if not observed and not estimates:
             return report
-        # Rebase the original scalar ages when the last sweep arrived between
-        # scalar reports. Publication never renews the oldest CAN observation.
+        # Rebase the base report ages to the same clock as the CAN fields.
+        # Each HUD tick can carry the latest passive samples at their native cadence.
         elapsed = now - report['sampled_at']
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
                   for name, item in report['fields'].items()}
         fields.update(observed)
-        result = {**report, 'sampled_at': now, 'status': 'receiving', 'fields': fields}
-        pending = [name for name in result.pop('unverified_fields', []) if name not in observed]
+        result = {**report, 'sampled_at': now, 'fields': fields}
+        if observed:
+            result['status'] = 'receiving'
+        pending = set(result.pop('unverified_fields', ())) - observed.keys()
+        if estimates:
+            result['can_estimates'] = estimates
         if pending:
-            result['unverified_fields'] = pending
+            result['unverified_fields'] = sorted(pending)
         return result
 
     def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
@@ -466,7 +519,7 @@ class BatteryPublisher:
                 self.socket = self.messaging = None
                 if clock is not None:
                     now = clock()
-            return self._with_sweeps(self.ble_packet(self.ble_record, self.ble_identity, now), now)
+            return self._with_can_battery(self.ble_packet(self.ble_record, self.ble_identity, now), now)
         self.ble_metrics.clear()
         self.ble_cells.clear()
         self.ble_unverified.clear()
@@ -513,4 +566,4 @@ class BatteryPublisher:
         elif self.report is None or now >= self.next_report:
             self.next_report = now + REPORT_INTERVAL_S
             self.report = packet_from_metrics({}, now, 'profile_required')
-        return self._with_sweeps(self.report, now)
+        return self._with_can_battery(self.report, now)

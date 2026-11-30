@@ -6,6 +6,9 @@ from statistics import median
 
 MAX_AGE_S = 5.0
 BATTERY_HOLD_S = 60.0
+CAN_MAX_AGE_S = 0.5
+CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), ('can_soc_235_percent', '0x235'))
+PASSIVE_CAN_SCALARS = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
 CHARGE_MODES = frozenset(('off', 'ac', 'dc'))
 # Observed PV5 response topology, not a claim about physical pack geometry.
@@ -15,6 +18,8 @@ LIMITS = {
     'max_temp_c': (-50.0, 130.0),
     'min_temp_c': (-50.0, 130.0),
     'pack_power_kw': (-2000.0, 2000.0),
+    'can_pack_power_kw': (-500.0, 500.0),
+    **{name: (0.0, 100.0) for name, _ in CAN_SOC_FIELDS},
     'cell_delta_mv': (0.0, 5000.0),
     'coolant_inlet_c': (-50.0, 130.0),
     'thermal_power_kw': (0.0, 100.0),
@@ -24,9 +29,12 @@ LIMITS = {
     'pack_current_a': (-1000.0, 1000.0),
 }
 METRICS = frozenset((*LIMITS, *ARRAYS, 'thermal_mode', 'charge_mode'))
+LEGACY_METRICS = METRICS - PASSIVE_CAN_SCALARS
 
 
 def field_max_age_s(name):
+    if name in PASSIVE_CAN_SCALARS:
+        return CAN_MAX_AGE_S
     return MAX_AGE_S if name == 'pack_power_kw' else BATTERY_HOLD_S
 
 
@@ -92,15 +100,18 @@ def panel_from_wire(record, elapsed_s=0.0):
     if not finite_number(elapsed_s) or elapsed_s < 0:
         return BatteryPanelData()
     fields = record.get('fields')
-    if not isinstance(fields, dict) or len(fields) > len(METRICS):
+    if not isinstance(fields, dict) or len(fields) > len(LEGACY_METRICS):
         return BatteryPanelData()
     pending = record.get('unverified_fields', [])
-    if (not isinstance(pending, list) or len(pending) > len(METRICS)
-            or any(not isinstance(name, str) or name not in METRICS for name in pending)):
+    if (not isinstance(pending, list) or len(pending) > len(LEGACY_METRICS)
+            or any(not isinstance(name, str) or name not in LEGACY_METRICS for name in pending)):
         return BatteryPanelData()
+    estimates = record.get('can_estimates', {})
+    if not isinstance(estimates, dict) or len(estimates) > len(PASSIVE_CAN_SCALARS):
+        estimates = {}
     accepted = []
     for name in sorted(METRICS):
-        item = fields.get(name)
+        item = (estimates if name in PASSIVE_CAN_SCALARS else fields).get(name)
         if not isinstance(item, dict):
             continue
         value, age = item.get('value'), item.get('age_s')
@@ -117,18 +128,23 @@ def panel_from_wire(record, elapsed_s=0.0):
     if status not in ('waiting', 'profile_required', 'receiving'):
         status = 'waiting'
     if accepted:
-        status = 'unverified' if any(name in pending for name, _, _ in accepted) else 'receiving'
+        status = 'unverified' if any(name in PASSIVE_CAN_SCALARS or name in pending for name, _, _ in accepted) else 'receiving'
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
     return BatteryPanelData(tuple(accepted), status)
 
 
 def packet_from_metrics(metrics, now, status='waiting', unverified=()):
-    fields = {}
+    fields, estimates = {}, {}
     for name, (value, stamp) in metrics.items():
         if name in METRICS and valid_value(name, value) and finite_number(stamp) and 0 <= now - stamp <= field_max_age_s(name):
-            fields[name] = {'value': value, 'age_s': now - stamp}
+            target = estimates if name in PASSIVE_CAN_SCALARS else fields
+            target[name] = {'value': value, 'age_s': now - stamp}
     packet = {'version': 1, 'sampled_at': now, 'status': status, 'fields': fields}
+    # Older v1 receivers enforce the original field count and pending names.
+    # This optional map leaves both legacy keys intact and is always provisional.
+    if estimates:
+        packet['can_estimates'] = estimates
     pending = sorted(name for name in fields if name in unverified)
     if pending:
         packet['unverified_fields'] = pending
@@ -278,41 +294,42 @@ class StationaryBatteryView:
 def panel_labels(data, language='en'):
     """Complete localized labels, shared by the renderer and PC checks."""
     retained = data.oldest_age_s is not None and data.oldest_age_s > MAX_AGE_S
+    has_can = any(name in PASSIVE_CAN_SCALARS for name, _, _ in data.fields)
     if language == 'ko':
         return {
-            'title': '배터리 종합', 'soc': '잔량', 'maximum': '최고 온도',
+            'title': '배터리 종합', 'soc': 'OBD 잔량', 'can_power': 'CAN 팩 전력 추정', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 입구',
             'charging_power': '배터리 충전 전력',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
             'cells': '셀 전압차', 'waiting': '배터리 데이터 수신 대기',
             'profile_required': 'PV5 신호 검증 · 프로필 등록 필요',
-            'receiving': '이전 수신값 유지 · 최대 60초' if retained else '전력 5초 · 기타 60초 유효', 'idle': '대기', 'cooling': '냉각 중',
-            'unverified': '이전 수신값 유지 · 실차 미검증' if retained else 'OBD 관측값 · 실차 미검증',
+            'receiving': '이전 수신값 유지 · 최대 60초' if retained else ('CAN 수신 중' if has_can else '전력 5초 · 기타 60초 유효'), 'idle': '대기', 'cooling': '냉각 중',
+            'unverified': '이전 수신값 유지 · 실차 미검증' if retained else ('관측값 · 실차 미검증' if has_can else 'OBD 관측값 · 실차 미검증'),
             'heating': '가열 중', 'mixed': '냉각·가열 작동',
         }
     if language == 'zh':
         return {
-            'title': '电池信息', 'soc': '电量', 'maximum': '最高温度',
+            'title': '电池信息', 'soc': 'OBD 电量', 'can_power': 'CAN 电池组功率估算', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液入口',
             'charging_power': '电池充电功率',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
             'cells': '电芯电压差', 'waiting': '等待电池数据',
             'profile_required': '需要验证PV5信号并安装配置',
-            'receiving': '保留上次数据 · 最长60秒' if retained else '功率5秒 · 其他60秒有效', 'idle': '待机', 'cooling': '冷却中',
-            'unverified': '保留上次数据 · 实车未验证' if retained else 'OBD观测值 · 实车未验证',
+            'receiving': '保留上次数据 · 最长60秒' if retained else ('正在接收 CAN 数据' if has_can else '功率5秒 · 其他60秒有效'), 'idle': '待机', 'cooling': '冷却中',
+            'unverified': '保留上次数据 · 实车未验证' if retained else ('观测值 · 实车未验证' if has_can else 'OBD观测值 · 实车未验证'),
             'heating': '加热中', 'mixed': '冷却与加热运行',
         }
     return {
-        'title': 'Battery overview', 'soc': 'Charge', 'maximum': 'Maximum temp',
+        'title': 'Battery overview', 'soc': 'OBD charge', 'can_power': 'Estimated CAN pack power', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant inlet',
         'charging_power': 'Battery charge power',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',
         'cells': 'Cell voltage spread', 'waiting': 'Waiting for battery data',
         'profile_required': 'PV5 signals need validation and a profile',
-        'receiving': 'Last received values held / up to 60 s' if retained else 'Power expires at 5 s / others 60 s', 'idle': 'Standby', 'cooling': 'Cooling',
-        'unverified': 'Last received values held / vehicle unverified' if retained else 'OBD observations · vehicle unverified',
+        'receiving': 'Last received values held / up to 60 s' if retained else ('CAN data received' if has_can else 'Power expires at 5 s / others 60 s'), 'idle': 'Standby', 'cooling': 'Cooling',
+        'unverified': 'Last received values held / vehicle unverified' if retained else ('Observations · vehicle unverified' if has_can else 'OBD observations · vehicle unverified'),
         'heating': 'Heating', 'mixed': 'Cooling and heating',
     }

@@ -30,6 +30,26 @@ def frame(data, *, bus=0, address=0x215):
     return NS(src=bus, address=address, dat=data)
 
 
+def voltage_frame(volts, *, bus=0, dlc=32):
+    data = bytearray(dlc)
+    data[16:18] = volts.to_bytes(2, 'little')
+    return frame(bytes(data), bus=bus, address=0x120)
+
+
+def current_frame(deciamps, *, soc=100):
+    data = bytearray(32)
+    data[8:10] = deciamps.to_bytes(2, 'little', signed=True)
+    data[15] = soc
+    return frame(bytes(data), address=0x2FA)
+
+
+def second_soc_frame(soc, *, fine=0, flags=0):
+    data = bytearray(32)
+    data[9] = (fine << 4) | flags
+    data[10] = soc
+    return frame(bytes(data), address=0x235)
+
+
 def temp_page(start, values):
     # Last page padding intentionally contains sentinel values.
     payload = bytearray(b'\xff' * 32)
@@ -311,3 +331,101 @@ class CellBroadcastTest(unittest.TestCase):
         builder.params.get = lambda _: b'0'
         self.assertIsNone(builder.battery_snapshot(100.01))
         self.assertIsNone(self.source.sweeps)
+
+    def test_passive_scalars_follow_each_current_at_full_precision(self):
+        self.poll(100.)
+        self.queue.extend((
+            event(100.01, voltage_frame(389)),
+            event(100.02, current_frame(123, soc=131), second_soc_frame(136)),
+            event(100.03, voltage_frame(400)),
+        ))
+        packet = self.poll(100.04)
+        fields = packet['can_estimates']
+        self.assertEqual(fields['can_pack_power_kw']['value'], 4.7847)
+        self.assertAlmostEqual(fields['can_pack_power_kw']['age_s'], .03)
+        self.assertEqual(fields['can_soc_2fa_percent']['value'], 65.5)
+        self.assertEqual(fields['can_soc_235_percent']['value'], 68.)
+        self.assertNotIn('unverified_fields', packet)
+        self.assertFalse(packet['fields'])
+        self.queue.append(event(100.22, voltage_frame(387), current_frame(-121, soc=130)))
+        packet = self.poll(100.24)
+        fields = packet['can_estimates']
+        self.assertEqual(fields['can_pack_power_kw']['value'], -4.6827)
+        self.assertAlmostEqual(fields['can_pack_power_kw']['age_s'], .02)
+        self.assertAlmostEqual(fields['can_soc_235_percent']['age_s'], .22)
+        remote_wire = json.loads(json.dumps({'sent': 100.25, 'battery_hud': packet}))
+        panel = remote_panel((500., remote_wire), 500.02)
+        self.assertEqual(panel.value('can_pack_power_kw'), -4.6827)
+        self.assertEqual(panel.value('can_soc_2fa_percent'), 65.)
+        self.assertEqual(panel.value('can_soc_235_percent'), 68.)
+        self.assertEqual(panel.status, 'unverified')
+        self.assertIsNone(remote_panel((500., remote_wire), 500.48).value('can_pack_power_kw'))
+        self.assertFalse(self.poll(101.3).get('can_estimates', {}))
+        self.assertEqual(len(self.opens), 1)
+
+    def test_passive_power_requires_fresh_preceding_voltage_each_time(self):
+        self.poll(100.)
+        self.queue.append(event(100.01, voltage_frame(390), current_frame(10)))
+        self.assertIn('can_pack_power_kw', self.poll(100.02).get('can_estimates', {}))
+        self.queue.append(event(100.20, current_frame(20), voltage_frame(385)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.21).get('can_estimates', {}))
+        self.queue.append(event(100.19, voltage_frame(500)))
+        self.queue.append(event(100.22, current_frame(0)))
+        held = self.poll(100.23).get('can_estimates', {})['can_pack_power_kw']
+        self.assertEqual(held['value'], 0.)
+        self.assertAlmostEqual(held['age_s'], .03)
+        self.assertAlmostEqual(self.poll(100.4).get('can_estimates', {})['can_pack_power_kw']['age_s'], .2)
+        self.assertNotIn('can_pack_power_kw', self.poll(100.71).get('can_estimates', {}))
+
+    def test_passive_scalar_rejects_invalid_data_independently_and_resets_admission(self):
+        self.poll(100.)
+        self.queue.extend((
+            event(100.01, voltage_frame(400, bus=2), voltage_frame(400, bus=128)),
+            event(100.02, voltage_frame(400, dlc=31), current_frame(12, soc=255), second_soc_frame(201)),
+            event(100.03, voltage_frame(400), valid=False),
+            event(100.04, voltage_frame(0xFFFF), current_frame(34, soc=0), second_soc_frame(200)),
+        ))
+        fields = self.poll(100.05).get('can_estimates', {})
+        self.assertEqual(set(fields), {'can_soc_2fa_percent', 'can_soc_235_percent'})
+        self.assertEqual(fields['can_soc_2fa_percent']['value'], 0.)
+        self.assertEqual(fields['can_soc_235_percent']['value'], 100.)
+        self.queue.append(event(100.06, voltage_frame(400), current_frame(123, soc=200)))
+        self.assertIn('can_pack_power_kw', self.poll(100.07).get('can_estimates', {}))
+        for invalid_current in (-32768, 32767):
+            self.queue.append(event(self.now + .01, voltage_frame(399),
+                                    current_frame(invalid_current, soc=201)))
+            fields = self.poll(self.now + .02).get('can_estimates', {})
+            self.assertNotIn('can_pack_power_kw', fields)
+            self.assertNotIn('can_soc_2fa_percent', fields)
+            self.assertEqual(fields['can_soc_235_percent']['value'], 100.)
+        self.queue.append(event(100.105, current_frame(-1, soc=170)))
+        self.assertEqual(self.poll(100.12).get('can_estimates', {})['can_pack_power_kw']['value'], -.0399)
+        self.queue.append(event(100.13, voltage_frame(0)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.14).get('can_estimates', {}))
+        self.queue.append(event(100.15, second_soc_frame(255)))
+        self.assertNotIn('can_soc_235_percent', self.poll(100.16).get('can_estimates', {}))
+        self.assertFalse(self.poll(100.17, admitted=False).get('can_estimates', {}))
+        self.queue.append(event(100.18, voltage_frame(400), current_frame(10), second_soc_frame(100)))
+        self.assertFalse(self.poll(100.19).get('can_estimates', {}))
+        self.queue.append(event(100.2, current_frame(10), second_soc_frame(100)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.21).get('can_estimates', {}))
+        self.assertEqual(len(self.opens), 1)
+
+    def test_custom_passive_profile_cannot_publish_broadcast_fields(self):
+        signal = {'bus': 1, 'response_id': 0x612, 'did': 0xABCD,
+                  'offset': 0, 'size': 1, 'signed': False}
+        for name in h.PASSIVE_CAN_SCALARS:
+            self.assertIsNone(h.validate_profile({'version': 1, 'vehicle': 'KIA_PV5',
+                                                  'validated': True, 'validation_reference': 'fixture',
+                                                  'signals': [{**signal, 'name': name}]}, 'KIA_PV5'))
+
+    def test_second_can_soc_fraction_survives_rollover_and_rejects_bad_values(self):
+        self.poll(100.)
+        increasing = [(10, fine, (50 + fine) / 10) for fine in range(5)]
+        cycle = increasing + [(11, 0, 5.5)] + list(reversed(increasing))
+        cases = cycle + [(0, 0, 0.), (199, 4, 99.9), (200, 0, 100.),
+                         (200, 1, None), (0, 5, None), (132, 15, None), (255, 0, None)]
+        for coarse, fine, expected in cases:
+            self.queue.append(event(self.now + .01, second_soc_frame(coarse, fine=fine, flags=0xF)))
+            item = self.poll(self.now + .02).get('can_estimates', {}).get('can_soc_235_percent')
+            self.assertEqual(item['value'] if item else None, expected)

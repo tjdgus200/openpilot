@@ -27,7 +27,7 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
+    CAN_SOC_FIELDS, BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
     format_module_temperature, module_temperature_profile, panel_labels,
 )
 
@@ -4397,8 +4397,26 @@ class ClusterUiRenderer:
             spec = f'+.{decimals}f' if signed else f'.{decimals}f'
             return format(value, spec) + suffix
 
-        self._draw_text(labels['soc'], left, 76, 22, theme.muted)
-        self._draw_text(number('soc_percent', suffix='%'), left, 121, 66, theme.text)
+        # Top-right diagnostics can cover the heading. Keep SOC within its own
+        # column, alongside temperatures and above the existing trip usage.
+        soc_right = x + width * .35
+        soc_rows = (
+            ('soc_percent', labels['soc'], 76, 20, 25.),
+            *((name, f'CAN SOC {address}', y, 17, 20.)
+              for (name, address), y in zip(CAN_SOC_FIELDS, (111, 140), strict=True)),
+        )
+        for name, label, y, label_size, size in soc_rows:
+            soc = data.value(name)
+            # Display native decimal values without rounding or truncating the digits.
+            digits = str(soc) if soc is not None else '--'
+            if name == 'soc_percent':
+                digits = digits.removesuffix('.0')
+            shown = f'{digits}%'
+            if len(shown) > 7:
+                space = soc_right - left - self._measure_text(label, label_size)[0] - 10
+                size *= min(1., space / self._measure_text(shown, size)[0])
+            self._draw_text(label, left, y, label_size, theme.muted)
+            self._draw_text(shown, soc_right, y, size, theme.text, anchor='right')
         # Reserve two equal temperature columns; keep the original large type
         # even for signed/three-digit values, separately from SOC/trip usage.
         temperature_left = x + width * 0.36
@@ -4431,10 +4449,15 @@ class ClusterUiRenderer:
             sensor_summary = (f'15센서 중앙 {median_c} · 최고 {hottest}' if ko else
                               f'15 med. {median_c} / Max {hottest}')
         self._draw_text(sensor_summary, x + width * .48, 169, 15, theme.muted, anchor='center')
-        power = data.value('pack_power_kw')
-        power_text = '-- kW' if power is None else f'{power:.1f} kW'
-        power_label = (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else
-                       labels['regeneration'] if power is not None and power < 0 else labels['consumption'])
+        power = data.value('can_pack_power_kw')
+        if power is not None:
+            power_text = f'{power:+.4f} kW'
+            power_label = labels['can_power']
+        else:
+            power = data.value('pack_power_kw')
+            power_text = '-- kW' if power is None else f'{power:.1f} kW'
+            power_label = 'OBD ' + (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else
+                                    labels['regeneration'] if power is not None and power < 0 else labels['consumption'])
         mode = data.value('thermal_mode')
         mode_text = labels.get(mode, '--')
         rows = (
@@ -4462,7 +4485,7 @@ class ClusterUiRenderer:
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
         if not stationary:
             self._draw_cell_voltage_profile(data, left, right, 286, show_bms_fallback=True)
-        self._draw_text(self._ellipsize_text(labels[data.status], 16, width - 48), left, 55, 16, theme.muted)
+        self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
 
     def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:
         critical = alert is not None and alert.status == 2
