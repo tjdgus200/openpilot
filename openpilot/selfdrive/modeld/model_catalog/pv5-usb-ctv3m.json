@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-lanes-ctv3m-20261129-774e2f28",
-  "source_commit": "774e2f28b6d0df8e213590298b44c592fb19e64d",
+  "profile": "jetson-pv5-battery-detail-ctv3m-20261130-015c190a",
+  "source_commit": "015c190afcf70c5a5e7a155c7e17e2f9a5a4627a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-ctv3m-20261129-774e2f28/host.tar.gz",
-    "sha256": "b7329f7e3a2de6872971f38f36b0ec93a2454de5815d29e3c1b5094c0b8404c3",
-    "size": 70194333
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-ctv3m-20261130-015c190a/host.tar.gz",
+    "sha256": "73550f5a9621adb3da9bb21eddc0a9452321c084a6222881890a6a4f3d586cfe",
+    "size": 70205696
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",

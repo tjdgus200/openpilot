@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-lanes-n16-20261129-5329c453",
-  "source_commit": "5329c453bd035d43ca55c093bcfc59aabb4a39ba",
+  "profile": "jetson-pv5-battery-detail-n16-20261130-8db68d70",
+  "source_commit": "8db68d700960c206d39196d4bc45e8118efa1a7f",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-n16-20261129-5329c453/host.tar.gz",
-    "sha256": "d750313cb869042236a229b64db9a1a180fcd7f9a57450af37f437db8f5ae7d6",
-    "size": 70194788
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-n16-20261130-8db68d70/host.tar.gz",
+    "sha256": "ca72be49710aca53ca98aae1cad7ccaf4d79db3646ab108ca968bb88a310a623",
+    "size": 70205791
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

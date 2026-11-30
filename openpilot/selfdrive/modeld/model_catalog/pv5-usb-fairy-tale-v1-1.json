@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-lanes-fairy-tale-v1-1-20261129-f7c76433",
-  "source_commit": "f7c76433a113da2bdb2acfcb64a953b7f10c12f0",
+  "profile": "jetson-pv5-battery-detail-fairy-tale-v1-1-20261130-7d337b5e",
+  "source_commit": "7d337b5ee0fe4feb222bfece4eb456af49a5cecb",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-fairy-tale-v1-1-20261129-f7c76433/host.tar.gz",
-    "sha256": "1a73977c4bd731a22a7fefaab008478b25a7fd6d44ffd2466487594b964e7860",
-    "size": 70194376
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-fairy-tale-v1-1-20261130-7d337b5e/host.tar.gz",
+    "sha256": "51ef25393174df26b22249300bf70fb69cea5043f56c49d358b9b8771dd104cc",
+    "size": 70205723
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",

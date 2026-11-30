@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-lanes-flip-flop-20261129-e00bdeef",
-  "source_commit": "e00bdeef7f0dd75ba9ae12638a21ad5775a66f2e",
+  "profile": "jetson-pv5-battery-detail-flip-flop-20261130-e23a4a95",
+  "source_commit": "e23a4a958288f5770c45073929bef74b27cbf1cc",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-lanes-flip-flop-20261129-e00bdeef/host.tar.gz",
-    "sha256": "f391bf804c38df6d5ece0aa46f872513a4e7ab9de66940c8df0434d330f99cc8",
-    "size": 70194350
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-battery-detail-flip-flop-20261130-e23a4a95/host.tar.gz",
+    "sha256": "afbcebc1fbacd251b512dad3229efe838a7d5c438fa72c98228341d1bcb637d2",
+    "size": 70205702
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",
