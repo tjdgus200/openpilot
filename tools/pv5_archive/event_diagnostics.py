@@ -125,6 +125,9 @@ class EventDiagnostics:
       offset = sample_start - self.start / 1e9
       for row in triage['samples']:
         row['t'] = round(row['t'] + offset, 6)
+      for states in triage['fault_context'].values():
+        for observed in states.values():
+          observed['t'] = round(observed['t'] + offset, 6)
     anchor_recognized = any(fact['at_anchor'] for fact in facts)
     reviewable = anchor_recognized and self.context == {'initData', 'carParams'}
     triage.update(

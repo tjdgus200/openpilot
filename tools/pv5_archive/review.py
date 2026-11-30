@@ -22,6 +22,11 @@ def selected_samples(value, index):
             'visual_semantics_evaluated': False, 'automatic_tuning': False}
   if value.get('event_clip') is True:
     result['event_diagnostics'] = value['event_diagnostics']
+  if value.get('fault_context'):
+    context = {name: {state: ev for state, ev in states.items()
+                      if window['start_seconds'] <= ev['t'] <= window['end_seconds']}
+               for name, states in value['fault_context'].items()}
+    result['fault_context'] = {name: states for name, states in context.items() if states}
   return result
 
 
@@ -36,7 +41,7 @@ def main():
     raise ValueError('invalid_review_request')
   root = Path(policy['archive']['root']) / 'analysis'
   path = root / (args.digest + ('.summary.json' if args.window is None else '.json'))
-  if path.is_symlink() or path.stat().st_size > (8192 if args.window is None else 1024**2):
+  if path.is_symlink() or path.stat().st_size > (32 * 1024 if args.window is None else 1024**2):
     raise ValueError('review_file_budget')
   value = json.loads(path.read_bytes())
   result = value if args.window is None else selected_samples(value, args.window)

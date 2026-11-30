@@ -1,7 +1,7 @@
 """PC-only streaming triage. Thresholds identify review candidates, not defects."""
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import json
 import math
 from pathlib import Path
@@ -11,11 +11,27 @@ import time
 from openpilot.system.pv5_incidents.archive_sanitize import excluded
 from openpilot.system.pv5_incidents.archive_stream import decoded, messages
 from tools.pv5_archive.schema import full_schema
-from openpilot.system.pv5_incidents.priority import REPORTABLE_ALERTS, CRITICAL_ALERTS
+from openpilot.system.pv5_incidents.priority import REPORTABLE_ALERTS, CRITICAL_ALERTS, FAULT_ALERTS
 
 
 def number(value):
   return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+
+
+def recent(sample, stamp, ttl):
+  return sample if sample and sample[1] is not None and 0 <= stamp - sample[0] <= ttl else None
+
+
+def preceding(history, stamp):
+  for sample in reversed(history):
+    if sample[0] <= stamp:
+      return recent(sample, stamp, 0.15)
+  return None
+
+
+def observe(history, sample):
+  if not history or sample[0] >= history[-1][0]:
+    history.append(sample)
 
 
 class Triage:
@@ -28,6 +44,42 @@ class Triage:
     self.source_commit, self.vehicle = None, None
     self.regressions, self.invalid, self.privacy_removed = 0, 0, 0
     self.event_markers, self.marker_last, self.previous_radar = [], {}, None
+    self.controls, self.pose_accel, self.motion = (deque(maxlen=32) for _ in range(3))
+    self.radar_since = None
+    self.wheel_peak = deque(maxlen=128)
+    self.fault_context = {}
+
+  def record_fault_context(self, name, stamp):
+    motion = preceding(self.motion, stamp)
+    controls = preceding(self.controls, stamp)
+    if motion is None:
+      state = 'motion_unknown'
+    elif abs(motion[1]) < 2:
+      state = 'below_2_mps'
+    elif controls is None:
+      state = 'moving_control_unknown'
+    else:
+      state = 'moving_control_active' if controls[1] or controls[2] else 'moving_control_inactive'
+    entry = self.fault_context.setdefault(name, {}).setdefault(state, {
+      'count': 0, 't': round(stamp - self.first, 6),
+      'v': round(motion[1], 3) if motion else None,
+      'lat_active': controls[1] if controls else None,
+      'long_active': controls[2] if controls else None,
+    })
+    entry['count'] += 1
+
+  def record_wheel_spread(self, cs, stamp, speed):
+    while self.wheel_peak and stamp - self.wheel_peak[0][0] > 0.3:
+      self.wheel_peak.popleft()
+    if abs(speed) < 2 or str(cs.gearShifter) != 'drive' or not cs._has('wheelSpeeds'):
+      return
+    wheel = cs.wheelSpeeds
+    values = (wheel.fl, wheel.fr, wheel.rl, wheel.rr)
+    if all(math.isfinite(value) and value >= 0 for value in values):
+      spread = (max(values) - min(values)) * 3.6
+      while self.wheel_peak and self.wheel_peak[-1][1] <= spread:
+        self.wheel_peak.pop()
+      self.wheel_peak.append((stamp, spread))
 
   def candidate(self, name, stamp):
     if name not in self.candidates and len(self.candidates) < 16:
@@ -54,23 +106,45 @@ class Triage:
       return  # Boot init timestamp is NOT the segment start.
     if topic == 'carParams':
       self.vehicle = str(event.carParams.carFingerprint)
-    if topic not in ('carState', 'radarState', 'carOutput', 'selfdriveState', 'onroadEvents', 'modelV2'):
+    extra = topic in ('carControl', 'livePose')
+    if not extra and topic not in ('carState', 'radarState', 'carOutput', 'selfdriveState', 'onroadEvents', 'modelV2'):
       return
     if not math.isfinite(stamp) or stamp <= 0:
       self.invalid += 1
       return
-    if self.first is None:
-      self.first = stamp
-    self.last = max(self.last or stamp, stamp)
+    if not extra:
+      if self.first is None:
+        self.first = stamp
+      self.last = max(self.last or stamp, stamp)
     if not event.valid:
       self.invalid += 1
+      if topic == 'carState':
+        observe(self.motion, (stamp, None))
+      elif topic == 'carControl':
+        observe(self.controls, (stamp, None))
+      elif topic == 'livePose':
+        observe(self.pose_accel, (stamp, None))
+      elif topic == 'radarState':
+        self.radar_since = self.previous_radar = self.lead = None
       return
-    if topic == 'radarState':
+    if topic == 'carControl':
+      control = event.carControl
+      observe(self.controls, (stamp, bool(control.latActive), bool(control.longActive),
+                              number(control.actuators.accel) if control._has('actuators') else None))
+    elif topic == 'livePose':
+      pose = event.livePose
+      accel = number(pose.accelerationDevice.x) if pose.sensorsOK and pose.accelerationDevice.valid else None
+      observe(self.pose_accel, (stamp, accel))
+    elif topic == 'radarState':
       lead = event.radarState.leadOne
       self.lead = (stamp, bool(lead.status), number(lead.dRel), number(lead.vRel))
       distance, relative = number(lead.dRel), number(lead.vRel)
       radar = (stamp, bool(lead.status), distance, relative, bool(lead.radar), int(lead.radarTrackId))
       previous = self.previous_radar
+      identified = radar[1] and radar[4] and radar[5] >= 0 and distance is not None and distance > 0 and relative is not None
+      continues = (self.radar_since is not None and recent(previous, stamp, 0.25)
+                   and stamp > previous[0] and radar[5] == previous[5])
+      self.radar_since = (self.radar_since if continues else stamp) if identified else None
       if previous and radar[1] and previous[1] and distance is not None and relative is not None and 0 < distance < 250:
         dt = stamp - previous[0]
         if 0.01 <= dt <= 0.25 and previous[2] is not None and previous[3] is not None:
@@ -95,6 +169,8 @@ class Triage:
           if len(self.errors) < 32:
             self.errors.add(name)
           self.candidate('recorded_critical_alert' if name in CRITICAL_ALERTS else 'recorded_system_fault', stamp)
+        if name in FAULT_ALERTS:
+          self.record_fault_context(name, stamp)
         if value.immediateDisable or value.softDisable:
           self.candidate('recorded_system_disable', stamp)
           name = str(value.name)
@@ -103,7 +179,9 @@ class Triage:
     elif topic == 'carState':
       cs = event.carState
       speed, accel = number(cs.vEgo), number(cs.aEgo)
-      if speed is None or accel is None or not cs.canValid or cs.canTimeout:
+      valid_speed = speed is not None and cs.canValid and not cs.canTimeout
+      observe(self.motion, (stamp, speed if valid_speed else None))
+      if not valid_speed or accel is None:
         self.invalid += 1
         return
       previous = self.previous
@@ -121,14 +199,28 @@ class Triage:
         self.candidate('hard_deceleration', stamp)
       if cs.stockAeb:
         self.candidate('recorded_stock_aeb', stamp)
+      self.record_wheel_spread(cs, stamp, speed)
       if stamp - self.last_sample >= 0.099:
         if len(self.samples) >= 2400:
           raise ValueError('analysis_duration_budget')
         row = {'t': round(stamp - self.first, 3), 'v': round(speed, 3), 'a': round(accel, 3), 'jerk': round(jerk, 3) if jerk is not None else None}
+        row['brake_pressed'], row['gas_pressed'] = bool(cs.brakePressed), bool(cs.gasPressed)
+        if controls := preceding(self.controls, stamp):
+          row['lat_active'], row['long_active'], row['requested_accel'] = controls[1:]
+        if pose := preceding(self.pose_accel, stamp):
+          row['device_accel_x'] = round(pose[1], 3)
+        if self.wheel_peak:
+          peak_stamp, spread = self.wheel_peak[0]
+          row['wheel_spread_kph'] = round(spread, 2)
+          row['wheel_spread_age_s'] = round(stamp - peak_stamp, 3)
         if self.lead and 0 <= stamp - self.lead[0] <= 0.3 and self.lead[1]:
           distance, relative = self.lead[2:]
           if distance is not None and relative is not None and distance > 0:
             row['lead_distance'], row['lead_relative_speed'] = distance, relative
+            row['lead_radar'] = self.previous_radar[4]
+            if self.radar_since is not None:
+              row['lead_radar_same_id_s'] = round(self.lead[0] - self.radar_since, 3)
+              row['lead_age_s'] = round(stamp - self.lead[0], 3)
             if relative < -0.5 and distance / -relative < 2.0:
               self.candidate('short_recorded_ttc', stamp)
         if self.scc and 0 <= stamp - self.scc[0] <= 0.3:
@@ -157,6 +249,7 @@ class Triage:
       'max_speed': max((row['v'] for row in self.samples), default=None),
       'samples': self.samples,
       'event_markers': self.event_markers,
+      'fault_context': self.fault_context,
       'visual_semantics_evaluated': False,
       'conclusion': 'Threshold candidates require context; driver cancellation and legitimate hazard responses are not software defects.',
       'next_check': 'Review synchronized road recording, recorded CAN/control/lead timelines and the recorded source version. No tuning or deployment.',
