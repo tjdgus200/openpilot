@@ -24,6 +24,25 @@ def test_legacy_stream_and_process_start_do_not_discard_normal_priors():
   assert not recovery.pending
 
 
+def test_invalid_camera_frames_do_not_hide_an_actual_odometry_gap():
+  recovery = ParkedPoseRecovery()
+  recovery.new_session(odometry(1_000_000_000))
+  assert not recovery.new_session(odometry(1_900_000_000), valid=False)
+  assert not recovery.new_session(odometry(2_550_000_000, 2_500_000_000), valid=False)
+  assert not recovery.pending
+  assert recovery.new_session(odometry(2_600_000_000, 2_500_000_000))
+  assert not recovery.new_session(odometry(2_650_000_000, 2_500_000_000))
+
+
+def test_invalid_first_marked_frame_cannot_reset_the_estimator():
+  recovery = ParkedPoseRecovery()
+  recovery.new_session(odometry(1_000_000_000))
+  assert not recovery.new_session(odometry(4_050_000_000, 4_000_000_000), valid=False)
+  assert recovery.resume_ns == 0
+  assert recovery.new_session(odometry(4_100_000_000, 4_000_000_000))
+  assert recovery.resume_ns == 4_000_000_000
+
+
 def test_short_pedal_cycles_keep_the_existing_filter():
   recovery = ParkedPoseRecovery()
   recovery.new_session(odometry(1_000_000_000))

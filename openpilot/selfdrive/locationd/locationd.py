@@ -61,7 +61,11 @@ class ParkedPoseRecovery:
     self.resume_ns = 0
     self.pending = set()
 
-  def new_session(self, odometry):
+  def new_session(self, odometry, *, valid=True):
+    # Invalid odometry is never integrated. It cannot shorten the gap since
+    # the last usable frame or trigger a reset before a valid frame returns.
+    if not valid:
+      return False
     epoch = odometry.parkedDashcamResumeMonoTime
     # A brief interruption can still be corrected by delayed camera updates.
     resumed = (0 < self.last_eof < epoch <= odometry.timestampEof and
@@ -394,7 +398,7 @@ def main():
 
     acc_msgs, gyro_msgs = (messaging.drain_sock(sock) for sock in sensor_sockets)
 
-    if sm.updated["cameraOdometry"] and parked_recovery.new_session(sm["cameraOdometry"]):
+    if sm.updated["cameraOdometry"] and parked_recovery.new_session(sm["cameraOdometry"], valid=sm.valid["cameraOdometry"]):
       estimator.resume_parked_odometry(parked_recovery.resume_ns)
 
     if filter_initialized:
