@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-can-soc-power-light-speed-20261130-4ce5ac1b",
-  "source_commit": "4ce5ac1b56c17bd3b42aa244348bbe6ed00ed55c",
+  "profile": "jetson-pv5-slip-light-speed-20261130-eb2c024b22-9ff5f7d8",
+  "source_commit": "eb2c024b2237f7a1aa7bbeb3050bcb078b748920",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-can-soc-power-light-speed-20261130-4ce5ac1b/host.tar.gz",
-    "sha256": "9ac59bdeb909f5531d1bad1aca79a2ca9c66a6683dc29a48571d6e63181507e0",
-    "size": 70208189
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-slip-light-speed-20261130-eb2c024b22-9ff5f7d8/host.tar.gz",
+    "sha256": "9ff5f7d85e65e93ffc46d6bcda9635af2ac2b6535711948756faba660ca465c9",
+    "size": 70209407
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",

@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-can-soc-power-fairy-tale-v1-1-20261130-1d62b2bd",
-  "source_commit": "1d62b2bdc05bafcfadacfb2e5f0e6168661dd590",
+  "profile": "jetson-pv5-slip-fairy-tale-v1-1-20261130-60bf0fa62f-9c2e9a32",
+  "source_commit": "60bf0fa62fc895edc72b23ef0f4279c50d7100f7",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-can-soc-power-fairy-tale-v1-1-20261130-1d62b2bd/host.tar.gz",
-    "sha256": "5cbca255439f0fe7cc5f90fb118c10a039626f327884f58fadf986cadeed6cb2",
-    "size": 70208156
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-slip-fairy-tale-v1-1-20261130-60bf0fa62f-9c2e9a32/host.tar.gz",
+    "sha256": "9c2e9a32cea0e408e36234b89b6d5204b514720975ebbbd94f17508c58f67bc8",
+    "size": 70209391
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",
