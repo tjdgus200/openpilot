@@ -27,7 +27,7 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    CAN_SOC_FIELDS, BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
+    CAN_SOC_FIELDS, BatteryPanelData, ChargeHistory, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
     format_module_temperature, module_temperature_profile, panel_labels,
 )
 
@@ -4131,6 +4131,9 @@ class ClusterUiRenderer:
         try:
             screen_mode = self._effective_screen_mode(state)
             charging_dashboard = self._charging_dashboard_visible(state)
+            charging = getattr(state, 'charging_history', None) if charging_dashboard else None
+            if charging is None and getattr(self, '_charging_plot_cache', None) is not None:
+                self._charging_plot_cache = None
             if not getattr(state, "onroad", False):
                 self._driving_notices.reset()
             if charging_dashboard or screen_mode in (CLUSTER_SCREEN_MODE_NAVI, CLUSTER_SCREEN_MODE_DEBUG_GRAPH):
@@ -4139,7 +4142,10 @@ class ClusterUiRenderer:
             if charging_dashboard:
                 self._popup_slide.reset()
                 self._draw_battery_panel(state)
-                self._draw_charging_detail(state)
+                if charging is None:
+                    self._draw_charging_detail(state)
+                else:
+                    self._draw_charging_history(charging)
                 self._draw_status_footer(state)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_MODEL:
@@ -4250,6 +4256,159 @@ class ClusterUiRenderer:
         # Jetson requires fresh vehicle + owner-enabled OBD display state;
         # unverified observations carry their label. Never guess from default0.
         return getattr(self, '_charging_dashboard_active', False)
+
+    def _draw_charging_history(self, history: ChargeHistory) -> None:
+        theme = self._current_theme()
+        ko = self.language == 'ko'
+        x = self._driving_panel_offset_design_x()
+        width = CAMERA_BACKGROUND_W
+        left, right = x + 24, x + width - 24
+        plot_left, plot_right = left + 54, right - 16
+        power_bounds, temp_bounds = (93, 219), (281, 407)
+        end_s = max(4., history.elapsed_s)
+
+        cache = getattr(self, '_charging_plot_cache', None)
+        if cache is None or cache[0] is not history or cache[1] != x:
+            samples = history.samples
+            if history.current.elapsed_s > samples[-1].elapsed_s:
+                samples += (history.current,)
+            peak = max((sample.power_kw for sample in samples if sample.power_kw is not None), default=0.)
+            temperatures = [
+                value for sample in samples for value in (sample.temp_min_c, sample.temp_max_c)
+                if value is not None
+            ]
+            # Size the positive axis for both AC and DC charging.
+            power_step = next((step for limit, step in ((10, 2.5), (40, 10), (100, 25)) if peak <= limit), 50)
+            power_scale = 0., max(power_step * 2, math.ceil(peak / power_step) * power_step)
+            if temperatures:
+                temp_low = min(temperatures)
+                temp_high = max(temperatures)
+                temp_start = 5 * math.floor((temp_low - 1) / 5)
+                temp_end = 5 * math.ceil((temp_high + 1) / 5)
+                temp_scale = temp_start, max(temp_start + 10, temp_end)
+            else:
+                temp_scale = 0., 20.
+            axes = (
+                (power_bounds, power_scale, ('power_kw',)),
+                (temp_bounds, temp_scale, ('temp_min_c', 'temp_max_c')),
+            )
+            plots = tuple(
+                (bounds, y_scale, tuple(
+                    self._charging_curve(samples, history.current, metric, plot_left, plot_right, end_s, bounds, y_scale)
+                    for metric in metrics
+                ))
+                for bounds, y_scale, metrics in axes
+            )
+            cache = self._charging_plot_cache = history, x, plots
+
+        self._rounded_rect(x, 1, width, DESIGN_HEIGHT - 2, 10, theme.panel_bg, theme.faint, 1)
+        title = '충전 기록' if ko else 'CHARGING HISTORY'
+        title += ' · 실차 미검증' if ko else ' · UNVERIFIED'
+        self._draw_text(title, left, 27, 26, theme.text)
+        self._draw_text('충전 경과' if ko else 'Elapsed charging', right - 130, 27, 19, theme.muted, anchor='right')
+        self._draw_text(self._format_time(history.elapsed_s), right, 27, 26, theme.text, anchor='right')
+
+        power_color = (90, 226, 208) if theme.is_dark else (0, 104, 90)
+        temp_min_color = (113, 181, 255) if theme.is_dark else (24, 82, 155)
+        temp_max_color = (255, 187, 96) if theme.is_dark else (154, 68, 18)
+        self._draw_text('배터리 유입 전력 (kW)' if ko else 'Battery input power (kW)', left, 66, 22, theme.text)
+        first_power = history.samples[0].power_kw
+        now_power = history.current.power_kw
+        first_power = '--' if first_power is None else f'{first_power:.1f}'
+        now_power = '--' if now_power is None else f'{now_power:.1f}'
+        start_label, now_label = ('시작', '현재') if ko else ('Start', 'Now')
+        self._draw_text(f'{start_label} {first_power} kW', right - 210, 66, 20, theme.muted, anchor='right')
+        self._draw_text(f'{now_label} {now_power} kW', right, 66, 22, power_color, anchor='right')
+
+        self._draw_text('배터리 온도 (°C) · 센서 15개' if ko else 'Battery temperature (°C) / 15 sensors',
+                        left, 253, 22, theme.text)
+        current = history.current
+        minimum = '--' if current.temp_min_c is None else f'{current.temp_min_c:g}'
+        maximum = '--' if current.temp_max_c is None else f'{current.temp_max_c:g}'
+        min_label, max_label = ('최저', '최고') if ko else ('Min', 'Max')
+        self._draw_text(f'{min_label} {minimum}°C', right - 164, 253, 21, temp_min_color, anchor='right')
+        self._draw_text(f'{max_label} {maximum}°C', right, 253, 21, temp_max_color, anchor='right')
+
+        plot_colors = ((power_color,), (temp_min_color, temp_max_color))
+        for (bounds, scale, curves), colors in zip(cache[2], plot_colors, strict=True):
+            top, bottom = bounds
+            low, high = scale
+            for i in range(3):
+                fraction = i / 2
+                py = bottom - fraction * (bottom - top)
+                rl.draw_line_ex(rl.Vector2(plot_left, py), rl.Vector2(plot_right, py), 1., rl_color(theme.faint))
+                self._draw_text(f'{low + fraction * (high - low):g}', plot_left - 9, py, 15, theme.muted, anchor='right')
+            for i in range(5):
+                fraction = i / 4
+                px = plot_left + fraction * (plot_right - plot_left)
+                rl.draw_line_ex(rl.Vector2(px, top), rl.Vector2(px, bottom), 1., rl_color(theme.faint))
+                if bounds == temp_bounds:
+                    self._draw_text(self._format_time(fraction * end_s), px, 425, 16, theme.muted, anchor='center')
+            for (mesh, latest), color in zip(curves, colors, strict=True):
+                if mesh is not None:
+                    rl.draw_triangle_strip(rl.ffi.cast('struct Vector2 *', mesh), len(mesh), rl_color(color))
+                if latest is not None:
+                    rl.draw_circle_v(latest, 3.5, rl_color(color))
+            if bounds == temp_bounds and all(mesh is None for mesh, _ in curves):
+                missing = '온도 센서 수신 대기' if ko else 'Waiting for temperature sensors'
+                self._draw_text(missing, (plot_left + plot_right) * .5, (top + bottom) * .5,
+                                20, theme.muted, anchor='center')
+        self._draw_text('충전 경과 (분:초)' if ko else 'Elapsed charging (min:sec)',
+                        (plot_left + plot_right) * .5, 445, 15, theme.muted, anchor='center')
+
+    @staticmethod
+    def _charging_curve(samples, current, metric, left, right, end_s, bounds, scale):
+        top, bottom = bounds
+        low, high = scale
+        temperature = metric != 'power_kw'
+        segment_field = 'begins_temp_segment' if temperature else 'begins_segment'
+
+        def sample_time(sample):
+            captured = sample.temp_elapsed_s if temperature else None
+            return sample.elapsed_s if captured is None else clamp(captured, 0., end_s)
+
+        def point(elapsed, value):
+            px = left + (right - left) * elapsed / end_s
+            py = bottom - (bottom - top) * (value - low) / (high - low)
+            return px, py
+
+        runs = [[]]
+        latest_time = -math.inf
+        for sample in samples:
+            value = getattr(sample, metric)
+            if (value is None or getattr(sample, segment_field)) and runs[-1]:
+                runs.append([])
+            elapsed = sample_time(sample)
+            if value is not None and elapsed > latest_time:
+                runs[-1].append(point(elapsed, value))
+                latest_time = elapsed
+
+        ribbon = []
+        for centers in runs:
+            if not centers:
+                continue
+            if len(centers) == 1:
+                cx, cy = centers[0]
+                vertices = [(cx - 2., cy - 2.), (cx - 2., cy + 2.),
+                            (cx + 2., cy - 2.), (cx + 2., cy + 2.)]
+            else:
+                vertices = []
+                for index, (cx, cy) in enumerate(centers):
+                    before = centers[max(0, index - 1)]
+                    after = centers[min(index + 1, len(centers) - 1)]
+                    dx, dy = after[0] - before[0], after[1] - before[1]
+                    length = math.hypot(dx, dy)
+                    nx, ny = -1.5 * dy / length, 1.5 * dx / length
+                    vertices.extend(((cx - nx, cy - ny), (cx + nx, cy + ny)))
+            if ribbon:
+                # Degenerate triangles connect the strips in one draw call
+                # without drawing across a gap.
+                ribbon.extend((ribbon[-1], vertices[0]))
+            ribbon.extend(vertices)
+        mesh = rl.ffi.new('struct Vector2[]', ribbon) if ribbon else None
+        value = getattr(current, metric)
+        latest = None if value is None else rl.Vector2(*point(sample_time(current), value))
+        return mesh, latest
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
@@ -4422,17 +4581,27 @@ class ClusterUiRenderer:
         temperature_left = x + width * 0.36
         separator = (temperature_left + right) * 0.5
         maximum_x, minimum_x = (temperature_left + separator) * 0.5, (separator + right) * 0.5
-        maximum, minimum = data.value('max_temp_c'), data.value('min_temp_c')
+        stationary = self._charging_dashboard_visible(state)
+        charging = getattr(state, 'charging_history', None) if stationary else None
+        if charging is not None:
+            maximum, minimum = charging.current.temp_max_c, charging.current.temp_min_c
+            maximum_text = '--°C' if maximum is None else format_module_temperature(maximum)
+            minimum_text = '--°C' if minimum is None else format_module_temperature(minimum)
+            spread = '--°C' if maximum is None or minimum is None else format_module_temperature(maximum - minimum)
+        else:
+            maximum, minimum = data.value('max_temp_c'), data.value('min_temp_c')
+            maximum_text = number('max_temp_c', suffix='°C')
+            minimum_text = number('min_temp_c', suffix='°C')
+            spread = f'{maximum - minimum:.0f}°C' if maximum is not None and minimum is not None else '--°C'
         self._draw_text(labels['maximum'], maximum_x, 76, 22, theme.muted, anchor='center')
         self._draw_text(labels['minimum'], minimum_x, 76, 22, theme.muted, anchor='center')
         if not theme.is_dark:
             # White/light-blue readings still need contrast in the light theme.
             self._rounded_rect(temperature_left, 86, right-temperature_left, 70, 6,
                                (18, 23, 29), (18, 23, 29), 0)
-        self._draw_text(number('max_temp_c', suffix='°C'), maximum_x, 121, 66, battery_temperature_color(maximum), anchor='center')
+        self._draw_text(maximum_text, maximum_x, 121, 66, battery_temperature_color(maximum), anchor='center')
         self._draw_text('|', separator, 121, 66, (155, 160, 165), anchor='center')
-        self._draw_text(number('min_temp_c', suffix='°C'), minimum_x, 121, 66, battery_temperature_color(minimum), anchor='center')
-        spread = f'{maximum - minimum:.0f}°C' if maximum is not None and minimum is not None else '--°C'
+        self._draw_text(minimum_text, minimum_x, 121, 66, battery_temperature_color(minimum), anchor='center')
         self._draw_text(f"{labels['spread']} {spread}", separator + 16, 169, 20, theme.muted)
         sensors = data.value('module_temps_c')
         sensor_cache = getattr(self, '_module_temperature_cache', None)
@@ -4450,7 +4619,11 @@ class ClusterUiRenderer:
                               f'15 med. {median_c} / Max {hottest}')
         self._draw_text(sensor_summary, x + width * .48, 169, 15, theme.muted, anchor='center')
         power = data.value('can_pack_power_kw')
-        if power is not None:
+        if charging is not None:
+            power = charging.current.power_kw
+            power_text = '-- kW' if power is None else f'{power:.1f} kW'
+            power_label = '배터리 유입 전력' if ko else 'Battery input power'
+        elif power is not None:
             power_text = f'{power:+.4f} kW'
             power_label = labels['can_power']
         else:
@@ -4465,7 +4638,6 @@ class ClusterUiRenderer:
             (labels['coolant'], number('coolant_inlet_c', suffix='°C')),
             (labels['thermal'], f"{mode_text} · {number('thermal_power_kw', 1, ' kW')}"),
         )
-        stationary = self._charging_dashboard_visible(state)
         if stationary:
             rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
         row_centers = (219, 273, 327, 381) if stationary else (201, 231, 261)

@@ -5,7 +5,7 @@ from typing import Literal
 
 from openpilot.common.hud_driving_feedback import LeadBrakeSample
 
-from cluster_battery import BatteryPanelData
+from cluster_battery import BatteryPanelData, ChargeHistory
 from cluster_config import DEFAULT_LANE_WIDTH_M, WHITE
 
 CruiseDisplayState = Literal["off", "paused", "engaged"]
@@ -528,6 +528,7 @@ class ClusterUiState:
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None
     battery: BatteryPanelData | None = None
+    charging_history: ChargeHistory | None = None
 
 
 @dataclass(frozen=True, slots=True)

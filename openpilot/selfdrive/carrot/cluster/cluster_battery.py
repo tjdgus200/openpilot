@@ -7,6 +7,7 @@ from statistics import median
 MAX_AGE_S = 5.0
 BATTERY_HOLD_S = 60.0
 CAN_MAX_AGE_S = 0.5
+CAN_MODULE_TEMPS_MAX_AGE_S = 2.5
 CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), ('can_soc_235_percent', '0x235'))
 PASSIVE_CAN_SCALARS = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
@@ -84,6 +85,8 @@ class BatteryPanelData:
     # Each field retains its own age. A fresh SOC must not revive an old temperature.
     fields: tuple[tuple[str, float | str | tuple, float], ...] = ()
     status: str = 'waiting'
+    can_module_temps_c: tuple[float, ...] | None = None
+    can_module_temps_sampled_at: float | None = None
 
     def value(self, name):
         return next((value for key, value, _ in self.fields if key == name), None)
@@ -110,6 +113,8 @@ def panel_from_wire(record, elapsed_s=0.0):
     if not isinstance(estimates, dict) or len(estimates) > len(PASSIVE_CAN_SCALARS):
         estimates = {}
     accepted = []
+    can_module_temps = can_module_temps_sampled_at = None
+    sampled_at = record.get('sampled_at')
     for name in sorted(METRICS):
         item = (estimates if name in PASSIVE_CAN_SCALARS else fields).get(name)
         if not isinstance(item, dict):
@@ -119,7 +124,13 @@ def panel_from_wire(record, elapsed_s=0.0):
             continue
         age += elapsed_s
         if age <= field_max_age_s(name):
-            accepted.append((name, tuple(value) if name in ARRAYS else value, age))
+            value = tuple(value) if name in ARRAYS else value
+            accepted.append((name, value, age))
+            if (name == 'module_temps_c' and item.get('source') == 'can' and name not in pending
+                    and age <= CAN_MODULE_TEMPS_MAX_AGE_S and all(v is not None and v >= 0 for v in value)
+                    and finite_number(sampled_at) and sampled_at >= item['age_s']):
+                can_module_temps = value
+                can_module_temps_sampled_at = sampled_at - item['age_s']
     values = {key: value for key, value, _ in accepted}
     # Do not present a self-contradictory temperature range.
     if values.get('min_temp_c', -math.inf) > values.get('max_temp_c', math.inf):
@@ -131,7 +142,7 @@ def panel_from_wire(record, elapsed_s=0.0):
         status = 'unverified' if any(name in PASSIVE_CAN_SCALARS or name in pending for name, _, _ in accepted) else 'receiving'
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
-    return BatteryPanelData(tuple(accepted), status)
+    return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at)
 
 
 def packet_from_metrics(metrics, now, status='waiting', unverified=()):
@@ -261,6 +272,161 @@ class HeatmapLabels:
         plan = spread, tuple(cells)
         self._plans[name] = key, plan
         return plan
+
+
+# Charging is inferred from the passive pack estimate while parked. The source
+# has no verified plug-state signal, so the threshold and dwell reject brief
+# negative readings and the grace accommodates a charger taper or short pause.
+CHARGE_START_KW = 1.0
+CHARGE_HOLD_KW = 0.1
+CHARGE_START_S = 3.0
+CHARGE_GRACE_S = 12.0
+CHARGE_PARK_DISPLAY_HOLD_S = 1.0
+CHARGE_SAMPLE_S = 1.0
+CHARGE_HISTORY_LIMIT = 180
+
+
+@dataclass(frozen=True, slots=True)
+class ChargeSample:
+    elapsed_s: float
+    power_kw: float | None
+    temp_min_c: float | None
+    temp_mean_c: float | None
+    temp_max_c: float | None
+    begins_segment: bool = False
+    begins_temp_segment: bool = False
+    temp_elapsed_s: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChargeHistory:
+    elapsed_s: float
+    current: ChargeSample
+    samples: tuple[ChargeSample, ...]
+
+
+class ChargeSession:
+    """Process-local observations for the active charge, sampled off the same HUD packet."""
+    def __init__(self):
+        self._reset()
+
+    def _reset(self):
+        self._candidate = None
+        self._last_frame = None
+        self._last_incoming = None
+        self._samples = ()
+        self._history = None
+        self._interval = CHARGE_SAMPLE_S
+        self._power_break = self._temp_break = False
+        self._temp_stamp = self._temp_elapsed = None
+        self._last_park = None
+        self._waiting_history = None
+        self._park_gap = False
+
+    def update(self, data, parked, now):
+        if parked is False or not finite_number(now):
+            self._reset()
+            return None
+        if self._last_frame is not None:
+            frame_gap = now - self._last_frame
+            if frame_gap < 0 or (self._last_incoming is not None and now - self._last_incoming >= CHARGE_GRACE_S):
+                self._reset()
+            elif frame_gap > CAN_MAX_AGE_S:
+                if self._history is None:
+                    self._candidate = None
+                self._power_break = self._temp_break = True
+        self._last_frame = now
+        if parked is not True:
+            self._park_gap = True
+            if self._history is None:
+                self._candidate = None
+                return None
+            long_gap = now - self._last_park > CHARGE_PARK_DISPLAY_HOLD_S
+            self._power_break |= long_gap or data.value('can_pack_power_kw') is None
+            self._temp_break |= long_gap or data.can_module_temps_c is None
+            if long_gap:
+                return None
+            if self._waiting_history is None:
+                elapsed = self._history.elapsed_s
+                unavailable = ChargeSample(elapsed, None, None, None, None, True, True)
+                self._waiting_history = ChargeHistory(elapsed, unavailable, self._history.samples)
+            return self._waiting_history
+        resumed, self._park_gap = self._park_gap, False
+        if resumed and self._last_park is not None and now - self._last_park > CHARGE_PARK_DISPLAY_HOLD_S:
+            self._power_break = self._temp_break = True
+        self._last_park = now
+        self._waiting_history = None
+
+        raw_power = data.value('can_pack_power_kw')
+        power = max(0.0, -raw_power) if valid_value('can_pack_power_kw', raw_power) else None
+        temps = data.can_module_temps_c
+        stamp = data.can_module_temps_sampled_at
+        if stamp is not None and self._temp_stamp is not None and stamp < self._temp_stamp - 1e-6:
+            temps = None
+        if self._history is None:
+            if power is None or power < CHARGE_START_KW:
+                self._candidate = None
+                return None
+            if self._candidate is None:
+                self._temp_stamp = self._temp_elapsed = None
+                self._candidate = now, self._sample(0.0, power, temps, data)
+                return None
+            start, first = self._candidate
+            if now - start < CHARGE_START_S:
+                return None
+            self._samples = (first,)
+            self._power_break = self._temp_break = False
+        else:
+            start = self._candidate[0]
+
+        if power is not None and power > CHARGE_HOLD_KW:
+            self._last_incoming = now
+        elapsed = now - start
+        self._power_break |= power is None
+        self._temp_break |= temps is None
+        previous = self._history.current if self._history is not None else None
+        if (not resumed and previous is not None and elapsed - previous.elapsed_s < CHARGE_SAMPLE_S
+                and (previous.power_kw is None) == (power is None)
+                and (previous.temp_min_c is None) == (temps is None)):
+            return self._history
+        current = self._sample(elapsed, power, temps, data)
+        if elapsed - self._samples[-1].elapsed_s >= self._interval:
+            self._samples += (current,)
+            self._power_break = self._temp_break = False
+            if len(self._samples) >= CHARGE_HISTORY_LIMIT:
+                self._compact()
+        self._history = ChargeHistory(elapsed, current, self._samples)
+        return self._history
+
+    def _sample(self, elapsed, power, temps, data):
+        temperature = (None, None, None)
+        temp_elapsed = None
+        if temps is not None:
+            stamp = data.can_module_temps_sampled_at
+            if stamp is None or self._temp_stamp is None or stamp - self._temp_stamp > 1e-6:
+                # Publish a point only for a new sweep. Its first frame's age
+                # already includes sender processing and time since USB reception.
+                age = next((age for name, _, age in data.fields if name == 'module_temps_c'), 0.0)
+                self._temp_elapsed = max(self._temp_elapsed or 0.0, elapsed - age)
+                self._temp_stamp = stamp
+            temp_elapsed = self._temp_elapsed
+            temperature = min(temps), sum(temps) / len(temps), max(temps)
+        return ChargeSample(elapsed, power, *temperature, self._power_break, self._temp_break, temp_elapsed)
+
+    def _compact(self):
+        # Preserve actual timestamps, the first and latest observation, and
+        # breaks crossed by any dropped point. The next interval doubles.
+        points = [self._samples[0]]
+        for i in range(2, len(self._samples), 2):
+            dropped, kept = self._samples[i - 1:i + 1]
+            points.append(ChargeSample(kept.elapsed_s, kept.power_kw, kept.temp_min_c, kept.temp_mean_c, kept.temp_max_c,
+                                       kept.begins_segment or dropped.begins_segment or dropped.power_kw is None,
+                                       kept.begins_temp_segment or dropped.begins_temp_segment or dropped.temp_min_c is None,
+                                       kept.temp_elapsed_s))
+        if points[-1].elapsed_s != self._samples[-1].elapsed_s:
+            points.append(self._samples[-1])
+        self._samples = tuple(points)
+        self._interval *= 2.0
 
 
 def charging_view(data, gear, speed, fresh_vehicle, stopped_for_s=0.0):

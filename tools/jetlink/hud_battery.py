@@ -11,7 +11,8 @@ from pathlib import Path
 import time
 
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, METRICS, PASSIVE_CAN_SCALARS, field_max_age_s, finite_number, packet_from_metrics, valid_value,
+    ARRAYS, CAN_MODULE_TEMPS_MAX_AGE_S, METRICS, PASSIVE_CAN_SCALARS,
+    field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
 PROFILE_PATH = Path('/data/jetlink/pv5-battery-profile.json')
@@ -226,6 +227,7 @@ class BatterySweeps:
         self.cell_sample = None
         self.temp_first = None
         self.temp_sample = None
+        self.temp_interrupted = False
         self.voltage_sample = None
         self.scalar_samples = {}
 
@@ -282,6 +284,9 @@ class BatterySweeps:
 
     def feed(self, data, stamp):
         if len(data) != 32:
+            if len(data) >= 4 and data[3] == 2:
+                self.temp_first = None
+                self.temp_interrupted = True
             return
         if data[3] == 1:
             self._feed_cells(data, stamp)
@@ -319,21 +324,34 @@ class BatterySweeps:
         start = data[4]
         first, self.temp_first = self.temp_first, None
         if start == 1:
+            if first is not None:
+                self.temp_interrupted = True
             count = 13
         elif start == 14 and first is not None and 0 < stamp - first[1] <= TEMP_MAX_PAGE_GAP_S:
             count = 2
         else:
+            self.temp_interrupted = True
             return
         raw = [int.from_bytes(data[i:i+2], 'little') for i in range(5, 5 + count * 2, 2)]
         # The PV5 capture verifies positive centi-degrees. Reject words that
         # could encode unverified signed values instead of guessing below zero.
         if any(value > 9000 for value in raw):
+            self.temp_interrupted = True
             return
         values = tuple(value / 100 for value in raw)
         if start == 1:
             self.temp_first = values, stamp
         else:
             self.temp_sample = first[0] + values, first[1], stamp
+            self.temp_interrupted = False
+
+    def fresh_temperature_source(self, now):
+        # Keep the legacy last-complete array's lifetime while removing its
+        # CAN header eligibility if the latest attempted sweep was interrupted.
+        if self.temp_first is not None and now - self.temp_first[1] > TEMP_MAX_PAGE_GAP_S:
+            self.temp_first = None
+            self.temp_interrupted = True
+        return not self.temp_interrupted
 
 
 class BatteryPublisher:
@@ -460,8 +478,12 @@ class BatteryPublisher:
                              ('module_temps_c', self.sweeps.temp_sample)):
             if sample is not None:
                 values, first, last = sample
-                if 0 <= now - last <= now - first <= CAN_ARRAY_MAX_AGE_S:
-                    observed[name] = {'value': values, 'age_s': now - first}
+                ttl = CAN_MODULE_TEMPS_MAX_AGE_S if name == 'module_temps_c' else CAN_ARRAY_MAX_AGE_S
+                if 0 <= now - last <= now - first <= ttl:
+                    item = {'value': values, 'age_s': now - first}
+                    if name == 'module_temps_c' and self.sweeps.fresh_temperature_source(now):
+                        item['source'] = 'can'
+                    observed[name] = item
         if not observed and not estimates:
             return report
         # Rebase the base report ages to the same clock as the CAN fields.

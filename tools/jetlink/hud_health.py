@@ -9,7 +9,7 @@ from host_health import STATUS
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
-from cluster_battery import remote_panel, StationaryBatteryView, valid_value
+from cluster_battery import ChargeSession, remote_panel, StationaryBatteryView, valid_value
 from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO
 from cluster_display import format_trip_distance
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
@@ -90,6 +90,22 @@ def vehicle_motion_fresh(snapshot, now):
             and all(0 <= age <= .3 for age in ages) and sum(ages) <= .3)
   except (KeyError, TypeError, ValueError, OverflowError):
     return False
+
+
+def charging_parked(snapshot, now):
+  if not vehicle_motion_fresh(snapshot, now):
+    return None
+  received, record = snapshot
+  monotonic_times = record.get('mono')
+  source_ns = monotonic_times.get('carState') if isinstance(monotonic_times, dict) else None
+  if type(source_ns) is not int or not 0 < source_ns < 2**64:
+    return None
+  source_age = record['sent'] - source_ns / 1e9
+  if not 0 <= source_age <= .3 or now - received + source_age > .3:
+    return None
+  battery = record.get('battery_hud')
+  parked = battery.get('parked') if isinstance(battery, dict) else None
+  return parked if type(parked) is bool else None
 
 
 def temperature_label(health):
@@ -335,7 +351,7 @@ class HealthRenderer(ClusterUiRenderer):
                                              getattr(state, 'right_signal', False)), now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
-    battery = remote_panel(snapshot, time.monotonic())
+    battery = remote_panel(snapshot, now)
     vehicle_current = self._vehicle_data_current and vehicle_motion_fresh(snapshot, now)
     self._pv5_hud_gear = getattr(state, 'pv5_hud_gear', None) if vehicle_current else None
     if (hasattr(self, '_label_reader') and
@@ -343,14 +359,19 @@ class HealthRenderer(ClusterUiRenderer):
          or getattr(getattr(state, 'alert', None), 'status', None) == 2)):
       self._label_reader.reset(time.monotonic_ns())
     self._trip_soc_used = self._trip_soc.update(battery, vehicle_current)
-    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
-      state = replace(state, battery=battery)
+    battery_screen = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+    if not hasattr(self, '_charge_session'):
+      self._charge_session = ChargeSession()
+    parked = charging_parked(snapshot, now) if battery_screen else False
+    history = self._charge_session.update(battery, parked, now)
+    if battery_screen:
+      state = replace(state, battery=battery, charging_history=history)
     if not hasattr(self, '_battery_view'):
       self._battery_view = StationaryBatteryView()
-    battery_screen = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
-    self._charging_dashboard_active = self._battery_view.update(
+    stationary_detail = self._battery_view.update(
       getattr(state, 'battery', None), getattr(state, 'gear_text', ''), getattr(state, 'speed_kph', None),
       battery_screen and vehicle_current, now)
+    self._charging_dashboard_active = history is not None or stationary_detail
     super().render(state, signal_lights)
 
   def _render_world(self, state, signal_lights=None):

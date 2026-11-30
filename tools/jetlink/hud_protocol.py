@@ -35,6 +35,29 @@ PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 
           'LateralAccelerationFactor', 'UsbGpuActive')
 
 
+def battery_parked(sm, now):
+  """Attest fresh PV5 motion in the sender's clock domain."""
+  cp = sm['carParams']
+  if sm.valid.get('carParams') is not True:
+    return None
+  if cp.carFingerprint != 'KIA_PV5' or cp.notCar:
+    return False
+  if sm.valid.get('carState') is not True or sm.alive.get('carState') is not True:
+    return None
+  seen = sm.recv_time.get('carState', 0.)
+  source_ns = sm.logMonoTime.get('carState', 0)
+  if not (seen > 0 and source_ns > 0
+          and 0 <= now - seen <= .3 and 0 <= now - source_ns / 1e9 <= .3):
+    return None
+  cs = sm['carState']
+  gear = str(cs.gearShifter)
+  if not cs.canValid or cs.canTimeout or gear == 'unknown':
+    return None
+  # Wheel/fusion noise is nonzero even during a stationary PV5 charge.
+  return (gear == 'park' and cs.standstill
+          and abs(cs.vEgo) <= .1 and abs(cs.vEgoRaw) <= .1)
+
+
 class Publisher:
   """Keep cereal decoding, JSON and preview work outside the USB owner's GIL."""
   def __init__(self, navi=False, nav_map=False, rate_control=False):
@@ -340,12 +363,13 @@ class SnapshotBuilder:
       if preview is not None:
         record['nav_map_preview'] = preview
     battery = self.battery_snapshot(now)
-    if battery is not None:
-      record['battery_hud'] = battery
     # SubMaster stamps arrivals inside update(), after the cadence timestamp
     # above. Seal the snapshot after sampling/building so fresh services never
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
+    if battery is not None:
+      parked = battery_parked(self.sm, record['sent'])
+      record['battery_hud'] = battery if parked is None else {**battery, 'parked': parked}
     parked_brightness = self.parked_brightness(record['sent'])
     if parked_brightness is not None:
       record['parked_brightness'] = parked_brightness
