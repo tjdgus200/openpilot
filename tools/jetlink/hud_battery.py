@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, CAN_MODULE_TEMPS_MAX_AGE_S, METRICS, PASSIVE_CAN_SCALARS,
+    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, METRICS, PASSIVE_CAN_SCALARS,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
@@ -33,7 +33,6 @@ CAN_CURRENT_LIMIT_DECIAMPS = 10000
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
 TEMP_MAX_PAGE_GAP_S = 0.85
-CAN_ARRAY_MAX_AGE_S = 2.5
 SOURCE_LIMITS = {
     'pack_voltage_v': (0.0, 1500.0), 'pack_current_a': (-2000.0, 2000.0),
     'max_cell_v': (0.0, 5.0), 'min_cell_v': (0.0, 5.0),
@@ -478,10 +477,10 @@ class BatteryPublisher:
                              ('module_temps_c', self.sweeps.temp_sample)):
             if sample is not None:
                 values, first, last = sample
-                ttl = CAN_MODULE_TEMPS_MAX_AGE_S if name == 'module_temps_c' else CAN_ARRAY_MAX_AGE_S
+                ttl = CAN_MODULE_TEMPS_MAX_AGE_S if name == 'module_temps_c' else CAN_CELL_VOLTAGES_MAX_AGE_S
                 if 0 <= now - last <= now - first <= ttl:
                     item = {'value': values, 'age_s': now - first}
-                    if name == 'module_temps_c' and self.sweeps.fresh_temperature_source(now):
+                    if name == 'cell_voltages_v' or self.sweeps.fresh_temperature_source(now):
                         item['source'] = 'can'
                     observed[name] = item
         if not observed and not estimates:

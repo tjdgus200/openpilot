@@ -4141,11 +4141,12 @@ class ClusterUiRenderer:
                                              lead_brake=getattr(state, "lead_brake_sample", None))
             if charging_dashboard:
                 self._popup_slide.reset()
-                self._draw_battery_panel(state)
                 if charging is None:
+                    self._draw_battery_panel(state)
                     self._draw_charging_detail(state)
                 else:
                     self._draw_charging_history(charging)
+                    self._draw_charge_overview(state, charging)
                 self._draw_status_footer(state)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_MODEL:
@@ -4410,6 +4411,55 @@ class ClusterUiRenderer:
         latest = None if value is None else rl.Vector2(*point(sample_time(current), value))
         return mesh, latest
 
+    def _draw_charge_overview(self, state: ClusterUiState, history: ChargeHistory) -> None:
+        data = state.battery or BatteryPanelData()
+        theme = self._current_theme()
+        ko = self.language == 'ko'
+        x = self._information_panel_x(NAVI_LIVE_PANEL_X)
+        width = NAVI_LIVE_PANEL_W
+        left, right = x + 24, x + width - 24
+        card_width = (right - left - 16) * .5
+        self._rounded_rect(x, 1, width, DESIGN_HEIGHT - 2, 10, theme.panel_bg, theme.faint, 1)
+        # The Jetson health overlay may use the top of either panel.
+        self._draw_text('충전 요약' if ko else 'Charging summary', left, 91, 30, theme.text)
+        self._draw_text('배터리 유입 기준 추정 · 실차 미검증' if ko else 'Estimated at the battery · Vehicle unverified',
+                        left, 123, 20, theme.muted)
+
+        def reading(value, unit, spec):
+            return f'{value:{spec}} {unit}' if value is not None else f'-- {unit}'
+
+        accent = (90, 226, 208) if theme.is_dark else (0, 104, 90)
+        kpis = (
+            ('관측 충전량' if ko else 'Observed energy', reading(history.observed_energy_kwh, 'kWh', '.2f')),
+            ('최대 유입 전력' if ko else 'Peak input power', reading(history.peak_input_kw, 'kW', '.1f')),
+        )
+        for index, (label, value) in enumerate(kpis):
+            card_x = left + index * (card_width + 16)
+            self._rounded_rect(card_x, 148, card_width, 107, 12, theme.route_panel_bg, theme.faint, 1)
+            self._draw_text(label, card_x + 18, 174, 22, theme.muted)
+            self._draw_text(value, card_x + 18, 222, 46, theme.muted if value.startswith('--') else accent)
+
+        def soc_text(name):
+            value = data.value(name) if history.park_confirmed else None
+            return f"{str(value).removesuffix('.0')}%" if value is not None else '--%'
+
+        cells = data.can_cell_voltages_v if history.park_confirmed else None
+        cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
+        minimum, maximum = history.current.temp_min_c, history.current.temp_max_c
+        spread = format_module_temperature(maximum - minimum) if minimum is not None and maximum is not None else '--°C'
+        metrics = (
+            ('잔량 추정 A' if ko else 'Estimated SOC A', soc_text(CAN_SOC_FIELDS[0][0])),
+            ('잔량 추정 B' if ko else 'Estimated SOC B', soc_text(CAN_SOC_FIELDS[1][0])),
+            ('팩 온도차 (15센서)' if ko else 'Pack temperature spread', spread),
+            ('셀 전압차 (108셀)' if ko else 'Cell voltage spread (108 cells)', reading(cell_spread, 'mV', '.0f')),
+        )
+        for index, (label, value) in enumerate(metrics):
+            card_x = left + (index % 2) * (card_width + 16)
+            row_y = 273 + (index // 2) * 81
+            rl.draw_line_ex(rl.Vector2(card_x, row_y), rl.Vector2(card_x + card_width, row_y), 1, rl_color(theme.faint))
+            self._draw_text(label, card_x + 4, row_y + 20, 21, theme.muted)
+            self._draw_text(value, card_x + 4, row_y + 51, 31, theme.muted if value.startswith('--') else theme.text)
+
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
         theme = self._current_theme()
@@ -4582,17 +4632,10 @@ class ClusterUiRenderer:
         separator = (temperature_left + right) * 0.5
         maximum_x, minimum_x = (temperature_left + separator) * 0.5, (separator + right) * 0.5
         stationary = self._charging_dashboard_visible(state)
-        charging = getattr(state, 'charging_history', None) if stationary else None
-        if charging is not None:
-            maximum, minimum = charging.current.temp_max_c, charging.current.temp_min_c
-            maximum_text = '--°C' if maximum is None else format_module_temperature(maximum)
-            minimum_text = '--°C' if minimum is None else format_module_temperature(minimum)
-            spread = '--°C' if maximum is None or minimum is None else format_module_temperature(maximum - minimum)
-        else:
-            maximum, minimum = data.value('max_temp_c'), data.value('min_temp_c')
-            maximum_text = number('max_temp_c', suffix='°C')
-            minimum_text = number('min_temp_c', suffix='°C')
-            spread = f'{maximum - minimum:.0f}°C' if maximum is not None and minimum is not None else '--°C'
+        maximum, minimum = data.value('max_temp_c'), data.value('min_temp_c')
+        maximum_text = number('max_temp_c', suffix='°C')
+        minimum_text = number('min_temp_c', suffix='°C')
+        spread = f'{maximum - minimum:.0f}°C' if maximum is not None and minimum is not None else '--°C'
         self._draw_text(labels['maximum'], maximum_x, 76, 22, theme.muted, anchor='center')
         self._draw_text(labels['minimum'], minimum_x, 76, 22, theme.muted, anchor='center')
         if not theme.is_dark:
@@ -4619,11 +4662,7 @@ class ClusterUiRenderer:
                               f'15 med. {median_c} / Max {hottest}')
         self._draw_text(sensor_summary, x + width * .48, 169, 15, theme.muted, anchor='center')
         power = data.value('can_pack_power_kw')
-        if charging is not None:
-            power = charging.current.power_kw
-            power_text = '-- kW' if power is None else f'{power:.1f} kW'
-            power_label = '배터리 유입 전력' if ko else 'Battery input power'
-        elif power is not None:
+        if power is not None:
             power_text = f'{power:+.4f} kW'
             power_label = labels['can_power']
         else:

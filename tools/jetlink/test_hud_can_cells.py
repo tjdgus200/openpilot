@@ -208,10 +208,12 @@ class CellBroadcastTest(unittest.TestCase):
             self.queue.append(events[-1])
             report = self.poll(101.)
             self.assertEqual(report['fields']['cell_voltages_v']['value'][0], 3.701)
+            self.assertEqual(report['fields']['cell_voltages_v']['source'], 'can')
             self.assertEqual(report['fields']['soc_percent']['value'], 64.)
             self.assertEqual(report['unverified_fields'], ['soc_percent'])
             report = self.poll(102.6)
             self.assertEqual(report['fields']['cell_voltages_v']['value'], ble_cells)
+            self.assertNotIn('source', report['fields']['cell_voltages_v'])
             self.assertEqual(report['unverified_fields'], ['cell_voltages_v', 'soc_percent'])
         self.assertEqual(len(self.opens), 1)
 

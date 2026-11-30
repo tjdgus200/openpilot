@@ -8,6 +8,7 @@ MAX_AGE_S = 5.0
 BATTERY_HOLD_S = 60.0
 CAN_MAX_AGE_S = 0.5
 CAN_MODULE_TEMPS_MAX_AGE_S = 2.5
+CAN_CELL_VOLTAGES_MAX_AGE_S = 2.5
 CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), ('can_soc_235_percent', '0x235'))
 PASSIVE_CAN_SCALARS = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
@@ -87,6 +88,8 @@ class BatteryPanelData:
     status: str = 'waiting'
     can_module_temps_c: tuple[float, ...] | None = None
     can_module_temps_sampled_at: float | None = None
+    pack_power_sampled_at: float | None = None
+    can_cell_voltages_v: tuple[float, ...] | None = None
 
     def value(self, name):
         return next((value for key, value, _ in self.fields if key == name), None)
@@ -113,7 +116,7 @@ def panel_from_wire(record, elapsed_s=0.0):
     if not isinstance(estimates, dict) or len(estimates) > len(PASSIVE_CAN_SCALARS):
         estimates = {}
     accepted = []
-    can_module_temps = can_module_temps_sampled_at = None
+    can_module_temps = can_module_temps_sampled_at = pack_power_sampled_at = can_cell_voltages = None
     sampled_at = record.get('sampled_at')
     for name in sorted(METRICS):
         item = (estimates if name in PASSIVE_CAN_SCALARS else fields).get(name)
@@ -126,6 +129,11 @@ def panel_from_wire(record, elapsed_s=0.0):
         if age <= field_max_age_s(name):
             value = tuple(value) if name in ARRAYS else value
             accepted.append((name, value, age))
+            if (name == 'cell_voltages_v' and item.get('source') == 'can' and name not in pending
+                    and age <= CAN_CELL_VOLTAGES_MAX_AGE_S and None not in value):
+                can_cell_voltages = value
+            if name == 'can_pack_power_kw' and finite_number(sampled_at) and sampled_at >= item['age_s']:
+                pack_power_sampled_at = sampled_at - item['age_s']
             if (name == 'module_temps_c' and item.get('source') == 'can' and name not in pending
                     and age <= CAN_MODULE_TEMPS_MAX_AGE_S and all(v is not None and v >= 0 for v in value)
                     and finite_number(sampled_at) and sampled_at >= item['age_s']):
@@ -142,7 +150,8 @@ def panel_from_wire(record, elapsed_s=0.0):
         status = 'unverified' if any(name in PASSIVE_CAN_SCALARS or name in pending for name, _, _ in accepted) else 'receiving'
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
-    return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at)
+    return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at,
+                            pack_power_sampled_at, can_cell_voltages)
 
 
 def packet_from_metrics(metrics, now, status='waiting', unverified=()):
@@ -303,6 +312,9 @@ class ChargeHistory:
     elapsed_s: float
     current: ChargeSample
     samples: tuple[ChargeSample, ...]
+    observed_energy_kwh: float | None = None
+    peak_input_kw: float | None = None
+    park_confirmed: bool = True
 
 
 class ChargeSession:
@@ -322,6 +334,28 @@ class ChargeSession:
         self._last_park = None
         self._waiting_history = None
         self._park_gap = False
+        self._reset_power_totals()
+
+    def _reset_power_totals(self):
+        self._observed_kwh = self._peak_kw = None
+        self._power_stamp = self._previous_kw = None
+
+    def _observe_power(self, power, stamp):
+        # Measure intervals in the sender's clock; a cached HUD packet is one observation.
+        if power is None or stamp is None:
+            self._previous_kw = None
+            return
+        if self._power_stamp is not None:
+            elapsed = stamp - self._power_stamp
+            if elapsed < -1e-6:
+                self._previous_kw = None
+                return
+            if elapsed <= 1e-6:
+                return
+            if self._previous_kw is not None and elapsed <= CAN_MAX_AGE_S:
+                self._observed_kwh = (self._observed_kwh or 0.) + (self._previous_kw + power) * elapsed / 7200.
+        self._power_stamp, self._previous_kw = stamp, power
+        self._peak_kw = power if self._peak_kw is None else max(self._peak_kw, power)
 
     def update(self, data, parked, now):
         if parked is False or not finite_number(now):
@@ -332,11 +366,13 @@ class ChargeSession:
             if frame_gap < 0 or (self._last_incoming is not None and now - self._last_incoming >= CHARGE_GRACE_S):
                 self._reset()
             elif frame_gap > CAN_MAX_AGE_S:
+                self._previous_kw = None
                 if self._history is None:
                     self._candidate = None
                 self._power_break = self._temp_break = True
         self._last_frame = now
         if parked is not True:
+            self._previous_kw = None
             self._park_gap = True
             if self._history is None:
                 self._candidate = None
@@ -349,7 +385,8 @@ class ChargeSession:
             if self._waiting_history is None:
                 elapsed = self._history.elapsed_s
                 unavailable = ChargeSample(elapsed, None, None, None, None, True, True)
-                self._waiting_history = ChargeHistory(elapsed, unavailable, self._history.samples)
+                self._waiting_history = ChargeHistory(elapsed, unavailable, self._history.samples,
+                                                      self._observed_kwh, self._peak_kw, park_confirmed=False)
             return self._waiting_history
         resumed, self._park_gap = self._park_gap, False
         if resumed and self._last_park is not None and now - self._last_park > CHARGE_PARK_DISPLAY_HOLD_S:
@@ -370,14 +407,14 @@ class ChargeSession:
             if self._candidate is None:
                 self._temp_stamp = self._temp_elapsed = None
                 self._candidate = now, self._sample(0.0, power, temps, data)
-                return None
-            start, first = self._candidate
+                self._reset_power_totals()
+        start, first = self._candidate
+        self._observe_power(power, data.pack_power_sampled_at)
+        if self._history is None:
             if now - start < CHARGE_START_S:
                 return None
             self._samples = (first,)
             self._power_break = self._temp_break = False
-        else:
-            start = self._candidate[0]
 
         if power is not None and power > CHARGE_HOLD_KW:
             self._last_incoming = now
@@ -395,7 +432,7 @@ class ChargeSession:
             self._power_break = self._temp_break = False
             if len(self._samples) >= CHARGE_HISTORY_LIMIT:
                 self._compact()
-        self._history = ChargeHistory(elapsed, current, self._samples)
+        self._history = ChargeHistory(elapsed, current, self._samples, self._observed_kwh, self._peak_kw)
         return self._history
 
     def _sample(self, elapsed, power, temps, data):

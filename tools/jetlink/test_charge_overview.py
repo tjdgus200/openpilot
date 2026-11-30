@@ -1,0 +1,78 @@
+"""Synthetic charge data for the Screen 8 display and routing tests."""
+from dataclasses import replace
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/carrot/cluster')]
+from cluster_battery import BatteryPanelData, ChargeHistory, ChargeSample
+from cluster_live import standby_state
+import cluster_renderer as r
+
+
+def history(park_confirmed=True):
+  sample = ChargeSample(300., 58.2, 18.5, 20., 21.5) if park_confirmed else ChargeSample(300., None, None, None, None)
+  return ChargeHistory(300., sample, (sample,), observed_energy_kwh=4.25, peak_input_kw=63.2, park_confirmed=park_confirmed)
+
+
+@pytest.mark.parametrize("language,layout", [('en', r.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT), ('ko', r.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT)])
+def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatch, language, layout):
+  ui = r.ClusterUiRenderer(language=language, screen_mode=8, panel_layout=layout)
+  data = BatteryPanelData(
+    fields=(('can_soc_2fa_percent', 49., .05), ('can_soc_235_percent', 51.1, .06),
+            ('max_temp_c', 68., .25), ('min_temp_c', 60., .25), ('coolant_inlet_c', 4., .25),
+            ('cell_delta_mv', 99., .25), ('soc_percent', 76., .25)),
+    can_cell_voltages_v=(3.901,) * 107 + (3.94,),
+  )
+  state = replace(standby_state(), battery=data)
+  texts = {}
+  monkeypatch.setattr(ui, '_rounded_rect', lambda *args: None)
+  monkeypatch.setattr(ui, '_draw_text', lambda text, x, y, size, *args: texts.update({text: (x, y, size)}))
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
+
+  ui._draw_charge_overview(state, history())
+  labels = (('충전 요약', '관측 충전량', '최대 유입 전력', '잔량 추정 A', '잔량 추정 B', '팩 온도차 (15센서)', '셀 전압차 (108셀)')
+            if language == 'ko' else
+            ('Charging summary', 'Observed energy', 'Peak input power', 'Estimated SOC A', 'Estimated SOC B',
+             'Pack temperature spread', 'Cell voltage spread (108 cells)'))
+  assert set(labels).issubset(texts)
+  assert {'4.25 kWh', '63.2 kW', '49%', '51.1%', '3°C', '39 mV'}.issubset(texts)
+  assert not {'58.2 kW', '68°C', '60°C', '21.5°C', '18.5°C', '4°C', '99 mV', '76%'}.intersection(texts)
+  panel_x = ui._information_panel_x(r.NAVI_LIVE_PANEL_X)
+  for x, y, size in texts.values():
+    assert panel_x <= x < panel_x + r.NAVI_LIVE_PANEL_W
+    assert 76 <= y - size / 2 <= y + size / 2 <= 430
+
+  texts.clear()
+  ui._draw_charge_overview(state, history(park_confirmed=False))
+  assert {'4.25 kWh', '63.2 kW', '--%', '--°C', '-- mV'}.issubset(texts)
+  assert not {'49%', '51.1%', '3°C', '39 mV'}.intersection(texts)
+
+  texts.clear()
+  history_without_inputs = replace(history(), observed_energy_kwh=None, peak_input_kw=None)
+  ui._draw_charge_overview(replace(state, battery=None), history_without_inputs)
+  assert {'-- kWh', '-- kW', '--%', '-- mV', '3°C'}.issubset(texts)
+
+
+@pytest.mark.parametrize("active,session,expected", [
+  (True, True, ['clear', 'history', 'summary', 'footer', 'alert']),
+  (True, False, ['clear', 'ordinary', 'details', 'footer', 'alert']),
+  (False, False, ['world', 'driving', 'ordinary', 'footer', 'alert']),
+])
+def test_screen8_renders_summary_only_with_active_charge_history(monkeypatch, active, session, expected):
+  ui = r.ClusterUiRenderer(language='en', screen_mode=8)
+  ui._charging_dashboard_active = active
+  state = replace(standby_state(), charging_history=history() if session else None)
+  calls = []
+  for method, item in (
+    ('_clear_world', 'clear'), ('_render_world', 'world'), ('_draw_driving_hud_content', 'driving'),
+    ('_draw_charging_history', 'history'), ('_draw_charge_overview', 'summary'), ('_draw_battery_panel', 'ordinary'),
+    ('_draw_charging_detail', 'details'), ('_draw_status_footer', 'footer'), ('_draw_alert_overlay', 'alert'),
+  ):
+    monkeypatch.setattr(ui, method, lambda *args, item=item: calls.append(item))
+  for function in ('rl_push_matrix', 'rl_pop_matrix', 'rl_scalef'):
+    monkeypatch.setattr(r.rl, function, lambda *args: None)
+
+  ui.render(state, (False, False))
+  assert calls == expected

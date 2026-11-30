@@ -178,23 +178,32 @@ def test_long_active_session_resamples_within_memory_bound():
   assert history.samples[0].elapsed_s == 0.
   assert 5002. < history.current.elapsed_s <= 5003.
   assert history.samples[-1].elapsed_s > 4900
+  assert history.observed_energy_kwh == pytest.approx(history.elapsed_s * 5.6 / 3600)
+  assert history.peak_input_kw == 5.6
   assert all(a.elapsed_s < b.elapsed_s for a, b in zip(history.samples, history.samples[1:]))
 
 
-def test_overview_uses_current_chart_temperature_only_during_chart(monkeypatch):
+def test_cell_spread_input_requires_a_complete_fresh_tagged_voltage_sweep():
+  from cluster_battery import panel_from_wire
+  values = [3.72] * 107 + [3.73]
+  packet = packet_from_metrics({'cell_voltages_v': (values, 99.)}, 100.)
+  assert panel_from_wire(packet).can_cell_voltages_v is None
+  packet['fields']['cell_voltages_v']['source'] = 'can'
+  assert panel_from_wire(packet, 1.5).can_cell_voltages_v == tuple(values)
+  assert panel_from_wire(packet, 1.501).can_cell_voltages_v is None
+  packet['unverified_fields'] = ['cell_voltages_v']
+  assert panel_from_wire(packet).can_cell_voltages_v is None
+  packet.pop('unverified_fields')
+  values[2] = None
+  assert panel_from_wire(packet).can_cell_voltages_v is None
+
+
+def test_parked_overview_keeps_original_temperature_source(monkeypatch):
   import cluster_renderer as renderer
   from cluster_battery import panel_from_wire
   from cluster_live import standby_state
 
-  tracker = ChargeSession()
-  start(tracker)
-  point = sample(tracker, 103.25, temp_stamp=103.25)
-  temperature = replace(point.current, temp_max_c=29.5)
-  live = replace(point, current=temperature)
-  unavailable = sample(tracker, 103.5, parked=None)
-  data = panel_from_wire(packet_from_metrics({
-    'max_temp_c': (68., 103.5), 'min_temp_c': (60., 103.5),
-  }, 103.5))
+  data = panel_from_wire(packet_from_metrics({'max_temp_c': (68., 10.), 'min_temp_c': (60., 10.)}, 10.))
   ui = renderer.ClusterUiRenderer(language='en', screen_mode=8)
   ui._charging_dashboard_active = True
   texts = []
@@ -202,15 +211,49 @@ def test_overview_uses_current_chart_temperature_only_during_chart(monkeypatch):
   ui._rounded_rect = lambda *args: None
   ui._ellipsize_text = lambda text, *args: text
   monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *args: None)
+  ui._draw_battery_panel(replace(standby_state(), battery=data))
+  assert [t for t in texts if t.endswith('°C') and t != '--°C'] == ['68°C', '60°C', 'Spread 8°C']
 
-  def draw(history):
-    texts.clear()
-    ui._draw_battery_panel(replace(standby_state(), battery=data, charging_history=history))
-    return tuple(text for text in texts if text.endswith('°C') and text != '--°C')
 
-  assert draw(live) == ('29.5°C', '15°C', 'Spread 14.5°C')
-  assert draw(unavailable) == ('Spread --°C',)
-  assert draw(None) == ('68°C', '60°C', 'Spread 8°C')
+def test_session_totals_use_observation_time_and_capture_subsecond_peak():
+  tracker = ChargeSession()
+  initial = start(tracker)
+  assert initial.observed_energy_kwh == pytest.approx(3 * 5.6 / 3600)
+  assert initial.peak_input_kw == 5.6
+  # A fresh sample arriving between two chart updates must affect both totals.
+  assert sample(tracker, 103.25, power=-30.) is initial
+  for now in (103.5, 103.75, 104.):
+    history = sample(tracker, now)
+  expected = (3 * 5.6 + .25 * (5.6 + 30.) + .5 * 5.6) / 3600
+  assert history.peak_input_kw == 30.
+  assert history.observed_energy_kwh == pytest.approx(expected)
+
+  # Four HUD updates can all represent the same power sample; no extra energy.
+  def captured(arrival, stamp):
+    received, record = snapshot(arrival)
+    record['battery_hud']['can_estimates']['can_pack_power_kw']['age_s'] = arrival - stamp
+    return tracker.update(remote_panel((received, record), arrival), True, arrival)
+
+  captured(104.25, 104.)
+  captured(104.5, 104.)
+  missing = sample(tracker, 104.75, power=None)
+  assert missing.observed_energy_kwh == pytest.approx(expected)
+  # A delayed, older sample cannot undo a discontinuity or count the same time twice.
+  captured(104.80, 104.40)
+  captured(104.85, 104.39)
+  captured(105., 105.)
+  for now in (105.25, 105.5, 105.75, 106.):
+    history = sample(tracker, now)
+  assert history.observed_energy_kwh == pytest.approx(expected + 5.6 / 3600)
+  held = sample(tracker, 106.1, parked=None)
+  assert held.peak_input_kw == 30. and held.observed_energy_kwh == history.observed_energy_kwh
+  resumed = sample(tracker, 106.25)
+  assert resumed.observed_energy_kwh == history.observed_energy_kwh
+  assert sample(tracker, 106.5, parked=False) is None
+  for i in range(13):
+    next_session = sample(tracker, 110 + i * .25, power=-2.)
+  assert next_session.peak_input_kw == 2.
+  assert next_session.observed_energy_kwh == pytest.approx(2. * 3 / 3600)
 
 
 def test_sender_park_attestation_checks_both_speeds_and_both_clocks():
