@@ -572,6 +572,60 @@ def test_comma_popup_draws_lane_change_only_after_start(monkeypatch):
     label.assert_not_called()
 
 
+@pytest.mark.parametrize('compact', [False, True])
+def test_manual_pv5_wheel_slip_draws_yellow_and_yields_to_vehicle_alert(monkeypatch, compact):
+  sm = DrivingMessages()
+  cp, cs = sm['carParams'], sm['carState']
+  cp.carFingerprint = 'KIA_PV5'
+  cs.canValid, cs.gearShifter = True, 'drive'
+  cs.pv5WheelSlipActive, cs.pv5WheelSlipEpisode = True, 1
+  assert not sm['carControl'].latActive and not sm['carControl'].longActive
+  state = SimpleNamespace(CP=cp, started=True, started_frame=10, sm=sm)
+  overlay = Pv5DrivingFeedbackOverlay(compact=compact)
+  rect = rl.Rectangle(0, 0, 800 if compact else 2100, 480 if compact else 1020)
+  monkeypatch.setattr(feedback.time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(feedback.rl, 'draw_rectangle_rounded', lambda *_: None)
+  with patch.object(feedback, 'draw_text_ui_style') as label, patch.object(feedback.rl, 'draw_rectangle_rounded_lines_ex') as outline:
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_args.args[0] == '가속 중 휠 슬립 의심'
+    accent = outline.call_args.args[-1]
+    assert (accent.r, accent.g, accent.b, accent.a) == (255, 217, 75, 255)
+    overlay.warning = True
+    label.reset_mock()
+    overlay.draw_popup(rect, None, state, None)
+    label.assert_not_called()
+    overlay.warning = False
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_args.args[0] == '가속 중 휠 슬립 의심'
+    label.reset_mock()
+    sm.valid['carState'] = False
+    overlay.draw_popup(rect, None, state, None)
+    label.assert_not_called()
+
+
+@pytest.mark.parametrize('condition', ['other', 'notCar', 'noCan', 'timeout', 'park', 'stale', 'previousFrame', 'false', 'zero'])
+def test_wheel_slip_notice_rejects_invalid_or_previous_detector_state(condition):
+  sm = DrivingMessages()
+  cp, cs = sm['carParams'], sm['carState']
+  cp.carFingerprint = 'KIA_PV5' if condition != 'other' else 'OTHER'
+  cp.notCar = condition == 'notCar'
+  cs.canValid, cs.canTimeout = condition != 'noCan', condition == 'timeout'
+  cs.gearShifter = 'park' if condition == 'park' else 'drive'
+  cs.pv5WheelSlipActive, cs.pv5WheelSlipEpisode = condition != 'false', int(condition != 'zero')
+  if condition == 'stale':
+    sm.logMonoTime['carState'] -= 400_000_000
+  assert driving_notice_events(sm, 100., started_frame=11 if condition == 'previousFrame' else 10) == ()
+
+
+def test_wheel_slip_notice_yields_to_existing_popup_priorities():
+  tracker = DrivingNoticeTracker()
+  assert tracker.update(('wheelSlip',), 100.) == 'wheelSlip'
+  assert tracker.update(('wheelSlip', 'curve'), 100.1, decelerating=True) == 'wheelSlip'
+  assert tracker.update(('wheelSlip', 'cutin'), 100.2) == 'cutin'
+  assert tracker.update(('wheelSlip', 'laneChange'), 100.25) == 'laneChange'
+  assert tracker.update(('wheelSlip',), 100.3, blocked=True) is None
+
+
 def test_comma_deceleration_uses_active_plan_and_fresh_inputs():
   sm = braking_messages()
   assert sample_deceleration_popup(sm, 10, 100., 80.) == '방지턱 감속'

@@ -8,7 +8,7 @@ import wave
 from openpilot.cereal import car, log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning
+from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning, wheel_slip_audio_state
 from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
@@ -177,6 +177,7 @@ def linear_resample(samples, original_rate, new_rate):
 
 class Soundd:
   manual_bsd_type = 'pv5ManualBsd'
+  wheel_slip_type = 'pv5WheelSlip'
   current_alert_critical = False
   steering_attention = False
   steering_attention_pending = False
@@ -185,6 +186,7 @@ class Soundd:
   def __init__(self):
     self.params = Params()
     self.manual_bsd = ManualBsd()
+    self._wheel_slip_episode = 0
     self.soundVolumeAdjust = 1.0
     self.carrot_count_down = 0
 
@@ -340,10 +342,13 @@ class Soundd:
       self.current_alert not in self.loaded_sounds or
       self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     )
-    if getattr(self, 'current_alert_type', '') == self.manual_bsd_type and new_alert == self.current_alert and alert_type != self.manual_bsd_type:
+    current_type = getattr(self, 'current_alert_type', '')
+    if current_type == self.manual_bsd_type and new_alert == self.current_alert and alert_type != self.manual_bsd_type:
       # Use the same cursor for an overlapping native BSD alert. A later alert
       # starts at the beginning and retains its ordinary volume and repetitions.
       restart = restart or alert_type != 'laneChangeBlocked/warning' or current_alert_played_once
+    elif current_type == self.wheel_slip_type and new_alert == self.current_alert and alert_type != current_type:
+      restart = True
 
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
         or (new_alert != AudibleAlert.none and (restart or critical and not self.current_alert_critical))):
@@ -405,6 +410,10 @@ class Soundd:
                  collision_pulse and not getattr(self, '_collision_pulse_active', False))
       self._scc_pulse_active = scc_pulse
       self._collision_pulse_active = collision_pulse
+      if (state_fresh and state.alertStatus != log.SelfdriveState.AlertStatus.normal and new_alert == AudibleAlert.none
+          and getattr(self, 'current_alert_type', '') == self.wheel_slip_type):
+        self.current_alert = AudibleAlert.none
+        self.current_alert_type = ""
       if new_alert == AudibleAlert.none and self.steering_attention_pending:
         self.steering_attention_pending = False
         alert_type = 'pv5SteeringAngleLimit' if steering_limit else 'pv5SteeringAttention'
@@ -417,11 +426,23 @@ class Soundd:
   def update_manual_bsd_audio(self, state, edge):
     quiet = (state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
              and not state.alertType.startswith('laneChangeBlocked/'))
-    if edge and quiet and self.current_alert == AudibleAlert.none:
+    if edge and quiet and (self.current_alert == AudibleAlert.none or self.current_alert_type == self.wheel_slip_type):
       self.update_alert(AudibleAlert.bsdWarning, self.manual_bsd_type)
     elif self.current_alert_type == self.manual_bsd_type and (not quiet or not self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
       self.current_alert_type = ""
+
+  def update_wheel_slip_audio(self, sm, now):
+    active, episode, state = wheel_slip_audio_state(sm, now)
+    if episode == 0:
+      self._wheel_slip_episode = 0
+    if not active or not episode or episode == self._wheel_slip_episode:
+      return
+    # Drop a preempted cue instead of playing it later in the same episode.
+    self._wheel_slip_episode = episode
+    if (state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.normal
+        and state.alertSound.raw == AudibleAlert.none and self.current_alert == AudibleAlert.none):
+      self.update_alert(AudibleAlert.prompt, self.wheel_slip_type)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
@@ -455,9 +476,10 @@ class Soundd:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
           self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x)) * self.soundVolumeAdjust
 
-        manual_bsd_edge = self.manual_bsd.update(sm, time.monotonic())
+        now = time.monotonic()
+        manual_bsd_edge = self.manual_bsd.update(sm, now)
         cruise_toggled = cruise_main_toggle.update(sm['carState'].buttonEvents, sm['selfdriveState'].enabled)
-        steering_warning = pv5_steering_warning(sm, time.monotonic())
+        steering_warning = pv5_steering_warning(sm, now)
         if (cruise_toggled and steering_warning < 2 and sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.critical
             and not check_selfdrive_timeout_alert(sm)):
           self.update_alert(AudibleAlert.prompt)
@@ -465,6 +487,7 @@ class Soundd:
           self.get_audible_alert(sm, steering_warning == 2, steering_limit=steering_warning == 3)
 
         self.update_manual_bsd_audio(sm['selfdriveState'], manual_bsd_edge)
+        self.update_wheel_slip_audio(sm, now)
         rk.keep_time()
 
         assert stream.active

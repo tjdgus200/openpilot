@@ -22,8 +22,8 @@ def make_state(monkeypatch):
   monkeypatch.setattr(carstate, "Params", lambda: params)
   monkeypatch.setattr(hyundaicanfd, "Params", lambda: params)
 
-  def make(candidate=CAR.KIA_PV5, *, gear69=False):
-    cp = structs.CarParams(carFingerprint=candidate, brand="hyundai",
+  def make(candidate=CAR.KIA_PV5, *, gear69=False, not_car=False):
+    cp = structs.CarParams(carFingerprint=candidate, brand="hyundai", notCar=not_car,
                           flags=int(HyundaiFlags.CANFD | HyundaiFlags.EV | HyundaiFlags.CANFD_CAMERA_SCC |
                                     HyundaiFlags.CANFD_ALT_BUTTONS),
                           extFlags=int(HyundaiExtFlags.CANFD_GEARS_69) if gear69 else 0,

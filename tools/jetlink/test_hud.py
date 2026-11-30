@@ -75,6 +75,75 @@ def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(
   assert not remote.valid['modelV2'] and not remote.alive['modelV2']
 
 
+def test_pv5_wheel_slip_over_jetlink_reaches_manual_driving_popup(tmp_path, monkeypatch):
+  from dataclasses import replace
+  from unittest.mock import Mock
+  import hud
+  import cluster_renderer
+  from cluster_live import OpenpilotLiveSource, standby_state
+  from cluster_models import ClusterAlert
+  from cluster_renderer import ClusterUiRenderer
+  from openpilot.cereal import log
+
+  values = {'deviceState': {'started': True}, 'carParams': {'carFingerprint': 'KIA_PV5'},
+            'carState': {'canValid': True, 'gearShifter': 'drive', 'gasPressed': True,
+                         'pv5WheelSlipActive': True, 'pv5WheelSlipEpisode': 1},
+            'selfdriveState': {'enabled': False}}
+  path = tmp_path / 'hud'
+  clock = [200.]
+  monkeypatch.setattr(p, 'HUD_PACKET', path)
+  monkeypatch.setattr(p, '_next_snapshot_read', 0.)
+  monkeypatch.setattr(p.time, 'monotonic', lambda: clock[0])
+  remote = hud.RemoteSubMaster(values)
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm, source._energy_gauge_label, source._max_lateral_accel = remote, 'battery', 3.
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _: None
+
+  def read_state(car_age=0.):
+    sent = clock[0] - 100.
+    received = dict.fromkeys(values, sent)
+    received['carState'] -= car_age
+    stamps = {name: round(receive * 1e9) for name, receive in received.items()}
+    events = {name: base64.b64encode(log.Event.new_message(logMonoTime=stamps[name], valid=True,
+                                                         **{name: value}).to_bytes()).decode()
+              for name, value in values.items()}
+    record = {'version': 1, 'sent': sent, 'valid': dict.fromkeys(values, True), 'alive': dict.fromkeys(values, True),
+              'received': received, 'mono': stamps, 'events': events}
+    path.write_bytes(p.HEADER.pack(clock[0]) + p.encode_snapshot(record))
+    remote.update()
+    return source._with_live_hud_state(standby_state())
+
+  state = read_state()
+  assert state.onroad and not remote['selfdriveState'].enabled
+  assert state.driving_notices == ('wheelSlip',)
+  renderer = ClusterUiRenderer()
+  box, label = Mock(), Mock()
+  monkeypatch.setattr(renderer, '_rounded_rect', box)
+  monkeypatch.setattr(renderer, '_draw_text_with_stroke', label)
+  for name in ('begin_scissor_mode', 'end_scissor_mode'):
+    monkeypatch.setattr(cluster_renderer.rl, name, Mock())
+  assert renderer._draw_driving_popup(state, 0)
+  clock[0] += .23
+  assert renderer._draw_driving_popup(state, 0)
+  assert label.call_args.args[0] == '가속 중 휠 슬립 의심'
+  assert 0 < label.call_args.args[2] < cluster_renderer.DESIGN_HEIGHT / 2
+  assert box.call_args_list[-2].args[6] == (255, 217, 75, 255)
+  for alert in (ClusterAlert(text1='Pay attention', size=2, status=1), ClusterAlert(text1='Brake', size=3, status=2)):
+    assert not renderer._draw_driving_popup(replace(state, alert=alert), 0)
+  assert not renderer._draw_driving_popup(replace(state, onroad=False), 0)
+
+  assert renderer._draw_driving_popup(state, 0)
+  clock[0] += .4
+  stale = read_state(car_age=.31)
+  assert not stale.driving_notices
+  assert not renderer._draw_driving_popup(stale, 0)
+  clock[0] += .1
+  values['carState'].pop('pv5WheelSlipActive')
+  values['carState'].pop('pv5WheelSlipEpisode')
+  assert not read_state().driving_notices
+
+
 def test_pv5_oem_lane_styles_over_jetlink(monkeypatch):
   import hud
   from dataclasses import replace

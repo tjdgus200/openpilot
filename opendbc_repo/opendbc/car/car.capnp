@@ -301,6 +301,8 @@ struct CarState {
   pv5OemBlindspotLeft @116 :Bool;
   pv5OemBlindspotRight @117 :Bool;
   pv5OemBlindspotMonoTime @118 :UInt64; # accepted CAN event time, zero if invalid
+  pv5WheelSlipActive @119 :Bool; # advisory only, held until continuously clear
+  pv5WheelSlipEpisode @120 :UInt32; # advisory sequence, zero before first episode
 
   struct Pv5LaneMarking {
     monoTime @0 :UInt64; # accepted original CAN observation, zero if absent

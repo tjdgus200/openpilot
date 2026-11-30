@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.common.hud_driving_feedback import wheel_slip_audio_state
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import OFFICIAL_SOUND_FILES, load_official_sound_pack
 
@@ -36,6 +37,7 @@ def production_class(text=None):
     'Params': lambda: NS(get_int=lambda *_: 100),
     'cloudlog': NS(error=lambda *_: None, exception=lambda *_: None),
     'load_official_sound_pack': load_official_sound_pack,
+    'wheel_slip_audio_state': wheel_slip_audio_state,
   }
   functions = [n for n in source.body if isinstance(n, ast.FunctionDef)]
   exec(compile(ast.Module(body=functions, type_ignores=[]), 'actual-sound-helpers', 'exec'), scope)
@@ -43,7 +45,7 @@ def production_class(text=None):
   scope['sound_list'] = eval(compile(ast.Expression(mapping), 'actual-sound-map', 'eval'), scope)
   cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Soundd')
   methods = {'load_sounds', 'update_sound_profile', 'get_sound_data', 'update_alert', 'get_audible_alert',
-             'update_carrot_alert', 'update_language', 'update_manual_bsd_audio'}
+             'update_carrot_alert', 'update_language', 'update_manual_bsd_audio', 'update_wheel_slip_audio'}
   cls.body = [n for n in cls.body if isinstance(n, ast.Assign) or isinstance(n, ast.FunctionDef) and n.name in methods]
   exec(compile(ast.Module(body=[cls], type_ignores=[]), 'actual-sound-methods', 'exec'), scope)
   return scope['Soundd']
@@ -54,6 +56,7 @@ def engine(language='ko'):
   sound = cls()
   sound.lang = language
   sound.manual_bsd = ManualBsd()
+  sound._wheel_slip_episode = 0
   sound.current_alert, sound.current_alert_type = A.none, ''
   sound.current_sound_frame, sound.current_volume, sound.carrot_count_down = 0, 1.0, 100
   sound.load_sounds()
@@ -257,6 +260,101 @@ def test_manual_bsd_one_shot_private_gain_and_existing_alert_priority():
   state.alertStatus = log.SelfdriveState.AlertStatus.critical
   sound.update_manual_bsd_audio(state, True)
   assert sound.current_alert == A.none
+
+
+class WheelSlipMessages(dict):
+  def __init__(self):
+    super().__init__(
+      carParams=NS(carFingerprint='KIA_PV5', notCar=False),
+      carState=NS(canValid=True, canTimeout=False, gearShifter='drive', pv5WheelSlipActive=True, pv5WheelSlipEpisode=1),
+      selfdriveState=NS(enabled=False, alertStatus=log.SelfdriveState.AlertStatus.normal, alertType='', alertSound=NS(raw=A.none)),
+      carrotMan=NS(leftSec=100),
+    )
+    self.valid = self.alive = dict.fromkeys(self, True)
+    self.updated = dict.fromkeys(self, True)
+    self.recv_time = dict.fromkeys(self, 100.)
+    self.logMonoTime = dict.fromkeys(self, 100_000_000_000)
+
+
+def test_wheel_slip_prompt_uses_one_shot_and_normal_pcm_gain_per_episode():
+  sound, sm = engine(), WheelSlipMessages()
+  sound.update_sound_profile(sm)
+  sound.current_volume = .42
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert (sound.current_alert, sound.current_alert_type, sound.current_alert_critical) == (A.prompt, sound.wheel_slip_type, False)
+  pcm = sound.loaded_sounds[A.prompt]
+  np.testing.assert_allclose(sound.get_sound_data(len(pcm)), .42 * pcm)
+  np.testing.assert_array_equal(sound.get_sound_data(100), np.zeros(100))
+  sound.get_audible_alert(sm)
+  cs = sm['carState']
+  for active, valid in [(True, True), (False, True), (True, False), (True, True)]:
+    cs.pv5WheelSlipActive, sm.valid['carState'] = active, valid
+    sound.update_wheel_slip_audio(sm, 100.)
+    assert sound.current_alert == A.none
+  cs.pv5WheelSlipEpisode = 2
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert sound.current_alert == A.prompt
+
+
+@pytest.mark.parametrize('condition', ['critical', 'driverPrompt', 'bsd', 'stateStale'])
+def test_wheel_slip_does_not_queue_under_other_alerts(condition):
+  sound, sm = engine(), WheelSlipMessages()
+  sound.update_sound_profile(sm)
+  state = sm['selfdriveState']
+  if condition == 'critical':
+    state.alertStatus = log.SelfdriveState.AlertStatus.critical
+  elif condition == 'driverPrompt':
+    state.alertStatus = log.SelfdriveState.AlertStatus.userPrompt
+  elif condition == 'bsd':
+    sound.update_alert(A.bsdWarning, sound.manual_bsd_type)
+  else:
+    sm.logMonoTime['selfdriveState'] -= 400_000_000
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert sound.current_alert_type != sound.wheel_slip_type
+  state.alertStatus = log.SelfdriveState.AlertStatus.normal
+  sm.logMonoTime['selfdriveState'] = 100_000_000_000
+  if sound.current_alert == A.bsdWarning:
+    sound.current_sound_frame = len(sound.loaded_sounds[A.bsdWarning])
+    sound.get_audible_alert(sm)
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert sound.current_alert == A.none
+
+
+@pytest.mark.parametrize('status,alert,alert_type', [
+  (log.SelfdriveState.AlertStatus.critical, A.warningImmediate, 'fcw/permanent'),
+  (log.SelfdriveState.AlertStatus.userPrompt, A.promptDistracted, 'driverDistracted2/permanent'),
+  (log.SelfdriveState.AlertStatus.userPrompt, A.prompt, 'generic/warning'),
+])
+def test_existing_vehicle_audio_immediately_preempts_wheel_slip(status, alert, alert_type):
+  sound, sm = engine(), WheelSlipMessages()
+  sound.update_sound_profile(sm)
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert sound.current_alert_type == sound.wheel_slip_type
+  sound.get_sound_data(200)
+  state = sm['selfdriveState']
+  state.alertStatus, state.alertType, state.alertSound.raw = status, alert_type, alert
+  sound.get_audible_alert(sm)
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert (sound.current_alert, sound.current_alert_type, sound.current_sound_frame) == (alert, alert_type, 0)
+
+
+@pytest.mark.parametrize('reason', ['silentSCC', 'silentDM', 'bsd'])
+def test_wheel_slip_yields_during_playback_to_silent_alerts_or_bsd(reason):
+  sound, sm = engine(), WheelSlipMessages()
+  sound.update_sound_profile(sm)
+  sound.update_wheel_slip_audio(sm, 100.)
+  assert sound.current_alert_type == sound.wheel_slip_type
+  sound.get_sound_data(200)
+  state = sm['selfdriveState']
+  if reason == 'bsd':
+    sound.update_manual_bsd_audio(state, True)
+    assert sound.current_alert_type == sound.manual_bsd_type
+  else:
+    state.alertType = 'pv5SccDecelSilent/warning' if reason == 'silentSCC' else 'driverDistracted1/permanent'
+    state.alertStatus = log.SelfdriveState.AlertStatus.critical if reason == 'silentSCC' else log.SelfdriveState.AlertStatus.userPrompt
+    sound.get_audible_alert(sm)
+    assert sound.current_alert == A.none
+  assert sound.current_alert_type != sound.wheel_slip_type
 
 
 @pytest.mark.parametrize('frames_played', [1, 3])

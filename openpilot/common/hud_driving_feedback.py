@@ -15,6 +15,7 @@ DRIVING_POPUP_COLORS = {
 }
 _TRAFFIC_POPUP_COLORS = ((80, 46, 126, 255), (221, 190, 255, 255))
 _LANE_POPUP_COLORS = ((7, 89, 86, 255), (115, 251, 224, 255))
+_WHEEL_SLIP_POPUP_COLORS = ((62, 49, 8, 255), (255, 217, 75, 255))
 DRIVING_POPUP_ENTER_SECONDS = 0.22
 DRIVING_POPUP_HOLD_SECONDS = 1.0
 DRIVING_POPUP_EXIT_SECONDS = 0.22
@@ -35,8 +36,9 @@ DRIVING_NOTICE_TEXT = {
   'laneChange': '자동 차선 변경 중',
   'leadBrake': '앞차 감속 반영',
   'curve': '전방 커브 접근',
+  'wheelSlip': '가속 중 휠 슬립 의심',
 }
-DRIVING_NOTICE_OVER_DECEL = ('cutinBrake', 'cutinTrack', 'cutin', 'laneChange')
+DRIVING_NOTICE_OVER_DECEL = ('cutinBrake', 'cutinTrack', 'cutin', 'laneChange', 'wheelSlip')
 _POPUP_PRIORITY = {name: rank for rank, name in enumerate((*DRIVING_NOTICE_OVER_DECEL, 'deceleration', 'leadBrake', 'curve'))}
 
 # Coordinates are normalized to the icon radius. Animation tables are created
@@ -82,6 +84,8 @@ def driving_popup_colors(warning: int, motion: str | None):
     return _TRAFFIC_POPUP_COLORS
   if motion in ('laneLeft', 'laneRight'):
     return _LANE_POPUP_COLORS
+  if motion == 'wheelSlip':
+    return _WHEEL_SLIP_POPUP_COLORS
   return DRIVING_POPUP_COLORS[0]
 
 
@@ -89,7 +93,7 @@ def driving_popup_motion(notice: str | None, deceleration_label: str | None, lan
   if notice == 'laneChange':
     return {'left': 'laneLeft', 'right': 'laneRight'}.get(lane_direction)
   if notice is not None:
-    return notice if notice in _MOTION_DOTS or notice in STATIC_NOTICE_ROWS else None
+    return notice if notice in _MOTION_DOTS or notice in STATIC_NOTICE_ROWS or notice == 'wheelSlip' else None
   return _DECELERATION_MOTION.get(deceleration_label)
 
 
@@ -129,6 +133,9 @@ class DrivingPopupSlide:
     if self._exit_started is not None and now >= self._exit_started + DRIVING_POPUP_EXIT_SECONDS:
       self.reset()
     current = self._popup
+    if current is not None and current.motion == 'wheelSlip' and notice != 'wheelSlip':
+      self.reset()
+      current = None
     if text:
       priority = -warning if warning_text else _POPUP_PRIORITY[notice or 'deceleration']
       motion = None if warning_text else driving_popup_motion(notice, decel_label, lane_direction)
@@ -271,6 +278,23 @@ def _notice_current(sm, now, service, limit, started_frame=None):
   return None
 
 
+def _wheel_slip_state(sm, car):
+  if (car is None or not car.canValid or car.canTimeout or str(car.gearShifter) != 'drive'
+      or not sm.valid.get('carParams', False)):
+    return False, None
+  cp = sm['carParams']
+  if cp.notCar or cp.carFingerprint != 'KIA_PV5':
+    return False, None
+  return getattr(car, 'pv5WheelSlipActive', False), getattr(car, 'pv5WheelSlipEpisode', 0)
+
+
+def wheel_slip_audio_state(sm, now):
+  """Read the fresh detector state and the existing sound priority source."""
+  car = _notice_current(sm, now, 'carState', .3)
+  active, episode = _wheel_slip_state(sm, car)
+  return active, episode, _notice_current(sm, now, 'selfdriveState', .3) if active else None
+
+
 def lead_brake_sample(sm, now, *, started_frame=None):
   car = _notice_current(sm, now, 'carState', .3, started_frame)
   control = _notice_current(sm, now, 'carControl', .3, started_frame)
@@ -362,6 +386,10 @@ def driving_notice_events(sm, now: float, *, started_frame: int | None = None) -
     curve_kph = abs(carrot.vTurnSpeed)
     if 0 < curve_kph < 250 and car.vEgo * 3.6 / ratio >= curve_kph + 5.:
       events.append('curve')
+  if getattr(car, 'pv5WheelSlipActive', False):
+    active, episode = _wheel_slip_state(sm, car)
+    if active and episode:
+      events.append('wheelSlip')
   return tuple(events)
 
 
