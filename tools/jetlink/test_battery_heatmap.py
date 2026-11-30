@@ -384,7 +384,7 @@ def test_cell_gate_refreshes_after_slow_ble_reads_without_relaxing_vehicle_age(m
 
 @pytest.mark.parametrize('mode,title', [('dc', 'DC CHARGING'), ('ac', 'AC CHARGING'),
                                        ('off', 'STATIONARY BATTERY OVERVIEW'), (None, 'STATIONARY BATTERY OVERVIEW')])
-def test_charging_layout_draws_108_voltage_15_temperature_slots_without_world(monkeypatch, mode, title):
+def test_charging_layout_draws_one_voltage_profile_and_15_temperature_slots_without_world(monkeypatch, mode, title):
   import cluster_renderer as r
   from cluster_live import standby_state
   renderer = r.ClusterUiRenderer()
@@ -395,13 +395,19 @@ def test_charging_layout_draws_108_voltage_15_temperature_slots_without_world(mo
   state = replace(standby_state(), battery=panel_from_wire(packet_from_metrics(arrays, 100.)))
   rectangles, texts = [], []
   monkeypatch.setattr(r.rl, 'draw_rectangle', lambda *args: rectangles.append(args))
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
+  monkeypatch.setattr(r.rl, 'draw_triangle_strip', lambda *args: pytest.fail('partial array must not draw a trace'))
   monkeypatch.setattr(renderer, '_rounded_rect', lambda *args: None)
   monkeypatch.setattr(renderer, '_draw_text', lambda text, *args, **kwargs: texts.append(str(text)))
   monkeypatch.setattr(renderer, '_ellipsize_text', lambda text, *args: text)
   renderer._draw_charging_detail(state)
-  assert len(rectangles) == 108 + 15
-  assert '--' in texts and any('108' in t for t in texts)
+  assert len(rectangles) == 15
+  assert texts.count('108-cell voltage vs. median (mV)') == 1
+  assert 'Waiting for all 108 cell voltages' in texts and 'Min -- / Max-min -- mV' in texts
   assert title in texts
+  texts.clear()
+  renderer._draw_battery_panel(state)
+  assert '108-cell voltage vs. median (mV)' not in texts
   calls = []
   monkeypatch.setattr(renderer, '_clear_world', lambda: calls.append('clear'))
   monkeypatch.setattr(renderer, '_render_world', lambda *args: pytest.fail('charging must skip 3D'))

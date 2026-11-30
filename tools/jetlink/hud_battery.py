@@ -1,8 +1,8 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-No active UDS/ISO-TP requests or flow control. There is deliberately no bundled
-enabled PID profile: PV5 offsets and coolant/Battery Care semantics need a
-parked-vehicle comparison first. Without a validated profile no CAN socket opens.
+PV5 cell voltages come from a receive-only CAN broadcast. Optional scalar
+UDS replies still require a validated profile; the worker sends no diagnostic
+requests or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
 worker itself never opens Bluetooth or issues diagnostic requests.
 """
@@ -20,12 +20,17 @@ MAX_SIGNALS = 16
 MAX_MESSAGE_BYTES = 1024
 REPORT_INTERVAL_S = 1.0
 POWER_INTERVAL_S = 0.5
+CELL_ADDRESS = 0x215
+# Actual wire order interleaves even and odd pages. Place by index, not arrival.
+CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
+CELL_MAX_SWEEP_S = 1.25
+CELL_MAX_AGE_S = 2.5
 SOURCE_LIMITS = {
     'pack_voltage_v': (0.0, 1500.0), 'pack_current_a': (-2000.0, 2000.0),
     'max_cell_v': (0.0, 5.0), 'min_cell_v': (0.0, 5.0),
 }
-# Arrays and charge enums use the dedicated, bounded BLE layout. Scalar passive
-# profiles must not accidentally accept them as arbitrary one-byte signals.
+# Arrays and charge enums use dedicated decoders. Scalar profiles must not
+# accept them as arbitrary one-byte signals.
 PRODUCED = (METRICS - {'temp_change_5min_c', 'cell_voltages_v', 'module_temps_c', 'charge_mode'}) | SOURCE_LIMITS.keys()
 
 
@@ -95,12 +100,12 @@ def validate_profile(value, vehicle):
 
 class PassiveDecoder:
     """Reassemble only configured ECU replies on configured receive buses."""
-    def __init__(self, signals):
+    def __init__(self, signals, *, admitted_at=-1.):
         self.signals = signals
         self.addresses = {(s['bus'], s['response_id']) for s in signals}
         self.pending = {}
         self.metrics = {}
-        self.last_event_stamp = -1.0
+        self.last_event_stamp = admitted_at
 
     def feed(self, bus, address, data, stamp):
         key = bus, address
@@ -203,9 +208,61 @@ class PassiveDecoder:
         return packet_from_metrics({k: v for k, v in self.metrics.items() if k not in SOURCE_LIMITS}, now, 'receiving')
 
 
+class CellSweeps:
+    """Assemble complete PV5 broadcast sweeps using the CAN event's clock."""
+    def __init__(self, admitted_at):
+        self.admitted_at = admitted_at
+        self.last_event_stamp = -1.
+        self.first_stamp = None
+        self.pages = {}
+        self.latest = None
+
+    def consume(self, event, now):
+        stamp = event.logMonoTime / 1e9
+        if (not event.valid or not 0 <= now - stamp <= 1.0
+            or stamp < max(self.admitted_at, self.last_event_stamp)):
+            return
+        self.last_event_stamp = stamp
+        for index, frame in enumerate(event.can):
+            if index >= 512:
+                break
+            if frame.address == CELL_ADDRESS and frame.src == 0:
+                self.feed(bytes(frame.dat), stamp)
+
+    def feed(self, data, stamp):
+        if len(data) != 32 or data[3] != 1:
+            return
+        start = data[4]
+        if start == CELL_STARTS[0]:
+            self.first_stamp = stamp
+            self.pages.clear()
+        if self.first_stamp is None:
+            return
+        # A missed/duplicate page or a long receive gap invalidates this sweep.
+        if (start != CELL_STARTS[len(self.pages)]
+            or not 0 <= stamp - self.first_stamp <= CELL_MAX_SWEEP_S):
+            self.first_stamp = None
+            self.pages.clear()
+            return
+        count = min(13, 109 - start)
+        cells_mv = [int.from_bytes(data[i:i+2], 'little') for i in range(5, 5 + count * 2, 2)]
+        if not all(2500 <= value <= 4500 for value in cells_mv):
+            self.first_stamp = None
+            self.pages.clear()
+            return
+        self.pages[start] = tuple(value / 1000 for value in cells_mv)
+        if len(self.pages) == len(CELL_STARTS):
+            self.latest = (tuple(value for page in sorted(self.pages) for value in self.pages[page]),
+                           self.first_stamp, stamp)
+            self.first_stamp = None
+            self.pages.clear()
+
+
 class BatteryPublisher:
     def __init__(self, profile_path=PROFILE_PATH):
         self.path = profile_path
+        self._can_connection = None
+        self.cells = None
         self.vehicle = None
         self.next_profile = self.next_report = self.next_power_report = 0.0
         self.decoder = self.socket = None
@@ -222,7 +279,10 @@ class BatteryPublisher:
         self.ble_cells = {}
         self.ble_unverified = set()
 
-    def close(self):
+    def close(self, *, keep_can=False):
+        if not keep_can:
+            self._can_connection = None
+        self.cells = None
         self.socket = self.decoder = self.messaging = None
         self.report = self.profile_bytes = None
         self.vehicle = None
@@ -290,13 +350,60 @@ class BatteryPublisher:
         self.ble_unverified.intersection_update(self.ble_metrics)
         return packet_from_metrics(self.ble_metrics, now, packet['status'], unverified=self.ble_unverified)
 
-    def update(self, vehicle, enabled, now, *, clock=None):
+    def _open_can(self):
+        if self._can_connection is None:
+            from openpilot.cereal import messaging
+            self._can_connection = messaging, messaging.sub_sock('can', conflate=False, timeout=0)
+        self.messaging, self.socket = self._can_connection
+
+    def _drain_can(self, now, clock):
+        if self.cells is not None and self.socket is None:
+            self._open_can()
+        started = time.monotonic()
+        for _ in range(16):
+            if time.monotonic() - started >= 0.002:
+                break
+            event = self.messaging.recv_one_or_none(self.socket)
+            if event is None:
+                break
+            observed_now = clock() if self.cells is not None and clock is not None else now
+            if self.cells is not None:
+                self.cells.consume(event, observed_now)
+            if self.decoder is not None:
+                self.decoder.consume(event, observed_now)
+        return clock() if self.cells is not None and clock is not None else now
+
+    def _with_cells(self, report, now):
+        if self.cells is None or self.cells.latest is None:
+            return report
+        values, first, last = self.cells.latest
+        if not 0 <= now - last <= now - first <= CELL_MAX_AGE_S:
+            return report
+        # Rebase the original scalar ages when the last sweep arrived between
+        # scalar reports. Publication never renews the oldest CAN observation.
+        elapsed = now - report['sampled_at']
+        fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
+                  for name, item in report['fields'].items()}
+        fields['cell_voltages_v'] = {'value': values, 'age_s': now - first}
+        result = {**report, 'sampled_at': now, 'status': 'receiving', 'fields': fields}
+        pending = [name for name in result.pop('unverified_fields', []) if name != 'cell_voltages_v']
+        if pending:
+            result['unverified_fields'] = pending
+        return result
+
+    def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
         if not enabled:
-            self.close()
+            self.close(keep_can=True)
             return None
         if vehicle != self.vehicle:
-            self.close()
+            self.close(keep_can=True)
             self.vehicle = vehicle
+        if vehicle != 'KIA_PV5' or not receive_cells:
+            if self.cells is not None and self.decoder is None:
+                self.socket = self.messaging = None
+            self.cells = None
+        elif self.cells is None:
+            self.cells = CellSweeps(clock() if clock is not None else now)
         # Bounded RAM read at 2 Hz; no Bluetooth, subprocess or vehicle requests
         # on the USB HUD worker. BLE connection/response waits run elsewhere.
         from openpilot.selfdrive.carrot.obd_battery import CONFIG, SNAPSHOT, config_id, configuration, read_json
@@ -314,12 +421,16 @@ class BatteryPublisher:
         if self.ble_enabled:
             # Compare against the post-read clock. Neither a newly published
             # snapshot nor a just-expired field may use the earlier IO time.
-            if clock is not None:
-                now = clock()
-            self.socket = self.decoder = None
+            self.decoder = None
             self.report = None
             self.slow_metrics.clear()
-            return self.ble_packet(self.ble_record, self.ble_identity, now)
+            if self.cells is not None:
+                now = self._drain_can(now, clock)
+            else:
+                self.socket = self.messaging = None
+                if clock is not None:
+                    now = clock()
+            return self._with_cells(self.ble_packet(self.ble_record, self.ble_identity, now), now)
         self.ble_metrics.clear()
         self.ble_cells.clear()
         self.ble_unverified.clear()
@@ -333,25 +444,21 @@ class BatteryPublisher:
             except (OSError, ValueError, TypeError):
                 raw, signals = None, None
             if raw != self.profile_bytes or signals is None or self.decoder is None:
-                self.socket = self.decoder = None
+                if self.cells is None:
+                    self.socket = self.messaging = None
+                self.decoder = None
                 self.report = None
                 self.slow_metrics = {}
                 self.next_report = self.next_power_report = 0.0
                 self.profile_bytes = raw
                 if signals is not None:
-                    from openpilot.cereal import messaging
-                    self.messaging = messaging
-                    self.socket = messaging.sub_sock('can', conflate=False, timeout=0)
-                    self.decoder = PassiveDecoder(signals)
-        if self.decoder is not None:
-            started = time.monotonic()
-            for _ in range(16):
-                if time.monotonic() - started >= 0.002:
-                    break
-                event = self.messaging.recv_one_or_none(self.socket)
-                if event is None:
-                    break
-                self.decoder.consume(event, now)
+                    # A reused socket can have replies from before this
+                    # profile was enabled or before the panel was opened.
+                    admitted_at = now if self._can_connection is not None else -1.
+                    self._open_can()
+                    self.decoder = PassiveDecoder(signals, admitted_at=admitted_at)
+        if self.decoder is not None or self.cells is not None:
+            now = self._drain_can(now, clock)
         if self.decoder is not None:
             if self.report is None or now >= self.next_report:
                 self.next_report = now + REPORT_INTERVAL_S
@@ -370,4 +477,4 @@ class BatteryPublisher:
         elif self.report is None or now >= self.next_report:
             self.next_report = now + REPORT_INTERVAL_S
             self.report = packet_from_metrics({}, now, 'profile_required')
-        return self.report
+        return self._with_cells(self.report, now)

@@ -222,25 +222,26 @@ class SnapshotBuilder:
         CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_PARAM, normalize_cluster_screen_mode,
       )
       enabled = normalize_cluster_screen_mode(self.params.get(CLUSTER_SCREEN_MODE_PARAM)) == CLUSTER_SCREEN_MODE_BATTERY
-      if not enabled and self.battery is None:
-        return None
       if not enabled:
-        self.battery.close()
-        self.battery = None
+        if self.battery is not None and self.battery.vehicle is not None:
+          # Pause decoding; MSGQ cannot reclaim a reader slot on each toggle.
+          self.battery.close(keep_can=True)
         return None
       if now < self.battery_retry_at:
         return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
       if self.battery is None:
         from hud_battery import BatteryPublisher
         self.battery = BatteryPublisher()
-      vehicle = self.sm['carParams'].carFingerprint
-      return self.battery.update(vehicle, True, now, clock=time.monotonic)
+      cp = self.sm['carParams']
+      vehicle = cp.carFingerprint
+      live_pv5 = (vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False
+                  and getattr(self.sm, 'valid', {}).get('carParams') is True)
+      return self.battery.update(vehicle, True, now, clock=time.monotonic, receive_cells=live_pv5)
     except Exception:
       # Optional battery telemetry must not expire the other HUD services.
       # Retry slowly without forwarding exception text or CAN payloads.
       if self.battery is not None:
-        self.battery.close()
-      self.battery = None
+        self.battery.close(keep_can=True)
       self.battery_retry_at = now + 5.0
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
 

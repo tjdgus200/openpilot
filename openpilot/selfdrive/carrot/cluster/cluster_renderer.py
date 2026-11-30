@@ -26,7 +26,7 @@ from openpilot.common.hud_driving_feedback import (
 from openpilot.selfdrive.carrot.deceleration_source import navigation_status_presentation
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
-from cluster_battery import BatteryPanelData, HeatmapLabels, panel_labels, battery_temperature_color
+from cluster_battery import BatteryPanelData, HeatmapLabels, battery_temperature_color, cell_voltage_profile, panel_labels
 
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
@@ -4266,31 +4266,102 @@ class ClusterUiRenderer:
         electric = f"{voltage:.1f} V" if voltage is not None else '-- V'
         electric += f"   {current:+.1f} A" if current is not None else '   -- A'
         self._draw_text(electric, left, 65, 20, theme.text)
-        # Separate sensors and voltage channels; no invented pack position or
-        # cell-by-cell temperature. Fixed arrays, no history or image textures.
+        # Temperature sensor slots retain their own layout and color scale.
         if not hasattr(self, '_heatmap_labels'):
             self._heatmap_labels = HeatmapLabels()
-        for name, label, top, columns, row_height in (
-            ('module_temps_c', '온도 센서 15개' if ko else '15 temperature sensors', 112, 8, 34),
-            ('cell_voltages_v', '전압 채널 108개' if ko else '108 voltage channels', 231, 18, 36),
-        ):
-            values = data.value(name)
-            spread, cells = self._heatmap_labels.get(name, values)
-            diff_label = '차이' if ko else 'spread'
-            suffix = (f' · {diff_label} {spread * 1000:.0f} mV' if name == 'cell_voltages_v' else f' · {diff_label} {spread:.0f}°C') if spread is not None else ' · --'
-            self._draw_text(label + suffix, left, top - 20, 20, theme.text)
-            cell_width = (width - 48) / columns
-            for i, (color, ink, number, text) in enumerate(cells):
-                px, py = left + (i % columns) * cell_width, top + (i // columns) * row_height
-                rl.draw_rectangle(int(px), int(py), int(cell_width - 3), row_height - 3, rl_color(color))
-                if name == 'cell_voltages_v':
-                    self._draw_text(number, px + 4, py + 9, 13, ink)
-                    self._draw_text(text, px + 4, py + 24, 17, ink)
-                else:
-                    self._draw_text(text, px + 5, py + 16, 18, ink)
-        legend = ('색상: 최저값 대비 차이 · 진단용 / 회색: 미수신' if ko else
-                  'Color: difference from minimum / diagnostic only · Gray: unavailable')
-        self._draw_text(self._ellipsize_text(legend, 15, width - 48), left, 461, 15, theme.muted)
+        spread, cells = self._heatmap_labels.get('module_temps_c', data.value('module_temps_c'))
+        label = '온도 센서 15개' if ko else '15 temperature sensors'
+        diff_label = '차이' if ko else 'spread'
+        suffix = f' · {diff_label} {spread:.0f}°C' if spread is not None else ' · --'
+        self._draw_text(label + suffix, left, 92, 20, theme.text)
+        legend = ('색상: 최저 온도 대비 · 회색: 미수신' if ko else
+                  'Color: difference from lowest temperature · Gray: unavailable')
+        self._draw_text(self._ellipsize_text(legend, 15, width * .6), x + width - 24, 92, 15, theme.muted, anchor='right')
+        cell_width = (width - 48) / 8
+        for i, (color, ink, _, text) in enumerate(cells):
+            px, py = left + (i % 8) * cell_width, 112 + (i // 8) * 34
+            rl.draw_rectangle(int(px), int(py), int(cell_width - 3), 31, rl_color(color))
+            self._draw_text(text, px + 5, py + 16, 18, ink)
+        self._draw_cell_voltage_profile(data, left, x + width - 24, 222)
+
+    def _draw_cell_voltage_profile(
+        self, data: BatteryPanelData, left: float, right: float, title_y: float, *, show_bms_fallback: bool = False,
+    ) -> None:
+        theme = self._current_theme()
+        ko = self.language == 'ko'
+        title = '108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
+        self._draw_text(title, left, title_y, 20, theme.text)
+
+        plot_left, plot_right = left + 67, right - 8
+        plot_top, plot_bottom = title_y + 23, 420
+        plot_mid = (plot_top + plot_bottom) * .5
+        volts = data.value('cell_voltages_v')
+        chart = getattr(self, '_cell_voltage_chart', None)
+        geometry = (plot_left, plot_right, plot_top, plot_bottom)
+        same_values = chart is not None and chart[0] == volts
+        if not same_values or chart[1] != geometry:
+            profile = chart[2] if same_values else cell_voltage_profile(volts)
+            points = minimum_point = None
+            if profile is not None:
+                scale_x = (plot_right - plot_left) / (len(profile.deviations_mv) - 1)
+                scale_y = (plot_bottom - plot_mid) / profile.limit_mv
+                centers = [(plot_left + index * scale_x, plot_mid - deviation * scale_y)
+                           for index, deviation in enumerate(profile.deviations_mv)]
+                # A triangle ribbon keeps stroke width under scaled capture
+                # transforms. Limit joins at steep reversals to two half-widths.
+                normals = []
+                for start, end in zip(centers, centers[1:]):
+                    dy = end[1] - start[1]
+                    length = math.hypot(scale_x, dy)
+                    normals.append((-dy / length, scale_x / length))
+                ribbon = []
+                for index, (cx, cy) in enumerate(centers):
+                    before_x, before_y = normals[max(0, index - 1)]
+                    after_x, after_y = normals[min(index, len(normals) - 1)]
+                    nx, ny = before_x + after_x, before_y + after_y
+                    length = math.hypot(nx, ny)
+                    width = 1.25 / max(.5, (nx * after_x + ny * after_y) / length)
+                    dx, dy = width * nx / length, width * ny / length
+                    ribbon.extend(((cx - dx, cy - dy), (cx + dx, cy + dy)))
+                points = rl.ffi.new('struct Vector2[]', ribbon)
+                minimum_point = rl.Vector2(*centers[profile.lowest_slot - 1])
+            chart = self._cell_voltage_chart = volts, geometry, profile, points, minimum_point
+        _, _, profile, points, minimum_point = chart
+
+        if profile is None:
+            summary = '최저 -- · 최대-최소 -- mV' if ko else 'Min -- / Max-min -- mV'
+            bms_delta = data.value('cell_delta_mv') if show_bms_fallback else None
+            if bms_delta is not None:
+                summary += f' · BMS {bms_delta:.0f} mV'
+        else:
+            ties = profile.lowest_count - 1
+            minimum = f'#{profile.lowest_slot:03d}'
+            if ties:
+                minimum += f' 외 {ties}' if ko else f' (+{ties} tied)'
+            spread = f'{profile.spread_mv:.0f} mV'
+            summary = f'최저 {minimum} · 최대-최소 {spread}' if ko else f'Min {minimum} / Max-min {spread}'
+        self._draw_text(summary, right, title_y, 18, theme.text, anchor='right')
+
+        limit = profile.limit_mv if profile is not None else 20
+        for py, label in ((plot_top, f'+{limit}'), (plot_mid, '0'), (plot_bottom, f'-{limit}')):
+            color = theme.muted if py == plot_mid else theme.faint
+            rl.draw_line_ex(rl.Vector2(plot_left, py), rl.Vector2(plot_right, py), 1.0, rl_color(color))
+            self._draw_text(label, plot_left - 8, py, 15, theme.muted, anchor='right')
+        for slot in (1, 27, 54, 81, 108):
+            px = plot_left + (slot - 1) * (plot_right - plot_left) / 107
+            self._draw_text(str(slot), px, 437, 15, theme.muted, anchor='center')
+        if profile is None:
+            message = '108셀 전체 전압 수신 대기' if ko else 'Waiting for all 108 cell voltages'
+            # Place the status on the zero line with an opaque background.
+            self._rounded_rect((plot_left + plot_right) * .5 - 172, plot_mid - 14, 344, 28, 6, theme.panel_bg)
+            self._draw_text(message, (plot_left + plot_right) * .5, plot_mid, 18, theme.muted, anchor='center')
+            return
+
+        line = (90, 220, 245) if theme.is_dark else (0, 91, 125)
+        marker = (255, 196, 79) if theme.is_dark else (150, 72, 0)
+        # One native draw call under the current window/capture transform.
+        rl.draw_triangle_strip(rl.ffi.cast('struct Vector2 *', points), len(points), rl_color(line))
+        rl.draw_circle_v(minimum_point, 4, rl_color(marker))
 
     def _draw_yolo_panel(self, state: ClusterUiState) -> None:
         # The detector and its input frame are local to the Jetson renderer.
@@ -4343,28 +4414,31 @@ class ClusterUiRenderer:
         mode = data.value('thermal_mode')
         mode_text = labels.get(mode, '--')
         rows = (
-            (219, power_label, power_text),
-            (273, labels['coolant'], number('coolant_inlet_c', suffix='°C')),
-            (327, labels['thermal'], f"{mode_text} · {number('thermal_power_kw', 1, ' kW')}"),
-            (381, labels['charge80'], number('dc_charge_80_min', suffix=' ' + labels['minutes'])),
-            (429, labels['cells'], number('cell_delta_mv', suffix=' mV')),
+            (power_label, power_text),
+            (labels['coolant'], number('coolant_inlet_c', suffix='°C')),
+            (labels['thermal'], f"{mode_text} · {number('thermal_power_kw', 1, ' kW')}"),
         )
-        for y, label, value in rows:
-            rl.draw_line_ex(rl.Vector2(left, y - 27), rl.Vector2(right, y - 27), 1.0, rl_color(theme.faint))
+        stationary = self._charging_dashboard_visible(state)
+        if stationary:
+            rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
+        row_centers = (219, 273, 327, 381) if stationary else (201, 231, 261)
+        row_height = 38 if stationary else 28
+        divider = 27 if stationary else 15
+        for index, (y, (label, value)) in enumerate(zip(row_centers, rows, strict=True)):
+            rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1.0, rl_color(theme.faint))
             # Reserve a fixed right column so English/Korean labels cannot overlap values.
             self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
-            color = (80, 235, 140) if y == 219 and power is not None and power < 0 else theme.text
-            if y == 273:
+            color = (80, 235, 140) if index == 0 and power is not None and power < 0 else theme.text
+            if index == 1:
                 color = battery_temperature_color(data.value('coolant_inlet_c'))
                 if not theme.is_dark:
                     # Match the temperature columns' contrast for white/light-blue values.
-                    self._rounded_rect(right - width * 0.25 - 6, y - 19, width * 0.25 + 12, 38,
+                    self._rounded_rect(right - width * 0.25 - 6, y - row_height * .5, width * 0.25 + 12, row_height,
                                        6, (18, 23, 29), (18, 23, 29), 0)
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
-        self._draw_battery_status(labels[data.status], left, width - 48, theme.muted)
-
-    def _draw_battery_status(self, text, left, width, color) -> None:
-        self._draw_text(self._ellipsize_text(text, 16, width), left, 462, 16, color)
+        if not stationary:
+            self._draw_cell_voltage_profile(data, left, right, 286, show_bms_fallback=True)
+        self._draw_text(self._ellipsize_text(labels[data.status], 16, width - 48), left, 55, 16, theme.muted)
 
     def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:
         critical = alert is not None and alert.status == 2

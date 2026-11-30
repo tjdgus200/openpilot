@@ -1,15 +1,13 @@
 """PC invariants: caches are derived data, never a freshness authority."""
 import base64
-import ast
 import json
 import os
-from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
 import hud_protocol as protocol
-from cluster_battery import HeatmapLabels, heat_color, packet_from_metrics, panel_from_wire
+from cluster_battery import HeatmapLabels, cell_voltage_profile, heat_color, packet_from_metrics, panel_from_wire
 
 
 @pytest.fixture
@@ -84,7 +82,8 @@ def test_replacement_never_reuses_old_valid_cache(reader, stamp):
   assert protocol.read_snapshot() is None
 
 
-@pytest.mark.parametrize('bad', [b'bad', b'[]', b'{"version":true}', b'x' * (protocol.MAX_HUD_BYTES + 1)])
+@pytest.mark.parametrize('bad', [b'bad', b'[]', b'{"version":true}', b'x' * (protocol.MAX_HUD_BYTES + 1)],
+                         ids=('bad-json', 'array', 'invalid-version', 'oversized'))
 def test_invalid_or_missing_packet_invalidates_cache(reader, bad):
   clock, write = reader
   write({'version': 1})
@@ -177,40 +176,88 @@ def test_shared_bytes_never_share_mutable_cereal_builders(monkeypatch):
   assert not second.alive['carState'] and not second.valid['carState']
 
 
-def test_cached_heatmap_emits_same_graphics_commands_as_uncached_reference():
-  # A reference loop independent of HeatmapLabels checks every draw, label,
-  # color and position in the production renderer. No GPU/image claim.
-  source = Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/carrot/cluster/cluster_renderer.py'
-  tree = ast.parse(source.read_text(encoding='utf-8'))
-  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_draw_charging_detail')
-  calls = []
-  env = {'ClusterUiState': object, 'BatteryPanelData': object, 'HeatmapLabels': HeatmapLabels,
-         'CAMERA_BACKGROUND_W': 1400, 'DESIGN_HEIGHT': 480,
-         'rl_color': lambda color: color, 'rl': NS(draw_rectangle=lambda *a: calls.append(('rect', a)))}
-  exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), str(source), 'exec'), env)
-  for language in ('en', 'ko'):
-    renderer = NS(language=language, _driving_panel_offset_design_x=lambda: 0,
-                  _current_theme=lambda: NS(panel_bg=1, faint=2, text=3, muted=4),
-                  _rounded_rect=lambda *a: calls.append(('panel', a)),
-                  _draw_text=lambda *a: calls.append(('text', a)), _ellipsize_text=lambda text, *a: text)
-    for offset in (0., .02):
-      fields = {'module_temps_c': ([21]*14 + [22], 100.),
-                'cell_voltages_v': ([3.96+offset]*37 + [None]*71, 100.)}
-      for elapsed in (0., 59., 61.):
-        data = panel_from_wire(packet_from_metrics(fields, 100.), elapsed)
-        calls.clear()
-        env['_draw_charging_detail'](renderer, NS(battery=data))
-        # Repeated plans must preserve the complete graphics trace.
-        expected = list(calls)
-        calls.clear()
-        renderer._heatmap_labels = HeatmapLabels()
-        env['_draw_charging_detail'](renderer, NS(battery=data))
-        assert calls == expected
-        rectangles = [args for kind, args in calls if kind == 'rect']
-        assert len(rectangles) == 123
-        for name, start, count in [('module_temps_c', 0, 15), ('cell_voltages_v', 15, 108)]:
-          values = data.value(name)
-          present = [v for v in values if v is not None] if values else []
-          reference = min(present) if present else None
-          assert [rect[-1] for rect in rectangles[start:start+count]] == [
-            heat_color(values[i] if values else None, reference, name) for i in range(count)]
+@pytest.mark.parametrize('value,limit', [(3.9, 20), (3.88, 20), (3.879, 50), (3.84, 100), (2., 2000)])
+def test_voltage_profile_keeps_cell_order_median_and_stable_axis(value, limit):
+  cells = [3.9] * 108
+  cells[1] = cells[107] = value
+  profile = cell_voltage_profile(cells)
+  assert len(profile.deviations_mv) == 108
+  assert profile.deviations_mv[1] == profile.deviations_mv[-1] == pytest.approx((value - 3.9) * 1000)
+  assert profile.deviations_mv[0] == profile.deviations_mv[2] == 0
+  assert profile.limit_mv == limit
+  assert profile.spread_mv == pytest.approx((3.9 - value) * 1000)
+  assert (profile.lowest_slot, profile.lowest_count) == ((1, 108) if value == 3.9 else (2, 2))
+  # The middle two slots of an even-sized sample define the median.
+  split = cell_voltage_profile([3.88] * 54 + [3.9] * 54)
+  assert split.deviations_mv == (-10.,) * 54 + (10.,) * 54
+
+
+@pytest.mark.parametrize('bad', [None, True, 1., 4.6, float('nan')])
+def test_bad_cell_prevents_full_pack_profile(bad):
+  assert cell_voltage_profile([3.9] * 107 + [bad]) is None
+
+
+def test_cell_voltage_trace_is_batched_cached_and_clears_on_expiry(monkeypatch):
+  import cluster_renderer as r
+
+  renderer = r.ClusterUiRenderer(language='en', screen_mode=8)
+  rectangles, texts, traces, markers, inputs = [], [], [], [], []
+  monkeypatch.setattr(renderer, '_rounded_rect', lambda *args: rectangles.append(args))
+  monkeypatch.setattr(renderer, '_draw_text', lambda text, *a, **kw: texts.append((text, a, kw)))
+  monkeypatch.setattr(r.rl, 'draw_rectangle', lambda *args: rectangles.append(args))
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
+  def strip(points, count, color):
+    assert count == 216
+    centers = tuple(((points[i].x + points[i+1].x) / 2, (points[i].y + points[i+1].y) / 2)
+                    for i in range(0, count, 2))
+    assert points[1].y - points[0].y == 2.5
+    traces.append((centers, color))
+  monkeypatch.setattr(r.rl, 'draw_triangle_strip', strip)
+  monkeypatch.setattr(r.rl, 'draw_circle_v', lambda point, *args: markers.append((point.x, point.y)))
+  monkeypatch.setattr(r, 'cell_voltage_profile', lambda values: inputs.append(values) or cell_voltage_profile(values))
+  monkeypatch.setattr(renderer, '_ellipsize_text', lambda text, *args: text)
+  cells = [3.9] * 108
+  cells[-1] = 3.8
+  battery = lambda value, elapsed=0.: panel_from_wire(packet_from_metrics(
+    {'cell_voltages_v': (list(value), 100.), 'module_temps_c': ([20.] * 15, 100.), 'cell_delta_mv': (31., 100.)}, 100.), elapsed)
+  draw = renderer._draw_cell_voltage_profile
+  draw(battery(cells), 1148, 1892, 286)
+  assert len(traces) == 1 and len(traces[0][0]) == 108
+  assert traces[0][0][0] == (1215., 364.5)
+  assert traces[0][0][-1] == markers[-1] == (1884., 420.)
+  assert ('Min #108 / Max-min 100 mV', (1892, 286, 18, renderer._current_theme().text),
+          {'anchor': 'right'}) in texts
+  assert {'+100', '-100', '1', '27', '54', '81', '108'} <= {t[0] for t in texts}
+
+  chart = renderer._cell_voltage_chart
+  for _ in range(20):
+    draw(battery(cells), 1148, 1892, 286)
+    assert renderer._cell_voltage_chart is chart
+  assert len(inputs) == 1 and len(traces) == 21
+
+  for layout in (0, 1):
+    renderer.set_panel_layout(layout)
+    texts.clear()
+    rectangles.clear()
+    renderer._draw_charging_detail(NS(battery=battery(cells)))
+    assert len(inputs) == 1
+    assert len([rect for rect in rectangles if len(rect) == 5]) == 15
+    assert traces[-1][0][0][0] == renderer._driving_panel_offset_design_x() + 91
+    assert traces[-1][0][-1][0] == renderer._driving_panel_offset_design_x() + r.CAMERA_BACKGROUND_W - 32
+    assert texts.count(next(t for t in texts if 'median' in t[0])) == 1
+
+  texts.clear()
+  count = len(traces)
+  draw(battery(cells, 60.001), 1148, 1892, 286)
+  draw(battery([*cells[:-1], None]), 1148, 1892, 286)
+  assert len(traces) == count
+  assert {t[0] for t in texts} >= {'Min -- / Max-min -- mV', 'Waiting for all 108 cell voltages'}
+  assert renderer._cell_voltage_chart[-2:] == (None, None)
+  draw(battery([3.9] * 108), 1148, 1892, 286)
+  assert len(traces) == count + 1 and traces[-1][0][-1][1] == 364.5
+  texts.clear()
+  renderer._draw_battery_panel(NS(battery=battery(cells)))
+  assert not any('BMS' in t[0] for t in texts)
+  texts.clear()
+  renderer._draw_battery_panel(NS(battery=battery([None] * 108)))
+  assert 'Min -- / Max-min -- mV · BMS 31 mV' in {t[0] for t in texts}

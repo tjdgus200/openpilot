@@ -305,17 +305,31 @@ def test_optional_source_failure_does_not_break_other_snapshots():
     builder.battery_retry_at = 0
     calls = []
     class Broken:
-        def update(self, *args):
-            raise OSError('private details must not be forwarded')
-        def close(self):
-            calls.append('close')
-    builder.battery = Broken()
+        vehicle = 'KIA_PV5'
+
+        def update(self, vehicle, enabled, now, *, clock, receive_cells):
+            calls.append(('update', receive_cells))
+            if len(calls) == 1:
+                raise OSError('private details must not be forwarded')
+            return {'version': 1, 'sampled_at': now, 'status': 'receiving', 'fields': {}}
+
+        def close(self, *, keep_can=False):
+            calls.append(('close', keep_can))
+            self.vehicle = None
+
+    broken = builder.battery = Broken()
     result = builder.battery_snapshot(10)
     assert result == {'version': 1, 'sampled_at': 10, 'status': 'waiting', 'fields': {}}
-    assert calls == ['close'] and builder.battery is None and builder.battery_retry_at == 15
+    assert calls == [('update', False), ('close', True)]
+    assert builder.battery is broken and builder.battery_retry_at == 15
     assert builder.battery_snapshot(11)['fields'] == {}
     builder.params = NS(get=lambda key: b'0')
     assert builder.battery_snapshot(12) is None
+    assert calls == [('update', False), ('close', True)]
+    builder.params = NS(get=lambda key: b'8')
+    assert builder.battery_snapshot(15)['status'] == 'receiving'
+    assert calls[-1] == ('update', False)
+
 
 
 def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypatch):
@@ -343,7 +357,7 @@ def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypa
 
 
 @pytest.mark.parametrize('power,green', [(-5.5, True), (0., False), (5.5, False), (None, False)])
-def test_regeneration_sign_green_and_no_temperature_history_row(monkeypatch, power, green):
+def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypatch, power, green):
     ui = object.__new__(renderer.ClusterUiRenderer)
     ui.language, ui.panel_layout, ui.screen_mode = 'ko', 0, CLUSTER_SCREEN_MODE_BATTERY
     ui.theme_mode, ui.width, ui.height = 1, 1920, 480
@@ -352,13 +366,15 @@ def test_regeneration_sign_green_and_no_temperature_history_row(monkeypatch, pow
     ui._ellipsize_text = lambda text, *a: text
     ui._draw_text = lambda text, *args, **kw: texts.append((text, args))
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
-    metrics = {} if power is None else {'pack_power_kw': (power, 10)}
+    metrics = {'dc_charge_80_min': (37, 10)}
+    if power is not None:
+        metrics['pack_power_kw'] = (power, 10)
     state = replace(standby_state(), battery=panel_from_wire(packet_from_metrics(metrics, 10)))
     ui._draw_battery_panel(state)
-    text, args = next((text, args) for text, args in texts if args[1] == 219 and text.endswith(' kW'))
+    text, args = next((text, args) for text, args in texts if args[1] == 201 and text.endswith(' kW'))
     assert text == ('-- kW' if power is None else f'{power:.1f} kW')
     assert (args[3] == (80, 235, 140)) == green
-    assert any('80%' in text for text, _ in texts)
+    assert not any('80%' in text for text, _ in texts)
     assert not any('5분' in text for text, _ in texts)
 
 
@@ -399,7 +415,7 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     assert all(kw.get('anchor') == 'center' for _, _, kw in temperatures)
     assert temperatures[0][1][3] == battery_temperature_color(maximum)
     assert temperatures[2][1][3] == battery_temperature_color(minimum)
-    coolant = next((text, args, kw) for text, args, kw in texts if args[1:3] == (273, 26))
+    coolant = next((text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26))
     assert coolant[0] == (f'{maximum}°C' if maximum is not None else '--°C')
     assert coolant[1][3] == battery_temperature_color(maximum) and coolant[2].get('anchor') == 'right'
     positions = [args[0] for _, args, _ in temperatures]

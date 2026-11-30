@@ -1,6 +1,7 @@
 """Display-only battery values. No CAN, diagnostics, or thermal-control commands."""
 from dataclasses import dataclass
 import math
+from statistics import median
 
 
 MAX_AGE_S = 5.0
@@ -149,6 +150,29 @@ def remote_panel(snapshot, now):
         return BatteryPanelData()
     # Socket transit before the receiver timestamp cannot be measured from these clocks.
     return panel_from_wire(battery, sent - sampled + now - received)
+
+
+@dataclass(frozen=True, slots=True)
+class CellVoltageProfile:
+    deviations_mv: tuple[float, ...]
+    limit_mv: int
+    spread_mv: float
+    lowest_slot: int
+    lowest_count: int
+
+
+def cell_voltage_profile(values):
+    """One complete snapshot in channel order; a partial array has no pack statistics."""
+    if not valid_value('cell_voltages_v', values) or None in values:
+        return None
+    center = median(values)
+    # Bound float noise at axis boundaries, well below OBD measurement resolution.
+    deviations = tuple(round((voltage - center) * 1000, 6) for voltage in values)
+    extent = max(abs(deviation) for deviation in deviations)
+    limit = next(limit for limit in (20, 50, 100, 200, 500, 1000, 2000, 5000) if extent <= limit)
+    lowest = min(values)
+    return CellVoltageProfile(deviations, limit, (max(values) - lowest) * 1000,
+                              values.index(lowest) + 1, values.count(lowest))
 
 
 def heat_color(value, reference, name):

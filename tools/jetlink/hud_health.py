@@ -226,16 +226,11 @@ class HealthRenderer(ClusterUiRenderer):
                     NORMAL if used is not None and used < 0 else self._current_theme().muted,
                     anchor='right')
 
-  def _draw_battery_status(self, text, left, width, color):
-    # Keep the complete availability message clear of the diagnostic footer.
-    self._draw_text(self._ellipsize_text(text, 16, width), left, 55, 16, color)
-
   def _draw_charging_detail(self, state):
     super()._draw_charging_detail(state)
     if getattr(self, '_pv5_hud_gear', None) != 'P':
       return
-    # The module grid ends at 177 and the voltage heading starts at 201.
-    # This row is in the heatmap's own panel, including the swapped layout.
+    # The module grid ends at 177 and the cell voltage chart starts below this row.
     x = self._driving_panel_offset_design_x() + 24
     ko = self.language == 'ko'
     def pressure(value):

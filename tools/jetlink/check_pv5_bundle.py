@@ -159,7 +159,7 @@ try:
     assert len(values)==3 and all(kwargs.get('anchor')=='center' for _,_,kwargs in values)
     assert values[0][1][3]==battery_temperature_color(maximum)
     assert values[2][1][3]==battery_temperature_color(minimum)
-    coolant=next((text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(273,26))
+    coolant=next((text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26))
     assert coolant[0]==(format(maximum,'.0f')+'°C' if maximum is not None else '--°C')
     assert coolant[1][3]==battery_temperature_color(maximum) and coolant[2].get('anchor')=='right'
     boxes=[]
@@ -188,8 +188,53 @@ try:
  ui.render_to_file(state,light_temperature_path)
  from PIL import Image
  assert Image.open(light_temperature_path).convert('RGB').getpixel((1420,95))==(18,23,29)
- assert Image.open(light_temperature_path).convert('RGB').getpixel((1800,257))==(18,23,29)
+ assert Image.open(light_temperature_path).convert('RGB').getpixel((1800,220))==(18,23,29)
  ui.set_theme_mode('dark')
+ # Native capture of the single trace in each screen-8 layout. Feed the
+ # normal aged HUD packet and stationary selector through HealthRenderer.
+ cells=[3.90]*108
+ cells[40],cells[83]=3.82,3.96
+ chart_metrics={'cell_voltages_v':(cells,record['sent']),
+     'module_temps_c':([24.]*15,record['sent']), 'soc_percent':(77.,record['sent']),
+     'max_temp_c':(29.,record['sent']), 'min_temp_c':(23.,record['sent']),
+     'dc_charge_80_min':(37.,record['sent'])}
+ record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
+ def capture_chart(chart_state,fname,expected_y):
+  temperature_texts.clear()
+  png=Path(sys.argv[2]).with_name(fname)
+  with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
+   ui.render_to_file(chart_state,png)
+  profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
+  assert len(profile_calls)==1
+  chart_titles=[args for text,args,_ in temperature_texts if text=='108셀 전압 · 중앙값 기준 (mV)']
+  assert len(chart_titles)==1 and chart_titles[0][1]==expected_y
+  assert any(text=='최저 #041 · 최대-최소 140 mV' for text,_,_ in temperature_texts)
+  assert all('80%' not in text for text,_,_ in temperature_texts)
+  points=profile_calls[0].args[0]
+  assert points[0].x<points[80].x<points[214].x
+  marker=(round((points[80].x+points[81].x)/2*ui.width/1920),
+          round((points[80].y+points[81].y)/2*ui.height/480))
+  assert Image.open(png).convert('RGB').getpixel(marker)==(255,196,79)
+ capture_chart(state,'hud-cell-profile-driving.png',286)
+ car_event.carState.gearShifter='park'
+ car_event.carState.vEgo=car_event.carState.vEgoRaw=0.
+ add_event('carState',car_event)
+ parked=replace(state,speed_kph=0.,gear_text='P',pv5_hud_gear='P')
+ ui.set_panel_layout(1)
+ capture_chart(parked,'hud-cell-profile-stationary.png',222)
+ assert any(text.startswith('P   타이어 좌/우') for text,_,_ in temperature_texts)
+ assert any(text.startswith('온도 센서 15개') for text,_,_ in temperature_texts)
+ car_event.carState.gearShifter='drive'
+ car_event.carState.vEgo=car_event.carState.vEgoRaw=state.speed_kph/3.6
+ add_event('carState',car_event)
+ ui.set_panel_layout(0)
+ for wire_values,stamp in ((cells[:-1]+[None],record['sent']), (cells,record['sent']-60.001)):
+  temperature_texts.clear()
+  record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(wire_values,stamp)},record['sent'])
+  with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
+   ui.render_to_file(state,Path(sys.argv[2]).with_name('hud-cell-profile-unavailable.png'))
+  assert not any(call.args[1]==216 for call in strip.call_args_list)
+  assert any(text=='최저 -- · 최대-최소 -- mV' for text,_,_ in temperature_texts)
  record.pop('battery_hud',None)
  ui._draw_text=battery_draw
  # A telemetry gap is an in-place unavailable dashboard, never a panel reopen.
@@ -542,13 +587,16 @@ def main(argv=None):
       shutil.copyfile(root / f'hud-ms-{color}.png', args.output / f'hud-ms-{color}.png')
     shutil.copyfile(root / 'hud-battery-temperatures.png', args.output / 'hud-battery-temperatures.png')
     shutil.copyfile(root / 'hud-battery-temperatures-light.png', args.output / 'hud-battery-temperatures-light.png')
+    for scenario in ('driving', 'stationary'):
+      name = f'hud-cell-profile-{scenario}.png'
+      shutil.copyfile(root / name, args.output / name)
   report = dict(model=args.model, model_sha256=spec['sha256'], package_source=release['source_commit'],
                 bundle_sha256=digest, isolated_imports=True, native_hud_render=True,
                 center_and_lane_snapshot=True, lane_edge_wording=True, inference_readout=True, comma_drop_readout=True, battery_temperature_pair=True, coolant_temperature_colors=True, repeating_dot_motion=True, static_camera_icon=True, static_notice_icons=True, large_popup_icons=True, critical_fullscreen=True, driving_popup=True, driving_notices=True,
                 continuous_cutin_notices=False, confirmed_cutin_alert=True, legacy_notice_render_compatible=True,
                 deceleration_details=True, driver_attention_icon=True, popup_hold=True, popup_exit=True,
                 condition_driven_popups=True, steering_angle_limit=True,
-                telemetry_gap_in_place=True,
+                telemetry_gap_in_place=True, cell_voltage_profile=True,
                 diagnostics_off=True, physical_device_tested=False,
                 fixture_scope='synthetic eligible lane/control state; real schema, remote adapter and native renderer')
   (args.output / 'bundle-check.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
