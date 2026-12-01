@@ -57,7 +57,7 @@ class AugmentedRoadView(CameraView):
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
     self._suppress_camera_for_cluster = False
-    self._pv5_layout = Pv5DrivingLayout()
+    self._pv5_layout = Pv5DrivingLayout(ui_state.params)
     self._pv5_nav = None
     self._map_retry_after = 0.
     self._pv5_road = None
@@ -385,7 +385,7 @@ class AugmentedRoadView(CameraView):
 
   def _handle_mouse_release(self, mouse_pos):
     if self._hud_renderer.layout_selector_visible:
-      self._pv5_layout.release(self._content_rect, mouse_pos, ui_state.params, time.monotonic())
+      self._pv5_layout.release(self._content_rect, mouse_pos, time.monotonic())
     else:
       self._pv5_layout.cancel_press()
 

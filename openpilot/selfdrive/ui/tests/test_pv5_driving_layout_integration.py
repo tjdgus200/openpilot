@@ -271,7 +271,7 @@ def test_bottom_bar_health_handles_missing_sensors_independently(device_health):
 def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   driving = layout.driving
   content = driving.rl.Rectangle(30, 30, 1440, 810)
-  selector = driving.Pv5DrivingLayout()
+  selector = driving.Pv5DrivingLayout(layout.state.params)
   _, _, dm_width, dm_height = preview_rect(content.x, content.y, content.width, content.height, compact=False)
   dm_x, dm_y, dm_width, dm_height = selector.driver_position(content, dm_width, dm_height)
   for view in driving.DISPLAY_VIEWS:
@@ -637,6 +637,122 @@ def test_split_persists_through_park_and_view_recreation(layout):
   assert 'road_compact' not in layout.calls
 
 
+def test_web_preference_updates_on_poll_during_same_drive(layout):
+  view = layout.view
+  key = layout.driving.LAYOUT_PARAM
+  reads = []
+  get = layout.state.params.get
+
+  def read(param):
+    if param == key:
+      reads.append(layout.clock.now)
+    return get(param)
+
+  layout.state.params.get = read
+  view._render(layout.rect)
+  assert 'camera' in layout.calls
+  layout.params[key] = 1
+  for i in range(1, 10):
+    sample(layout, time=100.0 + .05 * i)
+    view._render(layout.rect)
+    assert 'camera' in layout.calls
+
+  sample(layout, time=100.5)
+  view._render(layout.rect)
+  assert 'road' in layout.calls and 'camera' not in layout.calls
+  assert reads == [100., 100.5]
+
+  layout.params[key] = 3
+  layout.state.parked_dashcam_active = True
+  sample(layout, time=101., gear='park', speed=0.)
+  view._render(layout.rect)
+  assert view._pv5_layout.parked
+  assert 'road' not in layout.calls
+  layout.state.parked_dashcam_active = False
+  sample(layout, time=101.1, gear='park', speed=0.)
+  view._render(layout.rect)
+  assert 'road_compact' in layout.calls
+  sample(layout, time=101.2)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'road' in layout.calls
+  assert reads == [100., 100.5, 101.]
+
+
+def test_touch_selection_waits_for_async_write_and_accepts_next_web_value(layout):
+  view, modes = layout.view, layout.driving.DrivingView
+  key = layout.driving.LAYOUT_PARAM
+  writes = []
+  layout.state.params.put_int_nonblocking = lambda name, value: writes.append((name, value))
+  view._render(layout.rect)
+  tap_view(layout, modes.ROAD)
+  assert writes == [(key, 1)] and key not in layout.params
+
+  sample(layout, time=100.5)
+  view._render(layout.rect)
+  assert 'road' in layout.calls
+
+  layout.params.update(writes)
+  sample(layout, time=101.)
+  view._render(layout.rect)
+  assert 'road' in layout.calls
+  layout.params[key] = 3
+  sample(layout, time=101.5)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'road' in layout.calls
+  assert writes == [(key, 1)]
+
+
+def test_touch_can_return_to_original_view_while_earlier_write_is_queued(layout):
+  view, modes = layout.view, layout.driving.DrivingView
+  key = layout.driving.LAYOUT_PARAM
+  writes = []
+  layout.state.params.put_int_nonblocking = lambda name, value: writes.append((name, value))
+  view._render(layout.rect)
+  tap_view(layout, modes.ROAD)
+  sample(layout, time=100.1)
+  tap_view(layout, modes.CAMERA)
+  assert writes == [(key, 1), (key, 0)]
+
+  # The original value can look like acknowledgement before either write lands.
+  sample(layout, time=100.65)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls
+  layout.params.update(writes[:1])
+  sample(layout, time=100.9)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls
+  layout.params.update(writes[1:])
+  sample(layout, time=101.15)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls
+
+
+def test_driving_view_param_resumes_reads_after_error_and_defaults_to_camera(layout):
+  view, modes = layout.view, layout.driving.DrivingView
+  key = layout.driving.LAYOUT_PARAM
+  get = layout.state.params.get
+  layout.params[key] = 1
+  view._render(layout.rect)
+  assert view._pv5_layout.selected == modes.ROAD
+
+  def fail(param):
+    if param == key:
+      raise OSError("Params read failed")
+    return get(param)
+
+  layout.state.params.get = fail
+  sample(layout, time=100.5)
+  view._render(layout.rect)
+  assert view._pv5_layout.selected == modes.ROAD
+
+  layout.state.params.get = get
+  for i, invalid in enumerate((None, "invalid", 4, 5, -1, 256), start=1):
+    layout.params[key] = invalid
+    sample(layout, time=100.5 + .5 * i)
+    view._render(layout.rect)
+    assert view._pv5_layout.selected == modes.CAMERA
+
+
 @pytest.mark.parametrize('width,height', [(2160, 1080), (1500, 870)])
 def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
   view, module = layout.view, layout.module
@@ -880,11 +996,22 @@ def test_summary_trip_uses_fresh_drive_distance_and_does_not_accumulate_duplicat
 
 @pytest.mark.parametrize('fingerprint,not_car', [('OTHER', False), ('KIA_PV5', True)])
 def test_other_car_and_not_car_keep_the_camera_and_overlays(layout, fingerprint, not_car):
+  key = layout.driving.LAYOUT_PARAM
+  reads = []
+  get = layout.state.params.get
+
+  def read(name):
+    if name == key:
+      reads.append(name)
+      return 3
+    return get(name)
+
+  layout.state.params.get = read
   layout.state.CP.carFingerprint = fingerprint
   layout.state.CP.notCar = not_car
   layout.view._render(layout.rect)
   assert layout.calls.index('camera') < layout.calls.index('model') < layout.calls.index('hud')
-  assert 'selector' not in layout.calls
+  assert 'selector' not in layout.calls and not reads
 
 
 def test_stopped_fov_preview_overrides_a_selected_map(layout):

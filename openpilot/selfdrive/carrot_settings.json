@@ -682,6 +682,13 @@
           "params": ["Pv5CcncClusterDisplay", "Pv5CcncTrafficBackground"]
         },
         {
+          "id": "PV5_COMMA_DISPLAY",
+          "ko": "콤마 화면",
+          "en": "comma Display",
+          "zh": "comma 屏幕",
+          "params": ["Pv5CommaDrivingView"]
+        },
+        {
           "id": "PV5_MAINTENANCE",
           "ko": "오류 제보",
           "en": "Incident Reports",
@@ -724,6 +731,28 @@
     }
   ],
   "params": [
+    {
+      "group": "PV5",
+      "name": "Pv5CommaDrivingView",
+      "title": "콤마 주행 화면",
+      "descr": "콤마 본체의 주행 화면을 선택합니다. 정차 요약 화면이 끝나면 선택한 화면으로 돌아갑니다.",
+      "egroup": "PV5",
+      "etitle": "comma Driving View",
+      "edescr": "Choose the driving view on the comma device. The selected view returns when the stopped summary closes.",
+      "cgroup": "PV5",
+      "ctitle": "comma 行车画面",
+      "cdescr": "选择 comma 设备上的行车画面。停车摘要关闭后将恢复所选画面。",
+      "control": "segmented",
+      "min": 0,
+      "max": 3,
+      "default": 0,
+      "unit": 1,
+      "options": {
+        "ko": ["카메라", "HUD 도로", "네이버 지도", "분할 화면"],
+        "en": ["Camera", "HUD Road", "Naver Map", "Split Screen"],
+        "zh": ["摄像头", "HUD 道路", "Naver 地图", "分屏"]
+      }
+    },
     {
       "group": "PV5",
       "name": "Pv5ManualBsdSound",

@@ -6,6 +6,7 @@ from enum import IntEnum
 import pyray as rl
 
 from openpilot.common.constants import CV
+from openpilot.selfdrive.ui.carrot_param_cache import TimedSnapshotCache
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 
 
@@ -42,6 +43,12 @@ HEALTH_LABELS = ('CPU', 'MEM', '온도')
 CLOCK_ANCHOR = .48
 WHEEL_ANCHOR = .95
 SELECTOR_SECONDS = 5.0
+
+
+def _read_selection(params) -> DrivingView:
+  # The typed getter handles malformed INT values without native conversion errors.
+  value = params.get(LAYOUT_PARAM)
+  return DrivingView(value) if value in DISPLAY_VIEWS else DrivingView.CAMERA
 
 
 def fresh_sample(sm, name: str, started_frame: int, now: float, max_age: float):
@@ -222,8 +229,9 @@ def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: 
 
 
 class Pv5DrivingLayout:
-  def __init__(self):
-    self.selected = DrivingView.CAMERA
+  def __init__(self, params):
+    self._params = params
+    self._selection = TimedSnapshotCache(DrivingView.CAMERA, lambda: _read_selection(params))
     self._stop = StopSummary()
     self._trip = TripSummary()
     self._started_frame = -1
@@ -234,17 +242,16 @@ class Pv5DrivingLayout:
     self.stats = (None, 0, None)
     self.park_summary_priority = False
 
+  @property
+  def selected(self) -> DrivingView:
+    return self._selection.value
+
   def update(self, state, now: float) -> DrivingView:
     frame = state.started_frame
     if frame != self._started_frame:
       self._started_frame = frame
-      try:
-        saved = DrivingView(state.params.get_int(LAYOUT_PARAM))
-      except Exception:
-        # A pre-update native Params build may not know this display key.
-        saved = DrivingView.CAMERA
-      self.selected = saved if saved in DISPLAY_VIEWS else DrivingView.CAMERA
       self.close_selector()
+    self._selection.refresh(now)
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
     stopped = self._stop.update(frame, car_state, now)
@@ -311,16 +318,16 @@ class Pv5DrivingLayout:
     self.close_selector()
     return False
 
-  def release(self, rect, point, params, now: float):
+  def release(self, rect, point, now: float):
     open_menu = self.menu_open(now)
     if self._pressed_clock and rl.check_collision_point_rec(point, self._clock_rect(rect)):
       self._selector_deadline = None if open_menu else now + SELECTOR_SECONDS
     elif (self.parked or open_menu) and self._pressed_view is not None:
       view = self._pressed_view
       if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)) and self.selected != view:
-        self.selected = view
+        self._selection.store_pending(view, now)
         try:
-          params.put_int_nonblocking(LAYOUT_PARAM, int(self.selected))
+          self._params.put_int_nonblocking(LAYOUT_PARAM, int(view))
         except Exception:
           # The selected screen remains usable before the native schema is rebuilt.
           pass

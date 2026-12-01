@@ -426,7 +426,7 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   sm.recv_frame = dict.fromkeys(sm, 1)
   ui = NS(parked_dashcam_brightness=31, started=True, started_frame=1, started_time=.1, light_sensor=-1, sm=sm,
           CP=NS(carFingerprint='KIA_PV5', notCar=False, passive=False), parked_dashcam_active=False,
-          params=NS(get_int=lambda key: DrivingView.MAP))
+          params=NS(get=lambda key: DrivingView.MAP))
   sm.update = lambda timeout: None
   ui.prime_state = NS(start=lambda: None)
   ui._update_state = lambda: None
@@ -446,7 +446,7 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   device = NS(_offroad_brightness=50, _awake=True, _last_brightness=50, _brightness_thread=None,
               _brightness_filter=FirstOrderFilter(50, 2., .05), _parked_brightness_active=False)
   gate = park.ParkedDashcamRequest()
-  layout = Pv5DrivingLayout()
+  layout = Pv5DrivingLayout(ui.params)
 
   def tick(now, ack_stamp):
     clock[0] = now
