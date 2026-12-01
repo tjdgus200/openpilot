@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from openpilot.common import pv5_steer_recovery_params as recovery
 from openpilot.selfdrive.carrot import carrot_navi
 from openpilot.selfdrive.carrot.server.services import params as params_service
 
@@ -36,6 +37,81 @@ class StaleParams:
 
 def int_setting(default: int = 0) -> dict:
   return {"min": 0, "max": 60, "default": default}
+
+
+@pytest.mark.parametrize(("raw", "simple", "soft", "expected", "writes"), [
+  (None, False, False, 0, []),
+  (None, True, False, 1, [1]),
+  (None, False, True, 2, [2]),
+  (None, True, True, 2, [2]),
+  (b"", True, True, 0, []),
+  (b"0", True, True, 0, []),
+  (b"1", True, True, 1, []),
+  (b"2", False, False, 2, []),
+  (b"3", True, True, 0, []),
+  (b"02", True, True, 0, []),
+  (b"1\n", True, True, 0, []),
+  (b"bad", True, True, 0, []),
+])
+def test_recovery_mode_boot_and_web_agree(tmp_path, raw, simple, soft, expected, writes):
+  path = tmp_path / recovery.PARAM
+  if raw is not None:
+    path.write_bytes(raw)
+
+  class ModeParams:
+    values_written = []
+
+    def get_param_path(self, key):
+      return str(tmp_path / key)
+
+    def get(self, key):
+      assert key == recovery.PARAM
+      try:
+        return int(path.read_bytes())
+      except (FileNotFoundError, ValueError):
+        return None
+
+    def get_bool(self, key):
+      return {recovery.LEGACY_SIMPLE: simple, recovery.LEGACY_SOFT: soft}[key]
+
+    def put_int(self, key, value):
+      assert key == recovery.PARAM
+      self.values_written.append(value)
+      path.write_text(str(value), encoding="ascii")
+
+  params = ModeParams()
+  assert params_service._read_param_value(params, recovery.PARAM, 0) == expected
+  recovery.migrate_recovery_mode(params)
+  recovery.migrate_recovery_mode(params)
+  assert params.values_written == writes
+  assert recovery.read_recovery_mode(params) == expected
+
+
+def test_recovery_mode_web_hot_update_reads_new_key_with_stale_native_registry(tmp_path):
+  (tmp_path / recovery.PARAM).write_bytes(b"2")
+  assert params_service._read_param_value(StaleParams(tmp_path), recovery.PARAM, 0) == 2
+
+
+@pytest.mark.parametrize(("saved", "expected"), [
+  ({recovery.LEGACY_SIMPLE: "True"}, 1),
+  ({recovery.LEGACY_SOFT: False}, 0),
+  ({recovery.LEGACY_SIMPLE: 2, recovery.LEGACY_SOFT: [-1]}, 0),
+  ({recovery.LEGACY_SIMPLE: 1, recovery.LEGACY_SOFT: "true"}, 2),
+  ({recovery.PARAM: 0, recovery.LEGACY_SIMPLE: True, recovery.LEGACY_SOFT: True}, 0),
+])
+def test_recovery_mode_imports_old_backups_into_single_selection(saved, expected):
+  assert params_service._migrate_recovery_backup({**saved, "Unrelated": 9}) == {
+    recovery.PARAM: expected, "Unrelated": 9,
+  }
+
+
+@pytest.mark.parametrize("value", [3, -1, 1.9, "02", "2.0", " 2", True, {}, None])
+def test_recovery_mode_rejects_malformed_writes_before_storage(monkeypatch, value):
+  monkeypatch.setattr(params_service, "HAS_PARAMS", False)
+  monkeypatch.setattr(params_service, "_mem_store", {recovery.PARAM: "0"})
+  with pytest.raises(ValueError, match="requires 0, 1, or 2"):
+    params_service.set_param_value(recovery.PARAM, value)
+  assert params_service._mem_store[recovery.PARAM] == "0"
 
 
 def test_unregistered_json_setting_uses_atomic_file_fallback(tmp_path, monkeypatch):

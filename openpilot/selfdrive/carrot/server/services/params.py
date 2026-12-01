@@ -10,7 +10,7 @@ import threading
 import zlib
 from typing import Any, Dict, List, Optional
 
-from openpilot.common import pv5_park_ssh, pv5_parked_dashcam
+from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
 
 try:
   import brotli
@@ -130,6 +130,8 @@ def _read_param_value(params: "Params", name: str, default: Any) -> Any:
   try:
     if name == pv5_parked_dashcam.PARAM:
       return pv5_parked_dashcam.setting_enabled(params)
+    if name == pv5_steer_recovery_params.PARAM:
+      return pv5_steer_recovery_params.read_recovery_mode(params)
     t = params.get_type(name)
 
     if ParamKeyType is not None and t == ParamKeyType.BOOL:
@@ -400,7 +402,35 @@ def read_param_backup_values(path: str) -> dict[str, Any]:
   return filter_param_backup_values(values)
 
 
+_LEGACY_RECOVERY_KEYS = frozenset({
+  pv5_steer_recovery_params.LEGACY_SIMPLE, pv5_steer_recovery_params.LEGACY_SOFT,
+})
+
+
+def _legacy_recovery_enabled(value: Any) -> bool:
+  if isinstance(value, str):
+    return value.strip().lower() in ("1", "true", "on", "yes")
+  return value is True or (type(value) is int and value == 1)
+
+
+def _migrate_recovery_backup(values: Dict[str, Any]) -> Dict[str, Any]:
+  if not _LEGACY_RECOVERY_KEYS.intersection(values):
+    return values
+  migrated = {key: value for key, value in values.items() if key not in _LEGACY_RECOVERY_KEYS}
+  mode = pv5_steer_recovery_params.PARAM
+  if mode not in migrated:
+    migrated[mode] = pv5_steer_recovery_params.legacy_recovery_mode(
+      simple=_legacy_recovery_enabled(values.get(pv5_steer_recovery_params.LEGACY_SIMPLE)),
+      soft=_legacy_recovery_enabled(values.get(pv5_steer_recovery_params.LEGACY_SOFT)),
+    )
+  return migrated
+
+
 def set_param_value(name: str, value: Any, p: Optional[Dict[str, Any]] = None) -> None:
+  if name == pv5_steer_recovery_params.PARAM:
+    value = pv5_steer_recovery_params.parse_recovery_mode(value)
+    if value is None:
+      raise ValueError("steering recovery mode requires 0, 1, or 2")
   if name == pv5_park_ssh.PARAM:
     if type(value) not in (int, bool) or value not in (0, 1):
       raise ValueError("Park SSH setting requires a boolean")
@@ -459,7 +489,7 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     else:
       key = str(k)
 
-    if key in INTERNAL_SESSION_PARAMS or key in BACKUP_EXCLUDED_PARAMS:
+    if key in INTERNAL_SESSION_PARAMS or key in BACKUP_EXCLUDED_PARAMS or key in _LEGACY_RECOVERY_KEYS:
       continue
 
     try:
@@ -479,10 +509,13 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     if dv is None:
       continue
 
-    try:
-      v = params.get(key, block=False, return_default=False)
-    except Exception:
-      v = None
+    if key == pv5_steer_recovery_params.PARAM:
+      v = pv5_steer_recovery_params.read_recovery_mode(params)
+    else:
+      try:
+        v = params.get(key, block=False, return_default=False)
+      except Exception:
+        v = None
 
     if v is None:
       v = dv
@@ -558,7 +591,7 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
   fail_cnt = 0
   fails = []
 
-  for key, value in values.items():
+  for key, value in _migrate_recovery_backup(values).items():
     if key in INTERNAL_SESSION_PARAMS:
       continue
     if source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
@@ -1307,6 +1340,9 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
     raise RuntimeError("Params/ParamKeyType not available")
 
   selected = set(selected_keys or [])
+  if pv5_steer_recovery_params.PARAM not in values and selected.intersection(_LEGACY_RECOVERY_KEYS.intersection(values)):
+    selected.add(pv5_steer_recovery_params.PARAM)
+  values = _migrate_recovery_backup(values)
   params = Params()
   definitions = _catalog_definitions()
   current_values = get_param_values(list(values.keys()), {})
@@ -1345,7 +1381,12 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
             reason = "unsupported type"
             can_apply = False
           else:
-            normalized_value = _normalize_param_value(t, raw_value)
+            if key == pv5_steer_recovery_params.PARAM:
+              normalized_value = pv5_steer_recovery_params.parse_recovery_mode(raw_value)
+              if normalized_value is None:
+                raise ValueError("steering recovery mode requires 0, 1, or 2")
+            else:
+              normalized_value = _normalize_param_value(t, raw_value)
             current_value = current_values.get(key, "")
             if _values_equal(t, current_value, normalized_value):
               status = "same"

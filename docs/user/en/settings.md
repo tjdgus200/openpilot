@@ -494,11 +494,19 @@ This is not collision avoidance or an AEB replacement. PC replay does not valida
 ECU raw/value selection, installed Panda, pedal blending or vehicle safety.
 **Do not enable before hardware and braking-response validation.**
 
-## PV5 simple steering authority recovery
+## PV5 steering recovery mode
 
-Open **Settings → PV5 → Driving Assist → Simple Steering Authority Recovery (Experimental)**.
-`Pv5SimpleSteerRecovery` defaults off, retaining combined recovery. Its details contain
-two timing controls, used only when enabled:
+Choose one mode under **Settings → PV5 → Driving Assist → Steering Recovery Mode**.
+
+- **0 Carrot Default** uses the existing Carrot recovery and is the default.
+- **1 Simple Recovery** gradually restores steering authority after driver effort drops.
+- **2 Adaptive Recovery** rejoins the model target from near the current steering wheel angle after intervention.
+
+If both former recovery toggles were enabled, the saved settings migrate to mode 2. **Same-Direction Steering Guidance** has a separate toggle and defaults off. Vehicle effects and safety of modes 1 and 2 and the guidance feature are unvalidated.
+
+**Simple recovery timing**
+
+The two controls in the mode details apply only to **1 Simple Recovery**.
 
 | Setting | Trial adjustment range | Default |
 | --- | --- | --- |

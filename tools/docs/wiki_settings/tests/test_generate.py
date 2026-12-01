@@ -85,7 +85,7 @@ class WikiSettingsGeneratorTest(unittest.TestCase):
       catalog_commit=COMMIT,
       generated_at=STAMP,
     )
-    setting_count = 223
+    setting_count = 238
     self.assertEqual(len(result.generated_settings), setting_count)
     self.assertIn("TeslaAutoTurnSignals", result.index["settings"])
     self.assertIn("JetsonHudFps", result.index["settings"])
@@ -93,7 +93,10 @@ class WikiSettingsGeneratorTest(unittest.TestCase):
     self.assertIn("NNFF", result.index["settings"])
     self.assertIn("CommaPedalEnabled", result.index["settings"])
     self.assertIn("Pv5LaneBoundaryAssist", result.index["settings"])
-    self.assertIn("Pv5SimpleSteerRecovery", result.index["settings"])
+    self.assertIn("Pv5SteerRecoveryMode", result.index["settings"])
+    self.assertIn("Pv5SteerDirectionGuide", result.index["settings"])
+    self.assertNotIn("Pv5SimpleSteerRecovery", result.index["settings"])
+    self.assertNotIn("Pv5SoftSteerReentry", result.index["settings"])
     self.assertIn("Pv5SteerReleaseMs", result.index["settings"])
     self.assertIn("Pv5SteerRecoveryMs", result.index["settings"])
     self.assertIn("Pv5WideModelFov", result.index["settings"])

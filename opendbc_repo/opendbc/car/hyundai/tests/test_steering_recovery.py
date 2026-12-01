@@ -2,7 +2,25 @@ import math
 
 import pytest
 
+from opendbc.car.hyundai.pv5_steering_handoff import Pv5SteeringHandoff
 from opendbc.car.hyundai.steering_recovery import SimpleSteeringRecovery, TIMING_SETTINGS, read_recovery_settings
+
+
+@pytest.mark.parametrize("requested_angle", [-8.0, 0.5, 8.0])
+def test_adaptive_release_checks_model_gap_even_when_limited_command_is_at_hand(requested_angle):
+  handoff = Pv5SteeringHandoff()
+  inputs = dict(adaptive_enabled=True, guide_enabled=False, active=True, valid=True, pre_override=False,
+                torque=0.0, raw_ratio=0.0, filtered_ratio=0.0, wheel=0.0, requested=requested_angle, limited=0.0, previous=0.0)
+  handoff.target(now_ns=0, pressed=True, **inputs)
+  for tick in range(1, 21):
+    assert handoff.target(now_ns=tick * 10_000_000, pressed=False, **inputs) == 0.0
+  target = handoff.target(now_ns=210_000_000, pressed=False, **inputs)
+  if abs(requested_angle) < 1.0:
+    assert target is None
+  else:
+    assert target == 0.0
+    target = handoff.target(now_ns=220_000_000, pressed=False, **inputs)
+    assert 0.0 < target / requested_angle < 1.0
 
 
 class Trace:
@@ -208,6 +226,6 @@ def test_web_native_defaults_and_trial_ranges_match_controller():
   for name, minimum, maximum, step, default in TIMING_SETTINGS:
     item = next(item for item in catalog['params'] if item['name'] == name)
     assert (item['min'], item['max'], item['unit'], item['default']) == (minimum, maximum, step, default)
-    assert item['detail_parent'] == 'Pv5SimpleSteerRecovery'
+    assert item['detail_parent'] == 'Pv5SteerRecoveryMode'
     assert item['display_unit'] == 'timeMs'
     assert f'{{"{name}", {{PERSISTENT, INT, "{default}"}}}}' in registry

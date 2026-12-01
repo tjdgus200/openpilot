@@ -134,10 +134,10 @@ test("ATC add-on lives in the original mode selector's details", async () => {
   assert.deepEqual(model.getDetailEntries("ATC", parent.name).map((e) => e.item.name), [parent.name, child.name]);
 });
 
-test("PV5 recovery timing controls stay inside the opt-in recovery details", async () => {
+test("PV5 simple recovery timing controls stay inside the recovery mode details", async () => {
   const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
-  const names = ["Pv5SimpleSteerRecovery", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"];
+  const names = ["Pv5SteerRecoveryMode", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"];
   const items = names.map((name) => catalog.params.find((item) => item.name === name));
   const model = createSettingsDerivedModel({
     catalog: { groups: [], categories: [], items_by_group: { PV5_ASSIST: items } },
@@ -173,19 +173,54 @@ test("live geometry is one directly adjustable setting with zero as vehicle defa
   assert.deepEqual(model.getItemEntriesForGroup("STEER").map((e) => e.item.name), [ratio.name]);
 });
 
-test("PV5 simple authority recovery is a default-off assist toggle", () => {
+test("PV5 recovery is one three-way selector with Carrot as the default", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
-  const item = catalog.params.find((entry) => entry.name === "Pv5SimpleSteerRecovery");
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const item = catalog.params.find((entry) => entry.name === "Pv5SteerRecoveryMode");
   const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
   const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
   assert.ok(assist.params.includes(item.name));
-  assert.equal(item.control, "toggle");
+  assert.equal(item.control, "select");
   assert.equal(item.default, 0);
   assert.equal(item.min, 0);
-  assert.equal(item.max, 1);
+  assert.equal(item.max, 2);
+  assert.equal(item.unit, 1);
   assert.equal(item.risk, "high");
-  assert.match(item.descr, /1\.5초/);
-  assert.match(item.edescr, /PV5 angle steering only/);
+  assert.deepEqual(item.options.ko, ["0 캐럿 기본", "1 단순 복귀", "2 적응형 복귀"]);
+  for (const language of ["en", "zh"]) assert.equal(item.options[language].length, 3);
+  assert.ok(keys.includes('{"Pv5SteerRecoveryMode", {PERSISTENT, INT, "0"}}'));
+  for (const name of ["Pv5SimpleSteerRecovery", "Pv5SoftSteerReentry"]) {
+    assert.ok(!assist.params.includes(name));
+    assert.ok(!catalog.params.some((entry) => entry.name === name));
+  }
+});
+
+test("PV5 steering guidance remains an independent default-off switch in Driving Assist", async () => {
+  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  const items = assist.params.map((name) => catalog.params.find((item) => item.name === name));
+  const model = createSettingsDerivedModel({
+    catalog: { groups: [], categories: [], items_by_group: { [assist.id]: items } },
+    language: "ko", favorites: [], profiles: [],
+  });
+  const context = vm.createContext({ SETTING_CONTROL_KINDS: ["toggle", "segmented", "select", "slider"] });
+  vm.runInContext(functionSource(settings, "getSettingControlConfig"), context);
+  const rows = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item);
+  const recoveryDetails = model.getDetailEntries(assist.id, "Pv5SteerRecoveryMode").map((entry) => entry.item.name);
+  const name = "Pv5SteerDirectionGuide";
+  const item = rows.find((row) => row.name === name);
+  assert.ok(item);
+  assert.ok(!recoveryDetails.includes(name));
+  assert.equal(item.title, "같은 방향 조향 가이드");
+  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field].trim());
+  }
+  const control = context.getSettingControlConfig(item);
+  assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
+  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
 
 test("stock ONNX lane settings replace the retired PV5 lane options", () => {

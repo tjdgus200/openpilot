@@ -665,7 +665,7 @@
           "ko": "주행 보조",
           "en": "Driving Assist",
           "zh": "驾驶辅助",
-          "params": ["Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SimpleSteerRecovery", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -880,15 +880,38 @@
     },
     {
       "group": "PV5",
-      "name": "Pv5SimpleSteerRecovery",
-      "title": "단순 조향 보조력 복귀 (실험)",
-      "descr": "PV5 앵글 조향 전용, 기본 끔은 기존 복귀 방식입니다. 기본 저힘 확인 200ms(0.2초)·회복 기준 1500ms(1.5초)는 상세 화면에서 조절합니다. 켜면 저힘 확인 후 목표각과 제한 후 송신각이 실제각에서 같은 방향을 요구하고 오차가 지속될 때 회복 속도를 부드럽게 높입니다. 최대 기본 속도의 1.5배이며 전체 범위 1초보다 빠른 속도로 올리지 않습니다. 운전자·예비 개입 때 즉시 양보하고 각도·보조력 한계와 입력 유효성은 유지합니다. 시간 설정은 약 0.5초마다 읽되 진행 회차의 기준값을 유지합니다. 모델/FOV나 목표각은 바꾸지 않습니다. 차선 이탈 방지 기능이 아니며 실차 효과와 안전성은 미검증입니다. 두 오차가 함께 커지거나 줄어드는 추세도 필터링해 추가 가속에 반영하며 두 추세가 다르면 크기만 사용합니다. 추세는 현재 오차가 기준을 넘을 때만 사용하고 기본 회복 속도를 낮추지 않습니다.",
+      "name": "Pv5SteerRecoveryMode",
+      "title": "조향 복귀 옵션",
+      "descr": "PV5 앵글 조향의 운전자 개입 후 복귀 방식을 하나 선택합니다. 0은 캐럿 기본 복귀, 1은 단순 조향 보조력 복귀, 2는 현재 핸들 각도 근처에서 모델 목표각으로 이어지는 적응형 복귀입니다. 상세 화면의 두 시간 설정은 1번에만 적용됩니다. 운전자 양보와 기존 각도·보조력 한계는 유지합니다. 1·2번의 실차 효과와 안전성은 미검증입니다.",
       "egroup": "PV5",
-      "etitle": "Simple Steering Authority Recovery (Experimental)",
-      "edescr": "PV5 angle steering only, default off retains legacy recovery. Details set the 200ms confirmation and 1500ms (1.5s) base recovery defaults. After low-effort confirmation, persistent agreement of requested and limited-command errors relative to measured angle smoothly accelerates authority recovery. At most 1.5 times the base rate and never faster than a one-second full-range ramp. Driver/pre-override yielding, input validation and all angle/authority limits remain. Settings are polled about every 0.5s; the current episode keeps its base timings. No model/FOV or target-angle change. This is not lane-departure prevention; vehicle effects and safety are unvalidated. Filtered trends also advance extra recovery when both errors grow and reduce it when both shrink; disagreeing trends use magnitude alone. Trend shaping requires above-threshold error and never lowers the base recovery rate.",
+      "etitle": "Steering Recovery Mode",
+      "edescr": "Choose how PV5 angle steering resumes after driver intervention. 0 uses default Carrot recovery, 1 uses simple steering authority recovery, and 2 rejoins the model target from near the current steering wheel angle. The timing controls in details apply only to mode 1. Driver yielding and existing angle and authority limits remain. Vehicle effects and safety of modes 1 and 2 are unvalidated.",
       "cgroup": "PV5",
-      "ctitle": "简化转向助力恢复（实验）",
-      "cdescr": "仅用于PV5角度转向，默认关闭并保留原恢复方式。详情可调整默认200ms低施力确认和1500ms（1.5秒）恢复基准。确认后，请求角与限幅后命令角相对实际角的误差持续同向时，平滑加快助力恢复。最多为基础速度的1.5倍，且不超过全范围1秒的恢复速度。保留驾驶员及预接管立即优先、输入验证和所有角度及助力限制。约每0.5秒读取设置，本次恢复保持开始时的基准时间。不改变模型/FOV或目标角。这不是车道偏离防护，实车效果和安全性未经验证。 对两个误差的变化趋势进行滤波；同时增大时提前附加恢复，同时减小时减少附加恢复，趋势不一致时仅使用误差大小。仅当前误差超过阈值时使用趋势，不降低基础恢复速度。",
+      "ctitle": "转向恢复模式",
+      "cdescr": "为PV5角度转向选择驾驶员干预后的恢复方式。0为Carrot默认恢复，1为简化助力恢复，2为从当前方向盘角度附近逐步恢复到模型目标角。详情中的两个时间设置仅适用于模式1。保留驾驶员优先及原有角度和助力限制。模式1和2的实车效果与安全性尚未验证。",
+      "control": "select",
+      "risk": "high",
+      "min": 0,
+      "max": 2,
+      "default": 0,
+      "unit": 1,
+      "options": {
+        "ko": ["0 캐럿 기본", "1 단순 복귀", "2 적응형 복귀"],
+        "en": ["0 Carrot Default", "1 Simple Recovery", "2 Adaptive Recovery"],
+        "zh": ["0 Carrot默认", "1 简化恢复", "2 自适应恢复"]
+      }
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5SteerDirectionGuide",
+      "title": "같은 방향 조향 가이드",
+      "descr": "PV5 앵글 조향 전용이며 기본은 끔입니다. 조건이 맞을 때 모델 목표각 쪽으로 핸들을 움직이는 운전자에게 현재 각도 근처에서 약한 보조를 제공합니다. 복귀 모드와 별도로 선택하며 기존 보조력 상한을 적용합니다.",
+      "egroup": "PV5",
+      "etitle": "Same-Direction Steering Guidance",
+      "edescr": "For PV5 angle steering, off by default. When eligible, gives gentle assistance near the current steering wheel angle while the driver turns toward the model target. Set independently of recovery mode. Existing authority limits apply.",
+      "cgroup": "PV5",
+      "ctitle": "同向转向引导",
+      "cdescr": "仅用于PV5角度转向，默认关闭。满足条件且驾驶员朝模型目标角转动方向盘时，在当前方向盘角度附近提供轻微助力。引导功能独立于恢复模式设置，并遵守原有助力上限。",
       "control": "toggle",
       "risk": "high",
       "min": 0,
@@ -899,7 +922,7 @@
     {
       "group": "PV5",
       "name": "Pv5SteerReleaseMs",
-      "detail_parent": "Pv5SimpleSteerRecovery",
+      "detail_parent": "Pv5SteerRecoveryMode",
       "title": "저힘 확인 시간 (ms)",
       "descr": "단순 복귀를 켠 PV5 앵글 조향에만 적용합니다. 100~500ms, 50ms 간격, 기본 200ms(0.20초). 짧으면 힘을 놓은 뒤 복귀가 빨리 시작되지만 순간적인 힘 감소도 놓은 것으로 판단하기 쉽습니다. 변경은 다음 저힘 확인부터 적용합니다. 잘못된 값은 200ms를 사용하며 운전자 개입 시 즉시 양보합니다. 실차 안전이 검증된 범위가 아닙니다.",
       "egroup": "PV5",
@@ -919,7 +942,7 @@
     {
       "group": "PV5",
       "name": "Pv5SteerRecoveryMs",
-      "detail_parent": "Pv5SimpleSteerRecovery",
+      "detail_parent": "Pv5SteerRecoveryMode",
       "title": "보조력 회복 기준 시간 (ms)",
       "descr": "단순 복귀를 켠 PV5 앵글 조향의 기본 회복 속도를 정합니다. 1000~3000ms, 100ms 간격, 기본 1500ms(1.5초). 각도 오차가 지속되면 최대 1.5배 빠르게 회복하되 전체 범위 1초 속도를 넘지 않습니다. 예: 1.5초 기준은 최단 1초, 3초 기준은 최단 2초 속도입니다. 실제 차선 복귀시간이나 조향 대기시간이 아닙니다. 변경은 다음 저힘 확인부터 적용하며 잘못된 값은 1500ms입니다. 끄기 전환은 고정 1.5초, 기존 조향 한계와 즉시 양보는 유지합니다. 실차 안전이 검증된 범위가 아닙니다.",
       "egroup": "PV5",

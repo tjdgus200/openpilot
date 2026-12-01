@@ -9,8 +9,9 @@ from opendbc.car.hyundai.values import CAR
 
 def setup(monkeypatch, enabled, **kwargs):
   controller, cs, cc, settings = setup_controller(monkeypatch, **kwargs)
+  controller.CP.brand = 'hyundai'
   controller.CP.carFingerprint = CAR.KIA_PV5
-  settings['Pv5SimpleSteerRecovery'] = enabled
+  settings['Pv5SteerRecoveryMode'] = int(enabled)
   params = NS(get=lambda key: settings.get(key), get_int=lambda key: settings.get(key, 0),
               get_bool=lambda key: bool(settings.get(key, False)))
   monkeypatch.setattr(carcontroller, 'Params', lambda: params)
@@ -78,19 +79,19 @@ def test_live_switching_is_bounded_and_deactivation_still_clears_can(monkeypatch
   controller, cs, cc, settings = setup(monkeypatch, False)
   for _ in range(110):
     output, _ = step(controller, cs, cc)
-  settings['Pv5SimpleSteerRecovery'] = True
+  settings['Pv5SteerRecoveryMode'] = 1
   last = output.torqueOutputCan
   for _ in range(55):
     output, _ = step(controller, cs, cc)
     assert output.torqueOutputCan <= last + 1.875 + 1e-8
     last = output.torqueOutputCan
-  assert controller.simple_steer_recovery_enabled
-  settings['Pv5SimpleSteerRecovery'] = False
+  assert controller.pv5_steer_recovery_mode == 1
+  settings['Pv5SteerRecoveryMode'] = 0
   for _ in range(55):
     output, _ = step(controller, cs, cc)
     assert output.torqueOutputCan <= last + 1.5 + 1e-8
     last = output.torqueOutputCan
-  assert not controller.simple_steer_recovery_enabled
+  assert controller.pv5_steer_recovery_mode == 0
   cc.latActive = False
   output, messages = step(controller, cs, cc)
   assert output.torqueOutputCan == 0
@@ -105,7 +106,7 @@ def test_other_platforms_and_torque_control_ignore_toggle(monkeypatch, angle, pv
     controller, cs, cc, settings = setup(monkeypatch, enabled, angle=angle)
     if not pv5:
       controller.CP.carFingerprint = CAR.KIA_EV6
-    assert settings['Pv5SimpleSteerRecovery'] == enabled
+    assert settings['Pv5SteerRecoveryMode'] == int(enabled)
 
     def forbidden(*args, **kwargs):
       pytest.fail('PV5 recovery applied outside PV5 angle steering')
@@ -115,7 +116,7 @@ def test_other_platforms_and_torque_control_ignore_toggle(monkeypatch, angle, pv
       output, messages = step(controller, cs, cc)
       trace.append((output.steeringAngleDeg, output.torqueOutputCan, messages))
     traces.append(trace)
-    assert not controller.simple_steer_recovery_enabled
+    assert controller.pv5_steer_recovery_mode == 0
   assert traces[0] == traces[1]
 
 

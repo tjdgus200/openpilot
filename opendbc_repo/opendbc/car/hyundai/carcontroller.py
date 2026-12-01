@@ -1,4 +1,5 @@
 from collections import deque
+from math import isfinite
 
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
@@ -8,6 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.pv5_ccnc_display import Pv5CcncDisplay, supported as pv5_ccnc_supported
+from opendbc.car.hyundai.pv5_steering_handoff import Pv5SteeringHandoff
 from opendbc.car.hyundai.stopping import CanfdStopping
 from opendbc.car.hyundai.steering_handover import SteeringHandover
 from opendbc.car.hyundai.steering_recovery import SimpleSteeringRecovery, DEFAULT_RELEASE_MS, DEFAULT_RECOVERY_MS, read_recovery_settings
@@ -27,9 +29,11 @@ from openpilot.common.filter_simple import MyMovingAverage
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+GearShifter = structs.CarState.GearShifter
 
 
 from openpilot.common.params import Params
+from openpilot.common.pv5_steer_recovery_params import ADAPTIVE, SIMPLE, STOCK, read_recovery_mode
 
 # EPS faults if you apply torque while the steering angle is above 90 degrees for more than 1 second
 # All slightly below EPS thresholds to avoid fault
@@ -246,10 +250,12 @@ class CarController(CarControllerBase):
     self.handover_model_frame = None
     self.handover_model_time = 0
     self.simple_steer_recovery = SimpleSteeringRecovery()
-    self.simple_steer_recovery_enabled = False
+    self.pv5_steer_recovery_mode = STOCK
     self.simple_steer_release_ms = DEFAULT_RELEASE_MS
     self.simple_steer_recovery_ms = DEFAULT_RECOVERY_MS
     self.previous_steering_authority = 0.0
+    self.pv5_steering_handoff = Pv5SteeringHandoff()
+    self.pv5_steer_direction_guide = False
 
     self.lkas11_active = False
 
@@ -291,15 +297,23 @@ class CarController(CarControllerBase):
         CC.latActive = False
         CC = CC.as_reader()
 
+    pv5_handoff = self.pv5_steering_handoff
     if self.frame % 50 == 0:
       params = Params()
       if self.pv5_ccnc_display is not None:
         self.pv5_ccnc_display.configure(params)
-      self.simple_steer_recovery_enabled = bool(
-        self.CP.carFingerprint == CAR.KIA_PV5 and self.CP.flags & HyundaiFlags.ANGLE_CONTROL
-        and params.get_bool("Pv5SimpleSteerRecovery"))
-      if self.simple_steer_recovery_enabled:
+      pv5_handoff_supported = (self.CP.brand == "hyundai" and self.CP.carFingerprint == CAR.KIA_PV5
+                               and self.CP.flags & HyundaiFlags.ANGLE_CONTROL and not self.CP.notCar)
+      self.pv5_steer_recovery_mode = read_recovery_mode(params) if pv5_handoff_supported else STOCK
+      if self.pv5_steer_recovery_mode == SIMPLE:
         self.simple_steer_release_ms, self.simple_steer_recovery_ms = read_recovery_settings(params)
+      elif self.pv5_steer_recovery_mode == ADAPTIVE:
+        if self.simple_steer_recovery.enabled or self.simple_steer_recovery.returning:
+          # Continue from the actual previous authority when switching modes.
+          # The simple recovery state must not keep selecting a cap in adaptive mode.
+          pv5_handoff.authority_limit = self.previous_steering_authority
+          self.simple_steer_recovery.reset()
+      self.pv5_steer_direction_guide = bool(pv5_handoff_supported and params.get_bool("Pv5SteerDirectionGuide"))
       self.max_angle_frames = params.get_int("MaxAngleFrames")
       steerMax = params.get_int("CustomSteerMax")
       steerDeltaUp = params.get_int("CustomSteerDeltaUp")
@@ -352,13 +366,42 @@ class CarController(CarControllerBase):
       self.params.STEER_DELTA_DOWN = self.steerDeltaDown
 
     angle_control = self.CP.flags & HyundaiFlags.ANGLE_CONTROL
+    camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
+    adaptive_recovery = self.pv5_steer_recovery_mode == ADAPTIVE
+    simple_recovery = self.pv5_steer_recovery_mode == SIMPLE
+    use_pv5_handoff = angle_control and (adaptive_recovery or self.pv5_steer_direction_guide or pv5_handoff.engaged)
+    wheel_angle = CS.out.steeringAngleDeg
+    requested_angle = actuators.steeringAngleDeg
+    speed = CS.out.vEgoRaw
+    wheelbase = self.CP.wheelbase
+    steer_ratio = self.CP.steerRatio
+    previous_angle = self.apply_angle_last
+    driver_torque = float(CS.out.steeringTorque)
+    actuator_torque = actuators.torque
+    handoff_lat_active = CC.latActive
+    invalid_handoff_inputs = use_pv5_handoff and (
+      not all(isfinite(value) for value in (wheel_angle, requested_angle, previous_angle, speed, wheelbase,
+                                            steer_ratio, driver_torque, actuator_torque))
+      or wheelbase <= 0 or steer_ratio <= 0
+    )
+    if invalid_handoff_inputs:
+      # Malformed steering inputs must not reach an active CAN command.
+      if CC.latActive:
+        CC = CC.as_builder()
+        CC.latActive = False
+        CC = CC.as_reader()
+      wheel_angle = wheel_angle if isfinite(wheel_angle) else 0.0
+      requested_angle = previous_angle = wheel_angle
+      speed = 0.0
+      wheelbase = steer_ratio = 1.0
+      actuator_torque = driver_torque = 0.0
 
     # steering torque
-    new_torque = int(round(actuators.torque * self.params.STEER_MAX))
-    apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
+    new_torque = int(round(actuator_torque * self.params.STEER_MAX))
+    apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, driver_torque, self.params)
 
     # >90 degree steering fault prevention
-    self.angle_limit_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringAngleDeg) >= MAX_ANGLE, CC.latActive,
+    self.angle_limit_counter, apply_steer_req = common_fault_avoidance(abs(wheel_angle) >= MAX_ANGLE, CC.latActive,
                                                                        self.angle_limit_counter, self.max_angle_frames,
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
 
@@ -366,13 +409,13 @@ class CarController(CarControllerBase):
     #                                           CS.out.steeringAngleDeg, CC.latActive, self.params.ANGLE_LIMITS)
 
     apply_angle = apply_steer_angle_limits_physics(
-      actuators.steeringAngleDeg,
-      self.apply_angle_last,
-      CS.out.vEgoRaw,
-      CS.out.steeringAngleDeg,
+      requested_angle,
+      previous_angle,
+      speed,
+      wheel_angle,
       CC.latActive,
-      self.CP.wheelbase,
-      self.CP.steerRatio,
+      wheelbase,
+      steer_ratio,
       self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
       CS.modelV2,
     )
@@ -402,7 +445,6 @@ class CarController(CarControllerBase):
     torque_threshold = max(self.params.STEER_THRESHOLD, 1.0)
     # Filter signed torque so alternating sensor noise cancels out before its
     # magnitude is used for pre-override prediction.
-    driver_torque = float(CS.out.steeringTorque)
     driver_torque_abs = abs(driver_torque)
     if not CC.latActive:
       self.driver_torque_filtered = driver_torque
@@ -518,8 +560,8 @@ class CarController(CarControllerBase):
                      len(model.position.yStd) > 10 and np.isfinite(model.position.yStd[10]) and
                      0 <= model.position.yStd[10] <= 0.3)
       previous_handover_state = self.steer_handover.state
-      target_error = actuators.steeringAngleDeg - CS.out.steeringAngleDeg
-      command_error = apply_angle - CS.out.steeringAngleDeg
+      target_error = requested_angle - wheel_angle
+      command_error = apply_angle - wheel_angle
       steering_authority = self.steer_handover.update(
         # Combined convergence/release recovery is standard for angle control.
         mode=3, now=now_nanos * 1e-9, baseline=self.lkas_max_torque,
@@ -529,9 +571,9 @@ class CarController(CarControllerBase):
         wheelbase=self.CP.wheelbase, steer_ratio=self.CP.steerRatio, active=CC.latActive,
         valid=bool(CS.out.canValid and not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent and model_valid),
       )
-      if self.CP.carFingerprint == CAR.KIA_PV5:
+      if self.CP.carFingerprint == CAR.KIA_PV5 and not adaptive_recovery:
         steering_authority = self.simple_steer_recovery.update(
-          enabled=self.simple_steer_recovery_enabled, now=now_nanos * 1e-9,
+          enabled=simple_recovery, now=now_nanos * 1e-9,
           legacy=steering_authority, previous=self.previous_steering_authority,
           minimum=self.params.ANGLE_MIN_TORQUE, maximum=self.angle_max_torque,
           active=CC.latActive, valid=bool(CS.out.canValid and not CS.out.canTimeout
@@ -547,9 +589,44 @@ class CarController(CarControllerBase):
         carlog.info("SteeringHandover mode=3 state=%s effort=%.3f error=%.3f legacy=%.1f cap=%.1f simple=%s",
                     self.steer_handover.state, self.steer_handover.effort or 0.0,
                     self.steer_handover.error, self.lkas_max_torque, steering_authority,
-                    self.simple_steer_recovery_enabled)
-    self.previous_steering_authority = steering_authority
+                    simple_recovery)
+    stock_emergency = use_pv5_handoff and camera_scc and hyundaicanfd.stock_emergency_steering(CS)
+    if stock_emergency:
+      # The OEM sender owns the frames. A fresh, active template provides the
+      # last commanded angle for handback. Otherwise start from the wheel.
+      parser = getattr(CS, "cp_cam", None)
+      fresh_alt = CS.lfa_alt is not None and pv5_handoff.can_fresh(parser, now_nanos, 0xCB, "LFA_ALT", "LKAS_ANGLE_CMD")
+      apply_angle = wheel_angle
+      steering_authority = 0.0
+      if fresh_alt and CS.lfa_alt["LKAS_ANGLE_ACTIVE"] == 2:
+        stock_angle = -CS.lfa_alt["LKAS_ANGLE_CMD"]
+        stock_cap = CS.lfa_alt["LKAS_ANGLE_MAX_TORQUE"]
+        if isfinite(stock_angle) and isfinite(stock_cap) and 0 <= stock_cap <= 255:
+          apply_angle, steering_authority = stock_angle, stock_cap
+      pv5_handoff.reset()
+      pv5_handoff.authority_limit = min(self.angle_max_torque, steering_authority)
+    elif use_pv5_handoff:
+      target = pv5_handoff.target(
+        now_ns=now_nanos, adaptive_enabled=adaptive_recovery, guide_enabled=self.pv5_steer_direction_guide,
+        # Keep the need to reconfirm low effort after rejecting a malformed command.
+        active=handoff_lat_active if adaptive_recovery else CC.latActive,
+        valid=(not invalid_handoff_inputs and model_valid and CS.out.canValid and not CS.out.canTimeout
+               and not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent
+               and CS.out.gearShifter == GearShifter.drive and speed > 0 and not CS.out.standstill
+               and pv5_handoff.can_fresh(getattr(CS, "cp", None), now_nanos, 0xEA, "MDPS", "STEERING_ANGLE_2")),
+        pressed=CS.out.steeringPressed, pre_override=pre_override_yield > 0, torque=driver_torque,
+        raw_ratio=raw_torque_ratio, filtered_ratio=torque_ratio, wheel=wheel_angle,
+        requested=requested_angle, limited=apply_angle, previous=previous_angle,
+      )
+      if target is not None and target != requested_angle:
+        # Both bounds are calculated from the previous transmitted command.
+        # Do not advance the limiter once for the model and again for handoff.
+        apply_angle = apply_steer_angle_limits_physics(target, previous_angle, speed, wheel_angle, CC.latActive,
+                                                     wheelbase, steer_ratio, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX, CS.modelV2)
+      steering_authority = pv5_handoff.authority(baseline=steering_authority, minimum=self.params.ANGLE_MIN_TORQUE,
+                                                 maximum=self.angle_max_torque, wheel=wheel_angle, applied=apply_angle)
 
+    self.previous_steering_authority = min(self.angle_max_torque, steering_authority) if stock_emergency else steering_authority
     self.apply_angle_last = apply_angle
 
     # Hold torque with induced temporary fault when cutting the actuation bit
@@ -611,7 +688,6 @@ class CarController(CarControllerBase):
       if self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
         can_sends.append(make_tester_present_msg(0x7b1, self.CAN.ECAN, suppress_response=True))
 
-    camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
     # CAN-FD platforms
     if self.CP.flags & HyundaiFlags.CANFD:
       hda2 = self.CP.flags & HyundaiFlags.CANFD_HDA2

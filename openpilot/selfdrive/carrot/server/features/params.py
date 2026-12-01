@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from openpilot.common import pv5_park_ssh, pv5_parked_dashcam
+from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
 
 from ..config import PARAMS_BACKUP_PATH
 from ..services.param_changes import (
@@ -102,6 +102,9 @@ async def api_param_set(request: web.Request) -> web.Response:
       return web.json_response({"ok": False, "error": "application/json required"}, status=415)
     if type(value) not in (int, bool) or value not in (0, 1):
       return web.json_response({"ok": False, "error": "setting requires a boolean"}, status=400)
+
+  if name == pv5_steer_recovery_params.PARAM and pv5_steer_recovery_params.parse_recovery_mode(value) is None:
+    return web.json_response({"ok": False, "error": "steering recovery mode requires 0, 1, or 2"}, status=400)
 
   # clamp using settings if numeric
   p = None
