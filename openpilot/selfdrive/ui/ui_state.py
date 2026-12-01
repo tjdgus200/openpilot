@@ -17,9 +17,10 @@ from openpilot.selfdrive.modeld.big_model_status import delivery_badge, read_big
 from openpilot.selfdrive.ui.carrot_param_cache import RealtimeUiParamSnapshot, TimedSnapshotCache, read_realtime_ui_params
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
 from openpilot.system.ui.lib.application import gui_app
-from openpilot.system.hardware import HARDWARE, PC
+from openpilot.system.hardware import HARDWARE, PC, TICI
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
+C3_FAMILY = TICI and HARDWARE.get_device_type() in ('tici', 'tizi')
 
 
 class UIStatus(Enum):
@@ -240,7 +241,12 @@ class UIState:
     self.show_debug_ui = self.params.get_int("ShowDebugUI")
     self.show_date_time = self.params.get_int("ShowDateTime")
     self.show_radar_info = self.params.get_int("ShowRadarInfo")
-    self.show_brightness_ratio: float = self.params.get_int("ShowCustomBrightness") / 100.0
+    self.pv5_comma_brightness = C3_FAMILY and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5'
+    if self.pv5_comma_brightness:
+      brightness = self.params.get("ShowCustomBrightness")
+      self.show_brightness_ratio = brightness / 100.0 if type(brightness) is int and 0 <= brightness <= 100 else 0.0
+    else:
+      self.show_brightness_ratio = self.params.get_int("ShowCustomBrightness") / 100.0
     parked_brightness = self.params.get("Pv5ParkedCommaBrightness")
     self.parked_dashcam_brightness = parked_brightness if type(parked_brightness) is int and 1 <= parked_brightness <= 100 else 0
     self.show_model_view = self.params.get_int("ShowModelView")
@@ -319,7 +325,12 @@ class Device:
   def _update_brightness(self, *, pv5_critical_alert_visible: bool | None = None):
     clipped_brightness = self._offroad_brightness
 
-    if ui_state.started and ui_state.light_sensor >= 0:
+    pv5_brightness = ui_state.pv5_comma_brightness
+    if ui_state.started and pv5_brightness and 0.0 < ui_state.show_brightness_ratio <= 1.0:
+      clipped_brightness = 100.0 * ui_state.show_brightness_ratio
+    elif ui_state.started and ui_state.light_sensor >= 0 and (not pv5_brightness or (
+      ui_state.light_sensor <= 100.0 and ui_state.sm.alive["wideRoadCameraState"] and ui_state.sm.valid["wideRoadCameraState"]
+    )):
       clipped_brightness = ui_state.light_sensor
 
       # CIE 1931 - https://www.photonstophotos.net/GeneralTopics/Exposure/Psychometric_Lightness_and_Gamma.htm
@@ -329,18 +340,19 @@ class Device:
         clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
       clipped_brightness = float(np.clip(100.0 * clipped_brightness, 10.0, 100.0))
-      ratio = ui_state.show_brightness_ratio
-      if ratio <= 0.0:
-        try:
-          exp_val = ui_state.sm['wideRoadCameraState'].exposureValPercent
-          auto_ratio = float(np.interp(exp_val, [0.0, 15.0], [0.8, 0.3]))
-          clipped_brightness *= auto_ratio
-        except Exception:
-          pass
-      elif self._brightness_timer <= 0:
-        clipped_brightness *= ratio
-      else:
-        self._brightness_timer -= 1
+      if not pv5_brightness:
+        ratio = ui_state.show_brightness_ratio
+        if ratio <= 0.0:
+          try:
+            exp_val = ui_state.sm['wideRoadCameraState'].exposureValPercent
+            auto_ratio = float(np.interp(exp_val, [0.0, 15.0], [0.8, 0.3]))
+            clipped_brightness *= auto_ratio
+          except Exception:
+            pass
+        elif self._brightness_timer <= 0:
+          clipped_brightness *= ratio
+        else:
+          self._brightness_timer -= 1
 
     else:
       self._brightness_timer = 20

@@ -1,15 +1,12 @@
-import ast
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from openpilot import cereal
 from openpilot.cereal import log
-from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.hud_attention_icon import CRITICAL_BACKGROUND
 from openpilot.system.ui.lib import wrap_text
 
@@ -210,76 +207,6 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
   assert [call[0] for call in draw_calls][:7] == ['widgets', 'fill', 'icon', 'text', 'text', 'widgets', 'impact']
   assert ('onroad_alert',) in draw_calls
   assert backlight == [True, False, True, False, False, None]
-
-
-@pytest.fixture
-def backlight_writer():
-  # Exercise the production Device method with a controllable in-flight hardware write.
-  commands, live = [], []
-
-  class Writer:
-    def __init__(self, *, target, args):
-      self.target, self.args = target, args
-
-    def start(self):
-      assert not live
-      live.append(self)
-
-    def is_alive(self):
-      return self in live
-
-  def complete():
-    writer = live.pop()
-    writer.target(*writer.args)
-
-  ui = make_ui(status='normal')
-  ui.light_sensor, ui.show_brightness_ratio = 100., .25
-  ui.parked_dashcam_brightness, ui.parked_dashcam_active = 7, False
-  ui.sm['wideRoadCameraState'] = SimpleNamespace(exposureValPercent=0.)
-  dev = SimpleNamespace(_offroad_brightness=50, _awake=True, _last_brightness=0, _brightness_thread=None,
-                        _brightness_filter=FirstOrderFilter(25., 2., .05), _parked_brightness_active=False,
-                        _brightness_timer=0)
-  filename = UI_DIR / 'ui_state.py'
-  tree = ast.parse(filename.read_text(encoding='utf8'))
-  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_brightness')
-  env = dict(ui_state=ui, np=np, log=log, HARDWARE=SimpleNamespace(set_screen_brightness=commands.append),
-             threading=SimpleNamespace(Thread=Writer))
-  exec(compile(ast.Module(body=[method], type_ignores=[]), str(filename), 'exec'), env)
-  return ui, dev, lambda visible: env['_update_brightness'](dev, pv5_critical_alert_visible=visible), complete, commands, live
-
-
-@pytest.mark.parametrize('mode,normal', [('manual', 25), ('auto', 80), ('park', 7)])
-def test_pv5_backlight_maximum_and_restore(backlight_writer, mode, normal):
-  ui, dev, update, complete, commands, live = backlight_writer
-  if mode == 'auto':
-    ui.show_brightness_ratio = 0
-    dev._brightness_filter.x = normal
-  ui.parked_dashcam_active = mode == 'park'
-  for visible in (False, True, True, False):
-    update(visible)
-    if live:
-      complete()
-  assert commands == [normal, 100, normal]
-
-
-def test_backlight_retries_latest_target_after_busy_write(backlight_writer):
-  ui, dev, update, complete, commands, live = backlight_writer
-  update(False)
-  update(True)  # previous normal write is still running
-  complete()
-  update(True)
-  ui.parked_dashcam_active = True
-  update(False)  # cleared while the maximum write was still in flight
-  complete()
-  update(False)
-  complete()
-  assert commands == [25, 100, 7]
-  update(True)
-  complete()
-  dev._awake = False
-  update(False)
-  complete()
-  assert commands[-1] == 0 and not live
 
 
 def test_old_critical_message_does_not_cover_new_drive_session(draw_calls, display):

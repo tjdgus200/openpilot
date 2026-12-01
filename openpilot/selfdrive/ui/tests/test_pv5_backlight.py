@@ -1,0 +1,200 @@
+import ast
+import sys
+import time
+from collections import UserDict
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from openpilot.common.filter_simple import FirstOrderFilter
+
+
+UI_STATE_PATH = Path(__file__).parents[1] / 'ui_state.py'
+
+
+@pytest.fixture(scope='module')
+def ui_state_tree():
+  return ast.parse(UI_STATE_PATH.read_text(encoding='utf8'))
+
+
+@pytest.fixture
+def backlight_writer(ui_state_tree):
+  # Exercise the production Device method with a controllable in-flight hardware write.
+  commands, live = [], []
+
+  class Writer:
+    def __init__(self, *, target, args):
+      self.target, self.args = target, args
+
+    def start(self):
+      assert not live
+      live.append(self)
+
+    def is_alive(self):
+      return self in live
+
+  def complete():
+    writer = live.pop()
+    writer.target(*writer.args)
+
+  sm = UserDict(selfdriveState=SimpleNamespace(alertStatus='normal'))
+  ui = SimpleNamespace(started=True, sm=sm)
+  log = SimpleNamespace(SelfdriveState=SimpleNamespace(AlertStatus=SimpleNamespace(critical='critical')))
+  ui.light_sensor, ui.show_brightness_ratio = 100., .25
+  ui.pv5_comma_brightness = True
+  ui.parked_dashcam_brightness, ui.parked_dashcam_active = 7, False
+  ui.sm['wideRoadCameraState'] = SimpleNamespace(exposureValPercent=0.)
+  ui.sm.alive = {'wideRoadCameraState': True}
+  ui.sm.valid = {'wideRoadCameraState': True}
+  dev = SimpleNamespace(_offroad_brightness=50, _awake=True, _last_brightness=0, _brightness_thread=None,
+                        _brightness_filter=FirstOrderFilter(25., 2., .05), _parked_brightness_active=False,
+                        _brightness_timer=0)
+  method = next(n for n in ast.walk(ui_state_tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_brightness')
+  env = {
+    'ui_state': ui,
+    'np': np,
+    'log': log,
+    'HARDWARE': SimpleNamespace(set_screen_brightness=commands.append),
+    'threading': SimpleNamespace(Thread=Writer),
+  }
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(UI_STATE_PATH), 'exec'), env)
+  return ui, dev, lambda visible: env['_update_brightness'](dev, pv5_critical_alert_visible=visible), complete, commands, live
+
+
+def settle_backlight(backlight_writer):
+  _, _, update, complete, commands, live = backlight_writer
+  # Advance the existing 2 s filter with simulated 20 Hz frames.
+  for _ in range(300):
+    update(False)
+    if live:
+      complete()
+  return commands[-1]
+
+
+@pytest.mark.parametrize('device_type,tici,fingerprint,not_car,setting,pv5_comma,ratio', [
+  ('tici', True, 'KIA_PV5', False, 72, True, .72),
+  ('tizi', True, 'KIA_PV5', False, 1, True, .01),
+  ('tizi', True, 'KIA_PV5', False, 100, True, 1.),
+  ('tizi', True, 'KIA_PV5', False, 0, True, 0.),
+  ('tizi', True, 'KIA_PV5', False, None, True, 0.),
+  ('tizi', True, 'KIA_PV5', False, '72', True, 0.),
+  ('tizi', True, 'KIA_PV5', False, True, True, 0.),
+  ('tizi', True, 'KIA_PV5', False, -1, True, 0.),
+  ('tizi', True, 'KIA_PV5', False, 101, True, 0.),
+  ('tizi', True, 'KIA_PV5', True, 101, False, 1.01),
+  ('tizi', True, 'OTHER', False, 101, False, 1.01),
+  ('tizi', True, None, False, 101, False, 1.01),
+  ('mici', True, 'KIA_PV5', False, 101, False, 1.01),
+  ('pc', False, 'KIA_PV5', False, 101, False, 1.01),
+])
+def test_brightness_setting_is_validated_only_on_supported_real_pv5(
+    monkeypatch, ui_state_tree, device_type, tici, fingerprint, not_car, setting, pv5_comma, ratio):
+  cp = None if fingerprint is None else SimpleNamespace(carFingerprint=fingerprint, notCar=not_car,
+                                                        alphaLongitudinalAvailable=False, openpilotLongitudinalControl=False)
+  values = {'ShowCustomBrightness': setting, 'CarParamsPersistent': cp}
+  ui = SimpleNamespace(CP=None, params=SimpleNamespace(get=values.get, get_int=lambda key: values.get(key, 0),
+                                                       get_bool=lambda key: False))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.jetlink_status', SimpleNamespace(badge=lambda: None))
+  env = {
+    'TICI': tici,
+    'HARDWARE': SimpleNamespace(get_device_type=lambda: device_type),
+    'time': time,
+    'car': SimpleNamespace(CarParams=object),
+    'messaging': SimpleNamespace(log_from_bytes=lambda value, _: value),
+    'active_usbgpu_compiled_path': lambda: None,
+    'usbgpu_compile_pending': lambda: False,
+    'model_cache_dir': lambda: None,
+    'read_big_model_status': lambda _: None,
+    'delivery_badge': lambda _: None,
+    'read_egpu_recovery': lambda: None,
+    'recovery_badge': lambda _: None,
+  }
+  support = next(n for n in ui_state_tree.body if isinstance(n, ast.Assign)
+                 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'C3_FAMILY')
+  update = next(n for n in ast.walk(ui_state_tree) if isinstance(n, ast.FunctionDef) and n.name == 'update_params')
+  exec(compile(ast.Module(body=[support, update], type_ignores=[]), str(UI_STATE_PATH), 'exec'), env)
+  env['update_params'](ui)
+  assert ui.pv5_comma_brightness is pv5_comma
+  assert ui.show_brightness_ratio == ratio
+
+
+@pytest.mark.parametrize('light_sensor,expected', [(0., 10), (60., 28), (100., 100)])
+def test_pv5_automatic_backlight_uses_base_cie(backlight_writer, light_sensor, expected):
+  ui, *_ = backlight_writer
+  ui.show_brightness_ratio = 0.
+  ui.light_sensor = light_sensor
+  ui.sm['wideRoadCameraState'].exposureValPercent = 100. - light_sensor
+  assert settle_backlight(backlight_writer) == expected
+
+
+@pytest.mark.parametrize('manual_percent', [1, 25, 72, 100])
+def test_pv5_manual_backlight_is_fixed_when_camera_is_dark_or_missing(backlight_writer, manual_percent):
+  ui, dev, *_ = backlight_writer
+  dev._brightness_timer = 20
+  ui.show_brightness_ratio = manual_percent / 100.
+  ui.light_sensor = 0.
+  assert settle_backlight(backlight_writer) == manual_percent
+  ui.light_sensor = -1.
+  ui.sm.alive['wideRoadCameraState'] = False
+  assert settle_backlight(backlight_writer) == manual_percent
+  assert dev._brightness_timer == 20
+
+
+def test_pv5_automatic_backlight_falls_back_if_camera_is_invalid(backlight_writer):
+  ui, dev, *_ = backlight_writer
+  ui.show_brightness_ratio = 0.
+  ui.sm.valid['wideRoadCameraState'] = False
+  assert settle_backlight(backlight_writer) == dev._offroad_brightness
+
+
+@pytest.mark.parametrize('pv5_comma,started,ratio,expected', [
+  (False, True, 0., 80),
+  (False, True, .5, 14),
+  (True, False, .5, 50),
+  (False, False, .5, 50),
+])
+def test_legacy_and_offroad_backlight_are_preserved(backlight_writer, pv5_comma, started, ratio, expected):
+  ui, *_ = backlight_writer
+  ui.pv5_comma_brightness, ui.started, ui.show_brightness_ratio = pv5_comma, started, ratio
+  if ratio:
+    ui.light_sensor = 60.
+    ui.sm['wideRoadCameraState'].exposureValPercent = 40.
+  assert settle_backlight(backlight_writer) == expected
+
+
+@pytest.mark.parametrize('mode,normal', [('manual', 25), ('auto', 28), ('park', 7)])
+def test_pv5_backlight_maximum_and_restore(backlight_writer, mode, normal):
+  ui, dev, update, complete, commands, live = backlight_writer
+  if mode == 'auto':
+    ui.show_brightness_ratio = 0.
+    ui.light_sensor = 60.
+    ui.sm['wideRoadCameraState'].exposureValPercent = 40.
+    dev._brightness_filter.x = normal
+  ui.parked_dashcam_active = mode == 'park'
+  for visible in (False, True, True, False):
+    update(visible)
+    if live:
+      complete()
+  assert commands == [normal, 100, normal]
+
+
+def test_backlight_retries_latest_target_after_busy_write(backlight_writer):
+  ui, dev, update, complete, commands, live = backlight_writer
+  update(False)
+  update(True)  # previous normal write is still running
+  complete()
+  update(True)
+  ui.parked_dashcam_active = True
+  update(False)  # cleared while the maximum write was still in flight
+  complete()
+  update(False)
+  complete()
+  assert commands == [25, 100, 7]
+  update(True)
+  complete()
+  dev._awake = False
+  update(True)
+  complete()
+  assert commands[-1] == 0 and not live

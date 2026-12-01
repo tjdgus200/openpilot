@@ -426,6 +426,7 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   sm.recv_frame = dict.fromkeys(sm, 1)
   ui = NS(parked_dashcam_brightness=31, started=True, started_frame=1, started_time=.1, light_sensor=-1, sm=sm,
           CP=NS(carFingerprint='KIA_PV5', notCar=False, passive=False), parked_dashcam_active=False,
+          pv5_comma_brightness=True, show_brightness_ratio=0.,
           params=NS(get=lambda key: DrivingView.MAP))
   sm.update = lambda timeout: None
   ui.prime_state = NS(start=lambda: None)
@@ -480,10 +481,12 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   assert sent[-1] == 50
   assert tick(now + TICK, now + TICK) == DrivingView.PARKED
   ui.CP.carFingerprint = 'OTHER'
+  ui.pv5_comma_brightness = False
   assert tick(now + 2*TICK, now + 2*TICK) == DrivingView.SUMMARY
   assert sent[-1] == 50
   assert not ui.parked_dashcam_active
   ui.CP.carFingerprint = 'KIA_PV5'
+  ui.pv5_comma_brightness = True
   assert tick(now + 3*TICK, now + 3*TICK) == DrivingView.PARKED
   sm['carState'] = state(gearShifter='drive', standstill=False, vEgoRaw=1., vEgo=1.)
   assert tick(now + 4*TICK, now + 4*TICK) == DrivingView.MAP
