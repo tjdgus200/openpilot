@@ -4613,7 +4613,7 @@ class ClusterUiRenderer:
         soc = data.value(PV5_CAN_SOC_FIELD)
         shown = format_soc_percent(soc)
         self._draw_text(labels['soc'], left, 76, 20, theme.muted)
-        self._draw_text(shown, soc_right, 76, 25., theme.text, anchor='right')
+        self._draw_text(shown, soc_right, 121, 66, theme.text, anchor='right')
         # Reserve two equal temperature columns; keep the original large type
         # even for signed/three-digit values, separately from SOC/trip usage.
         temperature_left = x + width * 0.36

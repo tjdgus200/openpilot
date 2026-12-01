@@ -217,12 +217,23 @@ try:
   temperature_left=panel_left+hud_health.NAVI_LIVE_PANEL_W*.36
   identifier='배터리 잔량' if ui.language=='ko' else 'Battery SOC'
   label=observed(identifier,76)
-  digits=observed(soc_235,76)
-  assert label and digits
-  label_end=label[0]+ui._measure_text(identifier,label[2])[0]
-  value_start=digits[0]-ui._measure_text(soc_235,digits[2])[0]
-  assert panel_left<label[0]<label_end+6<value_start<digits[0]<temperature_left
-  assert visible(label[0],label_end,76) and visible(value_start,digits[0],76)
+  digits,digits_anchor=next((args,kwargs.get('anchor')) for shown,args,kwargs in temperature_texts
+                            if shown==soc_235 and args[1]==121)
+  temperature,temperature_args=next((shown,args) for shown,args,_ in temperature_texts
+                                    if shown.endswith('°C') and args[1]==121)
+  assert label and digits_anchor=='right'
+  assert digits[2]==temperature_args[2]==66
+  label_width,label_height=ui._measure_text(identifier,label[2])
+  label_end=label[0]+label_width
+  value_width,value_height=ui._measure_text(soc_235,digits[2])
+  value_start=digits[0]-value_width
+  temperature_start=temperature_args[0]-ui._measure_text(temperature,temperature_args[2])[0]/2
+  assert panel_left<label[0]<label_end<temperature_left
+  assert panel_left+24<=value_start<digits[0]<temperature_left<temperature_start
+  usage,=[args for _,args,_ in temperature_texts if args[1:3]==(169,28)]
+  usage_top=usage[1]-ui._measure_text('0%',usage[2])[1]/2
+  assert label[1]+label_height/2<digits[1]-value_height/2<digits[1]+value_height/2<usage_top
+  assert visible(label[0],label_end,76) and visible(value_start,digits[0],121)
   assert not any(text.startswith('CAN SOC ') for text,_,_ in temperature_texts)
   power_y=219 if parked else 201
   power_args=observed(power,power_y)
@@ -241,7 +252,7 @@ try:
   profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
   assert len(profile_calls)==1
   assert_can_readouts(png,'76.1%','15.3 kW',parked=expected_y==222)
-  assert not any(text in ('77%', '77.5%') and args[1]==76 for text,args,_ in temperature_texts)
+  assert not any(text in ('77%', '77.5%') and args[1]==121 for text,args,_ in temperature_texts)
   ko=ui.language=='ko'
   chart_title='108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
   sensor_summary='15센서 중앙 15.5°C · 최고 T07 17.5°C' if ko else '15 med. 15.5°C / Max T07 17.5°C'
@@ -302,7 +313,7 @@ try:
  partial_png=Path(sys.argv[2]).with_name('hud-can-battery-partial.png')
  ui.render_to_file(state,partial_png)
  assert_can_readouts(partial_png,'76.53%','0 kW')
- assert not any(text=='77.125%' and args[1]==76 for text,args,_ in temperature_texts)
+ assert not any(text=='77.125%' and args[1]==121 for text,args,_ in temperature_texts)
  temperature_texts.clear()
  can_estimates=record['battery_hud']['can_estimates']
  can_estimates['can_pack_power_kw']['age_s']=.501
