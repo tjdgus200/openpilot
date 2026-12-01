@@ -482,7 +482,7 @@ def test_map_memory_failure_preserves_alerts_and_rate_limits_recovery(layout, mo
   assert view._pv5_nav is not None
 
 
-def test_camera_map_and_automatic_stop_summary(layout):
+def test_camera_map_and_park_only_trip_summary(layout):
   view = layout.view
   view._render(layout.rect)
   assert 'camera' in layout.calls and 'selector' not in layout.calls
@@ -501,9 +501,9 @@ def test_camera_map_and_automatic_stop_summary(layout):
   assert 'map' in layout.calls
   sample(layout, time=100.6, speed=0., standstill=True)
   view._render(layout.rect)
-  assert 'summary' in layout.calls
+  assert 'map' in layout.calls and 'summary' not in layout.calls
 
-  sample(layout, time=100.7, speed=.2)
+  sample(layout, time=100.7, speed=0., gear='neutral', standstill=True)
   view._render(layout.rect)
   assert 'map' in layout.calls and 'summary' not in layout.calls
 
@@ -511,7 +511,7 @@ def test_camera_map_and_automatic_stop_summary(layout):
   view._render(layout.rect)
   assert 'summary' in layout.calls
   tap_view(layout, layout.module.DrivingView.CAMERA)
-  sample(layout, time=100.9, speed=2.)
+  sample(layout, time=100.9, speed=0., gear='drive', standstill=True)
   view._render(layout.rect)
   assert 'camera' in layout.calls and 'summary' not in layout.calls
 

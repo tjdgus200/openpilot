@@ -22,7 +22,6 @@ class DrivingView(IntEnum):
 DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT)
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
-STOP_HOLD_SECONDS = .35
 INK = rl.Color(244, 247, 248, 255)
 MUTED = rl.Color(183, 196, 202, 255)
 ACCENT = rl.Color(151, 226, 188, 255)
@@ -103,38 +102,6 @@ class CommaHealth:
       )
       self._frame = frame
     return self._fields
-
-
-class StopSummary:
-  def __init__(self):
-    self._started_frame = -1
-    self._stopped_since = None
-
-  def update(self, started_frame: int, car_state, now: float) -> bool:
-    if self._started_frame != started_frame:
-      self._started_frame = started_frame
-      self._stopped_since = None
-    if car_state is None or not car_state.canValid or car_state.canTimeout:
-      self._stopped_since = None
-      return False
-
-    raw_speed = float(car_state.vEgoRaw)
-    speed = float(car_state.vEgo)
-    if not (math.isfinite(raw_speed) and math.isfinite(speed)):
-      self._stopped_since = None
-      return False
-    if car_state.gearShifter == 'park':
-      self._stopped_since = None
-      return True
-
-    # A rounded cluster value of zero also occurs while creeping. Require the
-    # vehicle's standstill flag and raw zero, then let the filter settle.
-    if not car_state.standstill or raw_speed != 0 or abs(speed) > .05:
-      self._stopped_since = None
-      return False
-    if self._stopped_since is None or now < self._stopped_since:
-      self._stopped_since = now
-    return now - self._stopped_since >= STOP_HOLD_SECONDS
 
 
 class TripSummary:
@@ -232,7 +199,6 @@ class Pv5DrivingLayout:
   def __init__(self, params):
     self._params = params
     self._selection = TimedSnapshotCache(DrivingView.CAMERA, lambda: _read_selection(params))
-    self._stop = StopSummary()
     self._trip = TripSummary()
     self._started_frame = -1
     self._pressed_view = None
@@ -254,18 +220,19 @@ class Pv5DrivingLayout:
     self._selection.refresh(now)
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
-    stopped = self._stop.update(frame, car_state, now)
     self.park_summary_priority = False
     self.parked = getattr(state, 'parked_dashcam_active', False)
     if self.parked:
       if self._selector_deadline is not None:
         self.close_selector()
       return DrivingView.PARKED
-    if stopped and car_state.gearShifter == 'park':
+    if (car_state is not None and car_state.gearShifter == 'park' and car_state.canValid and not car_state.canTimeout
+        and math.isfinite(car_state.vEgoRaw) and math.isfinite(car_state.vEgo)):
       # Follow the same Park transition that controls inference and brightness.
       selfdrive = fresh_sample(state.sm, 'selfdriveState', frame, now, CAR_STATE_AGE)
       self.park_summary_priority = selfdrive is not None and selfdrive.parkedDashcamBlocking
-    return DrivingView.SUMMARY if stopped else self.selected
+      return DrivingView.SUMMARY
+    return self.selected
 
   @staticmethod
   def _button_rect(rect, view: DrivingView, parked: bool = False):
