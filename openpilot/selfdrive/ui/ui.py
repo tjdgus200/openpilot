@@ -5,7 +5,7 @@ from openpilot.system.hardware import HARDWARE, TICI
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
-from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
 from openpilot.selfdrive.ui.ui_state import device, ui_state
@@ -29,7 +29,12 @@ def main():
   ensure_ui_sched_other()
   scheduler.update(False, force=True)
 
-  gui_app.init_window("UI")
+  cp = ui_state.CP
+  if c3 and cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
+    # The boot spinner explicitly loads this atlas in its separate process.
+    gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD))
+  else:
+    gui_app.init_window("UI")
   if BIG_UI:
     MainLayout()
   else:
