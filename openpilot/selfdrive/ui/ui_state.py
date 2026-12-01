@@ -99,6 +99,7 @@ class UIState:
     self.started: bool = False
     self.ignition: bool = False
     self.recording_audio: bool = False
+    self.parked_dashcam_active: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
     self.has_longitudinal_control: bool = False
@@ -150,6 +151,10 @@ class UIState:
     self.sm.update(0)
     self._update_state()
     self._update_status()
+    self.parked_dashcam_active = (
+      self.started and self.CP is not None and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+      and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, time.monotonic_ns())
+    )
     self.bleobd_receiving = self._obd_status.update(
       time.monotonic(), self.started and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5',
       clock=time.monotonic)
@@ -339,9 +344,7 @@ class Device:
       self._brightness_timer = 20
 
     parked_brightness = ui_state.parked_dashcam_brightness
-    parked_active = (parked_brightness > 0 and ui_state.started and ui_state.CP is not None
-                     and ui_state.CP.carFingerprint == 'KIA_PV5' and not ui_state.CP.notCar
-                     and pv5_parked_dashcam.monitoring_pause_allowed(ui_state.sm, time.monotonic_ns())
+    parked_active = (parked_brightness > 0 and ui_state.parked_dashcam_active
                      and ui_state.sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.critical)
     if parked_active:
       brightness = parked_brightness

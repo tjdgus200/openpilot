@@ -51,6 +51,7 @@ def layout(monkeypatch):
     state.sm.valid[name] = False
     state.sm.alive[name] = False
   state.is_metric = True
+  state.parked_dashcam_active = False
   clock = SimpleNamespace(now=100.0)
   params = {}
   state.params = SimpleNamespace(get=params.get, get_int=lambda key: params.get(key, 0), put_int_nonblocking=params.__setitem__)
@@ -309,6 +310,30 @@ def test_camera_map_and_automatic_stop_summary(layout):
   assert 'camera' in layout.calls and 'summary' not in layout.calls
 
 
+def test_confirmed_parked_dashcam_releases_summary_and_retains_alerts(layout):
+  view, modes = layout.view, layout.module.DrivingView
+  view._render(layout.rect)
+  tap_view(layout, modes.MAP)
+  sample(layout, time=100.1, speed=0., gear='park')
+  view._render(layout.rect)
+  assert 'summary' in layout.calls and 'road_compact' in layout.calls
+  assert layout.road_instances[-1]() is not None
+
+  layout.state.parked_dashcam_active = True
+  alert = layout.state.sm['selfdriveState']
+  alert.alertSize = 'small'
+  alert.alertStatus = 'userPrompt'
+  view._render(layout.rect)
+  assert {'camera', 'summary', 'road_compact', 'road', 'map', 'model'}.isdisjoint(layout.calls)
+  assert 'alert' in layout.calls
+  assert layout.road_instances[-1]() is None
+
+  layout.state.parked_dashcam_active = False
+  sample(layout, time=100.2, speed=2.)
+  view._render(layout.rect)
+  assert 'map' in layout.calls and 'summary' not in layout.calls
+
+
 def test_layers_allocate_only_while_active_and_resume_after_stop(layout):
   view, modes = layout.view, layout.module.DrivingView
   view._render(layout.rect)
@@ -544,3 +569,23 @@ def test_stopped_fov_preview_overrides_a_selected_map(layout):
   assert layout.view.stream_type == layout.module.WIDE_CAM
   assert 'hud' in layout.calls
   assert {'selector', 'model', 'map', 'summary'}.isdisjoint(layout.calls)
+
+
+@pytest.mark.parametrize('gear,blocking,age,summary', [
+  ('park', True, 0.0, True),
+  ('park', True, 0.3, False),
+  ('park', False, 0.0, False),
+  ('drive', True, 0.0, False),
+])
+def test_fov_preview_yields_only_to_fresh_park_transition_summary(layout, gear, blocking, age, summary):
+  layout.preview.active = layout.preview.wide = True
+  sample(layout, speed=0., gear=gear, standstill=True)
+  layout.view._render(layout.rect)
+  sample(layout, time=100.4, speed=0., gear=gear, standstill=True)
+  sm = layout.state.sm
+  sm['selfdriveState'].parkedDashcamBlocking = blocking
+  sm.recv_time['selfdriveState'] = layout.clock.now - age
+  sm.logMonoTime['selfdriveState'] = round((sm.recv_time['selfdriveState'] - .001) * 1e9)
+  layout.view._render(layout.rect)
+  assert ('summary' in layout.calls) is summary
+  assert ('camera' in layout.calls) is not summary

@@ -3,6 +3,7 @@ import os
 
 PARAM = 'PV5ParkedDashcamTrial'
 FRESH_NS = 250_000_000
+PARK_ENTRY_DELAY_NS = 10_000_000_000
 PEDAL_REARM_NS = 2_000_000_000
 
 
@@ -62,9 +63,11 @@ def monitoring_ready(sm, now, after):
 
 
 class ParkedDashcamRequest:
-  """Enter on confirmed Park and revoke on the first failed observation."""
+  """Wait in confirmed Park before pausing inference; revoke on the first failed observation."""
   def __init__(self, start_after=0):
     self.last = None
+    self._park_since = None
+    self.entry_pending = False
     self.requested = False
     self.resume_after = start_after
     # Keep the epoch after model recovery so a restarted controlsd sees it too.
@@ -73,19 +76,31 @@ class ParkedDashcamRequest:
 
   def update(self, allowed, now, *, parked_gas=False):
     discontinuity = self.last is not None and not 0 <= now - self.last < FRESH_NS
+    previously_qualified = self._park_since is not None and self.last - self._park_since >= PARK_ENTRY_DELAY_NS
+    if discontinuity or (not allowed and not (parked_gas and previously_qualified)):
+      self._park_since = None
+    elif allowed and self._park_since is None:
+      self._park_since = now
     self.last = now
+
     # Keep inference running through short releases between pedal taps in Park.
     if parked_gas:
       self.pause_again_after = now + PEDAL_REARM_NS
-    requested = allowed and not discontinuity and now >= self.pause_again_after
+    eligible = allowed and not discontinuity and now >= self.pause_again_after
+    requested = eligible and self._park_since is not None and now - self._park_since >= PARK_ENTRY_DELAY_NS
+    self.entry_pending = eligible and not requested
     if self.requested and not requested:
       self.resume_after = max(self.resume_after, now)
       self.last_resume = self.resume_after
     self.requested = requested
     return self.requested
 
+  @property
+  def blocking(self):
+    return self.entry_pending or self.requested or self.resume_after != 0
+
   def block_engagement(self, model_valid, camera_ns, plan_model_ns, downstream_ready):
-    if self.requested:
+    if self.entry_pending or self.requested:
       return True
     if self.resume_after:
       if not (model_valid and camera_ns > self.resume_after

@@ -804,7 +804,7 @@ class SelfdriveD:
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     if self.parked_dashcam is not None:
       ss.parkedDashcamRequested = self.parked_dashcam.requested
-      ss.parkedDashcamBlocking = self.parked_dashcam.requested or self.parked_dashcam.resume_after != 0
+      ss.parkedDashcamBlocking = self.parked_dashcam.blocking
       ss.pv5ParkedResumeMonoTime = self.parked_dashcam.last_resume
     ss.experimentalMode = self.experimental_mode
     ss.personality = self.personality

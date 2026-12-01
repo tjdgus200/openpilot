@@ -18,13 +18,23 @@ def control(**kwargs):
 
 
 def enter(gate, start=TICK):
-  assert gate.update(True, start)
-  return start
+  for now in range(start, start + park.PARK_ENTRY_DELAY_NS, TICK):
+    assert not gate.update(True, now)
+    assert gate.block_engagement(True, now, now, True)
+  since = start + park.PARK_ENTRY_DELAY_NS
+  assert not gate.update(True, since - 1)
+  assert gate.update(True, since)
+  return since
 
 
 def test_entry_restarts_on_any_interruption_and_exit_needs_new_camera_and_plan():
   gate = park.ParkedDashcamRequest()
-  since = enter(gate)
+  for now in range(TICK, 8*TICK, TICK):
+    assert not gate.update(True, now)
+  assert not gate.update(False, 8*TICK)
+  assert not gate.block_engagement(True, 8*TICK, 8*TICK, True)
+  assert gate.last_resume == 0
+  since = enter(gate, 9*TICK)
   assert gate.block_engagement(True, since, since, True)
   release = since + TICK
   assert not gate.update(False, release)
@@ -38,27 +48,47 @@ def test_entry_restarts_on_any_interruption_and_exit_needs_new_camera_and_plan()
 
 def test_scheduler_stall_cannot_count_as_park_evidence():
   gate = park.ParkedDashcamRequest()
-  first = enter(gate)
-  assert not gate.update(True, first + park.FRESH_NS)
-  assert gate.block_engagement(True, first, first, True)
-  gate = park.ParkedDashcamRequest(start_after=first)
-  assert gate.block_engagement(True, first, first, True)
-  assert not gate.block_engagement(True, first+1, first+1, True)
+  assert not gate.update(True, TICK)
+  assert not gate.update(True, TICK + park.PARK_ENTRY_DELAY_NS)
+  since = enter(gate, TICK + park.PARK_ENTRY_DELAY_NS + TICK)
+  assert not gate.update(True, since + park.FRESH_NS)
+  assert gate.block_engagement(True, since, since, True)
+  gate = park.ParkedDashcamRequest(start_after=since)
+  assert gate.block_engagement(True, since, since, True)
+  assert not gate.block_engagement(True, since+1, since+1, True)
 
 
 def test_repeated_parked_gas_keeps_model_awake_and_does_not_delay_drive():
   gate = park.ParkedDashcamRequest()
-  enter(gate)
-  for tick in range(2, 22):
-    gas = tick % 2 == 0
-    assert not gate.update(not gas, tick*TICK, parked_gas=gas)
-  assert gate.resume_after == 2*TICK
-  assert gate.block_engagement(True, TICK, TICK, True)
-  assert not gate.block_engagement(True, 22*TICK, 22*TICK, True)
-  for tick in range(22, 40):
-    assert not gate.update(True, tick*TICK)
-  assert not gate.update(False, 40*TICK)  # Drive at the re-arm deadline
-  assert gate.update(True, 41*TICK)
+  since = enter(gate)
+  for tick in range(1, 21):
+    gas = tick % 2 == 1
+    assert not gate.update(not gas, since + tick*TICK, parked_gas=gas)
+  assert gate.resume_after == since + TICK
+  assert gate.block_engagement(True, since, since, True)
+  for tick in range(21, 39):
+    assert not gate.update(True, since + tick*TICK)
+  drive = since + 39*TICK
+  assert not gate.update(False, drive)  # Drive at the re-arm deadline
+  assert not gate.block_engagement(True, drive, drive, True)
+  enter(gate, drive + TICK)
+
+
+def test_pedal_on_entry_deadline_restarts_summary_but_after_entry_uses_short_rearm():
+  gate = park.ParkedDashcamRequest()
+  deadline = TICK + park.PARK_ENTRY_DELAY_NS
+  for now in range(TICK, deadline, TICK):
+    assert not gate.update(True, now)
+  assert not gate.update(False, deadline, parked_gas=True)
+  released = deadline + TICK
+  for now in range(released, released + park.PARK_ENTRY_DELAY_NS, TICK):
+    assert not gate.update(True, now)
+  assert gate.update(True, released + park.PARK_ENTRY_DELAY_NS)
+  pressed = released + park.PARK_ENTRY_DELAY_NS + TICK
+  assert not gate.update(False, pressed, parked_gas=True)
+  for now in range(pressed + TICK, pressed + park.PEDAL_REARM_NS, TICK):
+    assert not gate.update(True, now)
+  assert gate.update(True, pressed + park.PEDAL_REARM_NS)
 
 
 @pytest.mark.parametrize('kwargs', [
@@ -240,45 +270,54 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   assert events.names == ['existing_alert']
 
   st.parked_dashcam_enabled = True
-  for i in range(2, 22):
-    tick(i*TICK)
-    assert st.parked_dashcam.requested
+  entry = 2*TICK + park.PARK_ENTRY_DELAY_NS
+  for now in range(2*TICK, entry, TICK):
+    tick(now)
+    assert not st.parked_dashcam.requested
+    assert 'dashcam' not in events.names
+  tick(entry)
+  assert st.parked_dashcam.requested
   assert events.names == ['existing_alert','initializing']
+  ack = entry + TICK
   process['parkedDashcamState'].inferencePaused = True
-  process.logMonoTime['parkedDashcamState'] = 22*TICK
-  tick(22*TICK)
+  process.logMonoTime['parkedDashcamState'] = ack
+  tick(ack)
   assert events.names == ['existing_alert','dashcam','initializing']
 
   if turn_off_in_park:
     st.parked_dashcam_enabled = False
   else:
     cs.gearShifter = 'drive'
-  tick(23*TICK)
+  resume = ack + TICK
+  tick(resume)
   assert not st.parked_dashcam.requested
   assert events.names == ['existing_alert','initializing']
+  fresh_model = resume + TICK
   for key in ('modelV2','longitudinalPlan','livePose'):
-    process.logMonoTime[key] = 24*TICK
-  process['modelV2'].timestampEof = 24*TICK-1
-  process['longitudinalPlan'].modelMonoTime = 22*TICK
-  tick(24*TICK)
+    process.logMonoTime[key] = fresh_model
+  process['modelV2'].timestampEof = fresh_model-1
+  process['longitudinalPlan'].modelMonoTime = ack
+  tick(fresh_model)
   assert events.names == ['existing_alert','initializing']
-  process['longitudinalPlan'].modelMonoTime = 24*TICK
-  tick(25*TICK)
+  process['longitudinalPlan'].modelMonoTime = fresh_model
+  tick(fresh_model+TICK)
   assert events.names == ['existing_alert','initializing']
-  process.logMonoTime['driverMonitoringState'] = 25*TICK
-  process['driverMonitoringState'].cameraFrameMonoTime = 24*TICK
-  tick(26*TICK)
+  process.logMonoTime['driverMonitoringState'] = fresh_model+TICK
+  process['driverMonitoringState'].cameraFrameMonoTime = fresh_model
+  tick(fresh_model+2*TICK)
   assert events.names == ['existing_alert']
-  assert st.parked_dashcam.last_resume == 23*TICK
+  assert st.parked_dashcam.last_resume == resume
+  steering_wait = fresh_model+3*TICK
   process['controlsState'].pv5SteeringZeroWaiting = True
-  process.logMonoTime['controlsState'] = 27*TICK
-  tick(27*TICK)
+  process.logMonoTime['controlsState'] = steering_wait
+  tick(steering_wait)
   assert events.names == ['existing_alert', 'steering_zero']
-  tick(30*TICK)
+  tick(steering_wait+3*TICK)
   assert events.names == ['existing_alert']  # stale waiting status expires
   if turn_off_in_park:
-    for i in range(31, 48):
-      tick(i*TICK)
+    start = steering_wait+4*TICK
+    for now in range(start, start + park.PARK_ENTRY_DELAY_NS + TICK, TICK):
+      tick(now)
     assert not st.parked_dashcam.requested
 
 
@@ -301,10 +340,11 @@ def test_monitoring_never_pauses_in_drive_or_on_stale_road_confirmation():
 def test_park_ignores_sustained_motion_signals_on_entry_and_hold():
   request = park.ParkedDashcamRequest()
   car = state(standstill=False, vEgoRaw=.04, vEgo=.12, wheelSpeeds=NS(fl=.03, fr=.05, rl=.04, rr=.04))
-  for i in range(1, 30):
-    assert request.update(park.parked(car, control()), i * TICK)
+  entry = TICK + park.PARK_ENTRY_DELAY_NS
+  for now in range(TICK, entry + 2*TICK, TICK):
+    assert request.update(park.parked(car, control()), now) == (now >= entry)
   car.gearShifter = 'drive'
-  assert not request.update(park.parked(car, control()), 30 * TICK)
+  assert not request.update(park.parked(car, control()), entry + 2*TICK)
 
 
 def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(monkeypatch):
@@ -364,44 +404,114 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
   assert manager.current_alert.alert_status == events.AlertStatus.critical
 
 
-def test_comma_brightness_uses_park_percent_and_restores_on_stale_ack_or_critical():
+def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_drive():
   import ast
   from collections import UserDict
   from pathlib import Path
 
   from openpilot.common.filter_simple import FirstOrderFilter
+  from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout
 
   source = Path(__file__).parents[2] / 'ui' / 'ui_state.py'
   tree = ast.parse(source.read_text(encoding='utf-8'))
+  ui_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'UIState')
+  update = next(n for n in ui_class.body if isinstance(n, ast.FunctionDef) and n.name == 'update')
   method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_brightness')
-  sm = UserDict(carState=state(), carControl=control(), parkedDashcamState=NS(inferencePaused=True),
-                selfdriveState=NS(parkedDashcamRequested=True, enabled=False, active=False, state='disabled', alertStatus='normal'))
-  sm.valid = dict.fromkeys(sm, True)
-  sm.logMonoTime = dict.fromkeys(sm, 3*TICK)
-  ui = NS(parked_dashcam_brightness=1, started=True, light_sensor=-1, sm=sm,
-          CP=NS(carFingerprint='KIA_PV5', notCar=False))
+  sm = UserDict(carState=state(), carControl=control(), parkedDashcamState=NS(inferencePaused=False),
+                selfdriveState=NS(parkedDashcamRequested=False, enabled=False, active=False, state='disabled',
+                                  alertStatus='normal', distanceTraveled=12.))
+  sm.valid = sm.alive = sm.seen = dict.fromkeys(sm, True)
+  sm.logMonoTime = dict.fromkeys(sm, TICK)
+  sm.recv_time = dict.fromkeys(sm, .1)
+  sm.recv_frame = dict.fromkeys(sm, 1)
+  ui = NS(parked_dashcam_brightness=31, started=True, started_frame=1, started_time=.1, light_sensor=-1, sm=sm,
+          CP=NS(carFingerprint='KIA_PV5', notCar=False, passive=False), parked_dashcam_active=False,
+          params=NS(get_int=lambda key: DrivingView.MAP))
+  sm.update = lambda timeout: None
+  ui.prime_state = NS(start=lambda: None)
+  ui._update_state = lambda: None
+  ui._update_status = lambda: None
+  ui._obd_status = NS(update=lambda *args, **kwargs: False)
+  ui._param_update_time = 0.
+  ui.update_params = lambda: None
   sent = []
   hardware = NS(set_screen_brightness=sent.append)
   thread = lambda *, target, args: NS(start=lambda: target(*args), is_alive=lambda: False)
   log = NS(SelfdriveState=NS(AlertStatus=NS(critical='critical')))
-  env = dict(ui_state=ui, time=NS(monotonic_ns=lambda: 3*TICK), pv5_parked_dashcam=park, log=log,
+  clock = [TICK]
+  env = dict(ui_state=ui, time=NS(monotonic_ns=lambda: clock[0], monotonic=lambda: clock[0] * 1e-9),
+             pv5_parked_dashcam=park, log=log, device=NS(update=lambda: None),
              HARDWARE=hardware, threading=NS(Thread=thread))
-  exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), env)
+  exec(compile(ast.Module(body=[update, method], type_ignores=[]), str(source), 'exec'), env)
   device = NS(_offroad_brightness=50, _awake=True, _last_brightness=50, _brightness_thread=None,
               _brightness_filter=FirstOrderFilter(50, 2., .05), _parked_brightness_active=False)
+  gate = park.ParkedDashcamRequest()
+  layout = Pv5DrivingLayout()
 
-  env['_update_brightness'](device)
-  assert sent == [1]
+  def tick(now, ack_stamp):
+    clock[0] = now
+    for key in ('carState', 'carControl', 'selfdriveState'):
+      sm.logMonoTime[key] = now
+      sm.recv_time[key] = now * 1e-9
+    sm.logMonoTime['parkedDashcamState'] = ack_stamp
+    sm['selfdriveState'].parkedDashcamRequested = gate.update(park.parked(sm['carState'], sm['carControl']), now)
+    sm['selfdriveState'].parkedDashcamBlocking = gate.blocking
+    env['update'](ui)
+    env['_update_brightness'](device)
+    return layout.update(ui, now * 1e-9)
+
+  entry = TICK + park.PARK_ENTRY_DELAY_NS
+  for now in range(TICK, entry + TICK, TICK):
+    assert tick(now, now) == DrivingView.SUMMARY
+    assert sent == []
+  sm['parkedDashcamState'].inferencePaused = True
+  ack = entry + TICK
+  assert tick(ack, ack) == DrivingView.PARKED
+  assert sent == [31]
   sm['selfdriveState'].alertStatus = 'critical'
-  env['_update_brightness'](device)
-  assert sent == [1, 50]
+  assert tick(ack + TICK, ack + TICK) == DrivingView.PARKED
+  assert sent == [31, 50]
   sm['selfdriveState'].alertStatus = 'normal'
-  ui.parked_dashcam_brightness = 31
-  env['_update_brightness'](device)
-  assert sent[-1] == 31
-  sm.logMonoTime['parkedDashcamState'] -= park.FRESH_NS
-  env['_update_brightness'](device)
+  ui.parked_dashcam_brightness = 1
+  assert tick(ack + 2*TICK, ack + 2*TICK) == DrivingView.PARKED
+  assert sent[-1] == 1
+  now = ack + 3*TICK
+  assert tick(now, now - park.FRESH_NS) == DrivingView.SUMMARY
   assert sent[-1] == 50
+  assert tick(now + TICK, now + TICK) == DrivingView.PARKED
+  ui.CP.carFingerprint = 'OTHER'
+  assert tick(now + 2*TICK, now + 2*TICK) == DrivingView.SUMMARY
+  assert sent[-1] == 50
+  assert not ui.parked_dashcam_active
+  ui.CP.carFingerprint = 'KIA_PV5'
+  assert tick(now + 3*TICK, now + 3*TICK) == DrivingView.PARKED
+  sm['carState'] = state(gearShifter='drive', standstill=False, vEgoRaw=1., vEgo=1.)
+  assert tick(now + 4*TICK, now + 4*TICK) == DrivingView.MAP
+  assert sent[-1] == 50
+
+
+def test_parked_view_releases_active_trip_summary_resources():
+  import ast
+  from pathlib import Path
+
+  from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView
+
+  source = Path(__file__).parents[2] / 'ui' / 'onroad' / 'augmented_road_view.py'
+  tree = ast.parse(source.read_text(encoding='utf8'))
+  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_sync_view_resources')
+  env = dict(DrivingView=DrivingView, ROAD_CAM='road')
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), env)
+
+  released = []
+  view = NS(_pv5_road=object(), _pv5_nav=None, _map_retry_after=1.,
+            model_renderer=NS(_overlay=NS(release_during_frame=lambda: released.append('model'))),
+            _overlay_state=NS(key=1), _active_pv5_session=True, _camera_visible=True,
+            release_camera=lambda: released.append('camera'))
+  env['_sync_view_resources'](view, DrivingView.PARKED, False, False, 2.)
+  assert view._pv5_road is None
+  assert view.model_renderer is None
+  assert not view._camera_visible
+  assert released == ['model', 'camera']
 
 
 def test_park_read_only_reports_speed_separately_from_dashcam_admission():

@@ -13,6 +13,7 @@ class DrivingView(IntEnum):
   ROAD = 1
   MAP = 2
   SUMMARY = 3
+  PARKED = 4
 
 
 DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP)
@@ -139,6 +140,7 @@ class Pv5DrivingLayout:
     self._started_frame = -1
     self._pressed_view = None
     self.stats = (None, 0, None)
+    self.park_summary_priority = False
 
   def update(self, state, now: float) -> DrivingView:
     frame = state.started_frame
@@ -153,7 +155,15 @@ class Pv5DrivingLayout:
       self._pressed_view = None
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
-    return DrivingView.SUMMARY if self._stop.update(frame, car_state, now) else self.selected
+    stopped = self._stop.update(frame, car_state, now)
+    self.park_summary_priority = False
+    if getattr(state, 'parked_dashcam_active', False):
+      return DrivingView.PARKED
+    if stopped and car_state.gearShifter == 'park':
+      # Follow the same Park transition that controls inference and brightness.
+      selfdrive = fresh_sample(state.sm, 'selfdriveState', frame, now, CAR_STATE_AGE)
+      self.park_summary_priority = selfdrive is not None and selfdrive.parkedDashcamBlocking
+    return DrivingView.SUMMARY if stopped else self.selected
 
   @staticmethod
   def _button_rect(rect, view: DrivingView):

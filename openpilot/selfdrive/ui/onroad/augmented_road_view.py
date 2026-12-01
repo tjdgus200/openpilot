@@ -123,22 +123,24 @@ class AugmentedRoadView(CameraView):
     preview_was_active = self._fov_preview.active
     eligible = self._use_pv5_layout(now)
     sm = ui_state.sm
-    if eligible:
+    selected = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
+    preview_suppressed = eligible and (selected == DrivingView.PARKED or self._pv5_layout.park_summary_priority)
+    if eligible and not preview_suppressed:
       # The explicit preview may activate while camera-mode buffers are absent.
       self._fov_preview.update(ui_state, sm.alive['roadCameraState'], sm.alive['wideRoadCameraState'], explicit_only=True)
-    else:
+    elif not eligible:
       self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
-    self._using_pv5_layout = eligible and not self._fov_preview.active
-    selected = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
+    preview_active = self._fov_preview.active and not preview_suppressed
+    self._using_pv5_layout = eligible and not preview_active
     view = selected if self._using_pv5_layout else DrivingView.CAMERA
-    camera = view == DrivingView.CAMERA and (self._fov_preview.active or not self._suppress_camera_for_cluster)
-    show_model = camera and not self._fov_preview.active
+    camera = view == DrivingView.CAMERA and (preview_active or not self._suppress_camera_for_cluster)
+    show_model = camera and not preview_active
 
     if self._active_pv5_session and not eligible:
       self._release_pv5_views()
     self._active_pv5_session = eligible
     self._sync_view_resources(view, camera, show_model, now)
-    if self._fov_preview.active:
+    if preview_active:
       self.switch_stream(WIDE_CAM if self._fov_preview.wide else ROAD_CAM)
     elif view == DrivingView.CAMERA:
       if preview_was_active and self._switching:
@@ -165,7 +167,9 @@ class AugmentedRoadView(CameraView):
     )
 
     _t = time.monotonic() if timing.enabled else 0.0
-    if view == DrivingView.SUMMARY:
+    if view == DrivingView.PARKED:
+      rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
+    elif view == DrivingView.SUMMARY:
       timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
     elif view == DrivingView.ROAD:
       content = self._content_rect
@@ -175,7 +179,7 @@ class AugmentedRoadView(CameraView):
       timing.call('road', self._pv5_road.render, scene, ui_state, now)
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
-    elif not self._fov_preview.active and self._suppress_camera_for_cluster:
+    elif not preview_active and self._suppress_camera_for_cluster:
       rl.draw_rectangle_rec(self._content_rect, rl.BLACK)
       if self._using_pv5_layout:
         scale = layout_scale(self._content_rect)
@@ -191,14 +195,14 @@ class AugmentedRoadView(CameraView):
     if show_model or not self._using_pv5_layout:
       self._overlay_state.update(ui_state, self.client, self.stream_type, self._suppress_camera_for_cluster)
 
-    if view == DrivingView.CAMERA and not self._fov_preview.active and not self._suppress_camera_for_cluster:
+    if show_model:
       # Draw the model overlay only with the camera view
       _t = time.monotonic() if timing.enabled else 0.0
       timing.call('model', self.model_renderer.render, self._content_rect)
       model_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     alert_visible = self.alert_renderer.get_alert(ui_state.sm) is not None
     self._hud_renderer.set_driving_feedback_mode(
-      large=self._suppress_camera_for_cluster and not self._fov_preview.active, warning=alert_visible,
+      large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
     )
     self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
     _t = time.monotonic() if timing.enabled else 0.0

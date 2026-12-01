@@ -130,7 +130,15 @@ def test_external_hud_skips_camera_and_model_but_retains_device_hud():
              for node in connected)
   assert any(_calls(node, "_switch_stream_if_needed") and _calls(node, "_update_calibration")
              for node in disconnected)
-  assert any(_calls(node, "render") for node in disconnected)
+  camera = next(node.value for node in render.body if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "camera" for target in node.targets))
+  assert any(_is_cluster_camera_suppressed(node, negated=True) for node in ast.walk(camera))
+  model = next(node.value for node in render.body if isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id == "show_model" for target in node.targets))
+  assert isinstance(model, ast.BoolOp) and isinstance(model.op, ast.And)
+  assert any(isinstance(value, ast.Name) and value.id == "camera" for value in model.values)
+  assert any(isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+             and node.test.id == "show_model" and _calls(node, "render") for node in render.body)
 
   guarded_nodes = {id(child) for guard in connected + disconnected for child in ast.walk(guard)}
   retained_renderers = []
