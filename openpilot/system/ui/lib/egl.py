@@ -327,6 +327,8 @@ def use_external_texture(texture: ExternalTexture):
     if gl.glGetError():
       raise RuntimeError("Unable to bind external texture")
     yield
+    if gl.glGetError():
+      raise RuntimeError("OpenGL rejected external texture operation")
   finally:
     _egl.active_texture(GL_TEXTURE0)
     _egl.bind_texture(GL_TEXTURE_EXTERNAL_OES, binding[0])
