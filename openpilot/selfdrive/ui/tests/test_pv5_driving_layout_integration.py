@@ -60,6 +60,7 @@ def layout(monkeypatch):
   state.params_memory = state.params
   subscriptions = []
   camera_rects = []
+  missing_streams = set()
   hud_rects = []
 
   class MapSubscriber(SimpleNamespace):
@@ -79,7 +80,7 @@ def layout(monkeypatch):
 
   class CameraView:
     def __init__(self, _name, stream_type, **kwargs):
-      self.stream_type = stream_type
+      self._stream_type = stream_type
       self.available_streams = [streams.VISION_STREAM_ROAD, streams.VISION_STREAM_WIDE_ROAD]
       self.client = None
       self._switching = False
@@ -88,8 +89,12 @@ def layout(monkeypatch):
     def _set_placeholder_color(self, _):
       pass
 
+    @property
+    def stream_type(self):
+      return self._stream_type
+
     def switch_stream(self, stream_type):
-      self.stream_type = stream_type
+      self._stream_type = stream_type
 
     def resume_camera(self):
       paint.calls.append('resume_camera')
@@ -100,9 +105,12 @@ def layout(monkeypatch):
     def hide_event(self):
       paint.calls.append('hide')
 
-    def _render(self, rect, *, fit_frame=False):
+    def _render(self, rect, *, fit_frame=False, frame_time=None):
+      if self.stream_type in missing_streams:
+        return False
       paint.calls.append('camera')
       camera_rects.append((rect, self.stream_type, fit_frame))
+      return True
 
   hud = SimpleNamespace(layout_selector_visible=False, clean_layout_visible=False, user_interacting=lambda: False)
 
@@ -203,7 +211,7 @@ def layout(monkeypatch):
   return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect, preview=preview,
                          subscriptions=subscriptions, map_services=nav.MAP_SERVICES, road_instances=road_instances,
                          road_rects=road_rects, camera_rects=camera_rects, hud_rects=hud_rects,
-                         params=params, driving=driving, hud=hud, driver=driver)
+                         params=params, driving=driving, hud=hud, driver=driver, missing_streams=missing_streams)
 
 
 @pytest.mark.parametrize('hour,expected', [(0, '12:05 AM'), (1, '1:05 AM'), (11, '11:05 AM'),
@@ -355,7 +363,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   steering = '조향 --' if stale else f"조향 {'ON' if lat else 'OFF'}"
   cruise = 'SET  크루즈 --' if stale else f"SET  크루즈 {'ON' if long else 'OFF'}"
   assert {'CPU', 'MEM', '온도', '50%', '79%', '74°C', steering, cruise}.issubset(texts)
-  choices = {'카메라', 'HUD 도로', '네이버 지도', '분할 화면'}
+  choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각'}
   assert choices.isdisjoint(texts)
   assert layout.calls.index('road' if page == 'split' else page) < layout.calls.index('health')
   assert 'selector' not in layout.calls
@@ -433,6 +441,40 @@ def test_unreadable_session_params_retry_without_interrupting_camera(layout, mon
   layout.state.sm.seen['carParams'] = True
   layout.view._render(layout.rect)
   open_view_menu(layout)
+
+
+def test_map_uses_full_driving_content_and_keeps_overlays_above_it(layout, monkeypatch):
+  nav = sys.modules['openpilot.selfdrive.ui.onroad.pv5_navigation_view'].Pv5NavigationView
+  rects, clips = [], []
+  original = nav.render
+
+  def render_map(self, rect, *args):
+    rects.append((rect.x, rect.y, rect.width, rect.height))
+    return original(self, rect, *args)
+
+  def clip(*rect):
+    clips.append(rect)
+    layout.calls.append('clip')
+
+  monkeypatch.setattr(nav, 'render', render_map)
+  monkeypatch.setattr(layout.module.rl, 'begin_scissor_mode', clip)
+  view = layout.view
+  rect = layout.module.rl.Rectangle(18, 9, 2160, 1080)
+  view._render(rect)
+  tap_view(layout, layout.module.DrivingView.MAP)
+  alert = layout.state.sm['selfdriveState']
+  alert.alertSize = 'small'
+  alert.alertStatus = 'userPrompt'
+  view._render(rect)
+
+  border = layout.module.UI_BORDER_SIZE
+  content = (18 + border, 9 + border, 2160 - 2 * border, 1080 - 2 * border)
+  assert rects == [content]
+  assert clips[-1] == content
+  sequence = ('clip', 'map', 'map_label', 'dashboard', 'hud', 'alert', 'driver', 'unclip', 'border')
+  positions = [layout.calls.index(name) for name in sequence]
+  assert positions == sorted(positions)
+  assert not {'camera', 'model', 'selector'} & set(layout.calls)
 
 
 def test_map_memory_failure_preserves_alerts_and_rate_limits_recovery(layout, monkeypatch):
@@ -746,7 +788,7 @@ def test_driving_view_param_resumes_reads_after_error_and_defaults_to_camera(lay
   assert view._pv5_layout.selected == modes.ROAD
 
   layout.state.params.get = get
-  for i, invalid in enumerate((None, "invalid", 4, 5, -1, 256), start=1):
+  for i, invalid in enumerate((None, "invalid", 5, 6, -1, 256), start=1):
     layout.params[key] = invalid
     sample(layout, time=100.5 + .5 * i)
     view._render(layout.rect)
@@ -781,6 +823,57 @@ def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
   assert left.y == right.y == content.y and left.height == right.height
   assert left.height < content.height
   assert layout.hud_rects[-1] == content
+
+
+@pytest.mark.parametrize('width,height', [(2160, 1080), (1440, 810)])
+def test_dual_camera_uses_two_equal_panes_and_one_alert(layout, width, height):
+  view, modes = layout.view, layout.driving.DrivingView
+  rect = layout.module.rl.Rectangle(0, 0, width, height)
+  view._render(rect)
+  tap_view(layout, modes.DUAL_CAMERA)
+  assert layout.params[layout.driving.LAYOUT_PARAM] == 4
+  alert = layout.state.sm['selfdriveState']
+  alert.alertSize, alert.alertStatus = 'full', 'critical'
+  view._render(rect)
+  assert layout.calls.count('camera') == 2
+  assert layout.calls.count('hud') == layout.calls.count('alert') == 1
+  assert layout.calls.index('hud') < layout.calls.index('alert')
+  assert {'road', 'map', 'model', 'selector'}.isdisjoint(layout.calls)
+  (left, stream_l, fit_l), (right, stream_r, fit_r) = layout.camera_rects[-2:]
+  assert (stream_l, stream_r) == (layout.module.ROAD_CAM, layout.module.WIDE_CAM)
+  assert fit_l and fit_r and left.width == right.width == view._content_rect.width / 2
+  assert left.x == view._content_rect.x and left.x + left.width == right.x
+  assert left.y == right.y and left.height == right.height
+  assert layout.hud_rects[-1] == view._content_rect
+
+
+def test_web_dual_camera_releases_on_park_and_handles_a_missing_feed(layout):
+  view, key = layout.view, layout.driving.LAYOUT_PARAM
+  view._render(layout.rect)
+  layout.params[key] = 4
+  sample(layout, time=100.5)
+  view._render(layout.rect)
+  assert layout.calls.count('camera') == 2 and not layout.road_instances and not layout.subscriptions
+
+  layout.missing_streams.add(layout.module.WIDE_CAM)
+  view._render(layout.rect)
+  assert layout.calls.count('camera') == 1 and layout.camera_rects[-1][1] == layout.module.ROAD_CAM
+  layout.missing_streams.clear()
+  view._render(layout.rect)
+  assert layout.calls.count('camera') == 2
+
+  view.set_cluster_hud_connected(True, show_camera=False)
+  view._render(layout.rect)
+  assert 'camera' not in layout.calls and 'release_camera' in layout.calls
+  view.set_cluster_hud_connected(False)
+  view._render(layout.rect)
+  assert layout.calls.count('camera') == 2
+  sample(layout, time=101., gear='park', speed=0.)
+  view._render(layout.rect)
+  assert 'summary' in layout.calls and 'camera' not in layout.calls and 'release_camera' in layout.calls
+  sample(layout, time=101.1, gear='drive', speed=0.)
+  view._render(layout.rect)
+  assert layout.calls.count('camera') == 2 and layout.params[key] == 4
 
 
 def test_split_camera_suppression_and_fov_preview_keep_selection(layout):

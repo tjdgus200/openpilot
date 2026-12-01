@@ -263,6 +263,27 @@ def test_fitted_camera_uses_full_frame_and_waits_for_selected_stream(tici):
   assert not s.textures and not s.shaders and not s.images
 
 
+@pytest.mark.parametrize('tici', [False, True])
+def test_dual_camera_tile_expires_stalled_feed_until_next_buffer(tici):
+  s = load_view('onroad/cameraview.py', Factory(), [10.], tici)
+  view = s.view
+  pane = s.rl.Rectangle(0, 0, 100, 80)
+  view._render_egl = view._render_textures = lambda *_: True
+  try:
+    assert not view._render(pane, fit_frame=True, frame_time=10.)
+    first = view.client.put(1)
+    assert view._render(pane, fit_frame=True, frame_time=10.1)
+    assert view._render(pane, fit_frame=True, frame_time=10.5)
+    assert not view._render(pane, fit_frame=True, frame_time=10.7)
+    assert view.client.is_connected() and s.drawn[-1] is None
+    second = view.client.put(2)
+    assert view._render(pane, fit_frame=True, frame_time=10.8)
+    assert view.frame is second and view.frame is not first
+  finally:
+    view.close()
+  assert not s.textures and not s.shaders and not s.images
+
+
 def test_repeated_switches_keep_two_clients_and_no_old_frame(scene):
   s = scene
   show_current(s, 1)

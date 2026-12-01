@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch  # noqa: TID251
 
 from PIL import Image
 import cffi
+import pyray as rl
 
 from openpilot.selfdrive.ui.onroad.pv5_phone_map import (
   HardwareH264DecoderError, PhoneMapFrame, PhoneMapIngress, PhoneMapView,
@@ -110,6 +111,24 @@ class TestPhoneMapIngress(unittest.TestCase):
       unload.assert_called_once()
     assert view.texture is None and view.frame is None
 
+  def test_jpeg_map_fills_wide_view_without_cropping_source(self):
+    view = PhoneMapView()
+    texture = NS(id=4, width=320, height=180)
+    frame = PhoneMapFrame(1, NOW, 320, 180, rgba=bytes(320 * 180 * 4))
+    view.ingress = NS(session="nav", frame=frame)
+    rect = rl.Rectangle(28, 41, 2112, 1032)
+    module = "openpilot.selfdrive.ui.onroad.pv5_phone_map"
+    with patch(f"{module}.time.monotonic", return_value=NOW), ExitStack() as stack:
+      stack.enter_context(patch(f"{module}.rl.load_texture_from_image", return_value=texture))
+      stack.enter_context(patch(f"{module}.rl.is_texture_valid", return_value=True))
+      stack.enter_context(patch(f"{module}.rl.set_texture_filter"))
+      draw = stack.enter_context(patch(f"{module}.rl.draw_texture_pro"))
+      assert view.draw(rect, "nav", None, NOW)
+    draw.assert_called_once()
+    _, source, dest, *_ = draw.call_args.args
+    assert (source.x, source.y, source.width, source.height) == (0, 0, 320, 180)
+    assert (dest.x, dest.y, dest.width, dest.height) == (28, 41, 2112, 1032)
+
   def test_hardware_frame_uses_egl_and_releases_selected_map_resources(self):
     view = PhoneMapView()
     image, shader, texture = object(), object(), NS(id=4, width=1, height=1)
@@ -151,7 +170,7 @@ class TestPhoneMapIngress(unittest.TestCase):
       gl_calls = {name: stack.enter_context(patch(f"{gl_name}.{name}", return_value=value))
                   for name, value in gl_returns.items()}
       stack.enter_context(patch("openpilot.selfdrive.ui.onroad.pv5_phone_map.time.monotonic", return_value=NOW))
-      rect = NS(x=0, y=0, width=1920, height=1080)
+      rect = rl.Rectangle(28, 41, 2112, 1032)
       assert view.draw(rect, "nav", None, NOW)
       egl_calls['create_egl_image'].assert_called_once_with(320, 180, 384, 8, 384 * 192)
       egl_calls['set_external_texture_image'].assert_called_once_with(external, image)
@@ -160,6 +179,9 @@ class TestPhoneMapIngress(unittest.TestCase):
       assert gl_calls['set_shader_value'].call_args.args[2][0] == 0
       assert gl_calls['draw_texture_pro'].call_args.args[0].id == 4 and external.name == 17
       gl_calls['draw_texture_pro'].assert_called_once()
+      _, source, dest, *_ = gl_calls['draw_texture_pro'].call_args.args
+      assert (source.x, source.y, source.width, source.height) == (0, 0, 320, 180)
+      assert (dest.x, dest.y, dest.width, dest.height) == (28, 41, 2112, 1032)
       gl_calls['rl_draw_render_batch_active'].assert_called_once()
       assert view.frame is frame  # keep the VIDC buffer leased through the draw
       view.deactivate()

@@ -498,20 +498,23 @@ def test_parked_view_releases_active_trip_summary_resources():
 
   source = Path(__file__).parents[2] / 'ui' / 'onroad' / 'augmented_road_view.py'
   tree = ast.parse(source.read_text(encoding='utf8'))
-  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_sync_view_resources')
+  methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_sync_view_resources', '_release_dual_camera')]
   env = dict(DrivingView=DrivingView, ROAD_CAM='road')
-  exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), env)
+  exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), env)
 
   released = []
   view = NS(_pv5_road=object(), _pv5_nav=None, _map_retry_after=1.,
             model_renderer=NS(_overlay=NS(release_during_frame=lambda: released.append('model'))),
             _overlay_state=NS(key=1), _active_pv5_session=True, _camera_visible=True,
-            release_camera=lambda: released.append('camera'))
+            release_camera=lambda: released.append('camera'), _dual_camera_active=True, _dual_camera_retry_after={1: 3.},
+            _pv5_wide_camera=NS(release_camera=lambda: released.append('wide')))
+  view._release_dual_camera = lambda: env['_release_dual_camera'](view)
   env['_sync_view_resources'](view, DrivingView.PARKED, False, False, 2.)
   assert view._pv5_road is None
   assert view.model_renderer is None
   assert not view._camera_visible
-  assert released == ['model', 'camera']
+  assert view._pv5_wide_camera is None and not view._dual_camera_retry_after and not view._dual_camera_active
+  assert released == ['model', 'wide', 'camera']
 
 
 def test_park_read_only_reports_speed_separately_from_dashcam_admission():

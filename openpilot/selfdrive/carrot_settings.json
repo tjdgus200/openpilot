@@ -744,13 +744,13 @@
       "cdescr": "选择 comma 设备上的行车画面。行程摘要仅在 P 挡显示，退出 P 挡后恢复所选画面。",
       "control": "segmented",
       "min": 0,
-      "max": 3,
+      "max": 4,
       "default": 0,
       "unit": 1,
       "options": {
-        "ko": ["카메라", "HUD 도로", "네이버 지도", "분할 화면"],
-        "en": ["Camera", "HUD Road", "Naver Map", "Split Screen"],
-        "zh": ["摄像头", "HUD 道路", "Naver 地图", "分屏"]
+        "ko": ["카메라", "HUD 도로", "네이버 지도", "카메라+레이더", "일반각+광각"],
+        "en": ["Camera", "HUD Road", "Naver Map", "Camera + Radar", "Narrow + Wide"],
+        "zh": ["摄像头", "HUD 道路", "Naver 地图", "摄像头+雷达", "标准视角+广角"]
       }
     },
     {

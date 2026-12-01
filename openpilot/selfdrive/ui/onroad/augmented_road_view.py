@@ -37,6 +37,8 @@ BORDER_COLORS = {
 
 WIDE_CAM_MAX_SPEED = 10.0  # m/s (22 mph)
 ROAD_CAM_MIN_SPEED = 15.0  # m/s (34 mph)
+DUAL_CAMERA_RETRY_SECONDS = 1.0
+DUAL_CAMERA_ERRORS = (MemoryError, OSError, RuntimeError)
 INF_POINT = np.array([1000.0, 0.0, 0.0])
 MAP_RETRY_SECONDS = 5.0
 MAP_BACKEND_ERRORS = (ImportError, OSError, MemoryError, RuntimeError)
@@ -65,6 +67,9 @@ class AugmentedRoadView(CameraView):
     self._using_pv5_layout = False
     self._active_pv5_session = False
     self._camera_visible = False
+    self._dual_camera_active = False
+    self._pv5_wide_camera = None
+    self._dual_camera_retry_after = {}
     self._identity_frame = -1
     self._identity_from_param = False
     self._identity_check_after = 0.
@@ -136,7 +141,8 @@ class AugmentedRoadView(CameraView):
     if preview_active:
       self._pv5_layout.close_selector()
     view = selected if self._using_pv5_layout else DrivingView.CAMERA
-    camera = view in (DrivingView.CAMERA, DrivingView.SPLIT) and (preview_active or not self._suppress_camera_for_cluster)
+    camera = (view in (DrivingView.CAMERA, DrivingView.SPLIT, DrivingView.DUAL_CAMERA)
+              and (preview_active or not self._suppress_camera_for_cluster))
     show_model = camera and view == DrivingView.CAMERA and not preview_active
 
     if self._active_pv5_session and not eligible:
@@ -176,6 +182,11 @@ class AugmentedRoadView(CameraView):
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
     elif view == DrivingView.SUMMARY:
       timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
+    elif view == DrivingView.DUAL_CAMERA:
+      if camera:
+        timing.call('camera', self._draw_dual_camera, self._content_rect, now)
+      else:
+        self._draw_suppressed_camera(self._content_rect)
     elif view in (DrivingView.ROAD, DrivingView.SPLIT):
       content = self._content_rect
       reserve = 150 * layout_scale(content)
@@ -306,6 +317,16 @@ class AugmentedRoadView(CameraView):
       self.model_renderer._overlay.release_during_frame()
       self.model_renderer = None
       self._cached_matrix = None
+    if view == DrivingView.DUAL_CAMERA and camera:
+      if not self._dual_camera_active:
+        # The primary view may cache a wide subscription from the full screen.
+        # Start with one owner for each stream and never show wide in the road tile.
+        self._overlay_state.key = None
+        self.release_camera()
+        self._stream_type = ROAD_CAM
+        self._dual_camera_active = True
+    else:
+      self._release_dual_camera()
     if camera:
       self._camera_visible = True
     elif self._active_pv5_session and self._camera_visible:
@@ -317,6 +338,44 @@ class AugmentedRoadView(CameraView):
 
   def _draw_split_camera(self, rect: rl.Rectangle) -> None:
     super()._render(rect, fit_frame=True)
+
+  def _release_dual_camera(self) -> None:
+    if self._pv5_wide_camera is not None:
+      self._pv5_wide_camera.release_camera()
+      self._pv5_wide_camera = None
+    if self._dual_camera_active:
+      self._dual_camera_active = False
+      self._dual_camera_retry_after.clear()
+
+  def _draw_wide_camera(self, rect: rl.Rectangle, now: float) -> bool:
+    if self._pv5_wide_camera is None:
+      self._pv5_wide_camera = CameraView("camerad", WIDE_CAM, model_daylight=True, lazy=True, manage_offroad=False)
+    return self._pv5_wide_camera._render(rect, fit_frame=True, frame_time=now)
+
+  def _draw_dual_camera(self, rect: rl.Rectangle, now: float) -> None:
+    scale = layout_scale(rect)
+    reserve = 150 * scale
+    title_height = 56 * scale
+    width = rect.width / 2
+    height = rect.height - reserve - title_height
+    rl.draw_rectangle_rec(rect, SUMMARY_BG)
+    for i, title in enumerate(('일반각', '광각')):
+      tile = rl.Rectangle(rect.x + i * width, rect.y + title_height, width, height)
+      x = tile.x + width / 2
+      layout_label(title, x, rect.y + title_height / 2, 32 * scale, self._pv5_font)
+      rl.draw_rectangle_rec(tile, rl.BLACK)
+      painted = False
+      if now >= self._dual_camera_retry_after.get(i, 0.):
+        try:
+          painted = (super()._render(tile, fit_frame=True, frame_time=now) if i == 0
+                     else self._draw_wide_camera(tile, now))
+        except DUAL_CAMERA_ERRORS:
+          camera = self if i == 0 else self._pv5_wide_camera
+          if camera is not None:
+            camera.release_camera()
+          self._dual_camera_retry_after[i] = now + DUAL_CAMERA_RETRY_SECONDS
+      if not painted:
+        layout_label('영상 대기 중', x, tile.y + height / 2, 30 * scale, self._pv5_font)
 
   def _draw_suppressed_camera(self, rect: rl.Rectangle) -> None:
     rl.draw_rectangle_rec(rect, rl.BLACK)
@@ -371,6 +430,8 @@ class AugmentedRoadView(CameraView):
       self._click_callback()
 
   def close(self):
+    if getattr(self, '_pv5_wide_camera', None) is not None:
+      self._release_dual_camera()
     if getattr(self, '_pv5_nav', None) is not None:
       self._deactivate_pv5_map()
     self._pv5_road = None

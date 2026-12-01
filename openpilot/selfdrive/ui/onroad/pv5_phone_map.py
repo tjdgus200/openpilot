@@ -254,17 +254,15 @@ class PhoneMapView:
     if self.frame is not frame and not self._upload(frame):
       self._clear_image()
       return False
-    scale = min(rect.width / frame.width, rect.height / frame.height)
-    width, height = frame.width * scale, frame.height * scale
+    # Fit the entire shared stream to the driving viewport, including edge labels.
     source = rl.Rectangle(0, 0, frame.width, frame.height)
-    dest = rl.Rectangle(rect.x + (rect.width - width) * .5, rect.y + (rect.height - height) * .5, width, height)
     if self.egl_image is not None:
       from openpilot.system.ui.lib.egl import use_external_texture
       try:
         rl.begin_shader_mode(self.shader)
         try:
           with use_external_texture(self.external_texture):
-            rl.draw_texture_pro(self.texture, source, dest, rl.Vector2(0, 0), 0, rl.WHITE)
+            rl.draw_texture_pro(self.texture, source, rect, rl.Vector2(0, 0), 0, rl.WHITE)
             rl.rl_draw_render_batch_active()
         finally:
           rl.end_shader_mode()
@@ -274,7 +272,7 @@ class PhoneMapView:
         self._clear_image()
         return False
     else:
-      rl.draw_texture_pro(self.texture, source, dest, rl.Vector2(0, 0), 0, rl.WHITE)
+      rl.draw_texture_pro(self.texture, source, rect, rl.Vector2(0, 0), 0, rl.WHITE)
     # Keep the current VIDC buffer leased while the shared texture is visible.
     self.frame = frame
     return True

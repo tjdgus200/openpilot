@@ -74,7 +74,10 @@ else:
 
 
 class CameraView(Widget):
-  def __init__(self, name: str, stream_type: VisionStreamType, *, model_daylight: bool = False, lazy: bool = False):
+  FITTED_FRAME_TIMEOUT = .5
+
+  def __init__(self, name: str, stream_type: VisionStreamType, *, model_daylight: bool = False, lazy: bool = False,
+               manage_offroad: bool = True):
     super().__init__()
     self._name = name
     self._clients = None
@@ -94,6 +97,7 @@ class CameraView(Widget):
     self._camera_bindings = self._daylight_bindings = None
 
     self.frame: VisionBuf | None = None
+    self._last_frame_time = 0.
     self.texture_y: rl.Texture | None = None
     self.texture_uv: rl.Texture | None = None
 
@@ -105,7 +109,8 @@ class CameraView(Widget):
 
     if not lazy:
       self.resume_camera()
-    ui_state.add_offroad_transition_callback(self._offroad_transition)
+    if manage_offroad:
+      ui_state.add_offroad_transition_callback(self._offroad_transition)
 
   def resume_camera(self) -> None:
     if self._clients is not None:
@@ -128,6 +133,7 @@ class CameraView(Widget):
   def _offroad_transition(self):
     # Drop displayed references before any cached client re-imports its buffers.
     self.frame = None
+    self._last_frame_time = 0.
     self._clear_textures()
     self._target_client = None
     self._target_stream_type = None
@@ -181,6 +187,7 @@ class CameraView(Widget):
       self._daylight75 = None
 
     self.frame = None
+    self._last_frame_time = 0.
     self.available_streams.clear()
     self.client = None
     self._target_client = None
@@ -214,30 +221,37 @@ class CameraView(Widget):
       [0.0, 0.0, 1.0]
     ])
 
-  def _render(self, rect: rl.Rectangle, *, fit_frame: bool = False):
+  def _render(self, rect: rl.Rectangle, *, fit_frame: bool = False, frame_time: float | None = None) -> bool:
     self.resume_camera()
     if self._switching:
       self._handle_switch()
       if fit_frame and self._switching:
         self._draw_placeholder(rect)
-        return
+        return False
+      if frame_time is not None and not self._switching and self.frame is not None:
+        self._last_frame_time = frame_time
 
     if not self._ensure_connection():
       self._draw_placeholder(rect)
-      return
+      return False
 
     # Try to get a new buffer without blocking
     buffer = self._clients.recv(self._stream_type)
     if buffer:
       self._texture_needs_update = True
       self.frame = buffer
+      if frame_time is not None:
+        self._last_frame_time = frame_time
     elif not self.client.is_connected():
       # ensure we clear the displayed frame when the connection is lost
       self.frame = None
 
-    if not self.frame:
+    if not self.frame or (frame_time is not None and frame_time - self._last_frame_time > self.FITTED_FRAME_TIMEOUT):
       self._draw_placeholder(rect)
-      return
+      return False
+    if fit_frame and (self.frame.width <= 0 or self.frame.height <= 0):
+      self._draw_placeholder(rect)
+      return False
 
     src_rect = rl.Rectangle(0, 0, float(self.frame.width), float(self.frame.height))
     # Flip driver camera horizontally
@@ -258,11 +272,12 @@ class CameraView(Widget):
 
     # Render with appropriate method
     if TICI:
-      self._render_egl(src_rect, dst_rect)
+      painted = self._render_egl(src_rect, dst_rect)
     else:
-      self._render_textures(src_rect, dst_rect)
+      painted = self._render_textures(src_rect, dst_rect)
     if not fit_frame:
       self._draw_frame_overlay(dst_rect)
+    return painted
 
   def _draw_frame_overlay(self, dst_rect: rl.Rectangle) -> None:
     pass
@@ -281,10 +296,10 @@ class CameraView(Widget):
     rl.begin_shader_mode(self.shader)
     return self._camera_bindings
 
-  def _render_egl(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> None:
+  def _render_egl(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> bool:
     """Render using EGL for direct buffer access"""
-    if self.frame is None or self.egl_texture is None:
-      return
+    if self.frame is None or self.egl_texture is None or not self.egl_texture.id:
+      return False
 
     idx = self.frame.idx
     egl_image = self.egl_images.get(idx)
@@ -295,7 +310,7 @@ class CameraView(Widget):
       if egl_image:
         self.egl_images[idx] = egl_image
       else:
-        return
+        return False
 
     # Update texture dimensions to match current frame
     self.egl_texture.width = self.frame.width
@@ -308,11 +323,13 @@ class CameraView(Widget):
     self._begin_camera_shader()
     rl.draw_texture_pro(self.egl_texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
     rl.end_shader_mode()
+    return True
 
-  def _render_textures(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> None:
+  def _render_textures(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> bool:
     """Render using texture copies"""
-    if not self.texture_y or not self.texture_uv or self.frame is None:
-      return
+    if (self.frame is None or self.texture_y is None or not self.texture_y.id
+        or self.texture_uv is None or not self.texture_uv.id):
+      return False
 
     # Update textures with new frame data
     if self._texture_needs_update:
@@ -328,6 +345,7 @@ class CameraView(Widget):
     rl.set_shader_value_texture(shader, texture1_loc, self.texture_uv)
     rl.draw_texture_pro(self.texture_y, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
     rl.end_shader_mode()
+    return True
 
   def _ensure_connection(self) -> bool:
     if not self._clients.connected(self._stream_type):

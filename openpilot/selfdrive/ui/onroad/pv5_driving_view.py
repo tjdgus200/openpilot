@@ -15,11 +15,12 @@ class DrivingView(IntEnum):
   ROAD = 1
   MAP = 2
   SPLIT = 3
-  SUMMARY = 4
-  PARKED = 5
+  DUAL_CAMERA = 4
+  SUMMARY = 5
+  PARKED = 6
 
 
-DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT)
+DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT, DrivingView.DUAL_CAMERA)
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
 INK = rl.Color(244, 247, 248, 255)
@@ -237,11 +238,8 @@ class Pv5DrivingLayout:
   @staticmethod
   def _button_rect(rect, view: DrivingView, parked: bool = False):
     scale = layout_scale(rect)
-    if parked:
-      return rl.Rectangle(rect.x + (.155 + .071 * view) * rect.width,
-                          bottom_bar_y(rect) - 33 * scale, .067 * rect.width, 66 * scale)
-    return rl.Rectangle(rect.x + (.245 + .121 * view) * rect.width,
-                        bottom_bar_y(rect) - 141 * scale,
+    return rl.Rectangle(rect.x + (.205 + .121 * view) * rect.width,
+                        bottom_bar_y(rect) - (128 if parked else 141) * scale,
                         .106 * rect.width, 66 * scale)
 
   @staticmethod
@@ -252,7 +250,13 @@ class Pv5DrivingLayout:
 
   def driver_position(self, rect, width: float, height: float) -> tuple:
     if self.parked:
-      return rect.x + 22, rect.y + rect.height - height + 2
+      x = rect.x + 22
+      leftmost = self._button_rect(rect, DISPLAY_VIEWS[0], parked=True)
+      if x + width > leftmost.x - 10:
+        # The native preview keeps its size when it fits to the left of the selector.
+        factor = max(0., (leftmost.x - x - 10) / width)
+        width, height = width * factor, height * factor
+      return x, rect.y + rect.height - height + 2, width, height
     scale = layout_scale(rect)
     width = min(width, 150 * scale)
     height = min(height, 112 * scale)
@@ -303,8 +307,8 @@ class Pv5DrivingLayout:
 
   def draw_selector(self, rect, font):
     scale = layout_scale(rect)
-    font_size = (25 if self.parked else 31) * scale
-    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '분할 화면'), strict=True):
+    font_size = 31 * scale
+    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각'), strict=True):
       box = self._button_rect(rect, view, self.parked)
       selected = view == self.selected
       rl.draw_rectangle_rounded(box, .38, 8, ACCENT if selected else SELECTOR_BG)
