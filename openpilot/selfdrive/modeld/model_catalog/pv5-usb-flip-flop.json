@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-charge-panel-flip-flop-20261130-6929682b-389748",
-  "source_commit": "6929682b8e341102dfdf51434695b10795fe3254",
+  "profile": "jetson-pv5-pack-power-flip-flop-20261201-2ecae7da-a6fb49",
+  "source_commit": "2ecae7da1b404fb9c5507f0e7fd25e0c3f366f91",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-panel-flip-flop-20261130-6929682b-389748/host.tar.gz",
-    "sha256": "3897484d5d6415b2d7d4a5af64df209309871fdbc2add4a9e6e9aec05559711b",
-    "size": 70219678
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-pack-power-flip-flop-20261201-2ecae7da-a6fb49/host.tar.gz",
+    "sha256": "a6fb49a0dd8089b5ae2fc01befcd48c5b5e80e2090147cb9b1f4ecb72da5ec95",
+    "size": 70220364
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",

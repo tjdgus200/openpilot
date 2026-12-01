@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-charge-panel-light-speed-20261130-a2b9a68a-48071b",
-  "source_commit": "a2b9a68ad4dd0402180654a458c1445cc713ef5e",
+  "profile": "jetson-pv5-pack-power-light-speed-20261201-eab263d5-ec8dbf",
+  "source_commit": "eab263d5fb02ec2da7b950744740a458e22123fb",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-charge-panel-light-speed-20261130-a2b9a68a-48071b/host.tar.gz",
-    "sha256": "48071be03c78b5b3c1a9dc895414e03ad7f62d30a10a879034e20f717d71b861",
-    "size": 70219655
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-pack-power-light-speed-20261201-eab263d5-ec8dbf/host.tar.gz",
+    "sha256": "ec8dbffb084609a935e2bbda14a1e38b90cd8ccf830579f844b38bf7188abb7e",
+    "size": 70220366
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
