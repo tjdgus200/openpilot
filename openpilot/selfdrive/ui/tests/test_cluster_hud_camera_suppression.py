@@ -125,7 +125,9 @@ def test_external_hud_skips_camera_and_model_but_retains_device_hud():
     if isinstance(node, ast.If) and _is_cluster_camera_suppressed(node.test, negated=True)
   ]
 
-  assert any(_calls(ast.Module(body=node.body, type_ignores=[]), "draw_rectangle_rec")
+  suppressed_camera = _method(ROAD_VIEW_PATH, "AugmentedRoadView", "_draw_suppressed_camera")
+  assert _calls(suppressed_camera, "draw_rectangle_rec")
+  assert any(_calls(ast.Module(body=node.body, type_ignores=[]), "_draw_suppressed_camera")
              and _calls(ast.Module(body=node.orelse, type_ignores=[]), "_render")
              for node in connected)
   assert any(_calls(node, "_switch_stream_if_needed") and _calls(node, "_update_calibration")

@@ -136,8 +136,8 @@ class AugmentedRoadView(CameraView):
     if preview_active:
       self._pv5_layout.close_selector()
     view = selected if self._using_pv5_layout else DrivingView.CAMERA
-    camera = view == DrivingView.CAMERA and (preview_active or not self._suppress_camera_for_cluster)
-    show_model = camera and not preview_active
+    camera = view in (DrivingView.CAMERA, DrivingView.SPLIT) and (preview_active or not self._suppress_camera_for_cluster)
+    show_model = camera and view == DrivingView.CAMERA and not preview_active
 
     if self._active_pv5_session and not eligible:
       self._release_pv5_views()
@@ -145,6 +145,8 @@ class AugmentedRoadView(CameraView):
     self._sync_view_resources(view, camera, show_model, now)
     if preview_active:
       self.switch_stream(WIDE_CAM if self._fov_preview.wide else ROAD_CAM)
+    elif view == DrivingView.SPLIT and camera:
+      self.switch_stream(ROAD_CAM)
     elif view == DrivingView.CAMERA:
       if preview_was_active and self._switching:
         self.switch_stream(self.stream_type)
@@ -174,22 +176,24 @@ class AugmentedRoadView(CameraView):
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
     elif view == DrivingView.SUMMARY:
       timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
-    elif view == DrivingView.ROAD:
+    elif view in (DrivingView.ROAD, DrivingView.SPLIT):
       content = self._content_rect
       reserve = 150 * layout_scale(content)
       scene = rl.Rectangle(content.x, content.y, content.width, content.height - reserve)
       rl.draw_rectangle_rec(rl.Rectangle(content.x, scene.y + scene.height, content.width, reserve), SUMMARY_BG)
+      if view == DrivingView.SPLIT:
+        left = rl.Rectangle(scene.x, scene.y, scene.width / 2, scene.height)
+        if camera:
+          rl.draw_rectangle_rec(left, rl.BLACK)
+          timing.call('camera', self._draw_split_camera, left)
+        else:
+          self._draw_suppressed_camera(left)
+        scene = rl.Rectangle(left.x + left.width, left.y, left.width, left.height)
       timing.call('road', self._pv5_road.render, scene, ui_state, now)
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
     elif not preview_active and self._suppress_camera_for_cluster:
-      rl.draw_rectangle_rec(self._content_rect, rl.BLACK)
-      if self._using_pv5_layout:
-        scale = layout_scale(self._content_rect)
-        layout_label('카메라 표시가 꺼져 있습니다', self._content_rect.x + self._content_rect.width / 2,
-                     self._content_rect.y + self._content_rect.height / 2, 40 * scale, self._pv5_font)
-        layout_label('캐럿 웹에서 콤마 카메라 표시를 켤 수 있습니다', self._content_rect.x + self._content_rect.width / 2,
-                     self._content_rect.y + self._content_rect.height / 2 + 58 * scale, 29 * scale, self._pv5_font)
+      self._draw_suppressed_camera(self._content_rect)
     else:
       # Render the base camera view
       timing.call('camera', super()._render, rect)
@@ -286,7 +290,7 @@ class AugmentedRoadView(CameraView):
       self._map_retry_after = 0.
       if self._pv5_nav is not None:
         self._deactivate_pv5_map()
-    if view in (DrivingView.ROAD, DrivingView.SUMMARY):
+    if view in (DrivingView.ROAD, DrivingView.SUMMARY, DrivingView.SPLIT):
       if self._pv5_road is None:
         from openpilot.selfdrive.ui.onroad.pv5_summary_road import Pv5RoadView
         self._pv5_road = Pv5RoadView()
@@ -310,6 +314,17 @@ class AugmentedRoadView(CameraView):
       self._camera_visible = False
       self._stream_type = ROAD_CAM
       self._calibration_frame = -1
+
+  def _draw_split_camera(self, rect: rl.Rectangle) -> None:
+    super()._render(rect, fit_frame=True)
+
+  def _draw_suppressed_camera(self, rect: rl.Rectangle) -> None:
+    rl.draw_rectangle_rec(rect, rl.BLACK)
+    if self._using_pv5_layout:
+      scale = layout_scale(rect)
+      x, y = rect.x + rect.width / 2, rect.y + rect.height / 2
+      layout_label('카메라 표시가 꺼져 있습니다', x, y, 40 * scale, self._pv5_font)
+      layout_label('캐럿 웹에서 콤마 카메라 표시를 켤 수 있습니다', x, y + 58 * scale, 29 * scale, self._pv5_font)
 
   def _draw_pv5_map(self, rect: rl.Rectangle, now: float) -> None:
     if self._pv5_nav is not None:

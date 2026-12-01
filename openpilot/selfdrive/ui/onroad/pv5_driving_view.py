@@ -13,11 +13,12 @@ class DrivingView(IntEnum):
   CAMERA = 0
   ROAD = 1
   MAP = 2
-  SUMMARY = 3
-  PARKED = 4
+  SPLIT = 3
+  SUMMARY = 4
+  PARKED = 5
 
 
-DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP)
+DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT)
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
 STOP_HOLD_SECONDS = .35
@@ -263,9 +264,9 @@ class Pv5DrivingLayout:
   def _button_rect(rect, view: DrivingView, parked: bool = False):
     scale = layout_scale(rect)
     if parked:
-      return rl.Rectangle(rect.x + (.17 + .091 * view) * rect.width,
-                          bottom_bar_y(rect) - 33 * scale, .085 * rect.width, 66 * scale)
-    return rl.Rectangle(rect.x + (.306 + .121 * view) * rect.width,
+      return rl.Rectangle(rect.x + (.155 + .071 * view) * rect.width,
+                          bottom_bar_y(rect) - 33 * scale, .067 * rect.width, 66 * scale)
+    return rl.Rectangle(rect.x + (.245 + .121 * view) * rect.width,
                         bottom_bar_y(rect) - 141 * scale,
                         .106 * rect.width, 66 * scale)
 
@@ -328,14 +329,15 @@ class Pv5DrivingLayout:
 
   def draw_selector(self, rect, font):
     scale = layout_scale(rect)
-    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도'), strict=True):
+    font_size = (25 if self.parked else 31) * scale
+    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '분할 화면'), strict=True):
       box = self._button_rect(rect, view, self.parked)
       selected = view == self.selected
       rl.draw_rectangle_rounded(box, .38, 8, ACCENT if selected else SELECTOR_BG)
       if not selected:
         rl.draw_rectangle_rounded_lines_ex(box, .38, 8, 2 * scale, DIVIDER)
       layout_label(label, box.x + box.width / 2, box.y + box.height / 2,
-                   31 * scale, font, SELECTOR_TEXT if selected else INK)
+                   font_size, font, SELECTOR_TEXT if selected else INK)
 
   def draw_summary(self, rect, state, now, font, road_view):
     rl.draw_rectangle_rec(rect, SUMMARY_BG)

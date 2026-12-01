@@ -234,6 +234,35 @@ def finish_switch(s, stream, number):
   return client
 
 
+@pytest.mark.parametrize('tici', [False, True])
+def test_fitted_camera_uses_full_frame_and_waits_for_selected_stream(tici):
+  s = load_view('onroad/cameraview.py', Factory(), [10.], tici)
+  view = s.view
+  try:
+    show_current(s, 1)
+    finish_switch(s, WIDE, 3)
+    view.switch_stream(ROAD)
+    pane = s.rl.Rectangle(10, 20, 100, 80)
+    draws = []
+    view._render_egl = view._render_textures = lambda src, dst: draws.append((src, dst))
+    view._render(pane, fit_frame=True)
+    assert not draws and s.drawn[-1] is None
+
+    # Both the full source image and destination aspect ratio survive the fit.
+    frame = view._target_client.put(4)
+    frame.width, frame.height = 160, 80
+    view._calc_frame_matrix = lambda _: pytest.fail('augmented transform used in fitted pane')
+    view._draw_frame_overlay = lambda _: pytest.fail('full-screen overlay used in fitted pane')
+    view._render(pane, fit_frame=True)
+    assert view.stream_type == ROAD and view.frame is frame
+    [(src, dst)] = draws
+    assert (src.x, src.y, src.width, src.height) == (0., 0., 160., 80.)
+    assert (dst.x, dst.y, dst.width, dst.height) == (10., 35., 100., 50.)
+  finally:
+    view.close()
+  assert not s.textures and not s.shaders and not s.images
+
+
 def test_repeated_switches_keep_two_clients_and_no_old_frame(scene):
   s = scene
   show_current(s, 1)

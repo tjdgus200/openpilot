@@ -42,7 +42,7 @@ def road_view(layer_env):
   source = Path(__file__).parents[1] / 'onroad/augmented_road_view.py'
   tree = ast.parse(source.read_text(encoding='utf-8'))
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AugmentedRoadView')
-  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources')
+  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources', '_draw_suppressed_camera')
   cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
 
   class CameraView:
@@ -53,7 +53,7 @@ def road_view(layer_env):
   app.is_recording = lambda: False
   namespace = {'CameraView': CameraView, 'ui_state': ui, 'gui_app': app, 'rl': rl, 'time': SimpleNamespace(monotonic=lambda: clock.now),
                'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock(),
-               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SUMMARY=3, PARKED=4)}
+               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SPLIT=3, SUMMARY=4, PARKED=5)}
   exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), 'exec'), namespace)
   view = namespace['AugmentedRoadView']()
   for name in ('camera', '_refresh_plot_mode', '_switch_stream_if_needed', '_update_calibration', '_draw_border_carrot',

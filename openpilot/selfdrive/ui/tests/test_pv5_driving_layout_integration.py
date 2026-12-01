@@ -59,6 +59,8 @@ def layout(monkeypatch):
   state.params = SimpleNamespace(get=params.get, get_int=lambda key: params.get(key, 0), put_int_nonblocking=params.__setitem__)
   state.params_memory = state.params
   subscriptions = []
+  camera_rects = []
+  hud_rects = []
 
   class MapSubscriber(SimpleNamespace):
     pass
@@ -98,13 +100,15 @@ def layout(monkeypatch):
     def hide_event(self):
       paint.calls.append('hide')
 
-    def _render(self, rect):
+    def _render(self, rect, *, fit_frame=False):
       paint.calls.append('camera')
+      camera_rects.append((rect, self.stream_type, fit_frame))
 
   hud = SimpleNamespace(layout_selector_visible=False, clean_layout_visible=False, user_interacting=lambda: False)
 
   def draw_hud(rect):
     paint.calls.append('hud')
+    hud_rects.append(rect)
     if hud.layout_selector_visible and (hud.clean_layout.parked or hud.clean_layout.menu_open(clock.now)):
       paint.calls.append('selector')
 
@@ -198,7 +202,7 @@ def layout(monkeypatch):
   rect = module.rl.Rectangle(0., 0., 2160., 1080.)
   return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect, preview=preview,
                          subscriptions=subscriptions, map_services=nav.MAP_SERVICES, road_instances=road_instances,
-                         road_rects=road_rects,
+                         road_rects=road_rects, camera_rects=camera_rects, hud_rects=hud_rects,
                          params=params, driving=driving, hud=hud, driver=driver)
 
 
@@ -278,6 +282,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
 @pytest.mark.parametrize('page,lat,long,stale', [
   ('camera', True, True, False),
   ('road', True, False, False),
+  ('split', True, True, False),
   ('map', False, True, False),
   ('map', True, True, True),
   ('summary', False, False, False),
@@ -302,7 +307,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   monkeypatch.setattr(driving, 'layout_label', record_label)
   monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
   monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
-  if page in ('road', 'map'):
+  if page in ('road', 'map', 'split'):
     layout.view._render(layout.rect)
     tap_view(layout, layout.module.DrivingView[page.upper()])
   if page in ('summary', 'parked'):
@@ -350,9 +355,9 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   steering = '조향 --' if stale else f"조향 {'ON' if lat else 'OFF'}"
   cruise = 'SET  크루즈 --' if stale else f"SET  크루즈 {'ON' if long else 'OFF'}"
   assert {'CPU', 'MEM', '온도', '50%', '79%', '74°C', steering, cruise}.issubset(texts)
-  choices = {'카메라', 'HUD 도로', '네이버 지도'}
+  choices = {'카메라', 'HUD 도로', '네이버 지도', '분할 화면'}
   assert choices.isdisjoint(texts)
-  assert layout.calls.index(page) < layout.calls.index('health')
+  assert layout.calls.index('road' if page == 'split' else page) < layout.calls.index('health')
   assert 'selector' not in layout.calls
   content = layout.view._content_rect
   assert len(gradients) == 1
@@ -608,6 +613,93 @@ def test_road_scene_and_compact_summary_clear_the_bottom_controls(layout):
   restored, compact = layout.road_rects[-1]
   assert not compact
   assert (restored.x, restored.y, restored.width, restored.height) == (full.x, full.y, full.width, full.height)
+
+
+def test_split_persists_through_park_and_view_recreation(layout):
+  view, modes = layout.view, layout.module.DrivingView
+  view._render(layout.rect)
+  tap_view(layout, modes.SPLIT)
+  assert layout.params['Pv5CommaDrivingView'] == 3
+
+  # A new UI reads the preference through the usual layout update path.
+  view = layout.module.AugmentedRoadView()
+  view._render(layout.rect)
+  assert view._pv5_layout.selected == modes.SPLIT
+  assert 'camera' in layout.calls and 'road' in layout.calls
+
+  sample(layout, time=100.1, gear='park', speed=0.)
+  view._render(layout.rect)
+  assert 'road_compact' in layout.calls and 'camera' not in layout.calls
+  assert layout.params['Pv5CommaDrivingView'] == 3
+  sample(layout, time=100.2)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'road' in layout.calls
+  assert 'road_compact' not in layout.calls
+
+
+@pytest.mark.parametrize('width,height', [(2160, 1080), (1500, 870)])
+def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
+  view, module = layout.view, layout.module
+  rect = module.rl.Rectangle(0, 0, width, height)
+  view._render(rect)
+  view.switch_stream(module.WIDE_CAM)
+  tap_view(layout, module.DrivingView.SPLIT)
+  assert not layout.road_instances
+  alert = layout.state.sm['selfdriveState']
+  alert.alertSize = 'full'
+  alert.alertStatus = 'critical'
+  view._render(rect)
+
+  assert layout.calls.count('camera') == layout.calls.count('road') == 1
+  assert layout.calls.count('hud') == layout.calls.count('alert') == 1
+  assert all(layout.calls.index(layer) < layout.calls.index('hud') for layer in ('camera', 'road'))
+  assert layout.calls.index('hud') < layout.calls.index('alert')
+  assert {'model', 'map', 'selector'}.isdisjoint(layout.calls)
+  assert not layout.subscriptions
+  left, stream, fit_frame = layout.camera_rects[-1]
+  right, compact = layout.road_rects[-1]
+  content = view._content_rect
+  assert stream == module.ROAD_CAM and fit_frame and not compact
+  assert left.x == content.x and left.x + left.width == right.x
+  assert left.width == right.width == content.width / 2
+  assert left.y == right.y == content.y and left.height == right.height
+  assert left.height < content.height
+  assert layout.hud_rects[-1] == content
+
+
+def test_split_camera_suppression_and_fov_preview_keep_selection(layout):
+  view, module = layout.view, layout.module
+  view._render(layout.rect)
+  tap_view(layout, module.DrivingView.SPLIT)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'road' in layout.calls
+  road = layout.road_instances[-1]
+
+  view.set_cluster_hud_connected(True, show_camera=False)
+  view._render(layout.rect)
+  assert 'release_camera' in layout.calls and 'road' in layout.calls
+  assert 'camera' not in layout.calls and road() is not None
+  assert len(layout.road_instances) == 1
+
+  layout.preview.active = layout.preview.wide = True
+  view._render(layout.rect)
+  _, stream, fit_frame = layout.camera_rects[-1]
+  assert stream == module.WIDE_CAM and not fit_frame
+  assert {'model', 'road', 'selector'}.isdisjoint(layout.calls)
+  assert road() is None
+
+  layout.preview.active = False
+  view.set_cluster_hud_connected(True, show_camera=True)
+  view._render(layout.rect)
+  _, stream, fit_frame = layout.camera_rects[-1]
+  assert stream == module.ROAD_CAM and fit_frame
+  assert 'road' in layout.calls and layout.params['Pv5CommaDrivingView'] == 3
+
+  tap_view(layout, module.DrivingView.CAMERA)
+  road = layout.road_instances[-1]
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'model' in layout.calls
+  assert not layout.camera_rects[-1][2] and road() is None
 
 
 def test_road_view_uses_fresh_model_geometry_from_shared_subscription(layout):

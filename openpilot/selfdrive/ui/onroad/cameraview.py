@@ -214,10 +214,13 @@ class CameraView(Widget):
       [0.0, 0.0, 1.0]
     ])
 
-  def _render(self, rect: rl.Rectangle):
+  def _render(self, rect: rl.Rectangle, *, fit_frame: bool = False):
     self.resume_camera()
     if self._switching:
       self._handle_switch()
+      if fit_frame and self._switching:
+        self._draw_placeholder(rect)
+        return
 
     if not self._ensure_connection():
       self._draw_placeholder(rect)
@@ -236,31 +239,30 @@ class CameraView(Widget):
       self._draw_placeholder(rect)
       return
 
-    transform = self._calc_frame_matrix(rect)
     src_rect = rl.Rectangle(0, 0, float(self.frame.width), float(self.frame.height))
     # Flip driver camera horizontally
     if self._stream_type == VisionStreamType.VISION_STREAM_DRIVER:
       src_rect.width = -src_rect.width
 
-    # Calculate scale
-    scale_x = rect.width * transform[0, 0]  # zx
-    scale_y = rect.height * transform[1, 1]  # zy
-
-    # Calculate base position (centered)
-    x_offset = rect.x + (rect.width - scale_x) / 2
-    y_offset = rect.y + (rect.height - scale_y) / 2
-
-    x_offset += transform[0, 2] * rect.width / 2
-    y_offset += transform[1, 2] * rect.height / 2
-
-    dst_rect = rl.Rectangle(x_offset, y_offset, scale_x, scale_y)
+    if fit_frame:
+      # Preserve the full sensor image, including the sides of the road.
+      scale = min(rect.width / self.frame.width, rect.height / self.frame.height)
+      width, height = self.frame.width * scale, self.frame.height * scale
+      dst_rect = rl.Rectangle(rect.x + (rect.width - width) / 2, rect.y + (rect.height - height) / 2, width, height)
+    else:
+      transform = self._calc_frame_matrix(rect)
+      width, height = rect.width * transform[0, 0], rect.height * transform[1, 1]
+      x_offset = rect.x + (rect.width - width) / 2 + transform[0, 2] * rect.width / 2
+      y_offset = rect.y + (rect.height - height) / 2 + transform[1, 2] * rect.height / 2
+      dst_rect = rl.Rectangle(x_offset, y_offset, width, height)
 
     # Render with appropriate method
     if TICI:
       self._render_egl(src_rect, dst_rect)
     else:
       self._render_textures(src_rect, dst_rect)
-    self._draw_frame_overlay(dst_rect)
+    if not fit_frame:
+      self._draw_frame_overlay(dst_rect)
 
   def _draw_frame_overlay(self, dst_rect: rl.Rectangle) -> None:
     pass
