@@ -82,6 +82,11 @@ def _draw_pv5_critical_alert(title: str, detail: str, icon_scale: float) -> None
     y += detail_line_height * scale
 
 
+def uses_pv5_critical_alert(ui_state) -> bool:
+  cp = ui_state.CP if C3_FAMILY else None
+  return cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5'
+
+
 def draw_critical_alert(ui_state) -> bool:
   now = time.monotonic()
   alert = _critical_alert(ui_state, now)
@@ -89,8 +94,7 @@ def draw_critical_alert(ui_state) -> bool:
   if alert is None:
     return False
   icon_scale = icon_scale or 1.  # Every critical cause has an immediate visible exclamation.
-  cp = ui_state.CP if C3_FAMILY else None
-  if cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
+  if uses_pv5_critical_alert(ui_state):
     _draw_pv5_critical_alert(alert[0], alert[1], icon_scale)
     return True
 

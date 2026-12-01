@@ -83,6 +83,7 @@ class UIState:
     self.lat_active: bool = False
     self.started_frame: int = 0
     self.started_time: float = 0.0
+    self.critical_alert_rendered_frame: int = -1
     self._engaged_prev: bool = False
     self._started_prev: bool = False
 
@@ -146,7 +147,7 @@ class UIState:
   def is_offroad(self) -> bool:
     return not self.started
 
-  def update(self) -> None:
+  def update(self, *, update_device: bool = True) -> None:
     self.prime_state.start()  # start thread after manager forks ui
     self.sm.update(0)
     self._update_state()
@@ -160,7 +161,8 @@ class UIState:
       clock=time.monotonic)
     if time.monotonic() - self._param_update_time > 5.0:
       self.update_params()
-    device.update()
+    if update_device:
+      device.update()
 
   def _update_state(self) -> None:
     # Handle panda states updates
@@ -301,12 +303,12 @@ class Device:
   def add_interactive_timeout_callback(self, callback: Callable):
     self._interactive_timeout_callbacks.append(callback)
 
-  def update(self):
+  def update(self, *, pv5_critical_alert_visible: bool | None = None):
     # do initial reset
     if self._interaction_time <= 0:
       self._reset_interactive_timeout()
 
-    self._update_brightness()
+    self._update_brightness(pv5_critical_alert_visible=pv5_critical_alert_visible)
     self._update_wakefulness()
 
   def set_offroad_brightness(self, brightness: int | None):
@@ -314,7 +316,7 @@ class Device:
       brightness = BACKLIGHT_OFFROAD
     self._offroad_brightness = min(max(brightness, 0), 100)
 
-  def _update_brightness(self):
+  def _update_brightness(self, *, pv5_critical_alert_visible: bool | None = None):
     clipped_brightness = self._offroad_brightness
 
     if ui_state.started and ui_state.light_sensor >= 0:
@@ -344,8 +346,12 @@ class Device:
       self._brightness_timer = 20
 
     parked_brightness = ui_state.parked_dashcam_brightness
-    parked_active = (parked_brightness > 0 and ui_state.parked_dashcam_active
-                     and ui_state.sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.critical)
+    parked_active = parked_brightness > 0 and ui_state.parked_dashcam_active
+    if parked_active:
+      if pv5_critical_alert_visible is None:
+        parked_active = ui_state.sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.critical
+      else:
+        parked_active = not pv5_critical_alert_visible
     if parked_active:
       brightness = parked_brightness
     else:
@@ -354,6 +360,9 @@ class Device:
         self._brightness_filter.x = clipped_brightness
       brightness = round(self._brightness_filter.update(clipped_brightness))
     self._parked_brightness_active = parked_active
+    # Keep the normal filter tracking its input so brightness can recover on the next frame.
+    if pv5_critical_alert_visible:
+      brightness = 100
     if not self._awake:
       brightness = 0
 

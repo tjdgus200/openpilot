@@ -448,7 +448,7 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   gate = park.ParkedDashcamRequest()
   layout = Pv5DrivingLayout(ui.params)
 
-  def tick(now, ack_stamp):
+  def tick(now, ack_stamp, *, critical_visible=False):
     clock[0] = now
     for key in ('carState', 'carControl', 'selfdriveState'):
       sm.logMonoTime[key] = now
@@ -456,8 +456,8 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
     sm.logMonoTime['parkedDashcamState'] = ack_stamp
     sm['selfdriveState'].parkedDashcamRequested = gate.update(park.parked(sm['carState'], sm['carControl']), now)
     sm['selfdriveState'].parkedDashcamBlocking = gate.blocking
-    env['update'](ui)
-    env['_update_brightness'](device)
+    env['update'](ui, update_device=False)
+    env['_update_brightness'](device, pv5_critical_alert_visible=critical_visible)
     return layout.update(ui, now * 1e-9)
 
   entry = TICK + park.PARK_ENTRY_DELAY_NS
@@ -469,8 +469,8 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   assert tick(ack, ack) == DrivingView.PARKED
   assert sent == [31]
   sm['selfdriveState'].alertStatus = 'critical'
-  assert tick(ack + TICK, ack + TICK) == DrivingView.PARKED
-  assert sent == [31, 50]
+  assert tick(ack + TICK, ack + TICK, critical_visible=True) == DrivingView.PARKED
+  assert sent == [31, 100]
   sm['selfdriveState'].alertStatus = 'normal'
   ui.parked_dashcam_brightness = 1
   assert tick(ack + 2*TICK, ack + 2*TICK) == DrivingView.PARKED

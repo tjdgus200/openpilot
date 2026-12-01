@@ -1,12 +1,15 @@
+import ast
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from openpilot import cereal
 from openpilot.cereal import log
+from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.hud_attention_icon import CRITICAL_BACKGROUND
 from openpilot.system.ui.lib import wrap_text
 
@@ -29,7 +32,7 @@ def load_ui_module(monkeypatch, name, path):
 def display(monkeypatch):
   # Rendering reads a fixture message directly and never opens vehicle IPC sockets.
   monkeypatch.setattr(cereal, 'messaging', SimpleNamespace(SubMaster=object), raising=False)
-  monkeypatch.setitem(sys.modules, 'openpilot.selfdrive.ui.ui_state', SimpleNamespace(ui_state=None))
+  monkeypatch.setitem(sys.modules, 'openpilot.selfdrive.ui.ui_state', SimpleNamespace(ui_state=None, device=None))
   load_ui_module(monkeypatch, 'openpilot.selfdrive.ui.onroad.alert_renderer', 'onroad/alert_renderer.py')
   return load_ui_module(monkeypatch, 'openpilot.selfdrive.ui.critical_alert', 'critical_alert.py')
 
@@ -50,7 +53,7 @@ def make_ui(size='small', status='critical', title='BRAKE!', detail='Risk of Col
   sm.recv_frame = {'selfdriveState': 11}
   sm.recv_time = {'selfdriveState': 100.0}
   sm.updated = {'selfdriveState': True}
-  return SimpleNamespace(started=True, started_frame=10, sm=sm,
+  return SimpleNamespace(started=True, started_frame=10, started_time=50., critical_alert_rendered_frame=-1, sm=sm,
                          CP=SimpleNamespace(carFingerprint='KIA_PV5', notCar=False))
 
 
@@ -138,7 +141,7 @@ def test_critical_text_fits_and_retains_the_reason(title, detail, expected, draw
     assert color == YELLOW
 
 
-def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_calls, monkeypatch):
+def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_calls, monkeypatch, display):
   # The app's render loop is real. Device layouts and their services are represented
   # by a fake GUI generator that records when the underlying widgets paint.
   monkeypatch.setitem(sys.modules, 'openpilot.selfdrive.ui.layouts.main', SimpleNamespace(MainLayout=lambda: None))
@@ -147,16 +150,52 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
   app = load_ui_module(monkeypatch, 'pv5_critical_app_test', 'ui.py')
 
   state = make_ui()
-  state.update = lambda: None
+  def update(*, update_device):
+    assert not update_device  # one backlight decision after composing each frame
+  state.update = update
+  backlight = []
+  gui = SimpleNamespace(frame=0, init_window=lambda _: None)
 
   def render():
     draw_calls.append(('widgets',))
     yield True
+    gui.frame += 1
     state.sm['selfdriveState'].alertStatus = 'normal'
     draw_calls.append(('widgets',))
     yield True
+    gui.frame += 1
+    # The ordinary onroad timeout remains critical at 12 s while the global
+    # fullscreen fallback has expired. Exercise the actual onroad renderer.
+    state.sm['selfdriveState'].enabled = True
+    state.sm.updated['selfdriveState'] = False
+    alerts = sys.modules['openpilot.selfdrive.ui.onroad.alert_renderer']
+    monkeypatch.setattr(alerts, 'ui_state', state)
+    monkeypatch.setattr(alerts, 'gui_app', gui)
+    monkeypatch.setattr(alerts, 'TICI', True)
+    clock = SimpleNamespace(monotonic=lambda: 112.)
+    monkeypatch.setattr(alerts, 'time', clock)
+    monkeypatch.setattr(display, 'TICI', True)
+    monkeypatch.setattr(display, 'time', clock)
+    rect = alerts.rl.Rectangle(0, 0, WIDTH, HEIGHT)
+    renderer = SimpleNamespace(get_alert=lambda sm: alerts.AlertRenderer.get_alert(None, sm),
+                               _attention_icon=SimpleNamespace(scale=lambda *_: 0),
+                               _draw_scc_popup_text=lambda *_: pytest.fail('unexpected SCC popup'),
+                               _get_alert_rect=lambda *args: rect, _draw_background=lambda *args: None,
+                               _draw_text=lambda *args, **kwargs: draw_calls.append(('onroad_alert',)))
+    alerts.AlertRenderer._render(renderer, rect)
+    yield True
+    gui.frame += 1
+    yield True  # a dialog replaces the onroad widget
+    state.sm.updated['selfdriveState'] = True
+    state.sm['selfdriveState'].alertStatus = 'critical'
+    yield False  # an unrendered frame does not request light
+    gui.frame += 1
+    state.CP.carFingerprint = 'OTHER'
+    yield True
 
-  monkeypatch.setattr(app, 'gui_app', SimpleNamespace(init_window=lambda _: None, render=render))
+  gui.render = render
+  monkeypatch.setattr(app, 'gui_app', gui)
+  monkeypatch.setattr(app, 'device', SimpleNamespace(update=lambda *, pv5_critical_alert_visible: backlight.append(pv5_critical_alert_visible)))
   monkeypatch.setattr(app, 'ui_state', state)
   monkeypatch.setattr(app, 'BIG_UI', True)
   monkeypatch.setattr(app, 'MainLayout', lambda: None)
@@ -168,7 +207,79 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
 
   app.main()
 
-  assert [call[0] for call in draw_calls] == ['widgets', 'fill', 'icon', 'text', 'text', 'widgets', 'impact']
+  assert [call[0] for call in draw_calls][:7] == ['widgets', 'fill', 'icon', 'text', 'text', 'widgets', 'impact']
+  assert ('onroad_alert',) in draw_calls
+  assert backlight == [True, False, True, False, False, None]
+
+
+@pytest.fixture
+def backlight_writer():
+  # Exercise the production Device method with a controllable in-flight hardware write.
+  commands, live = [], []
+
+  class Writer:
+    def __init__(self, *, target, args):
+      self.target, self.args = target, args
+
+    def start(self):
+      assert not live
+      live.append(self)
+
+    def is_alive(self):
+      return self in live
+
+  def complete():
+    writer = live.pop()
+    writer.target(*writer.args)
+
+  ui = make_ui(status='normal')
+  ui.light_sensor, ui.show_brightness_ratio = 100., .25
+  ui.parked_dashcam_brightness, ui.parked_dashcam_active = 7, False
+  ui.sm['wideRoadCameraState'] = SimpleNamespace(exposureValPercent=0.)
+  dev = SimpleNamespace(_offroad_brightness=50, _awake=True, _last_brightness=0, _brightness_thread=None,
+                        _brightness_filter=FirstOrderFilter(25., 2., .05), _parked_brightness_active=False,
+                        _brightness_timer=0)
+  filename = UI_DIR / 'ui_state.py'
+  tree = ast.parse(filename.read_text(encoding='utf8'))
+  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_brightness')
+  env = dict(ui_state=ui, np=np, log=log, HARDWARE=SimpleNamespace(set_screen_brightness=commands.append),
+             threading=SimpleNamespace(Thread=Writer))
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(filename), 'exec'), env)
+  return ui, dev, lambda visible: env['_update_brightness'](dev, pv5_critical_alert_visible=visible), complete, commands, live
+
+
+@pytest.mark.parametrize('mode,normal', [('manual', 25), ('auto', 80), ('park', 7)])
+def test_pv5_backlight_maximum_and_restore(backlight_writer, mode, normal):
+  ui, dev, update, complete, commands, live = backlight_writer
+  if mode == 'auto':
+    ui.show_brightness_ratio = 0
+    dev._brightness_filter.x = normal
+  ui.parked_dashcam_active = mode == 'park'
+  for visible in (False, True, True, False):
+    update(visible)
+    if live:
+      complete()
+  assert commands == [normal, 100, normal]
+
+
+def test_backlight_retries_latest_target_after_busy_write(backlight_writer):
+  ui, dev, update, complete, commands, live = backlight_writer
+  update(False)
+  update(True)  # previous normal write is still running
+  complete()
+  update(True)
+  ui.parked_dashcam_active = True
+  update(False)  # cleared while the maximum write was still in flight
+  complete()
+  update(False)
+  complete()
+  assert commands == [25, 100, 7]
+  update(True)
+  complete()
+  dev._awake = False
+  update(False)
+  complete()
+  assert commands[-1] == 0 and not live
 
 
 def test_old_critical_message_does_not_cover_new_drive_session(draw_calls, display):

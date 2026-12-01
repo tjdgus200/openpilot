@@ -8,9 +8,9 @@ from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.impact_dashcam import ImpactDashcamPrompt
-from openpilot.selfdrive.ui.critical_alert import draw_critical_alert
+from openpilot.selfdrive.ui.critical_alert import draw_critical_alert, uses_pv5_critical_alert
 
 BIG_UI = gui_app.big_ui()
 
@@ -37,9 +37,16 @@ def main():
   impact_prompt = ImpactDashcamPrompt()
 
   for rendered in gui_app.render():
-    ui_state.update()
+    ui_state.update(update_device=False)
     scheduler.update(ui_state.started)
-    if rendered and not draw_critical_alert(ui_state):
+    critical_drawn = rendered and draw_critical_alert(ui_state)
+    pv5_critical_visible = None
+    if uses_pv5_critical_alert(ui_state):
+      # The regular onroad timeout alert can outlast the fullscreen timeout layer.
+      pv5_critical_visible = (ui_state.started and rendered
+                              and (critical_drawn or ui_state.critical_alert_rendered_frame == gui_app.frame))
+    device.update(pv5_critical_alert_visible=pv5_critical_visible)
+    if rendered and not critical_drawn:
       impact_prompt.render()
 
 

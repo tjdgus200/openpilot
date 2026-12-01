@@ -166,6 +166,8 @@ class AlertRenderer(Widget):
       text_rect.width -= text_left - text_rect.x
       text_rect.x = text_left
     self._draw_text(text_rect, alert, fit_width=avoid_speed_panel)
+    if alert.status == AlertStatus.critical:
+      ui_state.critical_alert_rendered_frame = gui_app.frame
 
   def _draw_scc_popup_text(self, box, text):
     padding = box.width * 0.04
