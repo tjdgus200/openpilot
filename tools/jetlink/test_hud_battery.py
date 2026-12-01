@@ -356,8 +356,11 @@ def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypa
     assert calls == ['world', 'hud', 'vehicle_alert']
 
 
-@pytest.mark.parametrize('power,green', [(-5.5, True), (0., False), (5.5, False), (None, False)])
-def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypatch, power, green):
+@pytest.mark.parametrize('power,expected,green', [
+    (-5.5, '-5.5', True), (0., '0', False), (-.0001, '0', False),
+    (5.5, '5.5', False), (5.556, '5.56', False), (None, '--', False),
+])
+def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypatch, power, expected, green):
     ui = object.__new__(renderer.ClusterUiRenderer)
     ui.language, ui.panel_layout, ui.screen_mode = 'ko', 0, CLUSTER_SCREEN_MODE_BATTERY
     ui.theme_mode, ui.width, ui.height = 1, 1920, 480
@@ -372,7 +375,7 @@ def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypat
     state = replace(standby_state(), battery=panel_from_wire(packet_from_metrics(metrics, 10)))
     ui._draw_battery_panel(state)
     text, args = next((text, args) for text, args in texts if args[1] == 201 and text.endswith(' kW'))
-    assert text == ('-- kW' if power is None else f'{power:.2f} kW')
+    assert text == f'{expected} kW'
     assert (args[3] == (80, 235, 140)) == green
     assert not any('80%' in text for text, _ in texts)
     assert not any('5분' in text for text, _ in texts)
