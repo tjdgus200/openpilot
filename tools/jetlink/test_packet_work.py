@@ -146,6 +146,7 @@ def test_shared_status_camera_admission_rechecks_strict_lease_and_closes_worker(
   monkeypatch.setattr(protocol.time, 'monotonic', lambda: now[0])
   builder = object.__new__(protocol.SnapshotBuilder)
   builder.camera = None
+  builder.camera_preview_requested = True
   builder.params = NS(get_int=lambda _: 0, get_bool=lambda _: True)
   link = {'updated': 100., 'state': 'ready', 'peer': {'carrot_host': 'jetson'},
           'telemetry_updated': 100., 'telemetry': {'carrot_hud_connected': True}}

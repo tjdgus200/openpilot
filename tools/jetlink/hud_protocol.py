@@ -172,6 +172,7 @@ class SnapshotBuilder:
     self.host_release = selected_release(release_file)
     self.camera = None
     self.camera_retry_at = 0.
+    self.camera_preview_requested = True
     from hud_nav_map import NavPreviewPublisher
     self.nav_map = NavPreviewPublisher() if nav_map else None
     from openpilot.selfdrive.carrot.cluster.cluster_system_monitor import NetworkAddressProvider
@@ -217,9 +218,7 @@ class SnapshotBuilder:
                       link['telemetry'].get('carrot_hud_connected') is True)
     except (KeyError, TypeError, ValueError):
       host_display = False
-    # A host panel can start rendering without a camera preview. Only its
-    # fresh output heartbeat starts this worker; no panel means no allocation.
-    enabled = ((host_display or self.params.get_int('ClusterHud') == 1) and
+    enabled = (self.camera_preview_requested and (host_display or self.params.get_int('ClusterHud') == 1) and
                (self.params.get_bool('IsOnroad') or self.params.get_int('ClusterHudDebug') >= 1))
     try:
       if self.camera is not None and (not enabled or getattr(self.camera, 'closed', False)):
@@ -331,6 +330,19 @@ class SnapshotBuilder:
               self.steering_car_params = cp.as_builder()
           except (KjException, ValueError):
             pass
+      cp = getattr(self, 'steering_car_params', None)
+      self.camera_preview_requested = True
+      if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+        from openpilot.selfdrive.carrot.cluster.cluster_config import (
+          CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI,
+          CLUSTER_SCREEN_MODE_PARAM, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
+        )
+        # Use the same settings snapshot as the remote renderer. Layout 8
+        # still needs video when its driving pane has a camera background.
+        view = base64.b64decode(self.settings.get(CLUSTER_CAMERA_VIEW_MODE_PARAM, ''))
+        screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
+        self.camera_preview_requested = (cluster_camera_view_is_road_camera(view) and
+                                         screen not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI))
       yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
       if car_params != previous_car_params or yolo_enabled != previous_yolo_enabled:
         self.select_radar_context(self.steering_car_params, yolo_enabled)

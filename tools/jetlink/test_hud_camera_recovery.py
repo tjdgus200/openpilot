@@ -52,8 +52,9 @@ def builder(monkeypatch, clock):
   monkeypatch.setattr(status, 'badge', lambda *a: None)
   obj = object.__new__(protocol.SnapshotBuilder)
   settings = {'ClusterHud': 1, 'IsOnroad': True, 'ClusterHudDebug': 0}
-  obj.params = NS(get_int=lambda k: settings[k], get_bool=lambda k: settings[k])
+  obj.params = NS(get=settings.get, get_int=lambda k: settings[k], get_bool=lambda k: settings[k])
   obj.camera = None
+  obj.camera_preview_requested = True
   class SM:
     updated = dict.fromkeys(protocol.SERVICES, False)
     valid = alive = {'carState': True}
@@ -193,6 +194,60 @@ def test_disabled_and_offroad_do_not_start_preview(monkeypatch):
   start.assert_not_called()
 
 
+@pytest.mark.parametrize('camera_mode', [2, b'3', 4])
+def test_packet_preview_follows_camera_layout_changes(owned_paths, monkeypatch, camera_mode):
+  from openpilot.cereal import car
+
+  clock = fake_clock(monkeypatch)
+  children = [Child(), Child()]
+  start = Mock(side_effect=children)
+  monkeypatch.setattr(camera.subprocess, 'Popen', start)
+  obj, settings = builder(monkeypatch, clock)
+  obj.select_radar_context = Mock()  # Unrelated optional MSGQ consumer.
+  settings['CarParams'] = car.CarParams.new_message(carFingerprint='KIA_PV5', notCar=False).to_bytes()
+
+  def snapshot(*, refresh=True):
+    clock[0] = obj.next_params if refresh else obj.next_send
+    return json.loads(obj.packet())
+
+  obj.next_params = clock[0]
+  assert snapshot()['cameras'] == {}  # Missing selections use the initial battery scene.
+  settings.update(ClusterHudScreenMode=8, ClusterHudCameraViewMode=1)
+  assert snapshot()['cameras'] == {}
+  settings['ClusterHudCameraViewMode'] = camera_mode
+  assert snapshot(refresh=False)['cameras'] == {}  # Reuse the current settings between polls.
+  start.assert_not_called()
+
+  assert snapshot()['cameras'] == {}  # Start the worker; first frame is not ready yet.
+  assert start.call_count == 1
+  obj.camera.path.write_text(json.dumps({'updated': clock[0], 'cameras': {'road': 'fresh'}}))
+  assert snapshot(refresh=False)['cameras'] == {'road': 'fresh'}
+
+  settings['ClusterHudScreenMode'] = 3  # Full-screen graph suppresses even an explicit camera view.
+  assert snapshot()['cameras'] == {} and obj.camera is None and children[0].stops == 1
+  settings['ClusterHudScreenMode'] = 6  # Full-screen navigation also suppresses the world view.
+  assert snapshot()['cameras'] == {} and start.call_count == 1
+  settings['ClusterHudScreenMode'] = 8
+  assert snapshot()['cameras'] == {} and start.call_count == 2
+  settings['ClusterHudCameraViewMode'] = 0
+  assert snapshot()['cameras'] == {} and obj.camera is None and children[1].stops == 1
+
+
+@pytest.mark.parametrize('car_params', [None, NS(carFingerprint='KIA_PV5', notCar=True),
+                                        NS(carFingerprint='KIA_EV6', notCar=False)])
+def test_non_pv5_and_unknown_keep_previous_preview_admission(monkeypatch, car_params):
+  clock = fake_clock(monkeypatch)
+  obj, settings = builder(monkeypatch, clock)
+  obj.steering_car_params = car_params
+  obj.next_params = clock[0]
+  settings.update(ClusterHudScreenMode=8, ClusterHudCameraViewMode=0)
+  start = Mock(return_value=NS(latest={'road': 'legacy'}))
+  monkeypatch.setattr(camera, 'CameraPublisher', start)
+
+  assert json.loads(obj.packet())['cameras'] == {'road': 'legacy'}
+  start.assert_called_once_with()
+
+
 def test_actual_owned_exit_recovers_then_disable_reaps_child(owned_paths, monkeypatch):
   popen = subprocess.Popen
   children = []
@@ -276,7 +331,6 @@ def test_actual_owned_sigterm_ignoring_child_is_reaped(owned_paths, monkeypatch)
 
 def test_preview_loop_reuses_two_clients_and_preserves_onroad_scheduler(owned_paths, monkeypatch):
   import openpilot.common.display_scheduling as scheduling
-  import openpilot.common.params as params
   clock = [100.]
   rounds = [0]
   clients, updates = [], []
@@ -303,7 +357,7 @@ def test_preview_loop_reuses_two_clients_and_preserves_onroad_scheduler(owned_pa
   monkeypatch.setitem(sys.modules, 'msgq.visionipc', NS(VisionIpcClient=Client,
     VisionStreamType=NS(VISION_STREAM_ROAD=0, VISION_STREAM_WIDE_ROAD=2)))
   monkeypatch.setattr(scheduling, 'DisplayScheduler', lambda priority, enabled: NS(update=updates.append))
-  monkeypatch.setattr(params, 'Params', lambda: NS(get_bool=lambda key: rounds[0] < 100))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: NS(get_bool=lambda key: rounds[0] < 100)))
   monkeypatch.setattr(camera.ctypes, 'CDLL', lambda _: NS(prctl=lambda *a: None))
   monkeypatch.setattr(camera, 'os', NS(getppid=lambda: 2, replace=os.replace))
   monkeypatch.setattr(camera, 'jpeg_preview', lambda _: b'jpeg')
