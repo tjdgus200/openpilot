@@ -1,5 +1,6 @@
 """Onroad display selection and trip statistics for the PV5 comma 3/3X UI."""
 import math
+import time
 from enum import IntEnum
 
 import pyray as rl
@@ -30,6 +31,16 @@ SELECTOR_TEXT = rl.Color(17, 43, 34, 255)
 DIVIDER = rl.Color(56, 74, 82, 255)
 BAR_CLEAR = rl.Color(10, 16, 21, 0)
 BAR_DARK = rl.Color(10, 16, 21, 245)
+BAR_CLOCK_SIZE = 49
+DEVICE_STATE_MAX_AGE = 1.5
+HEALTH_UNKNOWN = rl.Color(155, 160, 165, 255)
+HEALTH_NORMAL = rl.Color(255, 255, 255, 255)
+HEALTH_CAUTION = rl.Color(255, 210, 80, 255)
+HEALTH_DANGER = rl.Color(255, 80, 80, 255)
+HEALTH_LABELS = ('CPU', 'MEM', '온도')
+CLOCK_ANCHOR = .48
+WHEEL_ANCHOR = .95
+SELECTOR_SECONDS = 5.0
 
 
 def fresh_sample(sm, name: str, started_frame: int, now: float, max_age: float):
@@ -38,6 +49,52 @@ def fresh_sample(sm, name: str, started_frame: int, now: float, max_age: float):
       and 0.0 <= now - sm.logMonoTime[name] * 1e-9 <= max_age):
     return sm[name]
   return None
+
+
+def format_pv5_clock(now: time.struct_time) -> str:
+  return f"{now.tm_hour % 12 or 12}:{now.tm_min:02d} {'AM' if now.tm_hour < 12 else 'PM'}"
+
+
+def comma_control_status(car_state, car_control) -> tuple[bool | None, bool | None]:
+  if car_state is None or car_control is None or not car_state.canValid or car_state.canTimeout:
+    return None, None
+  # longActive already accounts for openpilot ownership and longitudinal override.
+  return car_control.latActive, car_control.longActive
+
+
+def _health_field(value, unit, caution):
+  if value is None:
+    return '--', HEALTH_UNKNOWN
+  color = HEALTH_DANGER if value >= 90 else HEALTH_CAUTION if value >= caution else HEALTH_NORMAL
+  return f'{value:.0f}{unit}', color
+
+
+UNKNOWN_HEALTH = (('--', HEALTH_UNKNOWN),) * len(HEALTH_LABELS)
+
+
+class CommaHealth:
+  def __init__(self):
+    self._frame = None
+    self._fields = UNKNOWN_HEALTH
+
+  def sample(self, sm, now: float):
+    name = 'deviceState'
+    device = fresh_sample(sm, name, -1, now, DEVICE_STATE_MAX_AGE)
+    if device is None:
+      self._frame = None
+      return UNKNOWN_HEALTH
+    frame = sm.recv_frame[name]
+    if frame != self._frame:
+      cpu = [value for value in device.cpuUsagePercent if 0 <= value <= 100]
+      memory = device.memoryUsagePercent
+      temperatures = (value for value in device.cpuTempC if -50 <= value <= 200)
+      self._fields = (
+        _health_field(sum(cpu) / len(cpu) if cpu else None, '%', 80),
+        _health_field(memory if 0 <= memory <= 100 else None, '%', 80),
+        _health_field(max(temperatures, default=None), '°C', 75),
+      )
+      self._frame = frame
+    return self._fields
 
 
 class StopSummary:
@@ -115,14 +172,45 @@ def bottom_bar_y(rect):
   return rect.y + rect.height - 89 * layout_scale(rect)
 
 
-def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None):
+def _control_caption(active: bool | None) -> str:
+  if active is None:
+    return '--'
+  return 'ON' if active else 'OFF'
+
+
+def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None, *,
+                      health=(), control_status=(None, None), menu_available: bool = False):
   scale = layout_scale(rect)
   y = bottom_bar_y(rect)
   height = int(180 * scale)
   rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + rect.height - height),
                                int(rect.width), height, BAR_CLEAR, BAR_DARK)
-  layout_label(clock, rect.x + .51 * rect.width, y, 49 * scale, font)
-  x = rect.x + .635 * rect.width
+  size = BAR_CLOCK_SIZE * scale
+  if health:
+    header_y = y - 51 * scale
+    for i, (label, (value, color)) in enumerate(zip(HEALTH_LABELS, health, strict=True)):
+      x = rect.x + (.15 + .10 * i) * rect.width
+      layout_label(label, x, header_y, 24 * scale, font, MUTED)
+      layout_label(value, x, y, size, font, color)
+    clock_x = rect.x + CLOCK_ANCHOR * rect.width
+    layout_label(clock, clock_x, y, size, font)
+    if menu_available:
+      top = rl.Vector2(clock_x, header_y - 5 * scale)
+      rl.draw_line_ex(rl.Vector2(clock_x - 9 * scale, header_y + 3 * scale), top, 2 * scale, MUTED)
+      rl.draw_line_ex(top, rl.Vector2(clock_x + 9 * scale, header_y + 3 * scale), 2 * scale, MUTED)
+    speed_x = rect.x + .65 * rect.width
+    layout_label(speed, speed_x, y, 80 * scale, font)
+    layout_label(unit, speed_x + .047 * rect.width, y + 10 * scale, 30 * scale, font, MUTED, 'left_center')
+    lateral, longitudinal = control_status
+    set_x = rect.x + .82 * rect.width
+    layout_label(f'SET  크루즈 {_control_caption(longitudinal)}', set_x, header_y, 24 * scale, font, ACCENT if longitudinal else MUTED)
+    layout_label(set_speed, set_x, y, 54 * scale, font)
+    wheel_x = rect.x + WHEEL_ANCHOR * rect.width
+    layout_label(f'조향 {_control_caption(lateral)}', wheel_x, header_y, 24 * scale, font, ACCENT if lateral else MUTED)
+    return
+
+  layout_label(clock, rect.x + .51 * rect.width, y - 12 * scale, size, font)
+  x = rect.x + .668 * rect.width
   layout_label(speed, x, y, 80 * scale, font, align='right_center')
   layout_label(unit, x + 16 * scale, y + 10 * scale, 30 * scale, font, MUTED, 'left_center')
   x = rect.x + .775 * rect.width
@@ -139,6 +227,9 @@ class Pv5DrivingLayout:
     self._trip = TripSummary()
     self._started_frame = -1
     self._pressed_view = None
+    self._pressed_clock = False
+    self._selector_deadline = None
+    self.parked = False
     self.stats = (None, 0, None)
     self.park_summary_priority = False
 
@@ -152,12 +243,15 @@ class Pv5DrivingLayout:
         # A pre-update native Params build may not know this display key.
         saved = DrivingView.CAMERA
       self.selected = saved if saved in DISPLAY_VIEWS else DrivingView.CAMERA
-      self._pressed_view = None
+      self.close_selector()
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
     stopped = self._stop.update(frame, car_state, now)
     self.park_summary_priority = False
-    if getattr(state, 'parked_dashcam_active', False):
+    self.parked = getattr(state, 'parked_dashcam_active', False)
+    if self.parked:
+      if self._selector_deadline is not None:
+        self.close_selector()
       return DrivingView.PARKED
     if stopped and car_state.gearShifter == 'park':
       # Follow the same Park transition that controls inference and brightness.
@@ -166,39 +260,76 @@ class Pv5DrivingLayout:
     return DrivingView.SUMMARY if stopped else self.selected
 
   @staticmethod
-  def _button_rect(rect, view: DrivingView):
-    return rl.Rectangle(rect.x + (.17 + .091 * view) * rect.width,
-                        bottom_bar_y(rect) - 33 * layout_scale(rect),
-                        .085 * rect.width, 66 * layout_scale(rect))
+  def _button_rect(rect, view: DrivingView, parked: bool = False):
+    scale = layout_scale(rect)
+    if parked:
+      return rl.Rectangle(rect.x + (.17 + .091 * view) * rect.width,
+                          bottom_bar_y(rect) - 33 * scale, .085 * rect.width, 66 * scale)
+    return rl.Rectangle(rect.x + (.306 + .121 * view) * rect.width,
+                        bottom_bar_y(rect) - 141 * scale,
+                        .106 * rect.width, 66 * scale)
 
-  def _hit(self, rect, point):
-    for view in DISPLAY_VIEWS:
-      if rl.check_collision_point_rec(point, self._button_rect(rect, view)):
-        return view
-    return None
+  @staticmethod
+  def _clock_rect(rect):
+    scale = layout_scale(rect)
+    return rl.Rectangle(rect.x + CLOCK_ANCHOR * rect.width - 149 * scale,
+                        bottom_bar_y(rect) - 63 * scale, 298 * scale, 108 * scale)
+
+  def driver_position(self, rect, width: float, height: float) -> tuple:
+    if self.parked:
+      return rect.x + 22, rect.y + rect.height - height + 2
+    scale = layout_scale(rect)
+    width = min(width, 150 * scale)
+    height = min(height, 112 * scale)
+    return (rect.x + .05 * rect.width - width / 2, bottom_bar_y(rect) - height / 2 - 12 * scale,
+            width, height)
 
   def cancel_press(self):
     self._pressed_view = None
+    self._pressed_clock = False
 
-  def press(self, rect, point) -> bool:
-    self._pressed_view = self._hit(rect, point)
-    return self._pressed_view is not None
+  def close_selector(self):
+    self._selector_deadline = None
+    self.cancel_press()
 
-  def release(self, rect, point, params):
-    if self._pressed_view is not None and self._pressed_view == self._hit(rect, point):
-      if self.selected != self._pressed_view:
-        self.selected = self._pressed_view
+  def menu_open(self, now: float) -> bool:
+    if self._selector_deadline is not None and now >= self._selector_deadline:
+      self.close_selector()
+    return self._selector_deadline is not None
+
+  def press(self, rect, point, now: float) -> bool:
+    open_menu = self.menu_open(now)
+    if not self.parked and rl.check_collision_point_rec(point, self._clock_rect(rect)):
+      self._pressed_clock = True
+      return True
+    if self.parked or open_menu:
+      for view in DISPLAY_VIEWS:
+        if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)):
+          self._pressed_view = view
+          return True
+    self.close_selector()
+    return False
+
+  def release(self, rect, point, params, now: float):
+    open_menu = self.menu_open(now)
+    if self._pressed_clock and rl.check_collision_point_rec(point, self._clock_rect(rect)):
+      self._selector_deadline = None if open_menu else now + SELECTOR_SECONDS
+    elif (self.parked or open_menu) and self._pressed_view is not None:
+      view = self._pressed_view
+      if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)) and self.selected != view:
+        self.selected = view
         try:
           params.put_int_nonblocking(LAYOUT_PARAM, int(self.selected))
         except Exception:
           # The selected screen remains usable before the native schema is rebuilt.
           pass
+      self.close_selector()
     self.cancel_press()
 
   def draw_selector(self, rect, font):
     scale = layout_scale(rect)
     for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도'), strict=True):
-      box = self._button_rect(rect, view)
+      box = self._button_rect(rect, view, self.parked)
       selected = view == self.selected
       rl.draw_rectangle_rounded(box, .38, 8, ACCENT if selected else SELECTOR_BG)
       if not selected:

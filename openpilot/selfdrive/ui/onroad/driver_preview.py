@@ -39,7 +39,8 @@ class DriverPreview(Widget):
     self._closed = True
     self._reset_expression()
 
-  def draw_onroad(self, parent: rl.Rectangle, alert_visible: bool, position: tuple[float, float] | None = None) -> bool:
+  def draw_onroad(self, parent: rl.Rectangle, alert_visible: bool,
+                  position: tuple[float, float] | tuple[float, float, float, float] | None = None) -> bool:
     sm = ui_state.sm
     # Parent views may not call us at all while offroad.
     if self._started_frame != ui_state.started_frame:
@@ -51,7 +52,10 @@ class DriverPreview(Widget):
       return False
     x, y, width, height = preview_rect(parent.x, parent.y, parent.width, parent.height, self.compact)
     if position is not None:
-      x, y = position
+      if len(position) == 4:
+        x, y, width, height = position
+      else:
+        x, y = position
     self.render(rl.Rectangle(x, y, width, height))
     return True
 
@@ -89,6 +93,9 @@ class DriverPreview(Widget):
 
     color = {'tracking': PEARL, 'warning': WARNING, 'wheel': HANDS}.get(state.kind, UNKNOWN)
     label_h, font_size = (16, 11) if self.compact else (32, 21)
+    if not self.compact and rect.height < 180:
+      label_h *= rect.height / 180
+      font_size = max(10, round(font_size * rect.height / 180))
     scale = min(rect.width / 154, (rect.height - label_h - 8) / 90)
     cx, cy = rect.x + rect.width / 2, rect.y + (rect.height - label_h) * 0.47
     if state.kind == 'wheel':

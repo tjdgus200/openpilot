@@ -9,7 +9,10 @@ from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
-from openpilot.selfdrive.ui.onroad.pv5_driving_view import CAR_STATE_AGE, bottom_bar_y, fresh_sample, layout_scale, render_bottom_bar
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
+  ACCENT, CAR_STATE_AGE, MUTED, WHEEL_ANCHOR, CommaHealth, bottom_bar_y, comma_control_status, format_pv5_clock,
+  fresh_sample, layout_scale, render_bottom_bar,
+)
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -224,7 +227,9 @@ class HudRenderer(Widget):
 
     self._date_time_minute_key: tuple[int, int, int, int, int] | None = None
     self._date_time_text = ""
+    self._pv5_clock_text = ""
     self._date_text = ""
+    self._comma_health = CommaHealth()
 
   def _refresh_hud_params(self, now: float) -> None:
     if now < self._hud_params_next_refresh_time:
@@ -304,6 +309,7 @@ class HudRenderer(Widget):
     if (self._clean_layout is None) != (layout is None):
       self._overlay.release_during_frame()
       if layout is None:
+        self._exp_button.pv5_wheel_color = None
         self._exp_button.set_enabled(True)
     self._clean_layout = layout
 
@@ -311,6 +317,8 @@ class HudRenderer(Widget):
     """Render HUD elements to the screen."""
     self.clean_layout_visible = self.layout_selector_visible = False
     if self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
+      if self._clean_layout is not None:
+        self._clean_layout.close_selector()
       self._driving_feedback.popup_slide.reset()
       return
     now = time.monotonic()
@@ -349,21 +357,26 @@ class HudRenderer(Widget):
     speed = str(round(self.speed)) if car_state is not None and math.isfinite(self.speed) else '--'
     set_speed = ('--' if car_state is None or selfdrive_state is None or not selfdrive_state.enabled or not self.is_cruise_set
                  else str(round(self.set_speed * (1.0 if metric else KM_TO_MILE))))
-    steer = self._driving_feedback.sample(ui_state, now).steer
-    render_bottom_bar(rect, self._font_display, self._date_time_text, speed, 'km/h' if metric else 'mph', set_speed, steer)
+    parked = self._clean_layout.parked
+    steer = self._driving_feedback.sample(ui_state, now).steer if parked else None
+    health = () if parked else self._comma_health.sample(sm, now)
+    lateral, longitudinal = comma_control_status(car_state, car_control)
     self.layout_selector_visible = not self._driving_feedback.warning
-    if self.layout_selector_visible:
+    if not self.layout_selector_visible:
+      self._clean_layout.close_selector()
+    render_bottom_bar(rect, self._font_display, self._pv5_clock_text, speed, 'km/h' if metric else 'mph', set_speed, steer,
+                      health=health, control_status=(lateral, longitudinal), menu_available=self.layout_selector_visible)
+    if self.layout_selector_visible and (parked or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)
-    else:
-      self._clean_layout.cancel_press()
 
     scale = layout_scale(rect)
-    size = 92 * scale
-    center_x = rect.x + rect.width - 75 * scale
+    size = (92 if parked else 68) * scale
+    center_x = rect.x + (rect.width - 75 * scale if parked else WHEEL_ANCHOR * rect.width)
     center_y = bottom_bar_y(rect)
+    self._exp_button.pv5_wheel_color = None if parked else ACCENT if lateral else MUTED
     self._exp_button.set_enabled(self.layout_selector_visible)
     self._exp_button.render(rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size))
-    if car_control is not None and car_control.latActive:
+    if parked and car_control is not None and car_control.latActive:
       rl.draw_ring(rl.Vector2(center_x, center_y), size / 2 - 3 * scale, size / 2, 0, 360, 40, COLORS.ENGAGED)
 
     self._plot_renderer.paint(rect, self._font_display)
@@ -1184,6 +1197,7 @@ class HudRenderer(Widget):
 
     weekday = WEEKDAYS_KO[(now.tm_wday + 1) % 7]
     self._date_time_text = time.strftime("%H:%M", now)
+    self._pv5_clock_text = format_pv5_clock(now)
     self._date_text = f"{time.strftime('%m-%d', now)}({weekday})"
     self._date_time_minute_key = minute_key
 

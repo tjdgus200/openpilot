@@ -1,4 +1,5 @@
 import sys
+import time
 from types import SimpleNamespace
 from weakref import ref
 
@@ -6,7 +7,8 @@ import pytest
 
 from openpilot import cereal
 from openpilot.cereal import car, log
-from openpilot.selfdrive.ui.tests.test_pv5_critical_display import load_ui_module, make_ui
+from openpilot.selfdrive.ui.dm_preview import preview_rect
+from openpilot.selfdrive.ui.tests.test_pv5_critical_display import load_ui_module, make_ui, rgba
 from openpilot.system.ui.lib.application import MousePos
 
 
@@ -103,23 +105,28 @@ def layout(monkeypatch):
 
   def draw_hud(rect):
     paint.calls.append('hud')
-    if hud.layout_selector_visible:
+    if hud.layout_selector_visible and (hud.clean_layout.parked or hud.clean_layout.menu_open(clock.now)):
       paint.calls.append('selector')
 
   def set_clean_layout(clean_layout, *args, **kwargs):
+    if clean_layout is None and getattr(hud, 'clean_layout', None) is not None:
+      hud.clean_layout.close_selector()
+    hud.clean_layout = clean_layout
     hud.layout_selector_visible = clean_layout is not None and not alert_get_alert(None, state.sm)
     hud.clean_layout_visible = clean_layout is not None
+    if clean_layout is not None and not hud.layout_selector_visible:
+      clean_layout.close_selector()
 
   hud.render = draw_hud
   hud.set_clean_layout = set_clean_layout
   hud.set_driving_feedback_mode = paint.record('feedback')
   preview = SimpleNamespace(active=False, wide=False, update=lambda *a, **kwargs: None)
   stubs = {
-    'openpilot.common.params': SimpleNamespace(UnknownKeyName=KeyError),
+    'openpilot.common.params': SimpleNamespace(UnknownKeyName=KeyError, Params=object),
     'msgq.visionipc': SimpleNamespace(VisionStreamType=streams),
     'openpilot.selfdrive.ui.ui_state': SimpleNamespace(ui_state=state, UIStatus=SimpleNamespace(DISENGAGED=0, OVERRIDE=1, ENGAGED=2)),
     'openpilot.selfdrive.ui.widgets.pv5_dashboard': SimpleNamespace(render_dashboard=paint.record('dashboard')),
-    'openpilot.selfdrive.ui.onroad.driver_preview': SimpleNamespace(DriverPreview=lambda: SimpleNamespace(draw_onroad=paint.record('driver'))),
+    'openpilot.selfdrive.ui.onroad.driver_preview': SimpleNamespace(DriverPreview=lambda: driver),
     'openpilot.selfdrive.ui.onroad.hud_renderer': SimpleNamespace(HudRenderer=lambda: hud),
     'openpilot.selfdrive.ui.onroad.model_renderer': SimpleNamespace(ModelRenderer=lambda: SimpleNamespace(
       render=paint.record('model'), _overlay=SimpleNamespace(release_during_frame=paint.record('release_model')),
@@ -129,6 +136,7 @@ def layout(monkeypatch):
     'openpilot.selfdrive.ui.onroad.cameraview': SimpleNamespace(CameraView=CameraView),
     'openpilot.selfdrive.ui.onroad.stopped_fov_preview': SimpleNamespace(StoppedFovPreview=lambda: preview),
   }
+  driver = SimpleNamespace(draw_onroad=paint.record('driver'))
   for name, stub in stubs.items():
     monkeypatch.setitem(sys.modules, name, stub)
 
@@ -191,7 +199,186 @@ def layout(monkeypatch):
   return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect, preview=preview,
                          subscriptions=subscriptions, map_services=nav.MAP_SERVICES, road_instances=road_instances,
                          road_rects=road_rects,
-                         params=params)
+                         params=params, driving=driving, hud=hud, driver=driver)
+
+
+@pytest.mark.parametrize('hour,expected', [(0, '12:05 AM'), (1, '1:05 AM'), (11, '11:05 AM'),
+                                           (12, '12:05 PM'), (13, '1:05 PM'), (23, '11:05 PM')])
+def test_bottom_bar_clock_12_hour_boundaries(layout, hour, expected):
+  local_time = time.struct_time((2026, 12, 1, hour, 5, 0, 1, 335, -1))
+  assert layout.driving.format_pv5_clock(local_time) == expected
+
+
+@pytest.fixture
+def device_health(layout):
+  sm = layout.state.sm
+  sm['deviceState'] = SimpleNamespace(cpuUsagePercent=[0, 100], memoryUsagePercent=79, cpuTempC=[70, 74])
+  for field in ('seen', 'valid', 'alive'):
+    getattr(sm, field)['deviceState'] = True
+  sm.recv_frame['deviceState'] = 9
+  sm.recv_time['deviceState'] = 100.0
+  sm.logMonoTime['deviceState'] = 100_000_000_000
+  return layout.driving.CommaHealth(), sm
+
+
+def test_bottom_bar_health_thresholds_and_core_aggregation(device_health):
+  health, sm = device_health
+  device = sm['deviceState']
+  levels = [([0, 100], 79, [70, 74], ('50%', '79%', '74°C')),
+            ([70, 90], 80, [70, 75], ('80%', '80%', '75°C')),
+            ([80, 100], 90, [70, 90], ('90%', '90%', '90°C'))]
+  colors = []
+  for cpu, mem, chip, expected in levels:
+    device.cpuUsagePercent, device.memoryUsagePercent, device.cpuTempC = cpu, mem, chip
+    sm.recv_frame['deviceState'] += 1
+    readings = health.sample(sm, 100.0)
+    assert tuple(text for text, _ in readings) == expected
+    colors.append([rgba(color)[:3] for _, color in readings])
+  assert all(r >= 235 and g >= 235 and b >= 235 for r, g, b in colors[0])
+  assert all(r >= 235 and 180 <= g < 235 and b < 140 for r, g, b in colors[1])
+  assert all(r >= 235 and g < 120 and b < 140 for r, g, b in colors[2])
+
+
+@pytest.mark.parametrize('fault', ['unseen', 'invalid', 'dead', 'stale_receipt', 'stale_source', 'future_source'])
+def test_bottom_bar_health_invalidates_cached_readings(device_health, fault):
+  health, sm = device_health
+  assert [text for text, _ in health.sample(sm, 100.0)] == ['50%', '79%', '74°C']
+  if fault in ('unseen', 'invalid', 'dead'):
+    field = {'unseen': 'seen', 'invalid': 'valid', 'dead': 'alive'}[fault]
+    getattr(sm, field)['deviceState'] = False
+  elif fault == 'stale_receipt':
+    sm.recv_time['deviceState'] -= 2.0
+  else:
+    sm.logMonoTime['deviceState'] += -2_000_000_000 if fault == 'stale_source' else 1_000_000
+  readings = health.sample(sm, 100.0)
+  assert len(readings) == 3 and all('--' in text for text, _ in readings)
+
+
+def test_bottom_bar_health_handles_missing_sensors_independently(device_health):
+  health, sm = device_health
+  device = sm['deviceState']
+  device.cpuUsagePercent = []
+  device.cpuTempC = [float('nan'), 91.0, float('inf')]
+  readings = health.sample(sm, 100.0)
+  assert [text for text, _ in readings] == ['--', '79%', '91°C']
+  assert rgba(readings[0][1]) == (155, 160, 165, 255)
+
+
+def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
+  driving = layout.driving
+  content = driving.rl.Rectangle(30, 30, 1440, 810)
+  selector = driving.Pv5DrivingLayout()
+  _, _, dm_width, dm_height = preview_rect(content.x, content.y, content.width, content.height, compact=False)
+  dm_x, dm_y, dm_width, dm_height = selector.driver_position(content, dm_width, dm_height)
+  for view in driving.DISPLAY_VIEWS:
+    button = selector._button_rect(content, view)
+    assert dm_x + dm_width <= button.x or dm_y + dm_height <= button.y
+
+
+@pytest.mark.parametrize('page,lat,long,stale', [
+  ('camera', True, True, False),
+  ('road', True, False, False),
+  ('map', False, True, False),
+  ('map', True, True, True),
+  ('summary', False, False, False),
+  ('parked', False, False, False),
+])
+def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale):
+  health, sm = device_health
+  driving, hud = layout.driving, layout.hud
+  labels, gradients, chevron = [], [], []
+  draw_line = driving.rl.draw_line_ex
+
+  def record_line(start, end, thickness, color):
+    if rgba(color) == rgba(driving.MUTED):
+      chevron.append((start, end, thickness))
+    draw_line(start, end, thickness, color)
+
+  def record_label(text, x, y, size, _font, _color=driving.INK, align='center'):
+    labels.append((text, x, y, size, align))
+    if text == 'CPU':
+      layout.calls.append('health')
+
+  monkeypatch.setattr(driving, 'layout_label', record_label)
+  monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
+  monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
+  if page in ('road', 'map'):
+    layout.view._render(layout.rect)
+    tap_view(layout, layout.module.DrivingView[page.upper()])
+  if page in ('summary', 'parked'):
+    sample(layout, gear='park', speed=0.)
+    layout.state.parked_dashcam_active = page == 'parked'
+
+  # Keep actual HUD and bottom-row code, stubbing unrelated HUD and draw resources.
+  real_hud = load_ui_module(monkeypatch, '_pv5_strip_test_hud', 'onroad/hud_renderer.py')
+  real_hud.time = SimpleNamespace(localtime=lambda: time.struct_time((2026, 12, 1, 12, 5, 0, 1, 335, -1)), strftime=time.strftime)
+  renderer = SimpleNamespace(
+    _font_display=None, _comma_health=health, speed=36., set_speed=50., is_cruise_set=True,
+    _show_tpms=0, _date_time_minute_key=None,
+    _driving_feedback=SimpleNamespace(warning=False, sample=lambda *_: SimpleNamespace(steer=.5)),
+    _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=lambda *_: None),
+    _plot_renderer=SimpleNamespace(paint=lambda *_: None),
+    _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_: None, _draw_bleobd_badge=lambda *_: None,
+    _draw_carrot_traffic_light=lambda *_: None,
+  )
+  renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)
+  sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long)
+  sm['carState'].cruiseState.enabled = True
+  sm.seen['carControl'] = sm.valid['carControl'] = sm.alive['carControl'] = True
+  sm.recv_frame['carControl'] = 11
+  sm.recv_time['carControl'] = 99.6 if stale else 100.0
+  sm.logMonoTime['carControl'] = 100_000_000_000
+  monkeypatch.setattr(driving.rl, 'draw_ring', lambda *_: None)
+
+  def draw_hud(rect):
+    if hud.clean_layout_visible:
+      renderer._clean_layout = layout.view._pv5_layout
+      renderer._driving_feedback.warning = not hud.layout_selector_visible
+      real_hud.HudRenderer._draw_clean_layout(renderer, rect, layout.clock.now)
+
+  monkeypatch.setattr(hud, 'render', draw_hud)
+  labels.clear()
+  gradients.clear()
+  chevron.clear()
+  layout.view._render(layout.rect)
+  assert any(text == '12:05 PM' for text, *_ in labels)
+  texts = [text for text, *_ in labels]
+  if page == 'parked':
+    assert not {'CPU', 'MEM', '온도'}.intersection(texts)
+    return
+
+  steering = '조향 --' if stale else f"조향 {'ON' if lat else 'OFF'}"
+  cruise = 'SET  크루즈 --' if stale else f"SET  크루즈 {'ON' if long else 'OFF'}"
+  assert {'CPU', 'MEM', '온도', '50%', '79%', '74°C', steering, cruise}.issubset(texts)
+  choices = {'카메라', 'HUD 도로', '네이버 지도'}
+  assert choices.isdisjoint(texts)
+  assert layout.calls.index(page) < layout.calls.index('health')
+  assert 'selector' not in layout.calls
+  content = layout.view._content_rect
+  assert len(gradients) == 1
+  x, top, _, height, clear, shade = gradients[0]
+  assert x == content.x and top + height <= content.y + content.height
+  assert rgba(clear)[3] == 0 < rgba(shade)[3] < 255
+  clock_hit = layout.view._pv5_layout._clock_rect(content)
+  clock_lines = [(start, end, thickness) for start, end, thickness in chevron
+                 if abs(start.x - clock_hit.x - clock_hit.width / 2) <= 12]
+  assert len(clock_lines) == 2 and all(0 < thickness <= 3 for _, _, thickness in clock_lines)
+  for text in ('CPU', 'MEM', '온도', '12:05 PM', steering, cruise):
+    _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
+    assert content.x <= label_x <= content.x + content.width
+    assert top <= label_y <= top + height
+
+  open_view_menu(layout)
+  labels.clear()
+  layout.view._render(layout.rect)
+  assert choices.issubset(text for text, *_ in labels)
+
+  sm['selfdriveState'].alertStatus = 'critical'
+  sm['selfdriveState'].alertSize = 'full'
+  labels.clear()
+  layout.view._render(layout.rect)
+  assert layout.calls.index('health') < layout.calls.index('alert')
+  assert choices.isdisjoint(text for text, *_ in labels)
 
 
 def sample(layout, *, time=100., speed=10., raw_speed=None, gear='drive', standstill=False):
@@ -205,12 +392,26 @@ def sample(layout, *, time=100., speed=10., raw_speed=None, gear='drive', stands
   state.logMonoTime['carState'] = round((time - .001) * 1e9)
 
 
-def tap_view(layout, selection):
-  view = layout.view
-  box = view._pv5_layout._button_rect(view._content_rect, selection)
-  point = MousePos(box.x + box.width / 2, box.y + box.height / 2)
+def box_center(box):
+  return MousePos(box.x + box.width / 2, box.y + box.height / 2)
+
+
+def tap(view, point):
   view._handle_mouse_press(point)
   view._handle_mouse_release(point)
+
+
+def open_view_menu(layout):
+  view, selector = layout.view, layout.view._pv5_layout
+  tap(view, box_center(selector._clock_rect(view._content_rect)))
+  assert selector.menu_open(layout.clock.now)
+
+
+def tap_view(layout, selection):
+  view, selector = layout.view, layout.view._pv5_layout
+  if not selector.parked and not selector.menu_open(layout.clock.now):
+    open_view_menu(layout)
+  tap(view, box_center(selector._button_rect(view._content_rect, selection, selector.parked)))
 
 
 def test_unreadable_session_params_retry_without_interrupting_camera(layout, monkeypatch):
@@ -226,7 +427,7 @@ def test_unreadable_session_params_retry_without_interrupting_camera(layout, mon
   assert 'camera' in layout.calls and 'selector' not in layout.calls
   layout.state.sm.seen['carParams'] = True
   layout.view._render(layout.rect)
-  assert 'selector' in layout.calls
+  open_view_menu(layout)
 
 
 def test_map_memory_failure_preserves_alerts_and_rate_limits_recovery(layout, monkeypatch):
@@ -259,7 +460,7 @@ def test_map_memory_failure_preserves_alerts_and_rate_limits_recovery(layout, mo
   sample(layout, time=100.1)
   view._render(layout.rect)
   assert attempts == [100.]
-  assert 'selector' in layout.calls
+  assert 'selector' not in layout.calls
 
   retry = 100. + layout.module.MAP_RETRY_SECONDS
   sample(layout, time=retry)
@@ -279,7 +480,7 @@ def test_map_memory_failure_preserves_alerts_and_rate_limits_recovery(layout, mo
 def test_camera_map_and_automatic_stop_summary(layout):
   view = layout.view
   view._render(layout.rect)
-  assert 'camera' in layout.calls and 'selector' in layout.calls
+  assert 'camera' in layout.calls and 'selector' not in layout.calls
   tap_view(layout, layout.module.DrivingView.MAP)
   view._render(layout.rect)
   assert 'map' in layout.calls and 'camera' not in layout.calls and 'model' not in layout.calls
@@ -391,15 +592,16 @@ def test_road_scene_and_compact_summary_clear_the_bottom_controls(layout):
   tap_view(layout, layout.module.DrivingView.ROAD)
   view._render(layout.rect)
   full, compact = layout.road_rects[-1]
-  button = view._pv5_layout._button_rect(view._content_rect, layout.module.DrivingView.ROAD)
+  content = view._content_rect
+  footer_top = layout.driving.bottom_bar_y(content) - 51 * layout.driving.layout_scale(content)
   assert not compact
-  assert full.y + full.height < button.y
+  assert full.y + full.height < footer_top
 
   sample(layout, time=100.25, gear='park', speed=0.)
   view._render(layout.rect)
   summary, compact = layout.road_rects[-1]
   assert compact
-  assert summary.y + summary.height < button.y
+  assert summary.y + summary.height < footer_top
 
   sample(layout, time=100.5, speed=1.)
   view._render(layout.rect)
@@ -434,6 +636,7 @@ def test_road_view_uses_fresh_model_geometry_from_shared_subscription(layout):
 def test_selector_requires_release_on_same_button_and_leaves_other_taps_alone(layout):
   view = layout.view
   view._render(layout.rect)
+  open_view_menu(layout)
   box = view._pv5_layout._button_rect(view._content_rect, layout.module.DrivingView.MAP)
   inside, outside = MousePos(box.x + box.width / 2, box.y + box.height / 2), MousePos(80, 500)
   view._handle_mouse_press(inside)
@@ -444,6 +647,39 @@ def test_selector_requires_release_on_same_button_and_leaves_other_taps_alone(la
   view._handle_mouse_press(outside)
   view._handle_mouse_release(outside)
   assert 'click' in layout.calls
+
+
+@pytest.mark.parametrize('end', ['selection', 'outside', 'timeout', 'alert', 'preview'])
+def test_clock_menu_is_opt_in_and_closes_on_invalidation(layout, end):
+  view, selector = layout.view, layout.view._pv5_layout
+  view._render(layout.rect)
+  assert 'selector' not in layout.calls
+  hidden_map = box_center(selector._button_rect(view._content_rect, layout.driving.DrivingView.MAP))
+  tap(view, hidden_map)
+  assert selector.selected == layout.driving.DrivingView.CAMERA
+
+  view._render(layout.rect)
+  open_view_menu(layout)
+  assert 'click' not in layout.calls
+  view._render(layout.rect)
+  assert 'selector' in layout.calls
+  if end == 'selection':
+    tap_view(layout, layout.driving.DrivingView.ROAD)
+    assert selector.selected == layout.driving.DrivingView.ROAD
+    assert layout.params['Pv5CommaDrivingView'] == layout.driving.DrivingView.ROAD
+  elif end == 'outside':
+    tap(view, MousePos(80, 500))
+    assert selector.selected == layout.driving.DrivingView.CAMERA
+  elif end == 'timeout':
+    sample(layout, time=106.0)
+  elif end == 'alert':
+    layout.state.sm['selfdriveState'].alertStatus = 'critical'
+    layout.state.sm['selfdriveState'].alertSize = 'full'
+  else:
+    layout.preview.active = layout.preview.wide = True
+
+  view._render(layout.rect)
+  assert 'selector' not in layout.calls and not selector.menu_open(layout.clock.now)
 
 
 @pytest.mark.parametrize('bad_input', ['invalid', 'dead', 'old_session', 'stale_receipt', 'stale_source'])
@@ -494,7 +730,7 @@ def test_connected_jetson_keeps_map_summary_and_alerts(layout, show_camera):
   view._render(layout.rect)
   assert ('camera' in layout.calls) == show_camera
   assert ('model' in layout.calls) == show_camera
-  assert 'selector' in layout.calls
+  assert 'selector' not in layout.calls
   if not show_camera:
     assert 'rectangle' in layout.calls
   tap_view(layout, layout.module.DrivingView.MAP)
@@ -511,7 +747,7 @@ def test_connected_jetson_keeps_map_summary_and_alerts(layout, show_camera):
   alert.alertStatus = 'normal'
   alert.alertSize = 'none'
   layout.view._render(layout.rect)
-  assert 'summary' in layout.calls and 'selector' in layout.calls and 'alert' not in layout.calls
+  assert 'summary' in layout.calls and 'selector' not in layout.calls and 'alert' not in layout.calls
 
 
 @pytest.mark.parametrize('gear', ['park', 'drive'])

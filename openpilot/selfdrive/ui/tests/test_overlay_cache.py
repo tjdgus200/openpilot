@@ -53,7 +53,7 @@ def road_view(layer_env):
   app.is_recording = lambda: False
   namespace = {'CameraView': CameraView, 'ui_state': ui, 'gui_app': app, 'rl': rl, 'time': SimpleNamespace(monotonic=lambda: clock.now),
                'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock(),
-               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SUMMARY=3)}
+               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SUMMARY=3, PARKED=4)}
   exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), 'exec'), namespace)
   view = namespace['AugmentedRoadView']()
   for name in ('camera', '_refresh_plot_mode', '_switch_stream_if_needed', '_update_calibration', '_draw_border_carrot',

@@ -6,12 +6,22 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
 
 
+def draw_pv5_wheel(x: float, y: float, radius: float, color: rl.Color):
+  width = radius * .11
+  center = rl.Vector2(x, y)
+  rl.draw_ring(center, radius - width, radius, 0, 360, 24, color)
+  rl.draw_circle_v(center, radius * .23, color)
+  for dx, dy in ((-.86, -.16), (.86, -.16), (0, .87)):
+    rl.draw_line_ex(center, rl.Vector2(x + dx * radius, y + dy * radius), width, color)
+
+
 class ExpButton(Widget):
   def __init__(self, button_size: int, icon_size: int):
     super().__init__()
     self._params = Params()
     self._experimental_mode: bool = False
     self._engageable: bool = False
+    self.pv5_wheel_color: rl.Color | None = None
 
     # State hold mechanism
     self._hold_duration = 2.0  # seconds
@@ -49,7 +59,12 @@ class ExpButton(Widget):
 
     self._white_color.a = 180 if self.is_pressed or not self._engageable else 255
 
-    texture = self._txt_exp if self._held_or_actual_mode() else self._txt_wheel
+    experimental = self._held_or_actual_mode()
+    if not experimental and self.pv5_wheel_color is not None:
+      draw_pv5_wheel(center_x, center_y, self._rect.width * .39, self.pv5_wheel_color)
+      return
+
+    texture = self._txt_exp if experimental else self._txt_wheel
     rl.draw_circle(center_x, center_y, self._rect.width / 2, self._black_bg)
     scale = self._rect.width / self._button_size
     rl.draw_texture_ex(texture, rl.Vector2(center_x - texture.width * scale / 2, center_y - texture.height * scale / 2),

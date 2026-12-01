@@ -6,6 +6,7 @@ from openpilot.cereal import car, log, messaging
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
+from openpilot.selfdrive.ui.dm_preview import preview_rect
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
@@ -132,6 +133,8 @@ class AugmentedRoadView(CameraView):
       self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
     preview_active = self._fov_preview.active and not preview_suppressed
     self._using_pv5_layout = eligible and not preview_active
+    if preview_active:
+      self._pv5_layout.close_selector()
     view = selected if self._using_pv5_layout else DrivingView.CAMERA
     camera = view == DrivingView.CAMERA and (preview_active or not self._suppress_camera_for_cluster)
     show_model = camera and not preview_active
@@ -214,7 +217,9 @@ class AugmentedRoadView(CameraView):
     alert_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
     if self._hud_renderer.clean_layout_visible:
-      dm_position = (self._content_rect.x + 22, self._content_rect.y + self._content_rect.height - 178)
+      content = self._content_rect
+      _, _, dm_width, dm_height = preview_rect(content.x, content.y, content.width, content.height, compact=False)
+      dm_position = self._pv5_layout.driver_position(content, dm_width, dm_height)
       timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible, dm_position)
     else:
       timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible)
@@ -329,7 +334,7 @@ class AugmentedRoadView(CameraView):
     if self._active_pv5_session:
       self._sync_view_resources(DrivingView.CAMERA, False, False, time.monotonic())
       self._active_pv5_session = self._using_pv5_layout = False
-      self._pv5_layout.cancel_press()
+      self._pv5_layout.close_selector()
       self._hud_renderer.set_clean_layout(None)
 
   def hide_event(self):
@@ -343,9 +348,11 @@ class AugmentedRoadView(CameraView):
 
   def _handle_mouse_press(self, mouse_pos):
     self._pv5_layout.cancel_press()
-    if self._hud_renderer.layout_selector_visible and self._pv5_layout.press(self._content_rect, mouse_pos):
+    if self._hud_renderer.user_interacting():
       return
-    if not self._hud_renderer.user_interacting() and self._click_callback is not None:
+    if self._hud_renderer.layout_selector_visible and self._pv5_layout.press(self._content_rect, mouse_pos, time.monotonic()):
+      return
+    if self._click_callback is not None:
       self._click_callback()
 
   def close(self):
@@ -363,7 +370,7 @@ class AugmentedRoadView(CameraView):
 
   def _handle_mouse_release(self, mouse_pos):
     if self._hud_renderer.layout_selector_visible:
-      self._pv5_layout.release(self._content_rect, mouse_pos, ui_state.params)
+      self._pv5_layout.release(self._content_rect, mouse_pos, ui_state.params, time.monotonic())
     else:
       self._pv5_layout.cancel_press()
 
