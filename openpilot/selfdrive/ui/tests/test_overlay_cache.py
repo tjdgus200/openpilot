@@ -42,7 +42,8 @@ def road_view(layer_env):
   source = Path(__file__).parents[1] / 'onroad/augmented_road_view.py'
   tree = ast.parse(source.read_text(encoding='utf-8'))
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AugmentedRoadView')
-  cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ('set_cluster_hud_connected', '_render')]
+  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources')
+  cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
 
   class CameraView:
     def _render(self, rect):
@@ -51,7 +52,8 @@ def road_view(layer_env):
   ui = SimpleNamespace(started=True, CP=None, sm={})
   app.is_recording = lambda: False
   namespace = {'CameraView': CameraView, 'ui_state': ui, 'gui_app': app, 'rl': rl, 'time': SimpleNamespace(monotonic=lambda: clock.now),
-               'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock()}
+               'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock(),
+               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SUMMARY=3)}
   exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), 'exec'), namespace)
   view = namespace['AugmentedRoadView']()
   for name in ('camera', '_refresh_plot_mode', '_switch_stream_if_needed', '_update_calibration', '_draw_border_carrot',
@@ -60,11 +62,16 @@ def road_view(layer_env):
   view.stream_type = 0
   view.available_streams = {0, 1}
   view._suppress_camera_for_cluster = False
+  # These regressions cover the legacy overlay caches. PV5 mode ownership and
+  # its clean HUD are covered by the driving-layout integration suite.
+  view._pv5_comma_device = view._active_pv5_session = False
+  view._pv5_nav = view._pv5_road = None
   view._fov_preview = SimpleNamespace(active=False, update=Mock())
   view._render_diagnostics = SimpleNamespace(enabled=False, start=Mock(), finish=Mock(), call=lambda _, draw, *args: draw(*args))
   view._plot_mode = 0
   view.model_renderer = SimpleNamespace(_overlay=module.OverlayLayer(0))
-  view._hud_renderer = SimpleNamespace(_overlay=module.OverlayLayer(1), set_driving_feedback_mode=Mock())
+  view._hud_renderer = SimpleNamespace(_overlay=module.OverlayLayer(1), set_driving_feedback_mode=Mock(),
+                                      set_clean_layout=Mock(), clean_layout_visible=False)
   for renderer in (view.model_renderer, view._hud_renderer):
     renderer.paint = Mock()
     renderer.render = Mock(side_effect=lambda rect, r=renderer: r._overlay.draw(rect, r.paint, 'steady'))

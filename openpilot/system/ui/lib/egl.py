@@ -1,5 +1,6 @@
 import os
 import cffi
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from openpilot.common.swaglog import cloudlog
@@ -20,6 +21,14 @@ EGL_EXTENSIONS = 0x3055
 EGL_NOT_INITIALIZED = 0x3001
 GL_TEXTURE0 = 0x84C0
 GL_TEXTURE_EXTERNAL_OES = 0x8D65
+GL_TEXTURE_BINDING_EXTERNAL_OES = 0x8D67
+GL_ACTIVE_TEXTURE = 0x84E0
+GL_TEXTURE_MAG_FILTER = 0x2800
+GL_TEXTURE_MIN_FILTER = 0x2801
+GL_TEXTURE_WRAP_S = 0x2802
+GL_TEXTURE_WRAP_T = 0x2803
+GL_LINEAR = 0x2601
+GL_CLAMP_TO_EDGE = 0x812F
 
 # DRM Format for NV12
 DRM_FORMAT_NV12 = 842094158
@@ -31,6 +40,12 @@ class EGLImage:
 
   egl_image: Any
   fd: int
+
+
+@dataclass(frozen=True)
+class ExternalTexture:
+  name: int
+  context: Any
 
 
 @dataclass
@@ -152,6 +167,7 @@ def init_egl() -> bool:
       typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum target, GLeglImageOES image);
 
       EGLDisplay eglGetCurrentDisplay(void);
+      EGLContext eglGetCurrentContext(void);
       EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor);
       const char *eglQueryString(EGLDisplay dpy, EGLint name);
       void *eglGetProcAddress(const char *procname);
@@ -163,6 +179,11 @@ def init_egl() -> bool:
       void glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image);
       void glBindTexture(GLenum target, unsigned int texture);
       void glActiveTexture(GLenum texture);
+      void glGenTextures(int n, unsigned int *textures);
+      void glDeleteTextures(int n, const unsigned int *textures);
+      void glTexParameteri(GLenum target, GLenum pname, int param);
+      void glGetIntegerv(GLenum pname, int *data);
+      GLenum glGetError(void);
     """)
 
     # Load libraries
@@ -285,3 +306,68 @@ def bind_egl_image_to_texture(texture_id: int, egl_image: EGLImage) -> None:
   _egl.active_texture(GL_TEXTURE0)
   _egl.bind_texture(GL_TEXTURE_EXTERNAL_OES, texture_id)
   _egl.image_target_texture(GL_TEXTURE_EXTERNAL_OES, egl_image.egl_image)
+
+
+@contextmanager
+def use_external_texture(texture: ExternalTexture):
+  """Bind an OES-only name to unit 0 and restore the caller's binding."""
+  if not _egl.initialized or _egl.egl_lib.eglGetCurrentContext() != texture.context:
+    raise RuntimeError("External texture EGL context is not current")
+  gl = _egl.gles_lib
+  # Prior draw paths may leave an error flag. Attribute errors to this binding.
+  for _ in range(16):
+    if not gl.glGetError():
+      break
+  active, binding = _egl.ffi.new("int *"), _egl.ffi.new("int *")
+  gl.glGetIntegerv(GL_ACTIVE_TEXTURE, active)
+  _egl.active_texture(GL_TEXTURE0)
+  gl.glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, binding)
+  try:
+    _egl.bind_texture(GL_TEXTURE_EXTERNAL_OES, texture.name)
+    if gl.glGetError():
+      raise RuntimeError("Unable to bind external texture")
+    yield
+  finally:
+    _egl.active_texture(GL_TEXTURE0)
+    _egl.bind_texture(GL_TEXTURE_EXTERNAL_OES, binding[0])
+    _egl.active_texture(active[0])
+
+
+def create_external_texture() -> ExternalTexture | None:
+  """Allocate an unused GL name; its first target must be EXTERNAL_OES."""
+  if not init_egl():
+    return None
+  context = _egl.egl_lib.eglGetCurrentContext()
+  if context == _egl.NO_CONTEXT:
+    return None
+  gl = _egl.gles_lib
+  name = _egl.ffi.new("unsigned int *")
+  gl.glGenTextures(1, name)
+  if not name[0]:
+    return None
+  texture = ExternalTexture(name[0], context)
+  try:
+    with use_external_texture(texture):
+      for pname, value in ((GL_TEXTURE_MIN_FILTER, GL_LINEAR), (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                           (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)):
+        gl.glTexParameteri(GL_TEXTURE_EXTERNAL_OES, pname, value)
+      if gl.glGetError():
+        raise RuntimeError("Unable to configure external texture")
+    return texture
+  except RuntimeError:
+    destroy_external_texture(texture)
+    return None
+
+
+def set_external_texture_image(texture: ExternalTexture, image: EGLImage) -> None:
+  with use_external_texture(texture):
+    _egl.image_target_texture(GL_TEXTURE_EXTERNAL_OES, image.egl_image)
+    if _egl.gles_lib.glGetError():
+      raise RuntimeError("Unable to attach EGL image to external texture")
+
+
+def destroy_external_texture(texture: ExternalTexture) -> None:
+  # A destroyed context already retired its textures. A different current
+  # context can have another texture using the same numeric name.
+  if _egl.initialized and _egl.egl_lib.eglGetCurrentContext() == texture.context:
+    _egl.gles_lib.glDeleteTextures(1, _egl.ffi.new("unsigned int *", texture.name))

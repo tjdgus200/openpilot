@@ -2,7 +2,7 @@ from openpilot.selfdrive.ui.widgets.pv5_dashboard import render_dashboard
 import time
 import numpy as np
 import pyray as rl
-from openpilot.cereal import log, messaging
+from openpilot.cereal import car, log, messaging
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
@@ -11,10 +11,12 @@ from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, fresh_sample, layout_label, layout_scale
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
-from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.hardware import HARDWARE, TICI
+from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
@@ -35,11 +37,14 @@ BORDER_COLORS = {
 WIDE_CAM_MAX_SPEED = 10.0  # m/s (22 mph)
 ROAD_CAM_MIN_SPEED = 15.0  # m/s (34 mph)
 INF_POINT = np.array([1000.0, 0.0, 0.0])
+MAP_RETRY_SECONDS = 5.0
+MAP_BACKEND_ERRORS = (ImportError, OSError, MemoryError, RuntimeError)
 
 
 class AugmentedRoadView(CameraView):
   def __init__(self, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_ROAD):
-    super().__init__("camerad", stream_type, model_daylight=True)
+    self._pv5_comma_device = TICI and HARDWARE.get_device_type() in ('tici', 'tizi')
+    super().__init__("camerad", stream_type, model_daylight=True, lazy=self._pv5_comma_device)
     self._fov_preview = StoppedFovPreview()
     self._set_placeholder_color(BORDER_COLORS[UIStatus.DISENGAGED])
 
@@ -51,12 +56,23 @@ class AugmentedRoadView(CameraView):
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
     self._suppress_camera_for_cluster = False
+    self._pv5_layout = Pv5DrivingLayout()
+    self._pv5_nav = None
+    self._map_retry_after = 0.
+    self._pv5_road = None
+    self._pv5_font = gui_app.font(FontWeight.DISPLAY) if self._pv5_comma_device else None
+    self._using_pv5_layout = False
+    self._active_pv5_session = False
+    self._camera_visible = False
+    self._identity_frame = -1
+    self._identity_from_param = False
+    self._identity_check_after = 0.
+    self._calibration_frame = -1
 
-    self.model_renderer = ModelRenderer()
+    self.model_renderer = None
     self._render_diagnostics = RenderDiagnostics('ui')
     self._hud_renderer = HudRenderer()
     self._overlay_state = OverlayState()
-    self.model_renderer._overlay_state = self._overlay_state
     self._hud_renderer._overlay_state = self._overlay_state
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverPreview()
@@ -83,17 +99,19 @@ class AugmentedRoadView(CameraView):
   def set_cluster_hud_connected(self, connected: bool, show_camera: bool = False) -> None:
     was_hidden = self._suppress_camera_for_cluster
     self._suppress_camera_for_cluster = connected and not show_camera
-    if self._suppress_camera_for_cluster and not was_hidden:
+    if self._suppress_camera_for_cluster and not was_hidden and self.model_renderer is not None:
       cp = ui_state.CP
       if cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
         self.model_renderer._overlay.release_during_frame()
 
   def _render(self, rect):
     # plotMode 갱신(가끔 파일 읽기)은 drawTime 창 밖에서 — total을 오염시키지 않는다
-    self._refresh_plot_mode(time.monotonic())
+    now = time.monotonic()
+    self._refresh_plot_mode(now)
     # Only render when system is started to avoid invalid data access
     start_draw = time.monotonic() if self._render_diagnostics.enabled else 0.0
     if not ui_state.started:
+      self._release_pv5_views()
       return
     timing = self._render_diagnostics
     timing.start()
@@ -103,10 +121,26 @@ class AugmentedRoadView(CameraView):
     cam_ms = model_ms = ds_ms = hud_ms = alert_ms = extras_ms = 0.0
 
     preview_was_active = self._fov_preview.active
-    self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
+    eligible = self._use_pv5_layout(now)
+    sm = ui_state.sm
+    if eligible:
+      # The explicit preview may activate while camera-mode buffers are absent.
+      self._fov_preview.update(ui_state, sm.alive['roadCameraState'], sm.alive['wideRoadCameraState'], explicit_only=True)
+    else:
+      self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
+    self._using_pv5_layout = eligible and not self._fov_preview.active
+    selected = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
+    view = selected if self._using_pv5_layout else DrivingView.CAMERA
+    camera = view == DrivingView.CAMERA and (self._fov_preview.active or not self._suppress_camera_for_cluster)
+    show_model = camera and not self._fov_preview.active
+
+    if self._active_pv5_session and not eligible:
+      self._release_pv5_views()
+    self._active_pv5_session = eligible
+    self._sync_view_resources(view, camera, show_model, now)
     if self._fov_preview.active:
       self.switch_stream(WIDE_CAM if self._fov_preview.wide else ROAD_CAM)
-    else:
+    elif view == DrivingView.CAMERA:
       if preview_was_active and self._switching:
         self.switch_stream(self.stream_type)
       if not self._suppress_camera_for_cluster:
@@ -131,16 +165,33 @@ class AugmentedRoadView(CameraView):
     )
 
     _t = time.monotonic() if timing.enabled else 0.0
-    if not self._fov_preview.active and self._suppress_camera_for_cluster:
+    if view == DrivingView.SUMMARY:
+      timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
+    elif view == DrivingView.ROAD:
+      content = self._content_rect
+      reserve = 150 * layout_scale(content)
+      scene = rl.Rectangle(content.x, content.y, content.width, content.height - reserve)
+      rl.draw_rectangle_rec(rl.Rectangle(content.x, scene.y + scene.height, content.width, reserve), SUMMARY_BG)
+      timing.call('road', self._pv5_road.render, scene, ui_state, now)
+    elif view == DrivingView.MAP:
+      timing.call('map', self._draw_pv5_map, self._content_rect, now)
+    elif not self._fov_preview.active and self._suppress_camera_for_cluster:
       rl.draw_rectangle_rec(self._content_rect, rl.BLACK)
+      if self._using_pv5_layout:
+        scale = layout_scale(self._content_rect)
+        layout_label('카메라 표시가 꺼져 있습니다', self._content_rect.x + self._content_rect.width / 2,
+                     self._content_rect.y + self._content_rect.height / 2, 40 * scale, self._pv5_font)
+        layout_label('캐럿 웹에서 콤마 카메라 표시를 켤 수 있습니다', self._content_rect.x + self._content_rect.width / 2,
+                     self._content_rect.y + self._content_rect.height / 2 + 58 * scale, 29 * scale, self._pv5_font)
     else:
       # Render the base camera view
       timing.call('camera', super()._render, rect)
     cam_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
-    self._overlay_state.update(ui_state, self.client, self.stream_type, self._suppress_camera_for_cluster)
+    if show_model or not self._using_pv5_layout:
+      self._overlay_state.update(ui_state, self.client, self.stream_type, self._suppress_camera_for_cluster)
 
-    if not self._fov_preview.active and not self._suppress_camera_for_cluster:
+    if view == DrivingView.CAMERA and not self._fov_preview.active and not self._suppress_camera_for_cluster:
       # Draw the model overlay only with the camera view
       _t = time.monotonic() if timing.enabled else 0.0
       timing.call('model', self.model_renderer.render, self._content_rect)
@@ -149,6 +200,7 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_driving_feedback_mode(
       large=self._suppress_camera_for_cluster and not self._fov_preview.active, warning=alert_visible,
     )
+    self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
     _t = time.monotonic() if timing.enabled else 0.0
     render_dashboard(self._content_rect, onroad=True, alert=alert_visible)
     timing.call('hud', self._hud_renderer.render, self._content_rect)  # includes plot when enabled
@@ -157,7 +209,11 @@ class AugmentedRoadView(CameraView):
     timing.call('alert', self.alert_renderer.render, self._content_rect)
     alert_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
-    timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible)
+    if self._hud_renderer.clean_layout_visible:
+      dm_position = (self._content_rect.x + 22, self._content_rect.y + self._content_rect.height - 178)
+      timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible, dm_position)
+    else:
+      timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible)
     ds_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # Custom UI extension point - add custom overlays here
@@ -186,20 +242,126 @@ class AugmentedRoadView(CameraView):
     self._pm.send('uiDebug', msg)
     timing.finish()
 
-  def _handle_mouse_press(self, _):
+  def _use_pv5_layout(self, now: float) -> bool:
+    if not self._pv5_comma_device:
+      return False
+    frame = ui_state.started_frame
+    if frame != self._identity_frame:
+      self._identity_frame = frame
+      self._identity_from_param = False
+      self._identity_check_after = 0.
+    # Start from the session-scoped Param written by card before its first
+    # low-rate CarParams message. The manager clears this key at ride start.
+    cp = fresh_sample(ui_state.sm, 'carParams', frame, now, 60.)
+    if cp is not None:
+      self._identity_from_param = not cp.notCar and cp.carFingerprint == 'KIA_PV5'
+    elif now >= self._identity_check_after:
+      self._identity_check_after = now + 1.
+      try:
+        data = ui_state.params.get('CarParams')
+        cp = messaging.log_from_bytes(data, car.CarParams) if data else None
+        self._identity_from_param = cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5'
+      except Exception:
+        self._identity_from_param = False
+    return self._identity_from_param
+
+  def _sync_view_resources(self, view, camera: bool, model: bool, now: float) -> None:
+    if view == DrivingView.MAP:
+      if self._pv5_nav is None and now >= self._map_retry_after:
+        try:
+          from openpilot.selfdrive.ui.onroad.pv5_navigation_view import Pv5NavigationView
+          self._pv5_nav = Pv5NavigationView()
+        except MAP_BACKEND_ERRORS:
+          self._map_retry_after = now + MAP_RETRY_SECONDS
+    else:
+      self._map_retry_after = 0.
+      if self._pv5_nav is not None:
+        self._deactivate_pv5_map()
+    if view in (DrivingView.ROAD, DrivingView.SUMMARY):
+      if self._pv5_road is None:
+        from openpilot.selfdrive.ui.onroad.pv5_summary_road import Pv5RoadView
+        self._pv5_road = Pv5RoadView()
+    else:
+      self._pv5_road = None
+
+    if model:
+      if self.model_renderer is None:
+        self.model_renderer = ModelRenderer()
+        self.model_renderer._overlay_state = self._overlay_state
+        self._cached_matrix = None
+    elif self._active_pv5_session and self.model_renderer is not None:
+      self.model_renderer._overlay.release_during_frame()
+      self.model_renderer = None
+      self._cached_matrix = None
+    if camera:
+      self._camera_visible = True
+    elif self._active_pv5_session and self._camera_visible:
+      self._overlay_state.key = None
+      self.release_camera()
+      self._camera_visible = False
+      self._stream_type = ROAD_CAM
+      self._calibration_frame = -1
+
+  def _draw_pv5_map(self, rect: rl.Rectangle, now: float) -> None:
+    if self._pv5_nav is not None:
+      try:
+        self._pv5_nav.render(rect, ui_state, now)
+        return
+      except MAP_BACKEND_ERRORS:
+        self._map_retry_after = now + MAP_RETRY_SECONDS
+        self._deactivate_pv5_map()
+    rl.draw_rectangle_rec(rect, SUMMARY_BG)
+    layout_label('지도 표시 준비 중', rect.x + rect.width / 2, rect.y + rect.height / 2,
+                 40 * layout_scale(rect), self._pv5_font)
+
+  def _deactivate_pv5_map(self) -> None:
+    nav, self._pv5_nav = self._pv5_nav, None
+    try:
+      nav.deactivate()
+    except MAP_BACKEND_ERRORS:
+      pass
+
+  def _release_pv5_views(self) -> None:
+    if self._active_pv5_session:
+      self._sync_view_resources(DrivingView.CAMERA, False, False, time.monotonic())
+      self._active_pv5_session = self._using_pv5_layout = False
+      self._pv5_layout.cancel_press()
+      self._hud_renderer.set_clean_layout(None)
+
+  def hide_event(self):
+    self._release_pv5_views()
+    super().hide_event()
+
+  def _offroad_transition(self):
+    super()._offroad_transition()
+    if not ui_state.is_onroad():
+      self._release_pv5_views()
+
+  def _handle_mouse_press(self, mouse_pos):
+    self._pv5_layout.cancel_press()
+    if self._hud_renderer.layout_selector_visible and self._pv5_layout.press(self._content_rect, mouse_pos):
+      return
     if not self._hud_renderer.user_interacting() and self._click_callback is not None:
       self._click_callback()
 
   def close(self):
-    self.model_renderer._overlay.close()
-    self._hud_renderer._overlay.close()
+    if getattr(self, '_pv5_nav', None) is not None:
+      self._deactivate_pv5_map()
+    self._pv5_road = None
+    if model := getattr(self, 'model_renderer', None):
+      model._overlay.close()
+      self.model_renderer = None
+    if hud := getattr(self, '_hud_renderer', None):
+      hud._overlay.close()
     if preview := getattr(self, 'driver_state_renderer', None):
       preview.close()
     super().close()
 
-  def _handle_mouse_release(self, _):
-    # We only call click callback on press if not interacting with HUD
-    pass
+  def _handle_mouse_release(self, mouse_pos):
+    if self._hud_renderer.layout_selector_visible:
+      self._pv5_layout.release(self._content_rect, mouse_pos, ui_state.params)
+    else:
+      self._pv5_layout.cancel_press()
 
   def _draw_border(self, rect: rl.Rectangle):
     rl.draw_rectangle_lines_ex(rect, UI_BORDER_SIZE, rl.BLACK)
@@ -232,8 +394,10 @@ class AugmentedRoadView(CameraView):
       self.device_camera = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
 
     # Check if live calibration data is available and valid
-    if not (sm.updated["liveCalibration"] and sm.valid['liveCalibration']):
+    calibration_frame = sm.recv_frame['liveCalibration']
+    if calibration_frame == self._calibration_frame or not (sm.seen['liveCalibration'] and sm.valid['liveCalibration']):
       return
+    self._calibration_frame = calibration_frame
 
     calib = sm['liveCalibration']
     if len(calib.rpyCalib) != 3 or calib.calStatus != CALIBRATED:
@@ -324,7 +488,6 @@ class AugmentedRoadView(CameraView):
       self._draw_border(rect)
       return
 
-    border_params = self._border_params.refresh(time.monotonic())
     car_state = sm["carState"]
 
     x = float(rect.x)
@@ -461,6 +624,10 @@ class AugmentedRoadView(CameraView):
       top_color
     )
 
+    if self._using_pv5_layout and not ui_state.show_debug_ui:
+      return
+
+    border_params = self._border_params.refresh(time.monotonic())
     # ---------- text ----------
     text_margin = 30.0
     font_size = 30.0

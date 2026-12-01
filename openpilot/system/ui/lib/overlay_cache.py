@@ -29,6 +29,7 @@ class OverlayLayer:
     if self._target is not None:
       rl.unload_render_texture(self._target)
       self._target = None
+    self._key = None
     self._ready = False
 
   def release_during_frame(self):

@@ -47,7 +47,7 @@ class StoppedFovPreview:
     self._lane_exposure = (False, False)
     self._meter_polygon = None
 
-  def update(self, state, road_available, wide_available):
+  def update(self, state, road_available, wide_available, *, explicit_only=False):
     self.active = False
     cp = state.CP
     if not state.started or cp is None or cp.notCar or cp.carFingerprint != "KIA_PV5":
@@ -58,15 +58,21 @@ class StoppedFovPreview:
     now = time.monotonic()
     if now >= self._next_poll:
       self._next_poll = now + 0.25
+      self._always_preview = state.params.get_bool("Pv5CameraFovPreview")
+      if explicit_only and not self._always_preview:
+        self._stopped_since = None
+        return
       self._selection = state.params.get_int("Pv5WideModelFov")
       self._yaw_trim = state.params.get_float("CameraYawTrimDeg") * 0.01
       self._pitch_preview = max(-30, min(30, state.params.get_int("Pv5FovPreviewPitch")))
       self._wide_model_down = parse_wide_model_down(state.params.get("Pv5WideModelDown"))
       self._wide_enabled = bool(state.params.get("UseWideCamera", return_default=True))
-      self._always_preview = state.params.get_bool("Pv5CameraFovPreview")
       self._fov_exposure = state.params.get_int("Pv5ModelFovExposure")
       self._exposure_assist = (state.params.get_bool("Pv5RoadExposureAssist"), state.params.get_bool("Pv5WideExposureAssist"))
       self._lane_exposure = (state.params.get_bool("Pv5RoadLaneExposure"), state.params.get_bool("Pv5WideLaneExposure"))
+    if explicit_only and not self._always_preview:
+      self._stopped_since = None
+      return
     car = sm["carState"]
     if not (sm.valid["carState"] and sm.alive["carState"] and 0 <= now - sm.recv_time["carState"] <= 0.3
             and car.canValid and not car.canTimeout

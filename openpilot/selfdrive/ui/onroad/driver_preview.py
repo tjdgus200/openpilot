@@ -39,7 +39,7 @@ class DriverPreview(Widget):
     self._closed = True
     self._reset_expression()
 
-  def draw_onroad(self, parent: rl.Rectangle, alert_visible: bool, *, position: tuple[float, float] | None = None) -> bool:
+  def draw_onroad(self, parent: rl.Rectangle, alert_visible: bool, position: tuple[float, float] | None = None) -> bool:
     sm = ui_state.sm
     # Parent views may not call us at all while offroad.
     if self._started_frame != ui_state.started_frame:

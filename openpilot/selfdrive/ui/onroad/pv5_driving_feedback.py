@@ -222,15 +222,20 @@ class Pv5DrivingFeedbackOverlay:
     if not self.visible(ui_state):
       return
 
-    now = time.monotonic()
+    data = self.sample(ui_state, time.monotonic())
+    if self.large:
+      _draw_large_feedback(rect, font, data, self.compact, right_reserved)
+    else:
+      _draw_feedback(rect, font, data, self.compact)
+
+  def sample(self, ui_state, now: float) -> DrivingFeedback:
+    if not self._pv5_started(ui_state):
+      return DrivingFeedback()
     if self._started_frame != ui_state.started_frame or now - self._sampled >= 0.1:
       self._started_frame = ui_state.started_frame
       self._sampled = now
       self._data = sample_driving_feedback(ui_state.sm, self._started_frame, now, ui_state.CP.maxLateralAccel)
-    if self.large:
-      _draw_large_feedback(rect, font, self._data, self.compact, right_reserved)
-    else:
-      _draw_feedback(rect, font, self._data, self.compact)
+    return self._data
 
   def draw_popup(self, rect, font, ui_state, set_speed_kph: float | None) -> None:
     if not self._pv5_started(ui_state):

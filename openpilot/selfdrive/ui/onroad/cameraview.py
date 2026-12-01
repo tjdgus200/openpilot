@@ -74,12 +74,11 @@ else:
 
 
 class CameraView(Widget):
-  def __init__(self, name: str, stream_type: VisionStreamType, *, model_daylight: bool = False):
+  def __init__(self, name: str, stream_type: VisionStreamType, *, model_daylight: bool = False, lazy: bool = False):
     super().__init__()
     self._name = name
-    # Primary stream
-    self._clients = CameraClientPool(name)
-    self.client = self._clients.select(stream_type)
+    self._clients = None
+    self.client = None
     self._stream_type = stream_type
     self.available_streams: list[VisionStreamType] = []
 
@@ -89,10 +88,10 @@ class CameraView(Widget):
     self._switching: bool = False
 
     self._texture_needs_update = True
-    self.shader = rl.load_shader_from_memory(VERTEX_SHADER, FRAME_FRAGMENT_SHADER)
-    self._daylight75 = Daylight75Shader(VERTEX_SHADER, FRAME_FRAGMENT_SHADER) if model_daylight else None
-    self._camera_bindings = self._shader_bindings(self.shader)
-    self._daylight_bindings = self._shader_bindings(self._daylight75.shader) if self._daylight75 is not None else None
+    self._model_daylight = model_daylight
+    self.shader = None
+    self._daylight75 = None
+    self._camera_bindings = self._daylight_bindings = None
 
     self.frame: VisionBuf | None = None
     self.texture_y: rl.Texture | None = None
@@ -104,7 +103,19 @@ class CameraView(Widget):
 
     self._placeholder_color: rl.Color | None = None
 
-    # Initialize EGL for zero-copy rendering on TICI
+    if not lazy:
+      self.resume_camera()
+    ui_state.add_offroad_transition_callback(self._offroad_transition)
+
+  def resume_camera(self) -> None:
+    if self._clients is not None:
+      return
+    self._clients = CameraClientPool(self._name)
+    self.client = self._clients.select(self._stream_type)
+    self.shader = rl.load_shader_from_memory(VERTEX_SHADER, FRAME_FRAGMENT_SHADER)
+    self._daylight75 = Daylight75Shader(VERTEX_SHADER, FRAME_FRAGMENT_SHADER) if self._model_daylight else None
+    self._camera_bindings = self._shader_bindings(self.shader)
+    self._daylight_bindings = self._shader_bindings(self._daylight75.shader) if self._daylight75 is not None else None
     if TICI:
       if not init_egl():
         raise RuntimeError("Failed to initialize EGL")
@@ -114,8 +125,6 @@ class CameraView(Widget):
       self.egl_texture = rl.load_texture_from_image(temp_image)
       rl.unload_image(temp_image)
 
-    ui_state.add_offroad_transition_callback(self._offroad_transition)
-
   def _offroad_transition(self):
     # Drop displayed references before any cached client re-imports its buffers.
     self.frame = None
@@ -123,7 +132,7 @@ class CameraView(Widget):
     self._target_client = None
     self._target_stream_type = None
     self._switching = False
-    if ui_state.is_onroad():
+    if ui_state.is_onroad() and self._clients is not None:
       self.available_streams.clear()
       self._clients.reset()
 
@@ -142,6 +151,7 @@ class CameraView(Widget):
     if self._switching and self._target_stream_type == stream_type:
       return
 
+    self.resume_camera()
     cloudlog.debug(f'Preparing switch from {self._stream_type} to {stream_type}')
 
     self._target_stream_type = stream_type
@@ -152,7 +162,9 @@ class CameraView(Widget):
   def stream_type(self) -> VisionStreamType:
     return self._stream_type
 
-  def close(self) -> None:
+  def release_camera(self) -> None:
+    if self._clients is None:
+      return
     self._clear_textures()
 
     # Clean up EGL texture
@@ -175,6 +187,11 @@ class CameraView(Widget):
     self._target_stream_type = None
     self._switching = False
     self._clients.close()
+    self._clients = None
+    self._camera_bindings = self._daylight_bindings = None
+
+  def close(self) -> None:
+    self.release_camera()
 
   def __del__(self):
     self.close()
@@ -198,6 +215,7 @@ class CameraView(Widget):
     ])
 
   def _render(self, rect: rl.Rectangle):
+    self.resume_camera()
     if self._switching:
       self._handle_switch()
 

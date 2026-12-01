@@ -65,6 +65,7 @@ def hud_module(monkeypatch):
       pass
 
   fake_ui_state = SimpleNamespace(
+    CP=None,
     params=None,
     sm=None,
     started_frame=0,
@@ -343,6 +344,37 @@ def test_speed_panel_reuses_one_snapshot(hud_module, monkeypatch):
   assert renderer._disp_timer == 63
 
 
+@pytest.mark.parametrize(("car_params", "visible"), (
+  (SimpleNamespace(notCar=False, carFingerprint='KIA_PV5'), False),
+  (SimpleNamespace(notCar=False, carFingerprint='KIA_EV6'), True),
+  (SimpleNamespace(notCar=True, carFingerprint='KIA_PV5'), True),
+  (None, True),
+))
+def test_legacy_turn_card_is_hidden_only_for_real_pv5(hud_module, monkeypatch, car_params, visible):
+  module, fake_ui_state = hud_module
+  renderer = module.HudRenderer()
+  fake_ui_state.CP = car_params
+  fake_ui_state.sm = {"carrotMan": SimpleNamespace(
+    activeCarrot=2, xTurnInfo=2, xDistToTurn=124, nGoPosDist=4200, nGoPosTime=300,
+    atcType="turn right", szSdiDescr="Parking enforcement point", szPosRoadName="", szTBTMainText="",
+  )}
+  draw_calls = []
+  monkeypatch.setattr(renderer, "_draw_round_box", lambda *args, **kwargs: draw_calls.append("box"))
+  monkeypatch.setattr(renderer, "_draw_texture_rect", lambda texture, *args: draw_calls.append(texture))
+  monkeypatch.setattr(module, "draw_text_ui_style", lambda text, *args, **kwargs: draw_calls.append(text))
+
+  renderer._draw_turn_info_hud(module.rl.Rectangle(0, 0, 2160, 1080))
+
+  if visible:
+    assert draw_calls[:3] == ["box", "box", renderer._ic_turn_r]
+    assert "124 m" in draw_calls
+    assert "Parking enforcement point" in draw_calls
+    assert any(isinstance(call, str) and call.startswith("도착: 5.0분") for call in draw_calls)
+    assert draw_calls[-1] == "4.2km"
+  else:
+    assert draw_calls == []
+
+
 def test_device_info_updates_only_on_first_frame_or_new_service_frame(hud_module, monkeypatch):
   module, fake_ui_state = hud_module
   renderer = object.__new__(module.HudRenderer)
@@ -608,6 +640,7 @@ def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, re
   renderer._font_semi_bold = object()
   renderer._obd_debug = SimpleNamespace(draw=lambda *args: None)
   renderer._overlay_state = None
+  renderer._clean_layout = None
   renderer._blink_timer = renderer._disp_timer = 0
   renderer._overlay = SimpleNamespace(draw=lambda rect, callback, key, **kwargs: None if reuse else callback(rect))
   calls = []

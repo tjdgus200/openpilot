@@ -1,3 +1,4 @@
+import math
 import time
 import pyray as rl
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import CAR_STATE_AGE, bottom_bar_y, fresh_sample, layout_scale, render_bottom_bar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -153,6 +155,9 @@ class HudRenderer(Widget):
     self._obd_debug = ObdDebugOverlay()
     self._mounting_angle = MountingAngleDisplay()
     self._driving_feedback = Pv5DrivingFeedbackOverlay()
+    self._clean_layout = None
+    self.clean_layout_visible = False
+    self.layout_selector_visible = False
     self._overlay_state = None
     self._display_clock = DisplayClock()
     self._blink_phase = 0.0
@@ -295,25 +300,36 @@ class HudRenderer(Widget):
     self._driving_feedback.large = large
     self._driving_feedback.warning = warning
 
+  def set_clean_layout(self, layout) -> None:
+    if (self._clean_layout is None) != (layout is None):
+      self._overlay.release_during_frame()
+      if layout is None:
+        self._exp_button.set_enabled(True)
+    self._clean_layout = layout
+
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
+    self.clean_layout_visible = self.layout_selector_visible = False
     if self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
       self._driving_feedback.popup_slide.reset()
       return
-    self._refresh_hud_params(time.monotonic())
+    now = time.monotonic()
+    self._refresh_hud_params(now)
     self._plot_renderer.update(self._show_plot_mode)
-    state = self._overlay_state
-    key = (state.key if state else None, self._blink_timer <= 8, self._disp_timer < 32, self._show_plot_mode,
-           self._mounting_angle.visible, self._mounting_angle.valid, self._mounting_angle.value,
-           self._mounting_angle.suppressed)
-    self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
-                       urgent=state is not None and state.urgent)
-
+    if self._clean_layout is not None:
+      self._draw_clean_layout(rect, now)
+    else:
+      state = self._overlay_state
+      key = (state.key if state else None, self._blink_timer <= 8, self._disp_timer < 32, self._show_plot_mode,
+             self._mounting_angle.visible, self._mounting_angle.valid, self._mounting_angle.value,
+             self._mounting_angle.suppressed)
+      self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
+                         urgent=state is not None and state.urgent)
+      button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
+      button_y = rect.y + UI_CONFIG.border_size
+      self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
+      self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
     # Input handling and the short speed-change popup remain at camera cadence.
-    button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
-    button_y = rect.y + UI_CONFIG.border_size
-    self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
-    self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
     self._draw_cruise_speed_animation(rect)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
@@ -321,6 +337,43 @@ class HudRenderer(Widget):
                    badge_width, self._font_display, 26 if rect.width > 1200 else 19)
     self._driving_feedback.draw_popup(rect, self._font_display, ui_state,
                                       self.set_speed if self._engaged and self.is_cruise_set else None)
+
+  def _draw_clean_layout(self, rect: rl.Rectangle, now: float) -> None:
+    self.clean_layout_visible = True
+    sm, started_frame = ui_state.sm, ui_state.started_frame
+    car_state = fresh_sample(sm, 'carState', started_frame, now, CAR_STATE_AGE)
+    selfdrive_state = fresh_sample(sm, 'selfdriveState', started_frame, now, .5)
+    car_control = fresh_sample(sm, 'carControl', started_frame, now, .3)
+    self._refresh_date_time_text(time.localtime())
+    metric = ui_state.is_metric
+    speed = str(round(self.speed)) if car_state is not None and math.isfinite(self.speed) else '--'
+    set_speed = ('--' if car_state is None or selfdrive_state is None or not selfdrive_state.enabled or not self.is_cruise_set
+                 else str(round(self.set_speed * (1.0 if metric else KM_TO_MILE))))
+    steer = self._driving_feedback.sample(ui_state, now).steer
+    render_bottom_bar(rect, self._font_display, self._date_time_text, speed, 'km/h' if metric else 'mph', set_speed, steer)
+    self.layout_selector_visible = not self._driving_feedback.warning
+    if self.layout_selector_visible:
+      self._clean_layout.draw_selector(rect, self._font_display)
+    else:
+      self._clean_layout.cancel_press()
+
+    scale = layout_scale(rect)
+    size = 92 * scale
+    center_x = rect.x + rect.width - 75 * scale
+    center_y = bottom_bar_y(rect)
+    self._exp_button.set_enabled(self.layout_selector_visible)
+    self._exp_button.render(rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size))
+    if car_control is not None and car_control.latActive:
+      rl.draw_ring(rl.Vector2(center_x, center_y), size / 2 - 3 * scale, size / 2, 0, 360, 40, COLORS.ENGAGED)
+
+    self._plot_renderer.paint(rect, self._font_display)
+    self._draw_mounting_angle(rect)
+    self._draw_egpu_badge(rect)
+    self._draw_bleobd_badge(rect)
+    self._draw_carrot_traffic_light(int(rect.x + 70 * scale), int(rect.y + rect.height - 235 * scale - 270))
+    if car_state is not None and self._show_tpms in (1, 2, 3):
+      tpms = car_state.tpms
+      self._draw_tpms_values(rect.x + rect.width - 115, rect.y + 122, 68, tpms.fl, tpms.fr, tpms.rl, tpms.rr)
 
   def _paint(self, rect: rl.Rectangle) -> None:
 
@@ -1341,7 +1394,8 @@ class HudRenderer(Widget):
       )
 
   def _draw_turn_info_hud(self, rect: rl.Rectangle):
-    if rect.width < 1200:
+    cp = ui_state.CP
+    if rect.width < 1200 or (cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5'):
       return
 
     info = self._get_turn_info_hud_data()
