@@ -130,12 +130,24 @@ def test_optional_preview_cannot_expand_snapshot_budget():
   assert result['cameras'] == {}
 
 
-def test_only_wifi_explicitly_enables_preview(monkeypatch):
+def test_only_wifi_explicitly_enables_preview(monkeypatch, tmp_path):
+  from unittest.mock import Mock
+  from hud_wifi import PORT
+  import hud_wifi_worker as wire
+
   commands = []
   monkeypatch.setattr(p.subprocess, 'Popen', lambda command, **kwargs: commands.append(command))
   p.Publisher()
   assert '--nav-map' not in commands[-1]
   p.Publisher(nav_map=True)
   assert '--nav-map' in commands[-1]
-  source = (Path(__file__).parent / 'hud_wifi_worker.py').read_text()
-  assert 'Publisher(navi=True, nav_map=True)' in source
+
+  publisher = Mock()
+  monkeypatch.setattr(p, 'Publisher', publisher)
+  monkeypatch.setattr(wire, 'STATUS', tmp_path / 'hud-wifi.json')
+  runtime = wire.Runtime('send', b'x' * 32, PORT, Mock(), map_demand=True)
+  monkeypatch.setattr(runtime, 'start_thread', Mock())
+  runtime.stop.set()  # Verify startup wiring without opening a WLAN connection.
+  runtime.run()
+  publisher.assert_called_once_with(navi=True, nav_map=True, map_demand=True)
+  publisher.return_value.close.assert_called_once_with()

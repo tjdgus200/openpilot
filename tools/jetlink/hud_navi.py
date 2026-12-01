@@ -7,9 +7,13 @@ import struct
 import time
 import threading
 from dataclasses import replace
+from secrets import token_hex
 
 CAPABILITY = 'carrot_navi_v1'
 PUMP_CAPABILITY = 'carrot_navi_pump_v1'
+MAP_DEMAND_CAPABILITY = 'carrot_navi_map_demand_v1'
+MAP_DEMAND_FIELD = 'carrot_navi_map_requested'
+MAP_KEY = 'render:map_main'
 MESSAGE = 0x4001
 ADDRESS = '\0carrot-jetlink-navi'
 HEADER = struct.Struct('<QQII')  # Publisher epoch, event id, offset, event length.
@@ -21,6 +25,115 @@ EVENT_SEND_TIMEOUT = 1.8
 STATUS = Path('/dev/shm/carrot-jetlink-navi-status.json')
 
 
+def map_requested(screen_mode, camera_mode):
+  from openpilot.selfdrive.carrot.cluster.cluster_config import (
+    CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAVI,
+    cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
+  )
+  screen = normalize_cluster_screen_mode(screen_mode)
+  return (screen in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_NAVI)
+          or screen == CLUSTER_SCREEN_MODE_FULLSCREEN_3D and cluster_camera_view_is_road_camera(camera_mode))
+
+
+def map_feedback(now):
+  from openpilot.common.jetlink_status import LINK_STATUS, _fresh
+
+  link = _fresh(LINK_STATUS, now)
+  stamp = link.get('telemetry_updated')
+  telemetry = link.get('telemetry')
+  peer = link.get('peer')
+  if (link.get('state') == 'ready' and isinstance(peer, dict) and peer.get('carrot_host') == 'jetson'
+      and type(stamp) in (int, float) and 0 <= now - stamp < 4.
+      and isinstance(telemetry, dict) and telemetry.get('carrot_hud_connected') is True):
+    requested = telemetry.get(MAP_DEMAND_FIELD)
+    if type(requested) is bool:
+      return requested
+  return None
+
+
+def _annex_b_has_configured_idr(payload):
+  """Find SPS and PPS before the first IDR without copying NAL units."""
+  sps = pps = False
+  offset = 0
+  while (start := payload.find(b'\x00\x00\x01', offset, MAX_EVENT)) >= 0:
+    offset = start + 3
+    if offset >= len(payload) or offset >= MAX_EVENT:
+      break
+    nal_type = payload[offset] & 0x1F
+    if nal_type == 5:
+      return sps and pps
+    sps = sps or nal_type == 7
+    pps = pps or nal_type == 8
+  return False
+
+
+class HudMapGate:
+  """Cache only codec configuration and reopen on a live independent frame."""
+  def __init__(self):
+    self.requested = None
+    self.session = None
+    self.config = None
+    self.waiting = True
+    self.bootstrap_at = 0.
+    self.bootstrap_needed = False
+
+  def set_requested(self, requested):
+    if requested != self.requested:
+      self.requested = requested
+      self.waiting = True
+      self.bootstrap_at = 0.
+      self.bootstrap_needed = False
+      if requested is None:
+        self.session = None
+        self.config = None
+
+  def request_bootstrap(self, now, params):
+    if self.bootstrap_needed and self.config is None and now >= self.bootstrap_at:
+      self.bootstrap_at = now + 2.
+      self.bootstrap_needed = False
+      try:
+        params.put_nonblocking('CarrotNaviWebBootstrapRequest', token_hex(16))
+      except (OSError, RuntimeError, ValueError):
+        pass
+
+  def select(self, media):
+    if media.name != 'map_main' or media.kind not in ('render', 'web_render'):
+      return ((media, None),)
+    if media.kind == 'web_render' and (media.sessionId != self.session or media.messageType != 2 or self.config is not None):
+      return ()
+    if media.sessionId != self.session:
+      self.session = media.sessionId
+      self.config = None
+      self.waiting = True
+      self.bootstrap_needed = False
+    if not media.present or media.messageType == 4:
+      self.config = None
+      self.waiting = True
+      self.bootstrap_needed = False
+      return ((media, None),) if self.requested and media.kind == 'render' else ()
+    if media.messageType == 2:
+      self.config = media.as_builder() if 0 < len(media.payload) <= 64 * 1024 else None
+      self.waiting = True
+      self.bootstrap_needed = False
+      return ()
+    if not self.requested or media.kind != 'render':
+      return ()
+    if media.messageType == 1:
+      return ((media, None),)
+    if media.messageType != 3:
+      return ()
+    if media.flags & 1:
+      if self.config is not None:
+        self.waiting = False
+        return ((self.config, 'render'), (media, None))
+      if self.waiting and _annex_b_has_configured_idr(media.payload):
+        self.waiting = self.bootstrap_needed = False
+    if self.waiting:
+      self.bootstrap_needed = self.config is None
+      return ()
+    return ((media, None),)
+
+
 class MediaPump:
   """Receive/decode between display ticks, publishing one immutable dashboard.
 
@@ -30,29 +143,44 @@ class MediaPump:
   def __init__(self, source):
     self.source = source
     self.navi_live = None
-    self.snapshot = (time.monotonic(), source.update(None))
+    self.map_demand = (0, None)
+    self.snapshot = (time.monotonic(), source.update(None), 0)
     self.stopped = threading.Event()
     self.thread = threading.Thread(target=self._run, name='jetlink-navi-receive', daemon=True)
     self.thread.start()
 
   def _run(self):
+    applied_map_demand = (0, None)
     while not self.stopped.is_set():
       started = time.monotonic()
       try:
+        demand = self.map_demand
+        if demand != applied_map_demand:
+          self.source._socket.set_map_requested(demand[1])
+          self.source.clear_map()
+          applied_map_demand = demand
         dashboard = self.source.update(self.navi_live)
       except Exception as exc:
         dashboard = replace(self.snapshot[1], media=(), map_stream_stalled=True,
                             error=f'Navigation receiver: {type(exc).__name__}: {exc}'[:256])
-      self.snapshot = (time.monotonic(), dashboard)
+      self.snapshot = (time.monotonic(), dashboard, applied_map_demand[0])
       self.stopped.wait(max(0., .01 - (time.monotonic() - started)))
 
   def update(self, navi_live):
     self.navi_live = navi_live
-    stamp, dashboard = self.snapshot
+    stamp, dashboard, generation = self.snapshot
     age = max(0., time.monotonic() - stamp)
     if age > .5:
       return replace(dashboard, media=(), map_stream_stalled=True, error='Navigation receiver stale')
+    if self.map_demand[0] != generation:
+      return replace(dashboard, media=tuple(frame for frame in dashboard.media if frame.key != MAP_KEY),
+                     map_frame_age_ms=None, map_stream_stalled=False)
     return dashboard
+
+  def set_map_requested(self, requested):
+    generation, previous = self.map_demand
+    if requested != previous:
+      self.map_demand = (generation + 1, requested)
 
   def close(self):
     self.stopped.set()
@@ -156,26 +284,32 @@ class Assembler:
     self.data = bytearray()
     self.started = 0.
 
+  def reset(self):
+    self.key = None
+    self.data.clear()
+
   def feed(self, packet, now):
     if not HEADER.size < len(packet) <= HEADER.size + CHUNK:
-      self.key = None
+      self.reset()
       return None
     epoch, sequence, offset, total = HEADER.unpack_from(packet)
     key = (epoch, sequence, total)
     data = packet[HEADER.size:]
     if not 0 < total <= MAX_EVENT or offset + len(data) > total:
-      self.key = None
+      self.reset()
       return None
     if offset == 0:
-      self.key, self.data, self.started = key, bytearray(), now
+      self.data.clear()
+      self.key, self.started = key, now
     if key != self.key or offset != len(self.data) or not 0 <= now - self.started < 2:
-      self.key = None
+      self.reset()
       return None
     self.data.extend(data)
     if len(self.data) != total:
       return None
-    self.key = None
-    return epoch, sequence, bytes(self.data)
+    raw = bytes(self.data)
+    self.reset()
+    return epoch, sequence, raw
 
 
 class HostForwarder:
@@ -204,6 +338,21 @@ class RemoteMediaSocket:
     self.previous = None
     self.waiting = set()
     self.sequences = {}
+    self.map_requested = True
+    self.map_managed = False
+    self.on_map_reconnect = None
+    self.map_waiting = False
+    self.map_transition_fragment = None
+
+  def set_map_requested(self, requested):
+    managed = requested is not None
+    enabled = requested is not False
+    if (self.map_managed, self.map_requested) != (managed, enabled):
+      self.map_managed, self.map_requested = managed, enabled
+      self.map_waiting = managed
+      # Skip a map unit that straddled the transition. Other media may use
+      # the same assembler and must still complete normally.
+      self.map_transition_fragment = self.assembler.key if managed else None
 
   def drain(self):
     from openpilot.cereal import log
@@ -212,6 +361,8 @@ class RemoteMediaSocket:
       try:
         packet = self.sock.recv(CHUNK + HEADER.size + 1)
       except BlockingIOError:
+        if self.assembler.key is not None and time.monotonic() - self.assembler.started >= 2:
+          self.assembler.reset()
         break
       complete = self.assembler.feed(packet, time.monotonic())
       if complete is None:
@@ -219,11 +370,28 @@ class RemoteMediaSocket:
       epoch, sequence, raw = complete
       if self.previous != (epoch, sequence - 1):
         self.waiting.update(self.sequences)
+      if self.map_managed and self.previous is not None and self.previous[0] != epoch:
+        self.map_waiting = True
+        if self.on_map_reconnect is not None:
+          self.on_map_reconnect()
+        result = [event for event in result if not (event.carrotNaviMedia.kind == 'render'
+                                                     and event.carrotNaviMedia.name == 'map_main')]
       self.previous = (epoch, sequence)
       try:
         with log.Event.from_bytes(raw) as reader:
           if reader.which() != 'carrotNaviMedia':
             continue
+          d = reader.carrotNaviMedia
+          is_map = d.kind == 'render' and d.name == 'map_main'
+          if is_map:
+            if (epoch, sequence, len(raw)) == self.map_transition_fragment:
+              continue
+            if not self.map_requested and d.present and d.messageType not in (2, 4):
+              continue
+            if d.messageType == 3 and self.map_waiting:
+              if not d.flags & 1:
+                continue
+              self.map_waiting = False
           event = reader.as_builder()
         d = event.carrotNaviMedia
         key = (str(d.sessionId), str(d.kind), str(d.name))
@@ -248,7 +416,7 @@ class RemoteMediaSocket:
     self.sock.close()
 
 
-def publish(fd):
+def publish(fd, *, map_demand=False):
   import ctypes
   import signal
   from openpilot.cereal import messaging
@@ -261,6 +429,8 @@ def publish(fd):
   params = Params()
   sock = socket.socket(fileno=fd)
   source = messaging.sub_sock('carrotNaviMedia', conflate=False, timeout=100)
+  gate = HudMapGate() if map_demand else None
+  next_feedback = 0.
   epoch = time.monotonic_ns()
   sequence = 0
   stats = dict(pid=os.getpid(), received=0, sent=0, stale=0, abandoned=0, send_max_ms=0.)
@@ -281,18 +451,39 @@ def publish(fd):
     event = messaging.recv_one(source)
     if event is None:
       continue
-    sequence += 1
     stats['received'] += 1
     if not 0 <= time.monotonic_ns() - event.logMonoTime < 1_000_000_000:
+      sequence += 1
       stats['stale'] += 1
       continue
-    raw = event.as_builder().to_bytes()
-    started = time.monotonic()
-    complete = send_event(sock, raw, epoch, sequence)
-    stats['sent' if complete else 'abandoned'] += 1
-    stats['send_max_ms'] = max(stats['send_max_ms'], (time.monotonic() - started) * 1000)
+    media = event.carrotNaviMedia
+    if gate is not None and media.name == 'map_main' and media.kind in ('render', 'web_render'):
+      now = time.monotonic()
+      if now >= next_feedback:
+        gate.set_requested(map_feedback(now))
+        next_feedback = now + .25
+      if gate.requested is not None:
+        outgoing = gate.select(media)
+        gate.request_bootstrap(now, params)
+      else:
+        outgoing = ((media, None),)
+    else:
+      outgoing = ((media, None),)
+    for media, kind in outgoing:
+      sequence += 1
+      if kind is None:
+        raw = event.as_builder().to_bytes()
+      else:
+        bootstrap = messaging.new_message('carrotNaviMedia', valid=True)
+        bootstrap.carrotNaviMedia = media
+        bootstrap.carrotNaviMedia.kind = kind
+        raw = bootstrap.to_bytes()
+      started = time.monotonic()
+      complete = send_event(sock, raw, epoch, sequence)
+      stats['sent' if complete else 'abandoned'] += 1
+      stats['send_max_ms'] = max(stats['send_max_ms'], (time.monotonic() - started) * 1000)
 
 
 if __name__ == '__main__':
   import sys
-  publish(int(sys.argv[1]))
+  publish(int(sys.argv[1]), map_demand='--map-demand' in sys.argv[2:])

@@ -891,6 +891,7 @@ def run_demo(
     controller = DualSenseSimulator(controller_index) if input_mode == "gamepad" else None
     random_input = RandomInputSource() if input_mode == "random" else None
     live_source = OpenpilotLiveSource(include_can=live_include_can, timeout_ms=live_timeout_ms) if input_mode == "live" else None
+    set_navi_map_layout = getattr(live_source, "set_navi_map_layout", None)
     navi_source = None
     if input_mode == "navi" or navi_overlay_enabled:
         from cluster_navi_source import NaviSimulatorSource
@@ -1348,6 +1349,8 @@ def run_demo(
             center_clock_text: str | None = None
             if live_source is not None:
                 profile_stage = time.perf_counter() if profile.enabled else 0.0
+                if set_navi_map_layout is not None:
+                    set_navi_map_layout(renderer.screen_mode, active_camera_view_mode)
                 state = live_source.update()
                 scheduler.update(
                     live_source.onroad_state() is True,

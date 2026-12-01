@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from host_health import STATUS
+from hud_navi import MAP_KEY
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
@@ -402,6 +403,8 @@ class HealthRenderer(ClusterUiRenderer):
       super()._render_world(state, signal_lights)
 
   def _draw_hud(self, state, signal_lights=None):
+    if MAP_KEY in self._navi_media_textures and not self._navi_map_frame_present(state.navi_dashboard):
+      self._unload_navi_media_texture(self._navi_media_textures.pop(MAP_KEY))
     if self._pv5_hud_gear != 'R':
       return super()._draw_hud(state, signal_lights)
     theme = self._current_theme()

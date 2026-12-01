@@ -181,7 +181,7 @@ def main():
   sys.modules[params_module.__name__] = params_module
   messaging = types.ModuleType('openpilot.cereal.messaging')
   messaging.SubMaster = RemoteSubMaster
-  from hud_navi import RemoteMediaSocket, MediaPump
+  from hud_navi import RemoteMediaSocket, MediaPump, map_requested
   def sub_sock(service, **kwargs):
     if service != 'carrotNaviMedia':
       raise ValueError(f'unsupported display subscription: {service}')
@@ -217,6 +217,7 @@ def main():
   class RemoteNaviSource:
     def __init__(self, *args, **kwargs):
       self.source = BaseNaviSource(*args, **kwargs)
+      self.source._socket.on_map_reconnect = self.source.clear_map
       self.pump = MediaPump(self.source)
 
     def update(self, navi_live):
@@ -237,6 +238,19 @@ def main():
   cluster_navi_source.NaviIpcMediaSource = RemoteNaviSource
   vehicle_stats = VehicleSystemStats()
   import main as cluster
+  class RemoteLiveSource(cluster.OpenpilotLiveSource):
+    def set_navi_map_layout(self, screen_mode, camera_mode):
+      source = self._carrot_navi_media
+      cp = self.sm['carParams'] if self.sm.valid.get('carParams') else None
+      pv5 = cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar
+      layout = (pv5, screen_mode, camera_mode)
+      if source is not None and layout != getattr(self, '_navi_map_layout', None):
+        self._navi_map_layout = layout
+        requested = map_requested(screen_mode, camera_mode) if pv5 else None
+        source.pump.set_map_requested(requested)
+        display_metrics['map_requested'] = requested
+
+  cluster.OpenpilotLiveSource = RemoteLiveSource
   from hud_health import HealthRenderer
   cluster.ClusterUiRenderer = HealthRenderer
   if '--help' not in sys.argv:
@@ -307,6 +321,8 @@ def main():
           if snapshot is not None:
             quality['source_fps'] = snapshot[1].get('hud_source_fps')
         status = {'updated': now}
+        if display_metrics.get('map_requested') is not None:
+          status['map_requested'] = display_metrics['map_requested']
         if PERF_DIAGNOSTICS:
           status.update(display_metrics, quality=quality,
                         vehicle_network_address=VehicleNetworkAddress().address(),

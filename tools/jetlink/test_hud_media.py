@@ -31,9 +31,9 @@ def test_media_receiver_keeps_draining_while_display_is_idle():
     assert progressed.wait(1.)  # No display.update calls while packets arrive.
     assert len(set(calls[1:])) == 1 and calls[0] != calls[1]
     assert pump.update(None).media[0] >= 7
-    pump.snapshot = (time.monotonic()-1., Dashboard(media=('stale',)))
+    pump.snapshot = (time.monotonic()-1., Dashboard(media=('stale',)), 0)
     pump.stopped.set(); pump.thread.join(1.)
-    pump.snapshot = (time.monotonic()-1., Dashboard(media=('stale',)))
+    pump.snapshot = (time.monotonic()-1., Dashboard(media=('stale',)), 0)
     assert pump.update(None).media == ()
     assert pump.update(None).map_stream_stalled
   finally:
@@ -272,8 +272,9 @@ def test_host_read_ahead_owns_payload_and_stays_bounded():
   finally:reader.close()
   assert not reader.thread.is_alive()
 
-def test_video_gap_waits_for_keyframe_instead_of_decoding_dependent_frames():
+def test_video_gap_waits_for_keyframe_instead_of_decoding_dependent_frames(monkeypatch):
   from openpilot.cereal import log
+  import hud_navi
   from hud_navi import RemoteMediaSocket
   packets=[]
   for sequence,message_type,flags in [(1,2,1),(2,3,1),(3,3,0),(5,3,0),(6,3,1)]:
@@ -281,11 +282,14 @@ def test_video_gap_waits_for_keyframe_instead_of_decoding_dependent_frames():
       'sequence':sequence,'messageType':message_type,'flags':flags,'present':True,'payload':b'video'})
     packets.extend(fragments(event.to_bytes(),10,sequence))
   class FakeSocket:
+    def setsockopt(self,*args): pass
+    def bind(self,address): pass
+    def setblocking(self,blocking): pass
     def recv(self,size):
       if packets:return packets.pop(0)
       raise BlockingIOError
-  reader=object.__new__(RemoteMediaSocket)
-  reader.sock=FakeSocket();reader.assembler=Assembler();reader.previous=None;reader.waiting=set();reader.sequences={}
+  monkeypatch.setattr(hud_navi.socket,'socket',lambda *args: FakeSocket())
+  reader=RemoteMediaSocket()
   assert [e.carrotNaviMedia.sequence for e in reader.drain()]==[1,2,3,6]
 
 

@@ -14,7 +14,7 @@ PORT = 7716
 
 
 class Worker:
-  def __init__(self, role, key):
+  def __init__(self, role, key, *, map_demand=False):
     self.socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     self.process = None
     try:
@@ -22,7 +22,7 @@ class Worker:
         [sys.executable, str(Path(__file__).with_name('hud_wifi_worker.py')), role, str(child.fileno())],
         pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
       self.socket.settimeout(2.)
-      self.socket.send(json.dumps({'key': key, 'port': PORT}).encode())
+      self.socket.send(json.dumps({'key': key, 'port': PORT, 'map_demand': map_demand}).encode())
       if self.socket.recv(64) != b'ready':
         raise RuntimeError('HUD Wi-Fi worker did not initialize')
     except BaseException:
@@ -47,7 +47,7 @@ class Worker:
 
 class WifiPublisher:
   """No per-frame USB work or WLAN waits in the inference owner."""
-  def __init__(self, client):
+  def __init__(self, client, *, map_demand=False):
     self.worker = None
     key = secrets.token_hex(32)
     seq = client._next_seq()
@@ -55,7 +55,7 @@ class WifiPublisher:
     result = json.loads(bytes(client._expect(RESPONSE, seq, 3.).payload))
     if result != {'ready': True}:
       raise RuntimeError('HUD Wi-Fi receiver unavailable')
-    self.worker = Worker('send', key)
+    self.worker = Worker('send', key, map_demand=map_demand)
 
   def packet(self):
     return None
@@ -71,6 +71,8 @@ class WifiPublisher:
 def publisher(client, peer, legacy):
   if peer.get('carrot_host') != 'jetson':
     return legacy(navi=bool(peer.get('carrot_navi_v1'))) if peer.get('carrot_hud_v1') else None
+  from hud_navi import MAP_DEMAND_CAPABILITY
+  map_demand = peer.get(MAP_DEMAND_CAPABILITY) is True
   if peer.get(USB_CAPABILITY) is True:
     # Explicit new receiver contract; older Wi-Fi-only hosts must never be
     # sent USB display traffic just because their Wi-Fi connection failed.
@@ -78,11 +80,13 @@ def publisher(client, peer, legacy):
       return None
     from hud_rate import CAPABILITY as RATE_CAPABILITY
     options = {'rate_control': True} if peer.get(RATE_CAPABILITY) is True else {}
+    if map_demand:
+      options['map_demand'] = True
     return legacy(navi=True, nav_map=True, **options)
   if peer.get(CAPABILITY) is not True:
     return None  # Old Jetson runtimes must be updated; never send display over USB.
   try:
-    return WifiPublisher(client)
+    return WifiPublisher(client, map_demand=True) if map_demand else WifiPublisher(client)
   except Exception:
     # Do not log the control payload/key or silently put HUD back onto USB.
     import logging

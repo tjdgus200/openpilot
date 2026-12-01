@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hud_protocol import HUD_CAPABILITY, HUD_MESSAGE, MAX_HUD_BYTES, HUD_PACKET, HEADER
 from hud_rate import CAPABILITY as HUD_RATE_CAPABILITY, FrameRate
 from hud_navi import CAPABILITY as NAVI_CAPABILITY, MESSAGE as NAVI_MESSAGE, HostForwarder
-from hud_navi import PUMP_CAPABILITY
+from hud_navi import MAP_DEMAND_CAPABILITY, MAP_DEMAND_FIELD, PUMP_CAPABILITY
 from hud_wifi import CAPABILITY as HUD_WIFI_CAPABILITY, USB_CAPABILITY as HUD_USB_CAPABILITY
 from hud_wifi import REQUEST as HUD_WIFI_REQUEST, RESPONSE as HUD_WIFI_RESPONSE, Worker
 from host_reader import ReadAheadTransport
@@ -49,9 +49,12 @@ class DisplayTelemetry:
   def read(self):
     connected = False
     quality = None
+    map_requested = None
     try:
       status = json.loads(Path('/dev/shm/carrot-jetlink-hud-status.json').read_text())
       connected = 0 <= time.monotonic() - status['updated'] < 2
+      if connected and type(status.get('map_requested')) is bool:
+        map_requested = status['map_requested']
       if connected and PERF_DIAGNOSTICS:
         from openpilot.common.hud_quality_status import quality_status
         quality = quality_status(status.get('quality'))
@@ -60,6 +63,7 @@ class DisplayTelemetry:
       pass
     comparison = getattr(self, 'input_comparison', None)
     return {**self.original.read(), 'carrot_hud_connected': connected,
+            **({MAP_DEMAND_FIELD: map_requested} if map_requested is not None else {}),
             **({'carrot_input_fusion': comparison.report() if not comparison.measure else comparison.value}
                if comparison is not None else {}),
             **({'carrot_hud_quality': quality} if quality else {}),
@@ -167,6 +171,7 @@ class CarrotSession(Session):
       legacy_display = sys.platform == 'linux' and self.usb_display
       obj = {**obj, HUD_CAPABILITY: legacy_display, NAVI_CAPABILITY: legacy_display,
              PUMP_CAPABILITY: legacy_display, WIFI_CAPABILITY: host == 'jetson', 'carrot_host': host,
+             MAP_DEMAND_CAPABILITY: host == 'jetson' and (legacy_display or self.hud_wifi_supported),
              HUD_WIFI_CAPABILITY: self.hud_wifi_supported,
              HUD_USB_CAPABILITY: host == 'jetson' and legacy_display,
              HUD_RATE_CAPABILITY: host == 'jetson' and legacy_display, LIBRARY_CAPABILITY: host == 'jetson'}

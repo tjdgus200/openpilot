@@ -60,7 +60,7 @@ def battery_parked(sm, now):
 
 class Publisher:
   """Keep cereal decoding, JSON and preview work outside the USB owner's GIL."""
-  def __init__(self, navi=False, nav_map=False, rate_control=False):
+  def __init__(self, navi=False, nav_map=False, rate_control=False, map_demand=False):
     import os
     from hud_recovery import ExitedChild
     self.path = Path(f'/dev/shm/carrot-jetlink-display-{os.getpid()}-{secrets.token_hex(8)}.packet')
@@ -75,7 +75,8 @@ class Publisher:
       self.media_socket.setblocking(False)
       try:
         self.media_process = subprocess.Popen(['chrt', '--other', '0', sys.executable,
-          str(Path(__file__).with_name('hud_navi.py')), str(child.fileno())], pass_fds=(child.fileno(),),
+          str(Path(__file__).with_name('hud_navi.py')), str(child.fileno()),
+          *(['--map-demand'] if map_demand else [])], pass_fds=(child.fileno(),),
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
       finally:
         child.close()
