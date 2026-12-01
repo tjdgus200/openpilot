@@ -1,6 +1,6 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages, module temperatures and provisional power/SOC come from
+PV5 cell voltages, module temperatures, pack power and displayed 0x235 SOC come from
 receive-only CAN broadcasts. Optional scalar UDS replies still require a validated
 profile; the worker sends no diagnostic requests or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD

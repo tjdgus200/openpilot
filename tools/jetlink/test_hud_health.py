@@ -121,10 +121,11 @@ def test_park_adds_partial_tpms_and_trip_in_unused_heatmap_row(monkeypatch, layo
 
 @pytest.mark.parametrize(('power', 'label', 'color'), [
   (7.934, '7.93', hud.WHITE),
-  (0., '0.00', hud.WHITE),
-  (-.0001, '0.00', hud.WHITE),
+  (4.50, '4.5', hud.WHITE),
+  (0., '0', hud.WHITE),
+  (-.0001, '0', hud.WHITE),
   (-16.456, '-16.46', (80, 235, 140)),
-  (-500., '-500.00', (80, 235, 140)),
+  (-500., '-500', (80, 235, 140)),
 ])
 @pytest.mark.parametrize('lower_gauge', [None, .42])
 def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, color, lower_gauge):
@@ -176,17 +177,17 @@ def test_pack_power_shares_battery_panel_snapshot_and_expires(monkeypatch):
   state = standby_state()
 
   renderer.render(state)
-  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.90', 'OBD kW']
+  assert records[-1].value('pack_power_kw') == 7.9 and draws == ['tpms', '7.9', 'OBD kW']
 
   draws.clear()
   record['battery_hud']['can_estimates'] = {'can_pack_power_kw': {'value': 0., 'age_s': 0.}}
   renderer.render(state)
-  assert records[-1].value('can_pack_power_kw') == 0. and draws == ['tpms', '0.00', 'kW']
+  assert records[-1].value('can_pack_power_kw') == 0. and draws == ['tpms', '0', 'kW']
 
   draws.clear()
   record['battery_hud']['can_estimates']['can_pack_power_kw']['age_s'] = .501
   renderer.render(state)
-  assert records[-1].value('can_pack_power_kw') is None and draws == ['tpms', '7.90', 'OBD kW']
+  assert records[-1].value('can_pack_power_kw') is None and draws == ['tpms', '7.9', 'OBD kW']
 
   renderer.set_screen_mode(hud.CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
   record['battery_hud'] = packet_from_metrics({'can_pack_power_kw': (-12.345, 100.)}, 100.)

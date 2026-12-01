@@ -32,9 +32,9 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
 
   ui._draw_charge_overview(state, history())
-  labels = (('충전 요약', '관측 충전량', '최대 유입 전력', '배터리 잔량', '실시간 전력', '팩 온도차 (15센서)', '셀 전압차 (108셀)')
+  labels = (('충전 요약', '관측 충전량', '최대 유입 전력', '배터리 잔량', '전력 사용량', '팩 온도차 (15센서)', '셀 전압차 (108셀)')
             if language == 'ko' else
-            ('Charging summary', 'Observed energy', 'Peak input power', 'Battery SOC', 'Live pack power',
+            ('Charging summary', 'Observed energy', 'Peak input power', 'Battery SOC', 'Pack power usage',
              'Pack temperature spread', 'Cell voltage spread (108 cells)'))
   assert set(labels).issubset(texts)
   assert {'4.25 kWh', '63.20 kW', '-58.23 kW', '51.1%', '3°C', '39 mV'}.issubset(texts)

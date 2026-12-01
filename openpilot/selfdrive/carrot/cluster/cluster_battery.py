@@ -48,11 +48,13 @@ def finite_number(value):
         return False
 
 
-def format_pack_power_kw(value):
+def format_pack_power_kw(value, *, fixed=False):
     if value is None:
         return '--'
     text = f'{value:.2f}'
-    return '0.00' if text == '-0.00' else text
+    if text == '-0.00':
+        text = '0.00'
+    return text if fixed else text.rstrip('0').rstrip('.')
 
 
 def format_soc_percent(value):
@@ -177,7 +179,7 @@ def packet_from_metrics(metrics, now, status='waiting', unverified=()):
             target[name] = {'value': value, 'age_s': now - stamp}
     packet = {'version': 1, 'sampled_at': now, 'status': status, 'fields': fields}
     # Older v1 receivers enforce the original field count and pending names.
-    # This optional map leaves both legacy keys intact and is always provisional.
+    # Keep passive CAN readings under their original v1 wire key.
     if estimates:
         packet['can_estimates'] = estimates
     pending = sorted(name for name in fields if name in unverified)
@@ -515,7 +517,7 @@ def panel_labels(data, language='en'):
     has_can = any(name in PASSIVE_CAN_SCALARS for name, _, _ in data.fields)
     if language == 'ko':
         return {
-            'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '실시간 전력', 'maximum': '최고 온도',
+            'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '전력 사용량', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 입구',
             'charging_power': '배터리 충전 전력',
@@ -528,7 +530,7 @@ def panel_labels(data, language='en'):
         }
     if language == 'zh':
         return {
-            'title': '电池信息', 'soc': '电池电量', 'can_power': '实时功率', 'maximum': '最高温度',
+            'title': '电池信息', 'soc': '电池电量', 'can_power': '电池组功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液入口',
             'charging_power': '电池充电功率',
@@ -540,7 +542,7 @@ def panel_labels(data, language='en'):
             'heating': '加热中', 'mixed': '冷却与加热运行',
         }
     return {
-        'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Live pack power', 'maximum': 'Maximum temp',
+        'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Pack power usage', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant inlet',
         'charging_power': 'Battery charge power',

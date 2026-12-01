@@ -4315,8 +4315,8 @@ class ClusterUiRenderer:
         self._draw_text('배터리 유입 전력 (kW)' if ko else 'Battery input power (kW)', left, 66, 22, theme.text)
         first_power = history.samples[0].power_kw
         now_power = history.current.power_kw
-        first_power = format_pack_power_kw(first_power)
-        now_power = format_pack_power_kw(now_power)
+        first_power = format_pack_power_kw(first_power, fixed=True)
+        now_power = format_pack_power_kw(now_power, fixed=True)
         start_label, now_label = ('시작', '현재') if ko else ('Start', 'Now')
         self._draw_text(f'{start_label} {first_power} kW', right - 210, 66, 20, theme.muted, anchor='right')
         self._draw_text(f'{now_label} {now_power} kW', right, 66, 22, power_color, anchor='right')
@@ -4431,7 +4431,7 @@ class ClusterUiRenderer:
         accent = (90, 226, 208) if theme.is_dark else (0, 104, 90)
         kpis = (
             ('관측 충전량' if ko else 'Observed energy', reading(history.observed_energy_kwh, 'kWh', '.2f')),
-            ('최대 유입 전력' if ko else 'Peak input power', f'{format_pack_power_kw(history.peak_input_kw)} kW'),
+            ('최대 유입 전력' if ko else 'Peak input power', f'{format_pack_power_kw(history.peak_input_kw, fixed=True)} kW'),
         )
         for index, (label, value) in enumerate(kpis):
             card_x = left + index * (card_width + 16)
@@ -4447,7 +4447,7 @@ class ClusterUiRenderer:
         spread = format_module_temperature(maximum - minimum) if minimum is not None and maximum is not None else '--°C'
         metrics = (
             ('배터리 잔량' if ko else 'Battery SOC', soc_text),
-            ('실시간 전력' if ko else 'Live pack power',
+            ('전력 사용량' if ko else 'Pack power usage',
              f"{format_pack_power_kw(data.value('can_pack_power_kw') if history.park_confirmed else None)} kW"),
             ('팩 온도차 (15센서)' if ko else 'Pack temperature spread', spread),
             ('셀 전압차 (108셀)' if ko else 'Cell voltage spread (108 cells)', reading(cell_spread, 'mV', '.0f')),
