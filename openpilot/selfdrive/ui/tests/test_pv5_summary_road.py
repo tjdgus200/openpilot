@@ -151,16 +151,16 @@ def test_hud_road_view_refreshes_geometry_and_settings_at_bounded_rates(scene, m
   monkeypatch.setattr(view, '_sample', record)
   for now in (10., 10.05, 10.1, 10.14):
     view.render(rect, ui, now)
-  assert times == [10., 10.14] and len(reads) == 5
-  assert view._settings['camera_view_mode'] == 1 and view._settings['radar_info_mode'] == 4
+  assert times == [10., 10.14]
+  assert reads == ['ClusterHudTheme', 'ClusterHudRadarDisplay', 'ClusterHudRadarSourceColor']
   distance, speed = [line for line in view._labels if line[0] != '추종'][:2]
   assert distance[0] == '18 m' and speed[0] == '43 km/h'
   assert distance[1] == speed[1] and distance[2] < speed[2]
   assert len(view._highlights) == 3
   view.render(rl.Rectangle(500, 0, 500, 500), ui, 10.16)
-  assert times[-1] == 10.16 and len(reads) == 5
+  assert times[-1] == 10.16 and len(reads) == 3
   view.render(rect, ui, 11.1)
-  assert len(reads) == 10
+  assert reads[3:] == reads[:3]
   assert not view._has_data and not view._draw_strips and not view._draw_markers and not view._labels
 
 
@@ -185,6 +185,27 @@ def test_hud_shows_edge_only_scene_using_model_distance_and_confidence(scene):
   view._sample(rect, ui, 10.)
   assert view._has_data
   assert any(color.r > 2 * color.g and color.r > 2 * color.b for _, _, color in view._draw_strips)
+
+
+@pytest.mark.parametrize(('camera', 'info'), [(0, 4), (1, 2), (4, 0)])
+@pytest.mark.parametrize(('width', 'metric'), [(1080, True), (540, False)])
+def test_bottom_view_labels_vehicles_only_regardless_of_external_hud(scene, monkeypatch, camera, info, width, metric):
+  _, _, ui = scene
+  ui.params = {'ClusterHudCameraViewMode': camera, 'ClusterHudRadarInfo': info}
+  ui.is_metric = metric
+  ui.sm['radarState'].leadOne.vLead = 12.
+  ui.sm['liveTracks'].points = [dict(trackId=61, measured=True, dRel=22., yRel=-6.8, vLead=0.)]
+  original = hud.build_cluster_scene
+  def check_scene(state, **kwargs):
+    rendered = original(state, **kwargs)
+    assert state.camera_view_mode == 1 and state.radar_info_mode == 2
+    assert rendered.camera.fovy_deg == 44.
+    return rendered
+  monkeypatch.setattr(hud, 'build_cluster_scene', check_scene)
+  view = hud.Pv5HudRoadView()
+  view._sample(rl.Rectangle(0, 0, width, 620), ui, 10.)
+  assert len(view._draw_markers) == 1
+  assert [line[0] for line in view._labels] == ['추종', '18 m' if metric else '59 ft', '43 km/h' if metric else '27 mph']
 
 
 def test_hud_label_layout_reserves_lead_one_and_hides_collisions():

@@ -18,19 +18,17 @@ from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'carrot' / 'cluster'))
 try:
   from cluster_config import (
-    CLUSTER_CAMERA_VIEW_MODE_DEFAULT, CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM, CLUSTER_CAMERA_VIEW_MODE_PARAM,
-    CLUSTER_RADAR_DISPLAY_PARAM, CLUSTER_RADAR_INFO_PARAM, CLUSTER_RADAR_SOURCE_COLOR_PARAM, CLUSTER_THEME_PARAM,
-    CLUSTER_RADAR_INFO_ALL_SPEED, CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE, CLUSTER_RADAR_INFO_NONE,
+    CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM, CLUSTER_RADAR_DISPLAY_PARAM, CLUSTER_RADAR_SOURCE_COLOR_PARAM, CLUSTER_THEME_PARAM,
     CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE, DARK_CLUSTER_THEME, DEFAULT_LANE_WIDTH_M, EGO_FORWARD_M, MUTED, WHITE, current_cluster_theme,
-    normalize_cluster_camera_view_mode, normalize_cluster_radar_display_mode, normalize_cluster_radar_info_mode,
-    normalize_cluster_radar_source_color_mode,
+    normalize_cluster_radar_display_mode, normalize_cluster_radar_source_color_mode,
   )
+  from cluster_display import display_speed, format_radar_distance, speed_unit
   from cluster_models import ClusterUiState, DetectedVehicle, LaneMarking
   from cluster_route_replay import (
     car_state_corner_detections, front_lead_label_track_id, live_track_to_radar_point, model_lead_detections_from_model_v2,
     model_line_points, model_path_points_from_model_v2, road_edge_confidence_from_std, safe_optional_float,
   )
-  from cluster_scene import PATH_BODY_LAYER_M, Vec3, VehicleBox, build_cluster_scene
+  from cluster_scene import PATH_BODY_LAYER_M, RADAR_STATIC_OBJECT_SPEED_KPH, Vec3, VehicleBox, build_cluster_scene
 finally:
   sys.path.pop(0)
 
@@ -48,6 +46,8 @@ EMPTY_ROAD = ClusterUiState(
   highlight_lane_offset=None, ego_lane_offset=0., road_view_lane_position=0.,
   camera_lane_center_offset_m=None, lane_width_m=DEFAULT_LANE_WIDTH_M, steering_angle_deg=None,
   surround_yaw_deg=0., surround_pitch_deg=0., surround_view_active=False, lanes=(), onroad=True,
+  camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM,
+  radar_info_mode=CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE,
 )
 
 
@@ -333,12 +333,9 @@ class Pv5HudRoadView:
     self._settings_time = now
     params = getattr(ui, 'params', None)
     get = params.get if params is not None else {}.get
-    camera_mode = normalize_cluster_camera_view_mode(get(CLUSTER_CAMERA_VIEW_MODE_PARAM))
     self._theme = current_cluster_theme(get(CLUSTER_THEME_PARAM))
     self._settings = {
-      'camera_view_mode': camera_mode if camera_mode == CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM else CLUSTER_CAMERA_VIEW_MODE_DEFAULT,
       'radar_display_mode': normalize_cluster_radar_display_mode(get(CLUSTER_RADAR_DISPLAY_PARAM)),
-      'radar_info_mode': normalize_cluster_radar_info_mode(get(CLUSTER_RADAR_INFO_PARAM)),
       'radar_source_color_mode': normalize_cluster_radar_source_color_mode(get(CLUSTER_RADAR_SOURCE_COLOR_PARAM)),
     }
 
@@ -367,7 +364,7 @@ class Pv5HudRoadView:
     pitch_y, pitch_z = dy / norm, dz / norm
     focal = rect.height / (2. * math.tan(math.radians(camera.fovy_deg) / 2.))
     # Raise the virtual camera until the path origin projects onto the bonnet.
-    # Keep lens angle, pitch and ground distances for both HUD camera modes.
+    # Keep the HUD bottom view's lens angle, pitch and ground distances.
     bumper_ray = (.5 - BUMPER_SCREEN_Y) * rect.height / focal
     cz = PATH_BODY_LAYER_M - (EGO_FORWARD_M - cy) * (pitch_z + bumper_ray * pitch_y) / (pitch_y - bumper_ray * pitch_z)
     center_x, center_y = rect.x + rect.width / 2., rect.y + rect.height / 2.
@@ -387,13 +384,12 @@ class Pv5HudRoadView:
         self._draw_strips.append((_triangle_points(points), len(points), rl.Color(*strip.color)))
 
     for obj in sorted((*scene.radar_points, *scene.vehicles), key=lambda item: item.center.y, reverse=True):
-      role = ORDINARY
-      label_below = None
       if isinstance(obj, VehicleBox):
         if not obj.source and not obj.label:
           front_x = obj.center.x + .5 * obj.length_m * obj.forward_x
           self._add_bonnet(project(Vec3(front_x, EGO_FORWARD_M, PATH_BODY_LAYER_M)), rect)
           continue
+        role = ORDINARY
         if obj.primary and obj.label == following_label:
           role = FOLLOWING
         elif obj.cut_in:
@@ -404,29 +400,27 @@ class Pv5HudRoadView:
         if role in (FOLLOWING, CUT_IN):
           self._add_highlight(box, role)
         p = rl.Vector2(box.x + box.width * .5, box.y)
-        if role == CUT_IN:
-          label_below = box.y + box.height
+        self._add_vehicle_label(obj, p, ui.is_metric, role, box.y + box.height if role == CUT_IN else None)
       else:
         p = project(obj.center)
         edge = project(Vec3(obj.center.x + obj.radius_m, obj.center.y, obj.center.z))
         half_size = max(2., abs(edge.x - p.x))
         self._draw_markers.append((rl.Rectangle(p.x - half_size, p.y - half_size, 2 * half_size, 2 * half_size),
                                    rl.Color(*obj.color)))
-      self._add_label(obj, p, state.radar_info_mode, ui.is_metric, role, label_below)
     self._layout_labels(rect)
 
-  def _add_label(self, obj, point, mode, metric, role, label_below):
-    vehicle = isinstance(obj, VehicleBox)
-    if (not obj.label or (mode == CLUSTER_RADAR_INFO_NONE and role == ORDINARY) or
-        (not vehicle and mode not in (CLUSTER_RADAR_INFO_ALL_SPEED, CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE))):
+  def _add_vehicle_label(self, vehicle, point, metric, role, label_below):
+    if not vehicle.label:
       return
-    speed = obj.absolute_speed_kph
+    speed = vehicle.absolute_speed_kph
+    has_speed = speed is not None and math.isfinite(speed)
+    stopped = has_speed and abs(speed) <= RADAR_STATIC_OBJECT_SPEED_KPH
     speed_text = ''
-    if mode != CLUSTER_RADAR_INFO_NONE and speed is not None and (role < DETECTED_LEAD or abs(speed) > 8.):
-      speed_text = f'{speed if metric else speed * .621371:.0f} {"km/h" if metric else "mph"}'
-    distance = obj.longitudinal_m
-    show_distance = role != ORDINARY or mode in (CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE, CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE)
-    distance_text = f'{distance:.0f} m' if show_distance and distance is not None and distance > 0. else ''
+    if has_speed and (role < DETECTED_LEAD or not stopped):
+      speed_text = f'{display_speed(speed, metric):.0f} {speed_unit(metric)}'
+    distance = vehicle.longitudinal_m
+    show_distance = vehicle.primary or vehicle.cut_in or not stopped
+    distance_text = format_radar_distance(distance, metric) if show_distance and distance is not None and distance > 0. else ''
     status = '추종' if role == FOLLOWING else '끼어들기 후보' if role == CUT_IN else ''
     if distance_text or speed_text or status:
       self._labels.append((role, abs(distance or 0.), point, distance_text, speed_text, status, label_below))

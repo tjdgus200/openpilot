@@ -25,11 +25,10 @@ def _hull_area(points):
   return sum(_cross(hull[0], a, b) for a, b in zip(hull[1:], hull[2:], strict=False)) / 2.
 
 
-@pytest.mark.parametrize('mode', [hud.CLUSTER_CAMERA_VIEW_MODE_DEFAULT, hud.CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM])
 @pytest.mark.parametrize('tile', [(0, 0, 2160, 1080), (1080, 0, 1080, 1080)])
 @pytest.mark.parametrize('lateral_m', [-3.6, 3.6])
 @pytest.mark.parametrize('speed_kph', [-35., 35.])
-def test_vehicle_box_draws_camera_facing_end_without_holes(monkeypatch, mode, tile, lateral_m, speed_kph):
+def test_vehicle_box_draws_camera_facing_end_without_holes(monkeypatch, tile, lateral_m, speed_kph):
   track = SimpleNamespace(trackId=42, dRel=22., yRel=-lateral_m, vLead=speed_kph / 3.6,
                           radarSource='frontRadar', measured=True)
   point = hud.live_track_to_radar_point(track, 0, 0.)
@@ -48,9 +47,8 @@ def test_vehicle_box_draws_camera_facing_end_without_holes(monkeypatch, mode, ti
     return bounds
 
   monkeypatch.setattr(view, '_add_vehicle', record)
-  params = SimpleNamespace(get={'ClusterHudCameraViewMode': mode}.get)
   rect = rl.Rectangle(*tile)
-  view._sample(rect, SimpleNamespace(params=params, is_metric=True), 10.)
+  view._sample(rect, SimpleNamespace(is_metric=True), 10.)
   (project, vehicle, strips, bounds), = observed
   expected_end = vehicle.body_color if speed_kph < 0. else vehicle.rear_color
   assert [tuple(getattr(color, name) for name in 'rgba') for _, _, color in strips] == [
