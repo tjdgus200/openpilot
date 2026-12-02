@@ -665,7 +665,7 @@
           "ko": "주행 보조",
           "en": "Driving Assist",
           "zh": "驾驶辅助",
-          "params": ["Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5YawTrackingAssist", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -912,6 +912,24 @@
       "cgroup": "PV5",
       "ctitle": "同向转向引导",
       "cdescr": "仅用于PV5角度转向，默认关闭。满足条件且驾驶员朝模型目标角转动方向盘时，在当前方向盘角度附近提供轻微助力。引导功能独立于恢复模式设置，并遵守原有助力上限。",
+      "control": "toggle",
+      "risk": "high",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5YawTrackingAssist",
+      "title": "요레이트 추종 보정 (실험)",
+        "descr": "PV5 앵글 조향용이며 기본은 끔입니다. 조향 권한이 완전히 복귀한 뒤에도 차가 요청보다 덜 돌면 조향각을 소폭 더합니다. 운전자가 개입하면 보정을 해제합니다. PC에서 시험한 기능으로 실차 효과는 미검증입니다.",
+      "egroup": "PV5",
+      "etitle": "Yaw-Rate Tracking Assist (Experimental)",
+      "edescr": "For PV5 angle steering, off by default. Applies a small steering correction to reduce the yaw-rate tracking error only at full steering authority. Tested on PC only. On-road performance and safety are unverified.",
+      "cgroup": "PV5",
+      "ctitle": "横摆角速度跟踪辅助（实验）",
+        "cdescr": "仅用于PV5角度转向，默认关闭。转向控制权限完全恢复后，若实际横摆角速度持续低于同方向目标值，则小幅增加转角。驾驶员介入时停止修正。仅在PC上测试，实车效果尚未验证。",
       "control": "toggle",
       "risk": "high",
       "min": 0,

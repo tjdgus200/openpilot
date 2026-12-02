@@ -27,7 +27,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
-from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters, live_parameters_ready
 from openpilot.selfdrive.controls.lib.pv5_lane_boundary import Pv5LaneBoundary
 
 
@@ -62,6 +62,8 @@ class Controls:
   pv5_lane_center = None
   pv5_steering_resume = None
   pv5_scc_supported = False
+  pv5_yaw_supported = False
+  pv5_yaw_enabled = False
 
   def __init__(self) -> None:
     self.params = Params()
@@ -77,6 +79,7 @@ class Controls:
       self.pv5_lane_center = Pv5LaneBoundary(self.params)
       if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.pv5_steering_resume = Pv5SteeringResumeGate()
+        self.pv5_yaw_supported = True
 
     self.sm = messaging.SubMaster(['liveDelay', 'liveParameters', 'liveTorqueParameters', 'modelV2', 'selfdriveState',
                                    'liveCalibration', 'livePose', 'longitudinalPlan', 'carState', 'carOutput',
@@ -264,7 +267,8 @@ class Controls:
       self.pv5_lane_center.update(self.sm, CS, model_v2, time.monotonic(), active=False, curvature=self.curvature)
       if CC.latActive:
         self.pv5_lane_center.clear('inputs')  # selected planner has no usable path
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    previous_curvature = self.desired_curvature
+    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, previous_curvature, new_desired_curvature, lp.roll)
     self.pv5_lane_center_accel = self.pv5_lane_center.accel if self.pv5_lane_center is not None else 0.
 
     actuators.curvature = float(self.desired_curvature)
@@ -306,6 +310,31 @@ class Controls:
                                                        model_data=self.sm['modelV2'])
     actuators.torque = float(steer)
     actuators.steeringAngleDeg = float(steeringAngleDeg)
+    if self.pv5_yaw_supported:
+      if self.sm.frame % 50 == 0:
+        self.pv5_yaw_enabled = self.params.get_bool("Pv5YawTrackingAssist")
+      if (self.pv5_yaw_enabled and CC.latActive and driving_gear and CS.canValid and not CS.steeringPressed
+          and math.isfinite(CS.vEgo) and CS.vEgo >= 5.0 and self.desired_curvature != 0.0):
+        now = time.monotonic_ns()
+        pose = self.sm['livePose']
+        if (self.calibrated_pose is not None and self.sm.all_checks(['livePose', 'liveCalibration', 'modelV2'])
+            and all(0 <= now - self.sm.logMonoTime[service] <= 150_000_000
+                    and 0 <= now * 1e-9 - self.sm.recv_time[service] <= 0.15 for service in ('livePose', 'modelV2'))
+            and self.sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
+            and pose.inputsOK and pose.sensorsOK and pose.posenetOK and pose.angularVelocityDevice.valid
+            and math.isfinite(self.calibrated_pose.angular_velocity.yaw)
+            and 0 < self.calibrated_pose.angular_velocity.yaw_std < 1.0
+            and all(math.isfinite(value) for value in (lp.roll, lp.angleOffsetDeg, steeringAngleDeg))
+            and live_parameters_ready(self.sm) and lp.angleOffsetValid and lp.steerRatioValid and lp.stiffnessFactorValid):
+          # Map remaining *stock* curvature headroom to wheel degrees using the same
+          # live roll/ratio/offset that produced the unmodified nominal angle.
+          extra = math.copysign(0.10 / CS.vEgo**2, self.desired_curvature)
+          outer, _ = clip_curvature(CS.vEgo, previous_curvature, self.desired_curvature + extra, lp.roll)
+          outer_angle = math.degrees(self.VM.get_steer_from_curvature(-outer, CS.vEgo, lp.roll)) + lp.angleOffsetDeg
+          room = (outer_angle - steeringAngleDeg) * -math.copysign(1.0, self.desired_curvature)
+          if math.isfinite(room) and room > 0:
+            CC.pv5YawTrackingHeadroomDeg = min(1.0, room)
+            CC.pv5YawTrackingMonoTime = now
     # Ensure no NaNs/Infs
     for p in ACTUATOR_FIELDS:
       attr = getattr(actuators, p)

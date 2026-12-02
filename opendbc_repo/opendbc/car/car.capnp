@@ -529,6 +529,8 @@ struct CarControl {
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
+  pv5YawTrackingHeadroomDeg @18 :Float32; # zero disables additional steering-wheel angle
+  pv5YawTrackingMonoTime @19 :UInt64; # MONOTONIC time of qualified control request
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;

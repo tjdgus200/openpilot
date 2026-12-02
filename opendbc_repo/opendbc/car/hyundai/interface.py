@@ -1,3 +1,6 @@
+import os
+import time
+
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.lane_line_time import publish_pv5_display_marking
@@ -24,6 +27,7 @@ Ecu = structs.CarParams.Ecu
 ENABLE_BUTTONS = (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.cancel, ButtonType.mainCruise)
 
 SteerControlType = structs.CarParams.SteerControlType
+REPLAY = "REPLAY" in os.environ
 
 
 class CarInterface(CarInterfaceBase):
@@ -32,6 +36,13 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   def update(self, can_packets) -> structs.CarState:
+    source = getattr(getattr(self, "CC", None), "pv5_yaw_source", None)
+    if source is not None:
+      if REPLAY:
+        stamp = can_packets[-1][0] if can_packets else 0
+        source.update(can_packets, stamp, stamp)
+      else:
+        source.update(can_packets, time.clock_gettime_ns(time.CLOCK_BOOTTIME), time.monotonic_ns())
     ret = super().update(can_packets)
     if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CS.pv5_gear_valid:
       # Unknown is not itself a common wrongGear event. Preserve all existing

@@ -1,5 +1,5 @@
 from collections import deque
-from math import isfinite
+from math import degrees, isfinite
 
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
@@ -10,6 +10,8 @@ from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.pv5_ccnc_display import Pv5CcncDisplay, supported as pv5_ccnc_supported
 from opendbc.car.hyundai.pv5_steering_handoff import Pv5SteeringHandoff
+from opendbc.car.hyundai.pv5_yaw_source import Pv5YawSource
+from opendbc.car.hyundai.pv5_yaw_tracking import Pv5YawTracking
 from opendbc.car.hyundai.stopping import CanfdStopping
 from opendbc.car.hyundai.steering_handover import SteeringHandover
 from opendbc.car.hyundai.steering_recovery import SimpleSteeringRecovery, DEFAULT_RELEASE_MS, DEFAULT_RECOVERY_MS, read_recovery_settings
@@ -256,6 +258,8 @@ class CarController(CarControllerBase):
     self.previous_steering_authority = 0.0
     self.pv5_steering_handoff = Pv5SteeringHandoff()
     self.pv5_steer_direction_guide = False
+    self.pv5_yaw_source = None
+    self.pv5_yaw_tracking = None
 
     self.lkas11_active = False
 
@@ -314,6 +318,11 @@ class CarController(CarControllerBase):
           pv5_handoff.authority_limit = self.previous_steering_authority
           self.simple_steer_recovery.reset()
       self.pv5_steer_direction_guide = bool(pv5_handoff_supported and params.get_bool("Pv5SteerDirectionGuide"))
+      yaw_enabled = (pv5_handoff_supported and not self.CP.passive and self.CAN.ECAN == 0
+                     and self.CP.flags & HyundaiFlags.CANFD and params.get_bool("Pv5YawTrackingAssist"))
+      if bool(yaw_enabled) != (self.pv5_yaw_source is not None):
+        self.pv5_yaw_source = Pv5YawSource() if yaw_enabled else None
+        self.pv5_yaw_tracking = Pv5YawTracking() if yaw_enabled else None
       self.max_angle_frames = params.get_int("MaxAngleFrames")
       steerMax = params.get_int("CustomSteerMax")
       steerDeltaUp = params.get_int("CustomSteerDeltaUp")
@@ -625,6 +634,49 @@ class CarController(CarControllerBase):
                                                      wheelbase, steer_ratio, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX, CS.modelV2)
       steering_authority = pv5_handoff.authority(baseline=steering_authority, minimum=self.params.ANGLE_MIN_TORQUE,
                                                  maximum=self.angle_max_torque, wheel=wheel_angle, applied=apply_angle)
+
+    if self.pv5_yaw_source is not None:
+      # Assess ownership after all current-tick driver, OEM and recovery decisions.
+      # A positive CAN yaw and steering wheel angle both denote a LEFT turn.
+      yaw_left = self.pv5_yaw_source.read(now_nanos)
+      allowed = (CC.latActive and model_valid and CS.out.canValid and not CS.out.canTimeout
+                 and abs(apply_angle - requested_angle) <= 1e-6
+                 and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent or CS.out.steeringPressed)
+                 and CS.out.gearShifter == GearShifter.drive and not CS.out.standstill and not CS.out.brakePressed
+                 and not (CS.out.espActive or CS.out.espDisabled or CS.out.pv5WheelSlipActive)
+                 and steering_authority == self.angle_max_torque and self.previous_steering_authority == self.angle_max_torque
+                 and not (self.recovering_from_override or self.override_latched or pv5_handoff.engaged or pv5_handoff.hold_authority)
+                 and self.steer_handover.state == "waiting" and not self.simple_steer_recovery.returning
+                 and max(raw_torque_ratio, torque_ratio) < 0.6 and not pre_override_candidate
+                 and not (camera_scc and hyundaicanfd.stock_emergency_steering(CS))
+                 and 0 < CC.pv5YawTrackingMonoTime <= now_nanos and now_nanos - CC.pv5YawTrackingMonoTime <= 60_000_000
+                 and pv5_handoff.can_fresh(getattr(CS, "cp", None), now_nanos, 0xEA, "MDPS", "STEERING_ANGLE_2")
+                 and yaw_left is not None and len(CC.angularVelocity) == 3 and abs(degrees(CC.angularVelocity[2]) + yaw_left) <= 1.0)
+      delta = self.pv5_yaw_tracking.update(now_ns=now_nanos, allowed=allowed,
+                                           desired_rate=degrees(actuators.curvature * CS.out.vEgo),
+                                           measured_rate=-yaw_left if yaw_left is not None else None,
+                                           speed=CS.out.vEgo, headroom_deg=CC.pv5YawTrackingHeadroomDeg,
+                                           direction_angle=requested_angle, wheelbase=wheelbase, steer_ratio=steer_ratio,
+                                           sample_ns=self.pv5_yaw_source.sample_ns)
+      if delta:
+        # Use the same previous wire command. Never step the angle limiter twice.
+        target = requested_angle + delta
+        bounded_angle = apply_steer_angle_limits_physics(target, previous_angle, speed, wheel_angle, CC.latActive,
+                                                         wheelbase, steer_ratio, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                                                         CS.modelV2)
+        if abs(bounded_angle - target) <= 1e-6:
+          # Reserve enough stock slew to withdraw the entire addition in one
+          # tick at the current operating point. Otherwise *our own* last trim
+          # can make a constant nominal target look rate-limited and rearm in
+          # cycles. Both endpoints of this interval passed the forward limiter.
+          back = apply_steer_angle_limits_physics(requested_angle, bounded_angle, speed, wheel_angle, CC.latActive,
+                                                  wheelbase, steer_ratio, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                                                  CS.modelV2)
+          applied_delta = bounded_angle - back
+          self.pv5_yaw_tracking.offset = applied_delta
+          apply_angle = requested_angle + applied_delta
+        else:
+          self.pv5_yaw_tracking.reset()
 
     self.previous_steering_authority = min(self.angle_max_torque, steering_authority) if stock_emergency else steering_authority
     self.apply_angle_last = apply_angle

@@ -195,7 +195,7 @@ test("PV5 recovery is one three-way selector with Carrot as the default", () => 
   }
 });
 
-test("PV5 steering guidance remains an independent default-off switch in Driving Assist", async () => {
+test("PV5 steering assists are independent default-off switches in Driving Assist", async () => {
   const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
@@ -210,17 +210,21 @@ test("PV5 steering guidance remains an independent default-off switch in Driving
   vm.runInContext(functionSource(settings, "getSettingControlConfig"), context);
   const rows = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item);
   const recoveryDetails = model.getDetailEntries(assist.id, "Pv5SteerRecoveryMode").map((entry) => entry.item.name);
-  const name = "Pv5SteerDirectionGuide";
-  const item = rows.find((row) => row.name === name);
-  assert.ok(item);
-  assert.ok(!recoveryDetails.includes(name));
-  assert.equal(item.title, "같은 방향 조향 가이드");
-  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
-    assert.ok(item[field].trim());
+  for (const [name, title] of [
+    ["Pv5SteerDirectionGuide", "같은 방향 조향 가이드"],
+    ["Pv5YawTrackingAssist", "요레이트 추종 보정 (실험)"],
+  ]) {
+    const item = rows.find((row) => row.name === name);
+    assert.ok(item);
+    assert.ok(!recoveryDetails.includes(name));
+    assert.equal(item.title, title);
+    for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+      assert.ok(item[field].trim());
+    }
+    const control = context.getSettingControlConfig(item);
+    assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
+    assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
   }
-  const control = context.getSettingControlConfig(item);
-  assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
-  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
 
 test("stock ONNX lane settings replace the retired PV5 lane options", () => {
