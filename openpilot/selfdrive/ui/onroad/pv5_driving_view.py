@@ -8,6 +8,7 @@ import pyray as rl
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.carrot_param_cache import TimedSnapshotCache
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
+from tools.jetlink.hud_rate import PARAM as HUD_RATE_PARAM, RATES as HUD_RATES, selection as hud_rate_selection  # noqa: TID251
 
 
 class DrivingView(IntEnum):
@@ -201,6 +202,7 @@ class Pv5DrivingLayout:
   def __init__(self, params):
     self._params = params
     self._selection = TimedSnapshotCache(DrivingView.CAMERA, lambda: _read_selection(params))
+    self._hud_fps = TimedSnapshotCache(HUD_RATES[0], lambda: HUD_RATES[hud_rate_selection(params.get(HUD_RATE_PARAM))])
     self._trip = TripSummary()
     self._started_frame = -1
     self._pressed_view = None
@@ -214,6 +216,9 @@ class Pv5DrivingLayout:
   @property
   def selected(self) -> DrivingView:
     return self._selection.value
+
+  def road_target_fps(self, now: float) -> int:
+    return self._hud_fps.refresh(now)
 
   def update(self, state, now: float) -> DrivingView:
     frame = state.started_frame

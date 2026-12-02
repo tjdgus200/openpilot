@@ -324,6 +324,8 @@ class GuiApplication:
     self._ffmpeg_stop_event: threading.Event | None = None
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
+    self._frame_target_fps: int | None = None
+    self._active_target_fps = _DEFAULT_FPS
     self._last_fps_log_time: float = time.monotonic()
     self._frame = 0
     self._window_close_requested = False
@@ -499,6 +501,22 @@ class GuiApplication:
   def target_fps(self):
     return self._target_fps
 
+  def request_render_fps(self, fps: int) -> int:
+    """Raise pacing for the current frame without slowing UI polling."""
+    if RECORD or self._record_enabled:
+      # The recorder sends a fixed-rate stream based on the window's default.
+      return self._target_fps
+    self._frame_target_fps = max(self._frame_target_fps or self._target_fps, fps)
+    return self._frame_target_fps
+
+  def _apply_frame_target_fps(self):
+    fps = self._target_fps if RECORD or self._record_enabled else (self._frame_target_fps or self._target_fps)
+    self._frame_target_fps = None
+    if fps != self._active_target_fps:
+      self._active_target_fps = fps
+      if not OFFSCREEN:
+        rl.set_target_fps(fps)
+
   def request_close(self):
     self._window_close_requested = True
 
@@ -562,7 +580,7 @@ class GuiApplication:
       # OFFSCREEN disables FPS limiting for fast offline rendering (e.g. clips)
       rl.set_target_fps(0 if OFFSCREEN else fps)
 
-      self._target_fps = fps
+      self._target_fps = self._active_target_fps = fps
       self._load_fonts(font_weights)
       self._patch_text_functions()
       self._patch_scissor_mode()
@@ -955,6 +973,7 @@ class GuiApplication:
         if self._grid_size > 0:
           self._draw_grid()
 
+        self._apply_frame_target_fps()
         rl.end_drawing()
 
         if (RECORD or self._record_enabled) and render_texture is not None:
@@ -1134,10 +1153,10 @@ class GuiApplication:
     fps = rl.get_fps()
 
     # Log FPS drop below threshold at regular intervals
-    if fps < self._target_fps * FPS_DROP_THRESHOLD:
+    if fps < self._active_target_fps * FPS_DROP_THRESHOLD:
       current_time = time.monotonic()
       if current_time - self._last_fps_log_time >= FPS_LOG_INTERVAL:
-        cloudlog.warning(f"FPS dropped below {self._target_fps}: {fps}")
+        cloudlog.warning(f"FPS dropped below {self._active_target_fps}: {fps}")
         self._last_fps_log_time = current_time
 
     # Strict mode: terminate UI if FPS drops too much

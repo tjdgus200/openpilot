@@ -42,15 +42,16 @@ def test_vehicle_box_draws_camera_facing_end_without_holes(monkeypatch, mode, ti
 
   def record(project, vehicle):
     start = len(view._draw_strips)
-    original(project, vehicle)
+    bounds = original(project, vehicle)
     if vehicle.label == point.label:
-      observed.append((project, vehicle, view._draw_strips[start:]))
+      observed.append((project, vehicle, view._draw_strips[start:], bounds))
+    return bounds
 
   monkeypatch.setattr(view, '_add_vehicle', record)
   params = SimpleNamespace(get={'ClusterHudCameraViewMode': mode}.get)
   rect = rl.Rectangle(*tile)
   view._sample(rect, SimpleNamespace(params=params, is_metric=True), 10.)
-  (project, vehicle, strips), = observed
+  (project, vehicle, strips, bounds), = observed
   expected_end = vehicle.body_color if speed_kph < 0. else vehicle.rear_color
   assert [tuple(getattr(color, name) for name in 'rgba') for _, _, color in strips] == [
     vehicle.side_color, expected_end, vehicle.top_highlight,
@@ -78,45 +79,7 @@ def test_vehicle_box_draws_camera_facing_end_without_holes(monkeypatch, mode, ti
              for side in (-w, w) for end in (-length, length) for z in (.035, height + .035)]
   assert all(rect.x < x < rect.x + rect.width and rect.y < y < rect.y + rect.height for x, y in corners)
   assert drawn_area == pytest.approx(_hull_area(corners))
-
-
-@pytest.mark.parametrize('role,speed,src_x,lines', [
-  (hud.ORDINARY, 30., 0., 0), (hud.ORDINARY, -30., 48., 0),
-  (hud.FOLLOWING, 30., 0., 3), (hud.CUT_IN, 30., 0., 4),
-  (hud.FOLLOWING, -30., 48., 3),
-])
-def test_sprite_direction_role_and_highlight_use_one_icon(role, speed, src_x, lines):
-  point = hud.live_track_to_radar_point(SimpleNamespace(
-    trackId=42, dRel=16., yRel=-3.6, vLead=speed / 3.6, radarSource='frontRadar', measured=True,
-  ), 0, 0.)
-  state = replace(hud.EMPTY_ROAD, radar_points=(point,))
-  vehicle, = (v for v in hud.build_cluster_scene(state).vehicles if v.source)
-  view = hud.Pv5HudRoadView()
-  view._vehicle_atlas = object()
-  marker = view._add_vehicle_marker(lambda v: rl.Vector2(500. + v.x * 25., 480.),
-                                    vehicle, rl.Rectangle(0, 0, 1080, 620), role)
-  (frame, dest), = view._vehicle_icons
-  assert (frame.x, frame.width, frame.height) == (src_x, 48., 36.)
-  assert dest.height / dest.width == pytest.approx(.75)
-  assert marker.y == dest.y
-  assert len(view._highlights) == lines and not view._draw_strips
-
-
-def test_road_tile_loads_atlas_once_and_frees_it_on_leave(monkeypatch):
-  texture = SimpleNamespace(id=1, width=96, height=36)
-  loaded, freed = [], []
-  def load(path):
-    loaded.append(path)
-    return texture
-  monkeypatch.setattr(rl, 'is_window_ready', lambda: True)
-  monkeypatch.setattr(rl, 'load_texture', load)
-  monkeypatch.setattr(rl, 'is_texture_valid', lambda _: True)
-  monkeypatch.setattr(rl, 'set_texture_filter', lambda *_: None)
-  monkeypatch.setattr(rl, 'unload_texture', freed.append)
-  view = hud.Pv5HudRoadView()
-  view._load_vehicle_atlas()
-  view._load_vehicle_atlas()
-  assert view._vehicle_atlas is texture and len(loaded) == 1
-  view.close()
-  view.close()
-  assert view._vehicle_atlas is None and freed == [texture]
+  assert bounds.x == pytest.approx(min(x for x, _ in corners))
+  assert bounds.y == pytest.approx(min(y for _, y in corners))
+  assert bounds.x + bounds.width == pytest.approx(max(x for x, _ in corners))
+  assert bounds.y + bounds.height == pytest.approx(max(y for _, y in corners))

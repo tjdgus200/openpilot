@@ -140,12 +140,12 @@ class Pv5RoadView:
         if p is not None:
           self._tracks.append(p)
 
-  def render(self, rect, ui, now, compact=False):
+  def render(self, rect, ui, now, compact=False, target_fps=None):
     if not compact:
       if self._drive_view is None:
         from openpilot.selfdrive.ui.onroad.pv5_hud_road import Pv5HudRoadView
         self._drive_view = Pv5HudRoadView()
-      return self._drive_view.render(rect, ui, now)
+      return self._drive_view.render(rect, ui, now, target_fps)
     self.close()
     scale = min(rect.width / 940, rect.height / 480)
     if scale <= 0:

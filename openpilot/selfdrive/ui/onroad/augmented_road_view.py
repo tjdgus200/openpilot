@@ -189,6 +189,8 @@ class AugmentedRoadView(CameraView):
       else:
         self._draw_suppressed_camera(self._content_rect)
     elif view in (DrivingView.ROAD, DrivingView.SPLIT):
+      target_fps = self._pv5_layout.road_target_fps(now)
+      target_fps = min(target_fps, gui_app.request_render_fps(target_fps))
       content = self._content_rect
       reserve = 150 * layout_scale(content)
       scene = rl.Rectangle(content.x, content.y, content.width, content.height - reserve)
@@ -205,7 +207,7 @@ class AugmentedRoadView(CameraView):
       rl.end_scissor_mode()
       rl.begin_scissor_mode(int(scene.x), int(scene.y), int(scene.width), int(scene.height))
       try:
-        dark_road_background = timing.call('road', self._pv5_road.render, scene, ui_state, now)
+        dark_road_background = timing.call('road', self._pv5_road.render, scene, ui_state, now, False, target_fps)
       finally:
         rl.end_scissor_mode()
         rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))

@@ -42,7 +42,7 @@ def road_view(layer_env):
   source = Path(__file__).parents[1] / 'onroad/augmented_road_view.py'
   tree = ast.parse(source.read_text(encoding='utf-8'))
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AugmentedRoadView')
-  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources', '_draw_suppressed_camera')
+  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources', '_release_dual_camera', '_draw_suppressed_camera')
   cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
 
   class CameraView:
@@ -53,7 +53,7 @@ def road_view(layer_env):
   app.is_recording = lambda: False
   namespace = {'CameraView': CameraView, 'ui_state': ui, 'gui_app': app, 'rl': rl, 'time': SimpleNamespace(monotonic=lambda: clock.now),
                'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock(),
-               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SPLIT=3, SUMMARY=4, PARKED=5)}
+               'DrivingView': SimpleNamespace(CAMERA=0, ROAD=1, MAP=2, SPLIT=3, DUAL_CAMERA=4, SUMMARY=5, PARKED=6)}
   exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), 'exec'), namespace)
   view = namespace['AugmentedRoadView']()
   for name in ('camera', '_refresh_plot_mode', '_switch_stream_if_needed', '_update_calibration', '_draw_border_carrot',
@@ -65,7 +65,9 @@ def road_view(layer_env):
   # These regressions cover the legacy overlay caches. PV5 mode ownership and
   # its clean HUD are covered by the driving-layout integration suite.
   view._pv5_comma_device = view._active_pv5_session = False
-  view._pv5_nav = view._pv5_road = None
+  view._pv5_nav = view._pv5_road = view._pv5_wide_camera = None
+  view._dual_camera_active = False
+  view._pv5_layout = SimpleNamespace(solid_bottom_bar=False)
   view._fov_preview = SimpleNamespace(active=False, update=Mock())
   view._render_diagnostics = SimpleNamespace(enabled=False, start=Mock(), finish=Mock(), call=lambda _, draw, *args: draw(*args))
   view._plot_mode = 0

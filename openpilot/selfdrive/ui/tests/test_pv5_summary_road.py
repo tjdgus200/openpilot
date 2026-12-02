@@ -145,9 +145,9 @@ def test_hud_road_view_refreshes_geometry_and_settings_at_bounded_rates(scene, m
   monkeypatch.setattr(hud.rl, 'draw_line_ex', lambda *args: None)
   monkeypatch.setattr(hud, 'draw_text_ui_style', lambda *args, **kwargs: None)
   sample = view._sample
-  def record(rect, ui, now):
+  def record(rect, ui, now, early):
     times.append(now)
-    sample(rect, ui, now)
+    sample(rect, ui, now, early)
   monkeypatch.setattr(view, '_sample', record)
   for now in (10., 10.05, 10.1, 10.14):
     view.render(rect, ui, now)
@@ -226,3 +226,47 @@ def test_bonnet_meets_path_origin_inside_each_road_tile(scene, mode, left, width
   assert not view._has_data and not view._draw_strips
   wrapper.close()
   assert wrapper._drive_view is None
+
+
+@pytest.mark.parametrize('target', [10, 15, 20, 25, 30])
+def test_hud_road_refresh_uses_selected_target_and_immediate_bsd(scene, monkeypatch, target):
+  _, rect, ui = scene
+  view = hud.Pv5HudRoadView()
+  times = []
+  early = [False, False]
+  monkeypatch.setattr(view, '_sample', lambda _rect, _ui, now, _early: times.append(now))
+  monkeypatch.setattr(hud, '_early_bsd_sides', lambda *_: tuple(early))
+  monkeypatch.setattr(hud.rl, 'draw_rectangle_rec', lambda *_: None)
+  text = []
+  monkeypatch.setattr(hud, 'draw_text_ui_style', lambda label, *args, **kwargs: text.append(label))
+  ui_rate = max(20, target)
+  for i in range(ui_rate + 1):
+    view.render(rect, ui, 10. + i / ui_rate, target)
+  assert len(times) == target + 1
+  assert f'목표 {target} FPS' in text
+  early[0] = True
+  view.render(rect, ui, 11.001, target)
+  assert times[-1] == 11.001
+  early[0] = False
+  view.render(rect, ui, 11.002, target)
+  assert times[-1] == 11.002
+  view.render(rect, ui, 11.003, target)
+  assert times[-1] == 11.002
+  view.render(rl.Rectangle(rect.x, rect.y, rect.width / 2, rect.height), ui, 11.004, target)
+  assert times[-1] == 11.004
+  view.render(rect, ui, 12., 15)
+  assert times[-1] == 12.
+  view.render(rect, ui, 11., 15)
+  assert times[-1] == 11.
+
+
+def test_hud_road_reuses_projection_on_equal_input(scene):
+  _, rect, ui = scene
+  view = hud.Pv5HudRoadView()
+  view._sample(rect, ui, 10.)
+  initial_strips = view._draw_strips
+  assert initial_strips
+  view._sample(rect, ui, 10.)
+  assert view._draw_strips is initial_strips
+  view._sample(rl.Rectangle(rect.x, rect.y, rect.width / 2, rect.height), ui, 10.)
+  assert view._draw_strips is not initial_strips

@@ -37,10 +37,6 @@ finally:
 
 # Fraction of the road tile where the planned path meets the front bumper.
 BUMPER_SCREEN_Y = .945
-VEHICLE_ATLAS_PATH = Path(__file__).resolve().parents[2] / 'assets/images/img_pv5_road_vehicles.png'
-REAR_FRAME = rl.Rectangle(0, 0, 48, 36)
-ONCOMING_FRAME = rl.Rectangle(48, 0, 48, 36)
-SPRITE_ORIGIN = rl.Vector2(0., 0.)
 FOLLOWING, CUT_IN, DETECTED_LEAD, ORDINARY = range(4)
 
 
@@ -300,12 +296,12 @@ class Pv5HudRoadView:
   def __init__(self):
     self._tile = None
     self._sample_time = -math.inf
+    self._next_sample = -math.inf
+    self._target_fps = None
+    self._projection_input = None
     self._early_bsd = (False, False)
     self._draw_strips = ()
     self._draw_markers = []
-    self._vehicle_icons = []
-    self._vehicle_atlas = None
-    self._atlas_tried = False
     self._highlights = []
     self._labels = []
     self._caption = ''
@@ -316,22 +312,7 @@ class Pv5HudRoadView:
     self._radar_history = RadarLeadHistory()
 
   def close(self):
-    if self._vehicle_atlas is not None:
-      rl.unload_texture(self._vehicle_atlas)
-      self._vehicle_atlas = None
-    self._atlas_tried = False
     self._tile = None
-
-  def _load_vehicle_atlas(self):
-    if not self._atlas_tried and rl.is_window_ready():
-      self._atlas_tried = True
-      texture = rl.load_texture(str(VEHICLE_ATLAS_PATH))
-      if rl.is_texture_valid(texture):
-        if (texture.width, texture.height) == (96, 36):
-          rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-          self._vehicle_atlas = texture
-        else:
-          rl.unload_texture(texture)
 
   def _add_bonnet(self, anchor, rect):
     # Only the bonnet and the lower rim of the windscreen are in view.
@@ -365,11 +346,15 @@ class Pv5HudRoadView:
     self._read_settings(ui, now)
     state, self._caption, following_label = _scene_input(ui, now, self._radar_history, early)
     state = replace(state, **self._settings)
+    projection_input = (rect.x, rect.y, rect.width, rect.height, ui.is_metric,
+                        state, self._theme, following_label)
+    if projection_input == self._projection_input:
+      return
+    self._projection_input = projection_input
     self._has_data = bool(state.lanes or state.model_path or state.detected_vehicles or state.radar_points
                           or state.left_road_edge_points or state.right_road_edge_points)
     self._draw_strips = []
     self._draw_markers.clear()
-    self._vehicle_icons.clear()
     self._highlights.clear()
     self._labels.clear()
     if not self._has_data:
@@ -401,8 +386,6 @@ class Pv5HudRoadView:
       if len(points) >= 4:
         self._draw_strips.append((_triangle_points(points), len(points), rl.Color(*strip.color)))
 
-    if any(obj.source or obj.label for obj in scene.vehicles):
-      self._load_vehicle_atlas()
     for obj in sorted((*scene.radar_points, *scene.vehicles), key=lambda item: item.center.y, reverse=True):
       role = ORDINARY
       label_below = None
@@ -417,7 +400,9 @@ class Pv5HudRoadView:
           role = CUT_IN
         elif obj.primary and obj.label == 'L1':
           role = DETECTED_LEAD
-        box = self._add_vehicle_marker(project, obj, rect, role)
+        box = self._add_vehicle(project, obj)
+        if role in (FOLLOWING, CUT_IN):
+          self._add_highlight(box, role)
         p = rl.Vector2(box.x + box.width * .5, box.y)
         if role == CUT_IN:
           label_below = box.y + box.height
@@ -482,23 +467,6 @@ class Pv5HudRoadView:
       if len(occupied) == 12:
         break
 
-  def _add_vehicle_marker(self, project, vehicle, tile, role):
-    x, y, _ = _xyz(vehicle.center)
-    anchor = project(Vec3(x, y, .035))
-    edge = project(Vec3(x + vehicle.width_m * .55, y, .035))
-    max_size = min(tile.height * .19, tile.width * .25)
-    size = min(max_size, max(min(9., max_size), 2. * abs(anchor.x - edge.x)))
-    height = size * .75
-    box = rl.Rectangle(anchor.x - size * .5, anchor.y - height * .91, size, height)
-    if self._vehicle_atlas is None:
-      self._add_vehicle(project, vehicle)
-    else:
-      src = ONCOMING_FRAME if vehicle.forward_y < 0. else REAR_FRAME
-      self._vehicle_icons.append((src, box))
-    if role in (FOLLOWING, CUT_IN):
-      self._add_highlight(box, role)
-    return box
-
   def _add_highlight(self, box, role):
     left, right = box.x, box.x + box.width
     top, bottom = box.y, box.y + box.height
@@ -546,28 +514,44 @@ class Pv5HudRoadView:
     face(base[2], base[3], top[3], top[2], vehicle.body_color)
     face(top[0], top[1], top[2], top[3], vehicle.top_highlight)
 
-  def render(self, rect, ui, now) -> bool:
+    corners = (*base, *top)
+    left, right = min(p.x for p in corners), max(p.x for p in corners)
+    top_y, bottom = min(p.y for p in corners), max(p.y for p in corners)
+    return rl.Rectangle(left, top_y, right - left, bottom - top_y)
+
+  def render(self, rect, ui, now, target_fps=None) -> bool:
     if rect.width <= 0 or rect.height <= 0:
       return self._theme.is_dark
     self._radar_history.record(ui, now)
     key = (ui.started_frame, rect.x, rect.y, rect.width, rect.height)
     early = _early_bsd_sides(ui, now)
-    # The normal road tile caches geometry for 125ms. A short advisory may
-    # change between those samples and must be drawn/removed on the next frame.
-    if self._tile != key or early != self._early_bsd or not 0 <= now - self._sample_time < .125:
+    interval = 1. / target_fps if target_fps else .125
+    reset = self._tile != key or self._target_fps != target_fps or now < self._sample_time
+    tolerance = .000001
+    due = now + tolerance >= self._next_sample
+    if reset or due or early != self._early_bsd:
+      if self._tile is not None and self._tile[0] != key[0]:
+        self._projection_input = None
       self._sample(rect, ui, now, early)
       self._tile, self._early_bsd, self._sample_time = key, early, now
+      if reset:
+        self._target_fps, self._next_sample = target_fps, now + interval
+      elif due:
+        # Advance from the scheduled deadline so 15 FPS survives 20 Hz UI ticks.
+        elapsed_periods = int(max(0., now + tolerance - self._next_sample) / interval)
+        self._next_sample += (1 + elapsed_periods) * interval
     rl.draw_rectangle_rec(rect, rl.Color(*self._theme.bg, 255))
     for points, count, color in self._draw_strips:
       rl.rl.DrawTriangleStrip(points, count, color)
     for box, color in self._draw_markers:
       rl.draw_rectangle_rec(box, color)
     scale = min(rect.width / 940., rect.height / 480.)
-    for src, dest in self._vehicle_icons:
-      rl.draw_texture_pro(self._vehicle_atlas, src, dest, SPRITE_ORIGIN, 0., rl.WHITE)
     for a, b, thickness, color in self._highlights:
       rl.draw_line_ex(a, b, thickness, color)
     text_color = rl.Color(*self._theme.text, 255)
+    if target_fps is not None:
+      draw_text_ui_style(f'목표 {target_fps} FPS', rect.x + rect.width - 18 * scale, rect.y + 12 * scale,
+                         28 * scale, text_color, align='right_top', y_offset=0, border_width=0, shadow_offset=0)
     for text, x, y, font_size, role in self._labels:
       color = self._role_color(role) if role != ORDINARY else text_color
       draw_text_ui_style(text, x, y, font_size, color, align='center', y_offset=0)

@@ -9,7 +9,8 @@ from openpilot import cereal
 from openpilot.cereal import car, log
 from openpilot.selfdrive.ui.dm_preview import preview_rect
 from openpilot.selfdrive.ui.tests.test_pv5_critical_display import load_ui_module, make_ui, rgba
-from openpilot.system.ui.lib.application import MousePos
+from openpilot.system.ui.lib import application
+from openpilot.system.ui.lib.application import GuiApplication, MousePos
 
 
 class PaintRecorder:
@@ -180,17 +181,18 @@ def layout(monkeypatch):
       super().__init__()
       road_instances.append(ref(self))
 
-    def render(self, rect, ui, now, compact=False):
+    def render(self, rect, ui, now, compact=False, target_fps=None):
       paint.calls.append('road_compact' if compact else 'road')
       road_rects.append((rect, compact))
-      return real_road_render(self, rect, ui, now, compact=compact)
+      return real_road_render(self, rect, ui, now, compact=compact, target_fps=target_fps)
 
   monkeypatch.setattr(road, 'Pv5RoadView', TracedRoadView)
   monkeypatch.setattr(road, 'draw_text_ui_style', paint.record('road_label'))
   monkeypatch.setattr(driving, 'layout_label', paint.record('trip_label'))
   module = load_ui_module(monkeypatch, '_pv5_driving_layout_integration', 'onroad/augmented_road_view.py')
   monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
-  monkeypatch.setattr(module, 'gui_app', SimpleNamespace(is_recording=lambda: False, font=lambda _: None))
+  monkeypatch.setattr(module, 'gui_app', SimpleNamespace(is_recording=lambda: False, font=lambda _: None,
+                                                          request_render_fps=lambda fps: max(20, fps)))
   monkeypatch.setattr(module, 'TICI', True)
   monkeypatch.setattr(module, 'HARDWARE', SimpleNamespace(get_device_type=lambda: 'tizi'))
   monkeypatch.setattr(module.rl, 'begin_scissor_mode', paint.record('clip'))
@@ -1169,3 +1171,33 @@ def test_fov_preview_yields_only_to_fresh_park_transition_summary(layout, gear, 
   layout.view._render(layout.rect)
   assert ('summary' in layout.calls) is summary
   assert ('camera' in layout.calls) is not summary
+
+
+def test_app_pacing_returns_to_default_and_preserves_recording(monkeypatch):
+  app = object.__new__(GuiApplication)
+  app._target_fps = app._active_target_fps = 20
+  app._frame_target_fps = None
+  app._record_enabled = False
+  rates = []
+  monkeypatch.setattr(application, 'RECORD', False)
+  monkeypatch.setattr(application, 'OFFSCREEN', False)
+  monkeypatch.setattr(application.rl, 'set_target_fps', rates.append)
+
+  for requested in (10, 15, 20, 25, 25, 30):
+    assert app.request_render_fps(requested) == max(20, requested)
+    app._apply_frame_target_fps()
+  app._apply_frame_target_fps()
+  assert rates == [25, 30, 20]
+
+  app.request_render_fps(30)
+  app._record_enabled = True
+  app._apply_frame_target_fps()
+  assert app.request_render_fps(30) == 20
+  app._apply_frame_target_fps()
+  assert rates == [25, 30, 20]
+
+  app._record_enabled = False
+  monkeypatch.setattr(application, 'OFFSCREEN', True)
+  app.request_render_fps(25)
+  app._apply_frame_target_fps()
+  assert app._active_target_fps == 25 and rates == [25, 30, 20]
