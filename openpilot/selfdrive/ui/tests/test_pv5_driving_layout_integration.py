@@ -169,6 +169,9 @@ def layout(monkeypatch):
   monkeypatch.setattr(nav, 'gui_app', SimpleNamespace(font=lambda _: None))
   driving = load_ui_module(monkeypatch, 'openpilot.selfdrive.ui.onroad.pv5_driving_view', 'onroad/pv5_driving_view.py')
   road = load_ui_module(monkeypatch, 'openpilot.selfdrive.ui.onroad.pv5_summary_road', 'onroad/pv5_summary_road.py')
+  hud_road = load_ui_module(monkeypatch, 'openpilot.selfdrive.ui.onroad.pv5_hud_road', 'onroad/pv5_hud_road.py')
+  monkeypatch.setattr(hud_road, 'draw_text_ui_style', paint.record('road_label'))
+  monkeypatch.setattr(hud_road.rl, 'rl', SimpleNamespace(DrawTriangleStrip=paint.record('road_strip')))
   real_road_render = road.Pv5RoadView.render
   road_instances = []
   road_rects = []
@@ -796,7 +799,7 @@ def test_driving_view_param_resumes_reads_after_error_and_defaults_to_camera(lay
 
 
 @pytest.mark.parametrize('width,height', [(2160, 1080), (1500, 870)])
-def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
+def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height, monkeypatch):
   view, module = layout.view, layout.module
   rect = module.rl.Rectangle(0, 0, width, height)
   view._render(rect)
@@ -806,6 +809,11 @@ def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
   alert = layout.state.sm['selfdriveState']
   alert.alertSize = 'full'
   alert.alertStatus = 'critical'
+  clips = []
+  def clip(*bounds):
+    clips.append(bounds)
+    layout.calls.append('clip')
+  monkeypatch.setattr(module.rl, 'begin_scissor_mode', clip)
   view._render(rect)
 
   assert layout.calls.count('camera') == layout.calls.count('road') == 1
@@ -823,6 +831,10 @@ def test_split_has_equal_panes_and_one_full_width_hud(layout, width, height):
   assert left.y == right.y == content.y and left.height == right.height
   assert left.height < content.height
   assert layout.hud_rects[-1] == content
+  content_clip = (int(content.x), int(content.y), int(content.width), int(content.height))
+  road_clip = (int(right.x), int(right.y), int(right.width), int(right.height))
+  assert clips == [content_clip, road_clip, content_clip]
+  assert layout.calls.index('road') < max(i for i, op in enumerate(layout.calls) if op == 'clip') < layout.calls.index('hud')
 
 
 @pytest.mark.parametrize('width,height', [(2160, 1080), (1440, 810)])
@@ -924,14 +936,14 @@ def test_road_view_uses_fresh_model_geometry_from_shared_subscription(layout):
   view._render(layout.rect)
   tap_view(layout, layout.module.DrivingView.ROAD)
   view._render(layout.rect)
-  assert layout.calls.count('road_line') == 2
+  assert 'road_strip' in layout.calls
   assert not layout.subscriptions
 
   sample(layout, time=100.6)
   # A replayed sample can arrive now even though its camera timestamp is old.
   sm.recv_time['modelV2'] = 100.6
   view._render(layout.rect)
-  assert 'road_line' not in layout.calls and 'road_label' in layout.calls
+  assert 'road_strip' not in layout.calls and 'road_label' in layout.calls
 
 
 def test_selector_requires_release_on_same_button_and_leaves_other_taps_alone(layout):

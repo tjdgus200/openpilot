@@ -343,11 +343,7 @@ class Soundd:
       self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     )
     current_type = getattr(self, 'current_alert_type', '')
-    if current_type == self.manual_bsd_type and new_alert == self.current_alert and alert_type != self.manual_bsd_type:
-      # Use the same cursor for an overlapping native BSD alert. A later alert
-      # starts at the beginning and retains its ordinary volume and repetitions.
-      restart = restart or alert_type != 'laneChangeBlocked/warning' or current_alert_played_once
-    elif current_type == self.wheel_slip_type and new_alert == self.current_alert and alert_type != current_type:
+    if current_type in (self.manual_bsd_type, self.wheel_slip_type) and new_alert == self.current_alert and alert_type != current_type:
       restart = True
 
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
@@ -424,10 +420,9 @@ class Soundd:
       self.update_alert(new_alert, alert_type, critical=critical, restart=restart)
 
   def update_manual_bsd_audio(self, state, edge):
-    quiet = (state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
-             and not state.alertType.startswith('laneChangeBlocked/'))
+    quiet = state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
     if edge and quiet and (self.current_alert == AudibleAlert.none or self.current_alert_type == self.wheel_slip_type):
-      self.update_alert(AudibleAlert.bsdWarning, self.manual_bsd_type)
+      self.update_alert(AudibleAlert.prompt, self.manual_bsd_type)
     elif self.current_alert_type == self.manual_bsd_type and (not quiet or not self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
       self.current_alert_type = ""
@@ -459,7 +454,7 @@ class Soundd:
     # sounddevice must be imported after forking processes
     import sounddevice as sd
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'carrotMan', 'radarState', *STEERING_WARNING_SERVICES])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'carrotMan', *STEERING_WARNING_SERVICES])
     cruise_main_toggle = CruiseMainOpenpilotToggle(ButtonType.mainCruise)
 
     with self.get_stream(sd) as stream:

@@ -124,6 +124,11 @@ class Events:
             cp = callback_args[0]
             if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
               alert.audible_alert = AudibleAlert.warningSoft
+          if e == EventName.laneChangeBlocked and callback_args:
+            cp = callback_args[0]
+            if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+              # soundd plays the separate, volume-adjustable OEM BSD chime.
+              alert.audible_alert = AudibleAlert.none
           alert.alert_text_1 = tr(alert.alert_text_1)
           alert.alert_text_2 = tr(alert.alert_text_2)
 

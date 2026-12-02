@@ -1,4 +1,4 @@
-"""One PV5 adjacent-vehicle advisory per indicated side."""
+"""One PV5 OEM blind-spot advisory per indicated side."""
 import math
 import time
 
@@ -11,16 +11,6 @@ def _fresh_source(now_ns, stamp):
 
 def _fresh_message(sm, service, now):
   return sm.valid[service] and 0 <= now - sm.recv_time[service] <= 0.3
-
-
-def _front_radar_detected(sm, side, now, can_now_ns):
-  if not sm.alive['radarState'] or not _fresh_message(sm, 'radarState', now):
-    return False
-  radar = sm['radarState']
-  errors = radar.radarErrors
-  return (_fresh_source(can_now_ns, radar.pv5FrontScanMonoTime)
-          and not (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)
-          and (radar.pv5LeftLaneRadarOccupied if side == -1 else radar.pv5RightLaneRadarOccupied))
 
 
 class ManualBsd:
@@ -55,9 +45,8 @@ class ManualBsd:
       self.warned_side = 0
     if can_now_ns is None:
       can_now_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else time.monotonic_ns()
-    oem_detected = (cs.pv5OemBlindspotValid and _fresh_source(can_now_ns, cs.pv5OemBlindspotMonoTime)
-                    and (cs.pv5OemBlindspotLeft if side == -1 else cs.pv5OemBlindspotRight))
-    self.eligible = oem_detected or _front_radar_detected(sm, side, now, can_now_ns)
+    self.eligible = (cs.pv5OemBlindspotValid and _fresh_source(can_now_ns, cs.pv5OemBlindspotMonoTime)
+                     and (cs.pv5OemBlindspotLeft if side == -1 else cs.pv5OemBlindspotRight))
     if not self.eligible:
       return False
     first = not self.warned_side

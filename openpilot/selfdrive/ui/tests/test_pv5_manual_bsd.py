@@ -14,12 +14,9 @@ class Inputs(dict):
                   pv5OemBlindspotRight=False, pv5OemBlindspotMonoTime=1_000_000_000, cruiseState=NS(enabled=False)),
       carControl=NS(latActive=False, longActive=False),
       selfdriveState=NS(enabled=False, active=False),
-      radarState=NS(pv5FrontScanMonoTime=1_000_000_000, pv5LeftLaneRadarOccupied=False, pv5RightLaneRadarOccupied=False,
-                    radarErrors=NS(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)),
     )
     self.recv_time = dict.fromkeys(self, 1.)
     self.valid = dict.fromkeys(self, True)
-    self.alive = dict.fromkeys(self, True)
 
 
 @pytest.mark.parametrize('side', ['left', 'right'])
@@ -79,7 +76,7 @@ def test_stale_priority_state_and_mute():
 
 @pytest.mark.parametrize('side', ['left', 'right'])
 @pytest.mark.parametrize('assisted', [False, True])
-def test_radar_and_oem_sources_work_independently_for_one_indicated_side(side, assisted):
+def test_only_same_side_oem_bsd_warns_with_or_without_assist(side, assisted):
   sm, gate = Inputs(), ManualBsd()
   gate.enabled = True
   cs = sm['carState']
@@ -87,39 +84,20 @@ def test_radar_and_oem_sources_work_independently_for_one_indicated_side(side, a
   sm['carControl'].latActive = sm['carControl'].longActive = assisted
   cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
   cs.pv5OemBlindspotLeft = cs.pv5OemBlindspotRight = False
-  cs.pv5OemBlindspotValid = False
   opposite = 'right' if side == 'left' else 'left'
-  radar = sm['radarState']
-  setattr(radar, f'pv5{opposite.title()}LaneRadarOccupied', True)
-  assert not gate.update(sm, 1., can_now_ns=1_000_000_000)
+  setattr(cs, f'pv5OemBlindspot{opposite.title()}', True)
+  # A measured adjacent target and generic fused BSD cannot trigger this chime.
+  radar = NS(pv5FrontScanMonoTime=1_000_000_000,
+             radarErrors=NS(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False))
   setattr(radar, f'pv5{side.title()}LaneRadarOccupied', True)
-  assert gate.update(sm, 1., can_now_ns=1_000_000_000)
+  sm['radarState'] = radar
+  sm.recv_time['radarState'] = 1.
+  sm.valid['radarState'] = True
+  sm.alive = dict.fromkeys(sm, True)
+  setattr(cs, f'{side}Blindspot', True)
   assert not gate.update(sm, 1., can_now_ns=1_000_000_000)
 
-  gate = ManualBsd()
-  gate.enabled = True
-  sm.valid['radarState'] = False
-  cs.pv5OemBlindspotValid = True
+  del sm['radarState']
   setattr(cs, f'pv5OemBlindspot{side.title()}', True)
   assert gate.update(sm, 1., can_now_ns=1_000_000_000)
-
-
-@pytest.mark.parametrize('fault', ['stale source', 'future source', 'no source', 'old message',
-                                  'unavailable', 'invalid', 'canError', 'radarFault', 'wrongConfig', 'radarUnavailableTemporary'])
-def test_radar_warning_requires_current_healthy_measured_scan(fault):
-  sm, gate = Inputs(), ManualBsd()
-  gate.enabled = True
-  sm['carState'].pv5OemBlindspotLeft = False
-  radar = sm['radarState']
-  radar.pv5LeftLaneRadarOccupied = True
-  if fault in ('stale source', 'future source', 'no source'):
-    radar.pv5FrontScanMonoTime = {'stale source': 849_999_999, 'future source': 1_000_000_001, 'no source': 0}[fault]
-  elif fault == 'old message':
-    sm.recv_time['radarState'] = 0.6
-  elif fault == 'unavailable':
-    sm.alive['radarState'] = False
-  elif fault == 'invalid':
-    sm.valid['radarState'] = False
-  else:
-    setattr(radar.radarErrors, fault, True)
   assert not gate.update(sm, 1., can_now_ns=1_000_000_000)

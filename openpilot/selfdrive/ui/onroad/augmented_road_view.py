@@ -200,7 +200,15 @@ class AugmentedRoadView(CameraView):
         else:
           self._draw_suppressed_camera(left)
         scene = rl.Rectangle(left.x + left.width, left.y, left.width, left.height)
-      timing.call('road', self._pv5_road.render, scene, ui_state, now)
+      # raylib scissor state is flat. Restore the outer content clip before
+      # drawing footer, menus and alerts over both halves of the view.
+      rl.end_scissor_mode()
+      rl.begin_scissor_mode(int(scene.x), int(scene.y), int(scene.width), int(scene.height))
+      try:
+        timing.call('road', self._pv5_road.render, scene, ui_state, now)
+      finally:
+        rl.end_scissor_mode()
+        rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
     elif not preview_active and self._suppress_camera_for_cluster:
@@ -305,7 +313,8 @@ class AugmentedRoadView(CameraView):
       if self._pv5_road is None:
         from openpilot.selfdrive.ui.onroad.pv5_summary_road import Pv5RoadView
         self._pv5_road = Pv5RoadView()
-    else:
+    elif self._pv5_road is not None:
+      self._pv5_road.close()
       self._pv5_road = None
 
     if model:
@@ -434,7 +443,9 @@ class AugmentedRoadView(CameraView):
       self._release_dual_camera()
     if getattr(self, '_pv5_nav', None) is not None:
       self._deactivate_pv5_map()
-    self._pv5_road = None
+    if getattr(self, '_pv5_road', None) is not None:
+      self._pv5_road.close()
+      self._pv5_road = None
     if model := getattr(self, 'model_renderer', None):
       model._overlay.close()
       self.model_renderer = None

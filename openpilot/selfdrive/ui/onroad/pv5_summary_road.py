@@ -92,6 +92,7 @@ def _radar_ok(errors):
 class Pv5RoadView:
   """Cache screen coordinates only; no IPC client, camera buffer or render texture."""
   def __init__(self):
+    self._drive_view = None
     self._key = None
     self._sample_time = -math.inf
     self._segments = []
@@ -140,13 +141,18 @@ class Pv5RoadView:
           self._tracks.append(p)
 
   def render(self, rect, ui, now, compact=False):
+    if not compact:
+      if self._drive_view is None:
+        from openpilot.selfdrive.ui.onroad.pv5_hud_road import Pv5HudRoadView
+        self._drive_view = Pv5HudRoadView()
+      self._drive_view.render(rect, ui, now)
+      return
+    self.close()
     scale = min(rect.width / 940, rect.height / 480)
     if scale <= 0:
       return
-    if not compact:
-      rl.draw_rectangle_rec(rect, BACKGROUND)
-    key = (ui.started_frame, rect.x, rect.y, rect.width, rect.height, compact)
-    if self._key != key or not 0 <= now - self._sample_time < (.25 if compact else .125):
+    key = (ui.started_frame, rect.x, rect.y, rect.width, rect.height)
+    if self._key != key or not 0 <= now - self._sample_time < .25:
       self._sample(rect, ui, now)
       self._key, self._sample_time = key, now
     for p, q in self._path:
@@ -172,3 +178,8 @@ class Pv5RoadView:
     if self._caption:
       draw_text_ui_style(self._caption, rect.x+18*scale, rect.y+12*scale, 30*scale, rl.WHITE,
                          align='left_top', y_offset=0, border_width=0, shadow_offset=0)
+
+  def close(self):
+    if self._drive_view is not None:
+      self._drive_view.close()
+      self._drive_view = None

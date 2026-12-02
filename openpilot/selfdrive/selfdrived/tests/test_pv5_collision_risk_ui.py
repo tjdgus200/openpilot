@@ -32,7 +32,7 @@ def production_ui():
     'tr': lambda text: text, 'tr_noop': lambda text: text,
     'AlertStatus': log.SelfdriveState.AlertStatus, 'AlertSize': log.SelfdriveState.AlertSize,
     'VisualAlert': car.CarControl.HUDControl.VisualAlert, 'AudibleAlert': SOUND,
-    'EVENT_NAME': {v: k for k, v in EVENT.schema.enumerants.items()},
+    'EventName': EVENT, 'EVENT_NAME': {v: k for k, v in EVENT.schema.enumerants.items()},
     'TEMP_STEER_EVENTS': (EVENT.steerTempUnavailable, EVENT.steerTempUnavailableSilent),
     'TEMP_STEER_WARNING_DELAY_FRAMES': 12, 'TEMP_STEER_WARNING_RESET_FRAMES': 100,
   }
@@ -40,13 +40,14 @@ def production_ui():
   exec(compile(ast.Module(body=classes, type_ignores=[]), 'production-event-classes', 'exec'), scope)
   definitions = next(n.value for n in tree.body if isinstance(n, ast.AnnAssign) and getattr(n.target, 'id', None) == 'EVENTS')
   scope['EVENTS'] = {}
-  selected = (*NAMES, 'fcw', 'aeb', 'stockAeb', 'controlsMismatch')
+  selected = (*NAMES, 'fcw', 'aeb', 'stockAeb', 'controlsMismatch', 'laneChangeBlocked')
   for key, value in zip(definitions.keys, definitions.values, strict=True):
     if isinstance(key, ast.Attribute) and key.attr in selected:
       # AEB's no-entry alert is irrelevant to arbitration and imports other device UI.
-      permanent = ast.Dict(keys=[k for k in value.keys if k.attr in ('PERMANENT', 'IMMEDIATE_DISABLE')],
-                           values=[v for k, v in zip(value.keys, value.values, strict=True) if k.attr in ('PERMANENT', 'IMMEDIATE_DISABLE')])
-      scope['EVENTS'][getattr(EVENT, key.attr)] = eval(compile(ast.fix_missing_locations(ast.Expression(permanent)), 'production-event-map', 'eval'), scope)
+      selected_types = ('WARNING',) if key.attr == 'laneChangeBlocked' else ('PERMANENT', 'IMMEDIATE_DISABLE')
+      alerts = ast.Dict(keys=[k for k in value.keys if k.attr in selected_types],
+                        values=[v for k, v in zip(value.keys, value.values, strict=True) if k.attr in selected_types])
+      scope['EVENTS'][getattr(EVENT, key.attr)] = eval(compile(ast.fix_missing_locations(ast.Expression(alerts)), 'production-event-map', 'eval'), scope)
   scope['EmptyAlert'] = scope['Alert']('', '', log.SelfdriveState.AlertStatus.normal, log.SelfdriveState.AlertSize.none,
                                        scope['Priority'].LOWEST, car.CarControl.HUDControl.VisualAlert.none, SOUND.none, 0)
   state_tree = ast.parse((ROOT / 'openpilot/selfdrive/selfdrived/state.py').read_text(encoding='utf-8'))

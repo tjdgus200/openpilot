@@ -243,14 +243,14 @@ def test_real_malformed_wave_is_rejected(tmp_path, kind):
 
 def test_manual_bsd_one_shot_private_gain_and_existing_alert_priority():
   sound = engine()
+  sound.update_sound_profile(ProfileSM())
   sound.manual_bsd = NS(gain=0.25, eligible=True)
-  sound.loaded_sounds[A.bsdWarning] = np.ones(2, dtype=np.float32)
   state = NS(alertSound=NS(raw=A.none), alertType='', alertStatus=log.SelfdriveState.AlertStatus.normal)
   sound.update_manual_bsd_audio(state, True)
-  np.testing.assert_allclose(sound.get_sound_data(4), [0.25, 0.25, 0, 0])
-  # Same WAV transferred to assisted BSD must start at full normal gain, with its original repeat behavior.
-  sound.update_alert(A.bsdWarning, 'laneChangeBlocked/warning')
-  np.testing.assert_allclose(sound.get_sound_data(4), [1, 1, 1, 1])
+  assert sound.current_alert == A.prompt
+  with wave.open(str(ASSETS / 'warning.wav')) as wav:
+    expected = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16) * (0.25 / 32768)
+  np.testing.assert_array_equal(sound.get_sound_data(len(expected) + 2), np.append(expected, [0, 0]))
   sound.update_alert(A.warningImmediate, critical=True)
   sound.update_manual_bsd_audio(state, True)
   assert sound.current_alert == A.warningImmediate
@@ -306,15 +306,15 @@ def test_wheel_slip_does_not_queue_under_other_alerts(condition):
   elif condition == 'driverPrompt':
     state.alertStatus = log.SelfdriveState.AlertStatus.userPrompt
   elif condition == 'bsd':
-    sound.update_alert(A.bsdWarning, sound.manual_bsd_type)
+    sound.update_alert(A.prompt, sound.manual_bsd_type)
   else:
     sm.logMonoTime['selfdriveState'] -= 400_000_000
   sound.update_wheel_slip_audio(sm, 100.)
   assert sound.current_alert_type != sound.wheel_slip_type
   state.alertStatus = log.SelfdriveState.AlertStatus.normal
   sm.logMonoTime['selfdriveState'] = 100_000_000_000
-  if sound.current_alert == A.bsdWarning:
-    sound.current_sound_frame = len(sound.loaded_sounds[A.bsdWarning])
+  if sound.current_alert_type == sound.manual_bsd_type:
+    sound.current_sound_frame = len(sound.loaded_sounds[A.prompt])
     sound.get_audible_alert(sm)
   sound.update_wheel_slip_audio(sm, 100.)
   assert sound.current_alert == A.none
@@ -357,31 +357,42 @@ def test_wheel_slip_yields_during_playback_to_silent_alerts_or_bsd(reason):
   assert sound.current_alert_type != sound.wheel_slip_type
 
 
-@pytest.mark.parametrize('frames_played', [1, 3])
-def test_adjacent_vehicle_chime_hands_off_to_native_bsd_preserving_priority(frames_played):
+@pytest.mark.parametrize('fingerprint,not_car,audible', [
+  ('KIA_PV5', False, A.none), ('KIA_PV5', True, A.bsdWarning), ('OTHER', False, A.bsdWarning),
+])
+def test_lane_change_blocked_uses_dedicated_oem_bsd_audio_on_real_pv5(fingerprint, not_car, audible):
+  from openpilot.selfdrive.selfdrived.tests.test_pv5_collision_risk_ui import production_ui
+
+  ui = production_ui()
+  events = ui.Events()
+  events.add(log.OnroadEvent.EventName.laneChangeBlocked)
+  alert, = events.create_alerts([ui.ET.WARNING], [NS(carFingerprint=fingerprint, notCar=not_car)])
+  assert (alert.alert_type, alert.alert_text_1, alert.audible_alert) == ('laneChangeBlocked/warning', 'Car Detected in Blindspot', audible)
+
+
+def test_other_prompt_restarts_shared_tone_when_preempting_bsd():
   sound = production_class()()
   sound.manual_bsd = ManualBsd()
   sound.manual_bsd.eligible = True
   sound.current_alert, sound.current_alert_type = A.none, ''
   sound.current_sound_frame, sound.current_volume, sound.carrot_count_down = 0, 1.0, 100
   bsd_pcm = np.array([0.25, 0.5, 0.75], dtype=np.float32)
-  sound.loaded_sounds = {A.bsdWarning: bsd_pcm, A.warningImmediate: bsd_pcm}
-  state = NS(alertSound=NS(raw=A.none), alertType='', alertStatus=log.SelfdriveState.AlertStatus.normal)
+  sound.loaded_sounds = {A.prompt: bsd_pcm, A.warningImmediate: bsd_pcm}
+  state = NS(alertSound=NS(raw=A.none), alertType='laneChangeBlocked/warning', alertStatus=log.SelfdriveState.AlertStatus.userPrompt)
   sound.update_manual_bsd_audio(state, True)
-  np.testing.assert_allclose(sound.get_sound_data(frames_played), bsd_pcm[:frames_played] * 0.5)
+  np.testing.assert_allclose(sound.get_sound_data(1), bsd_pcm[:1] * 0.5)
 
   class SM(dict):
     updated = {'selfdriveState': True, 'carrotMan': False}
 
   sm = SM(selfdriveState=state, carrotMan=NS(leftSec=100))
-  state.alertSound.raw = A.bsdWarning
-  state.alertType = 'laneChangeBlocked/warning'
+  state.alertSound.raw = A.prompt
+  state.alertType = 'generic/warning'
   sound.get_audible_alert(sm)
   sound.update_manual_bsd_audio(state, False)
   assert sound.current_alert_type == state.alertType
-  assert sound.current_sound_frame == (1 if frames_played == 1 else 0)
-  expected = [0.5, 0.75, 0.25] if frames_played == 1 else bsd_pcm
-  np.testing.assert_allclose(sound.get_sound_data(3), expected)
+  assert sound.current_sound_frame == 0
+  np.testing.assert_allclose(sound.get_sound_data(3), bsd_pcm)
 
   state.alertType = 'driverUnresponsive3/permanent'
   state.alertSound.raw = A.warningImmediate
