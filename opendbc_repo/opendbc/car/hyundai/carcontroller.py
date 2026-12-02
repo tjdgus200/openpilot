@@ -635,6 +635,7 @@ class CarController(CarControllerBase):
       steering_authority = pv5_handoff.authority(baseline=steering_authority, minimum=self.params.ANGLE_MIN_TORQUE,
                                                  maximum=self.angle_max_torque, wheel=wheel_angle, applied=apply_angle)
 
+    yaw_trim_deg = 0.0
     if self.pv5_yaw_source is not None:
       # Assess ownership after all current-tick driver, OEM and recovery decisions.
       # A positive CAN yaw and steering wheel angle both denote a LEFT turn.
@@ -675,6 +676,7 @@ class CarController(CarControllerBase):
           applied_delta = bounded_angle - back
           self.pv5_yaw_tracking.offset = applied_delta
           apply_angle = requested_angle + applied_delta
+          yaw_trim_deg = applied_delta
         else:
           self.pv5_yaw_tracking.reset()
 
@@ -891,6 +893,8 @@ class CarController(CarControllerBase):
     # platforms send LKAS_ANGLE_MAX_TORQUE alongside the requested angle.
     new_actuators.torqueOutputCan = steering_authority if angle_control else apply_torque
     new_actuators.steeringAngleDeg = float(apply_angle)
+    new_actuators.pv5YawTrackingEnabled = self.pv5_yaw_source is not None
+    new_actuators.pv5YawTrimDeg = yaw_trim_deg
     new_actuators.accel = accel
     new_actuators.stopObjectActive = bool(self.canfd_stopping is not None and self.canfd_stopping.stop_object_active)
     new_actuators.pv5SccDecelEnabled = self.scc_decel_enabled

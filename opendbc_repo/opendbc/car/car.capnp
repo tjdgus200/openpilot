@@ -567,6 +567,8 @@ struct CarControl {
     pv5SccWarningDistance @22 :Float32;
     pv5SccWarningRelSpeed @23 :Float32;
     pv5SccWarningTargetValid @24 :Bool;
+    pv5YawTrackingEnabled @25 :Bool; # CarOutput only. False for older logs.
+    pv5YawTrimDeg @26 :Float32; # accepted wheel-angle addition this tick, left positive, before CAN quantization
 
     enum LongControlState @0xe40f3a917d908282{
       off @0;

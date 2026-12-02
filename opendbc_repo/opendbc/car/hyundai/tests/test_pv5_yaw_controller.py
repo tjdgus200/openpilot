@@ -38,6 +38,9 @@ def curve_step(controller, state, command, yaw_deg_s, *, corrupt_crc=False, mdps
 
 def replay_curve(monkeypatch, direction, enabled, *, scenario=None):
   controller, state, command, _ = curve_setup(monkeypatch, direction, enabled)
+  # These fields belong to the controller output even if an incoming builder has values.
+  command.actuators.pv5YawTrackingEnabled = not enabled
+  command.actuators.pv5YawTrimDeg = -10.0
   if scenario == 'no_headroom':
     command.pv5YawTrackingHeadroomDeg = 0.0
   elif scenario == 'untrusted_headroom':
@@ -62,6 +65,14 @@ def replay_curve(monkeypatch, direction, enabled, *, scenario=None):
       stale_headroom=scenario == 'stale_headroom',
     )
     angle, cap = steering_can_values(controller, messages, True)
+    assert output.pv5YawTrackingEnabled == enabled
+    if output.pv5YawTrimDeg:
+      assert enabled and scenario in (None, 'override_recovery')
+      assert not state.out.steeringPressed and cap == 250
+      assert 0 < direction * output.pv5YawTrimDeg <= 1.0
+      assert output.steeringAngleDeg == pytest.approx(command.actuators.steeringAngleDeg + output.pv5YawTrimDeg, abs=1e-6)
+    if scenario is None and frame == 419:
+      assert bool(output.pv5YawTrimDeg) == enabled
     if scenario == 'emergency':
       assert angle == pytest.approx(7.0)
       assert cap == 110
@@ -138,7 +149,8 @@ def test_limited_nominal_angle_requires_new_yaw_qualification(monkeypatch, rever
   else:
     pytest.fail('stock angle did not reach the requested angle')
 
-  for _ in range(48):
+  # Rebuild the 320 ms request history, then 250 ms of fresh yaw evidence.
+  for _ in range(56):
     output, _ = curve_step(controller, state, command, yaw)
     assert output.steeringAngleDeg == pytest.approx(direction * 12.0)
   for _ in range(60):
@@ -160,6 +172,7 @@ def test_live_setting_disable_clears_yaw_source_and_restores_stock_angle(monkeyp
     assert output.torqueOutputCan == 250.0
   assert controller.pv5_yaw_source is None
   assert steering_can_values(controller, messages, True) == (12.0, 250)
+  assert not output.pv5YawTrackingEnabled and output.pv5YawTrimDeg == 0.0
 
 
 @pytest.mark.parametrize('pv5,angle', ((False, True), (True, False)))

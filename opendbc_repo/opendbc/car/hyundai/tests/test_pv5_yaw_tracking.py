@@ -17,8 +17,9 @@ def test_proportional_only_at_sustained_underrotation():
   trace = [update(tracker, tick) for tick in range(150)]
   assert trace[:57] == [0.] * 57
   assert -.01 <= trace[57] < 0
-  assert -.5 < trace[-1] < -.2
-  assert trace[-1] == trace[-40]  # stationary error never accumulates
+  # (5 - 3 - 0.35) deg/s * gain 0.15 * wheelbase 3 * ratio 15 / speed 15.
+  assert trace[-1] == pytest.approx(-.7425)
+  assert trace[-1] == trace[-10]  # stationary error never accumulates after the slew ramp
   assert update(tracker, 150, measured=4.8) == 0.
 
 
@@ -46,3 +47,26 @@ def test_limits_and_mirrored_response():
     for tick in range(150):
       delta = update(tracker, tick, desired=sign * 5., measured=sign * 3., headroom_deg=.12)
     assert delta == pytest.approx(-sign * .12)
+
+
+@pytest.mark.parametrize("delay_ticks", (12, 20, 24, 28, 32))
+@pytest.mark.parametrize("speed", (6., 15., 28.))
+def test_normally_delayed_turn_in_exit_and_s_bend_produce_no_added_angle(delay_ticks, speed):
+  # Pure delay with no gain loss, followed by a reversal. A contemporaneous
+  # P controller would see a large shortage during each rising ramp.
+  rates = [0.] * 50 + [i * .08 for i in range(101)] + [8.] * 80 + [8. - i * .08 for i in range(201)] + [-8.] * 80
+  tracker = Pv5YawTracking()
+  for tick, requested in enumerate(rates):
+    measured = rates[max(0, tick - delay_ticks)]
+    assert update(tracker, tick, desired=requested, measured=measured, speed=speed) == 0.
+
+
+def test_aligned_feedback_uses_physical_measurement_time_at_receive():
+  tracker = Pv5YawTracking()
+  for tick in range(200):
+    # 320 ms true response plus 50 ms CAN age. Using the tick time instead
+    # of the original sample time would produce a persistent artificial error.
+    requested = 1. + .09 * tick
+    measured = 1. + .09 * max(0, tick - 37)
+    assert update(tracker, tick, desired=requested, measured=measured,
+                  sample_ns=max(1, (tick - 4) * 10_000_000)) == 0.
