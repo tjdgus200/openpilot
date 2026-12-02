@@ -13,6 +13,7 @@ from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.radar_display import select_radar_display_points
+from openpilot.common.pv5_bsd_display import remaining_ns as bsd_remaining_ns
 from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
 from openpilot.selfdrive.ui.road_markings import (
   LANE_DASH_LENGTH_M as LANE_DASH_LENGTH_M, LANE_DASH_GAP_M as LANE_DASH_GAP_M,
@@ -1020,9 +1021,9 @@ class ModelRenderer(Widget):
 
 
   @staticmethod
-  def _blind_spot_draw_state_carrot(car_state, radar_state, meta) -> tuple[bool, bool, bool, bool]:
-    left_blindspot = bool(car_state.leftBlindspot)
-    right_blindspot = bool(car_state.rightBlindspot)
+  def _blind_spot_draw_state_carrot(car_state, radar_state, meta, early=(0, 0)) -> tuple[bool, bool, bool, bool]:
+    left_blindspot = bool(car_state.leftBlindspot or early[0])
+    right_blindspot = bool(car_state.rightBlindspot or early[1])
 
     lane_change_state = meta.laneChangeState
     lane_change_direction = str(meta.laneChangeDirection).lower()
@@ -1048,13 +1049,19 @@ class ModelRenderer(Widget):
 
     car_state = sm['carState']
     meta = sm['modelV2'].meta
+    now = time.monotonic_ns()
+    early = (0, 0)
+    if sm.valid.get('carParams') and sm.alive.get('carState'):
+      cp = sm['carParams']
+      if cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+        early = bsd_remaining_ns(car_state, sm.logMonoTime.get('carState', 0), now)
     if sm.valid["radarState"]:
       left_blindspot, right_blindspot, left_assist, right_assist = self._blind_spot_draw_state_carrot(
-        car_state, sm["radarState"], meta,
+        car_state, sm["radarState"], meta, early,
       )
     else:
-      left_blindspot = bool(car_state.leftBlindspot)
-      right_blindspot = bool(car_state.rightBlindspot)
+      left_blindspot = bool(car_state.leftBlindspot or early[0])
+      right_blindspot = bool(car_state.rightBlindspot or early[1])
       left_assist = right_assist = False
     if not (left_blindspot or right_blindspot or left_assist or right_assist):
       return
@@ -1063,7 +1070,7 @@ class ModelRenderer(Widget):
     vision_color = rl.Color(64, 156, 255, 165)
     combined_color = rl.Color(255, 128, 128, 190)
     assist_color = rl.Color(0, 204, 0, 150)
-    source_packet = blindspot_source_packet(sm, time.monotonic_ns())
+    source_packet = blindspot_source_packet(sm, now)
     self._update_blind_spot_barriers_carrot(
       sm,
       update_left=left_blindspot or left_assist,
@@ -1072,6 +1079,7 @@ class ModelRenderer(Widget):
 
     if left_blindspot:
       left_oem, left_vision = blindspot_sources(car_state, "left", source_packet)
+      left_oem |= bool(early[0])
       color = combined_color if left_oem and left_vision else vision_color if left_vision else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], color)
     elif left_assist:
@@ -1079,6 +1087,7 @@ class ModelRenderer(Widget):
 
     if right_blindspot:
       right_oem, right_vision = blindspot_sources(car_state, "right", source_packet)
+      right_oem |= bool(early[1])
       color = combined_color if right_oem and right_vision else vision_color if right_vision else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], color)
     elif right_assist:

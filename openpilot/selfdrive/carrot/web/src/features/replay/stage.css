@@ -56,6 +56,32 @@ body.carrot-replay-active:not(.carrot-replay-hud-visible) #driveHudCard {
   inset: var(--carrot-replay-titlebar-height) var(--carrot-replay-content-right) 0 0;
 }
 
+.carrot-stage__oemLdw {
+  position: absolute;
+  top: calc(var(--carrot-replay-titlebar-height) + 25%);
+  z-index: var(--drive-layer-status);
+  background: rgba(45, 12, 14, 0.94);
+  color: #fff;
+  border: 1px solid #ff7c80;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: clamp(10px, 1.5vw, 14px);
+  pointer-events: none;
+}
+
+.carrot-stage__oemLdw--left {
+  left: var(--sp-sm);
+}
+
+.carrot-stage__oemLdw--right {
+  right: calc(var(--carrot-replay-content-right) + var(--sp-sm));
+}
+
+.carrot-stage:not(.is-replay) .carrot-stage__oemLdw,
+.carrot-stage__oemLdw[hidden] {
+  display: none;
+}
+
 html[lang^="ko"] .carrot-replay-controls__status {
   word-break: keep-all;
 }

@@ -11,6 +11,7 @@ import sys
 import time
 from hud_rate import PARAM as FPS_PARAM, rate, selection, RATES, FrameRate
 from openpilot.common import pv5_parked_dashcam
+from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 
 HUD_MESSAGE = 0x4000
@@ -135,7 +136,7 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
-      return body
+      return age_early_bsd_packet(body, time.monotonic()) if b'"pv5_early_bsd_ns":' in body else body
     except (OSError, struct.error):
       self._snapshot_unavailable()
       return None
@@ -290,6 +291,15 @@ class SnapshotBuilder:
     remaining = (pv5_parked_dashcam.FRESH_NS - (now_ns - oldest)) / 1e9
     return [percent, remaining]
 
+  def early_bsd(self, sent):
+    if not (self.sm.valid.get('carState') and self.sm.alive.get('carState') and self.sm.valid.get('carParams')):
+      return None
+    cp = self.sm['carParams']
+    if cp.carFingerprint != 'KIA_PV5' or cp.notCar:
+      return None
+    remaining = bsd_remaining_ns(self.sm['carState'], self.sm.logMonoTime.get('carState', 0), round(sent * 1e9))
+    return remaining if any(remaining) else None
+
   def packet(self):
     from openpilot.cereal import log
     from openpilot.common.jetlink_status import badge, read_status
@@ -409,13 +419,39 @@ class SnapshotBuilder:
           record['radar_labels'] = marker
       except (AttributeError, ImportError, KeyError, ValueError, TypeError, OSError):
         pass
+    early_bsd = self.early_bsd(record['sent'])
+    if early_bsd is not None:
+      record['pv5_early_bsd_ns'] = early_bsd
     return encode_snapshot(record)
+
+def age_early_bsd_packet(body, now):
+  # The model-first transport may wait for idle time after the snapshot was
+  # built. Charge that wait before sending, without altering older packet data.
+  try:
+    record = json.loads(body)
+    age_ns = round((now - record['sent']) * 1e9)
+  except (ValueError, TypeError, KeyError, OverflowError):
+    return body
+  remaining = record.pop('pv5_early_bsd_ns', None)
+  if age_ns >= 0 and isinstance(remaining, list) and len(remaining) == 2:
+    left = tuple(value - age_ns if type(value) is int and age_ns < value <= EARLY_MAX_AGE_NS else 0 for value in remaining)
+    if any(left):
+      record['pv5_early_bsd_ns'] = left
+  return json.dumps(record, separators=(',', ':')).encode()
+
 
 def encode_snapshot(record):
   data = json.dumps(record, separators=(',', ':')).encode()
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
+  if 'pv5_early_bsd_ns' in record:
+    # A tentative display hint must never displace the original packet.
+    record.pop('pv5_early_bsd_ns')
+    data = json.dumps(record, separators=(',', ':')).encode()
+    size = len(data)
+    if size <= HUD_SNAPSHOT_LIMIT:
+      return data
   if 'radar_labels' in record:
     radar_labels = record.pop('radar_labels')
     data = encode_snapshot(record)

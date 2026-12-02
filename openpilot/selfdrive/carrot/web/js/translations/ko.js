@@ -905,6 +905,8 @@ window.CarrotTranslations.register("ko", {
     replay_loading: "주행 화면 준비 중...",
     replay_loading_detail: "저장된 전방 영상과 주행 정보를 맞추고 있습니다.",
     replay_waiting_video: "저장된 전방 영상을 불러오고 있습니다...",
+    replay_oem_ldw_left: "순정 차선 이탈 경고 · 좌",
+    replay_oem_ldw_right: "순정 차선 이탈 경고 · 우",
     replay_playing: "주행 기록 재생 중",
     replay_paused: "주행 기록 일시정지",
     replay_finished: "주행 기록 재생 완료",

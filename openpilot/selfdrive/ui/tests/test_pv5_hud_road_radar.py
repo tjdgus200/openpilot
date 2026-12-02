@@ -187,3 +187,27 @@ def test_hud_cut_in_clears_without_current_measured_evidence(ui, failure, detect
                                for track_id in (40, 40, 42, 42)]
   state, _, _ = _scene_input(ui, 10.)
   assert [v.radar_track_id for v in state.detected_vehicles if v.cut_in] == ([40] if detected else [])
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_early_bsd_sets_only_same_side_road_warning_and_expires(ui, side):
+  from openpilot.selfdrive.ui.onroad.pv5_hud_road import _early_bsd_sides
+
+  ui.CP = SimpleNamespace(carFingerprint='KIA_PV5', notCar=False)
+  cs = ui.sm['carState']
+  early_field = f'pv5HudBsd{side.capitalize()}Until'
+  original_field = 'rightBlindspot' if side == 'left' else 'leftBlindspot'
+  setattr(cs, early_field, NOW_NS + 50_000_000)
+  setattr(cs, original_field, True)
+  attach = lambda now: _scene_input(ui, now, early=_early_bsd_sides(ui, now))[0]
+  assert _early_bsd_sides(ui, 10.01) == (side == 'left', side == 'right')
+  assert attach(10.01).left_blindspot and attach(10.01).right_blindspot
+  state = attach(10.05)
+  assert (state.left_blindspot, state.right_blindspot) == (side != 'left', side != 'right')
+  assert not getattr(cs, 'leftBlindspot' if side == 'left' else 'rightBlindspot')
+
+  ui.CP.notCar = True
+  assert _early_bsd_sides(ui, 10.01) == (False, False)
+  ui.CP.notCar = False
+  ui.sm.valid['carState'] = False
+  assert _early_bsd_sides(ui, 10.01) == (False, False)

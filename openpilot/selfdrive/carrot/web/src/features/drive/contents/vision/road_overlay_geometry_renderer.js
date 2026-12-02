@@ -242,7 +242,7 @@ export function createRoadOverlayGeometryRenderer(options = {}) {
     drawAnimatedPath(ribbon, style);
   }
 
-  function drawLaneLines(model, overlayState, hudState, calibTransform) {
+  function drawLaneLines(model, overlayState, hudState, calibTransform, oemLdwMask = 0) {
     const laneLines = Array.isArray(model?.laneLines) ? model.laneLines : [];
     const laneLineProbs = Array.isArray(model?.laneLineProbs) ? model.laneLineProbs : [];
     if (!laneLines.length) return;
@@ -260,13 +260,14 @@ export function createRoadOverlayGeometryRenderer(options = {}) {
 
       const highlightedLeft = i === 1 && Math.floor(leftLaneLine / 10) === 2;
       const highlightedRight = i === 2 && Math.floor(rightLaneLine / 10) === 2;
-      const laneColor = highlightedLeft || highlightedRight
+      const oemWarning = prob >= 0.5 && ((i === 1 && (oemLdwMask & 1)) || (i === 2 && (oemLdwMask & 2)));
+      const laneColor = oemWarning ? { r: 255, g: 88, b: 95 } : highlightedLeft || highlightedRight
         ? { r: 255, g: 217, b: 94 }
         : { r: 255, g: 255, b: 255 };
       const baseHalfWidth = Math.max(highlightedLeft || highlightedRight ? 0.025 : 0.010, 0.025 * renderProb);
       const halfWidth = baseHalfWidth * LANE_VISUAL_WIDTH_GAIN;
-      const fillAlpha = prob >= 0.02 ? clamp(renderProb, 0.12, 0.7) : clamp(renderProb * 3.0, 0.16, 0.26);
-      const strokeAlpha = prob >= 0.02 ? 0.20 : 0.24;
+      const fillAlpha = oemWarning ? 0.82 : prob >= 0.02 ? clamp(renderProb, 0.12, 0.7) : clamp(renderProb * 3.0, 0.16, 0.26);
+      const strokeAlpha = oemWarning ? 0.88 : prob >= 0.02 ? 0.20 : 0.24;
       const maxDistance = finiteNumber(laneLines[i]?.x?.[maxIdx], maxDrawDistance);
       const rawRibbon = geometry.buildRibbon(
         calibTransform,

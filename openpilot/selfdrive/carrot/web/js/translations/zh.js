@@ -815,6 +815,8 @@ window.CarrotTranslations.register("zh", {
     replay_loading: "正在准备行驶回放...",
     replay_loading_detail: "正在匹配已保存的道路视频和行驶信息。",
     replay_waiting_video: "正在加载已保存的道路视频...",
+    replay_oem_ldw_left: "原厂车道偏离警告 · 左",
+    replay_oem_ldw_right: "原厂车道偏离警告 · 右",
     replay_playing: "正在回放行驶记录",
     replay_paused: "行驶回放已暂停",
     replay_finished: "行驶回放已完成",

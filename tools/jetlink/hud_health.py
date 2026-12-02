@@ -345,7 +345,7 @@ class HealthRenderer(ClusterUiRenderer):
       from hud_runtime_stats import model_diagnostics_sample
       self._model_call, self._model_drops = model_diagnostics_sample(snapshot, now)
       self._next_model_call = now + 1.
-    self._bsd_warning = warning_sides(state, snapshot, now)
+    self._bsd_warning = warning_sides(state, snapshot, now, include_early=True)
     if not hasattr(self, '_bsd_pulse'):
       self._bsd_pulse = WarningPulse()
     self._bsd_alpha = self._bsd_pulse.update(self._bsd_warning,

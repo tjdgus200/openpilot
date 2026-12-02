@@ -2,6 +2,8 @@
 import math
 import time
 
+EARLY_MAX_AGE_NS = 65_000_000  # Existing carState publisher's early-BSD wire deadline.
+
 GRADIENT_ALPHA = 96
 
 
@@ -46,7 +48,7 @@ class WarningPulse:
     return self.alpha
 
 
-def warning_sides(state, snapshot, now):
+def warning_sides(state, snapshot, now, *, include_early=False):
   if snapshot is None:
     return False, False
   try:
@@ -62,6 +64,14 @@ def warning_sides(state, snapshot, now):
       return False, False
     # carState already retains OEM BSD and ORs fresh optional ONNX results.
     # Neither a turn signal nor an available ONNX service gates this display.
-    return state.left_blindspot is True, state.right_blindspot is True
+    original = (state.left_blindspot is True, state.right_blindspot is True)
+    early = record.get('pv5_early_bsd_ns')
+    if not include_early or not isinstance(early, (list, tuple)) or len(early) != 2:
+      return original
+    # The sender already charged source age. Account for time since receive
+    # independently; source and Jetson clocks have different epochs.
+    elapsed = round(ages[0] * 1e9)
+    return tuple(active or (type(remaining) is int and elapsed < remaining <= EARLY_MAX_AGE_NS)
+                 for active, remaining in zip(original, early, strict=True))
   except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
     return False, False

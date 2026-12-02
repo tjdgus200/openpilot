@@ -891,6 +891,8 @@ window.CarrotTranslations.register("en", {
     replay_loading: "Preparing drive replay...",
     replay_loading_detail: "Matching the saved road video with driving information.",
     replay_waiting_video: "Loading the saved road video...",
+    replay_oem_ldw_left: "OEM LDW · Left",
+    replay_oem_ldw_right: "OEM LDW · Right",
     replay_playing: "Playing drive record",
     replay_paused: "Drive replay paused",
     replay_finished: "Drive replay finished",

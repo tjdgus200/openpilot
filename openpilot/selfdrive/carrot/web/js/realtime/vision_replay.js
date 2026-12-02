@@ -4,6 +4,8 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
   const REPLAY_HUD_SETTING_KEY = "replay_hud_visible";
   const stageEl = document.getElementById("carrotStage");
   const videoEl = document.getElementById("carrotRoadVideo");
+  const leftLdwEl = document.getElementById("carrotReplayOemLdwLeft");
+  const rightLdwEl = document.getElementById("carrotReplayOemLdwRight");
   const controlsEl = document.getElementById("carrotReplayControls");
   const closeButton = document.getElementById("btnCarrotReplayClose");
   const playButton = document.getElementById("btnCarrotReplayPlay");
@@ -67,6 +69,7 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     titleForSegment: null,
     manifest: null,
     records: [],
+    oemLdwMask: 0,
     nextRecord: 0,
     lastTimeMs: -1,
     sourceKey: "",
@@ -228,6 +231,8 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     nextSegmentButton?.setAttribute("aria-keyshortcuts", "Shift+N");
     if (hudToggleLabelEl) hudToggleLabelEl.textContent = text("replay_show_hud", "HUD");
     hudToggleEl?.setAttribute("aria-label", text("replay_show_hud", "HUD"));
+    if (leftLdwEl) leftLdwEl.textContent = text("replay_oem_ldw_left", "OEM LDW · Left");
+    if (rightLdwEl) rightLdwEl.textContent = text("replay_oem_ldw_right", "OEM LDW · Right");
     syncSegmentNavigation();
     if (state.ready) setVisionPhase(window.CarrotVisionPhase?.READY || "ready");
   }
@@ -531,20 +536,43 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     return record.frames;
   }
 
+  function setOemLdwMask(mask) {
+    if (state.oemLdwMask === mask) return false;
+    state.oemLdwMask = mask;
+    if (leftLdwEl) leftLdwEl.hidden = !(mask & 1);
+    if (rightLdwEl) rightLdwEl.hidden = !(mask & 2);
+    return true;
+  }
+
+  function oemLdwMaskAt(timeMs) {
+    const intervals = state.manifest?.pv5LdwIntervals;
+    if (!Array.isArray(intervals) || !state.active || !state.timelineReady || state.scrubbing ||
+        videoEl?.seeking || !(videoEl?.readyState >= 2)) return 0;
+    let low = 0;
+    let high = intervals.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (intervals[middle][0] <= timeMs) low = middle + 1;
+      else high = middle;
+    }
+    const interval = intervals[low - 1];
+    return interval && timeMs < interval[1] ? interval[2] : 0;
+  }
+
   function presentAppliedState(result, options = {}) {
     // A native `seeking` event may arrive after the explicit seek already
     // rebuilt raw state. It still resets AR/overlay temporal state, so redraw
     // that same snapshot immediately instead of leaving a paused replay blank
     // until another compact record or video frame happens to arrive.
     const presentFrame = options.presentFrame === true;
-    if (!result?.applied && !result?.reset && !result?.resetTemporal && !presentFrame) return false;
+    if (!result?.applied && !result?.reset && !result?.resetTemporal && !presentFrame && !result?.oemLdwChanged) return false;
     const replayFacade = window.DriveVisionFacade?.replay;
     const canPresentFrame = typeof replayFacade?.renderVideoFrame === "function";
     if (!canPresentFrame && result.resetTemporal) replayFacade?.resetTemporalState?.();
     const rendered = replayFacade?.renderVideoFrame?.({
       force: Boolean(result.reset || result.resetTemporal),
       resetTemporal: Boolean(result.resetTemporal),
-      overlayDirty: options.overlayDirty ?? Boolean(result.applied || result.reset || result.resetTemporal),
+      overlayDirty: options.overlayDirty ?? Boolean(result.applied || result.reset || result.resetTemporal || result.oemLdwChanged),
       hudDirty: options.hudDirty ?? Boolean(result.applied || result.reset || result.resetTemporal),
       mediaTime: Number.isFinite(Number(options.mediaTime)) ? Number(options.mediaTime) : null,
       reason: String(options.reason || "replay state applied"),
@@ -594,7 +622,8 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
         }),
       ) || 0;
     }
-    const result = { applied, reset, resetTemporal };
+    const oemLdwChanged = options.skipOemLdw !== true && setOemLdwMask(oemLdwMaskAt(targetMs));
+    const result = { applied, reset, resetTemporal, oemLdwChanged };
     if (render) {
       presentAppliedState(result, {
         mediaTime: targetMs / 1000,
@@ -620,7 +649,7 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     const stateChanged = Boolean(result.applied || result.reset || result.resetTemporal);
     presentAppliedState(result, {
       presentFrame: true,
-      overlayDirty: stateChanged,
+      overlayDirty: stateChanged || result.oemLdwChanged,
       hudDirty: stateChanged,
       mediaTime: Number.isFinite(mediaTime) ? mediaTime : Number(videoEl.currentTime || 0),
       reason: "replay video frame",
@@ -803,6 +832,7 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     let restorePreviousVision = previousVisionActive;
     state.token += 1;
     state.active = false;
+    setOemLdwMask(0);
     state.ready = false;
     state.loading = false;
     state.timelineReady = false;
@@ -1048,6 +1078,7 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
     }
     applyAt(Number(videoEl.currentTime || 0) * 1000, {
       resetTemporal: event?.type === "seeking",
+      skipOemLdw: event?.type === "timeupdate" && !videoEl.paused && typeof videoEl.requestVideoFrameCallback === "function",
     });
     if (state.ready) setVisionPhase(window.CarrotVisionPhase?.READY || "ready");
     schedulePlaybackTick();
@@ -1164,6 +1195,7 @@ window.CarrotVisionReplay = window.CarrotVisionReplay || (() => {
   syncReplayLabels();
   return {
     isActive: () => state.active,
+    oemLdwMask: () => state.oemLdwMask,
     isReady: () => state.active && state.ready,
     status: () => Object.freeze({
       active: state.active,

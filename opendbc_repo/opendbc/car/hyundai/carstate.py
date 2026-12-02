@@ -15,6 +15,7 @@ from opendbc.car.hyundai.collision_warning import SccRiskSource, write_inputs as
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
+from opendbc.car.hyundai.pv5_bsd_display import EarlyBsdDisplay, MIRROR_MSG
 from opendbc.car.hyundai.rear_gap import pv5_oem_bsd_inputs, tbt_bsd_inputs
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
@@ -343,6 +344,7 @@ class CarState(CarStateBase):
     self.LOCAL_TIME = True if 1264 in fingerprints[pt_bus] else False
 
     self.cp_bsm = None
+    self.pv5_bsd_display = EarlyBsdDisplay() if CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar and CP.enableBsm else None
     self.time_zone = "UTC"
 
     self.cp = None
@@ -1564,6 +1566,8 @@ class CarState(CarStateBase):
         ret.pv5OemBlindspotLeft = left
         ret.pv5OemBlindspotRight = right
         ret.pv5OemBlindspotMonoTime = stamp
+        if self.pv5_bsd_display is not None and cp.bus == 0 and self.cp_bsm is cp:
+          self.pv5_bsd_display.publish(cp, ret)
 
     speed_limit_cam = False
     corner = False
@@ -1746,6 +1750,10 @@ class CarState(CarStateBase):
       # assumption; a learned shorter timeout remains authoritative.
       gear_state = pt_parser.message_states[pt_parser.dbc.name_to_msg[gear_msg].address]
       gear_state.timeout_threshold = min(gear_state.timeout_threshold, PV5_GEAR_MAX_AGE_NS)
+    if self.pv5_bsd_display is not None and pt_parser.bus == 0:
+      # The mirror repeats its event counter on heartbeat frames. CRC remains
+      # in CANParser; display logic validates event counter transitions itself.
+      pt_parser._add_message(MIRROR_MSG, math.nan)
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.

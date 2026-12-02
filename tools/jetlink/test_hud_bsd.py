@@ -408,3 +408,59 @@ def test_warning_uses_physical_outer_thirds_and_vehicle_alerts_stay_last(monkeyp
       assert 0 <= y < y + h <= 480
       assert 0 <= x < x + w <= 640 or 1280 <= x < x + w <= 1920
   assert calls[-1][0] == 'vehicle'
+
+
+def test_early_bsd_new_packet_is_visual_only_and_uses_remote_age():
+  state = NS(left_blindspot=False, right_blindspot=True)
+  received, record = snapshot()
+  record['pv5_early_bsd_ns'] = [50_000_000, 0]
+  assert warning_sides(state, (received, record), received + .04, include_early=True) == (True, True)
+  assert warning_sides(state, (received, record), received + .04) == (False, True)
+  assert warning_sides(state, (received, record), received + .05, include_early=True) == (False, True)
+  for bad in ([True, 0], [65_000_001, 0], None, [50_000_000], ['50000000', 0]):
+    record['pv5_early_bsd_ns'] = bad
+    assert warning_sides(state, (received, record), received + .04, include_early=True) == (False, True)
+
+
+def test_early_bsd_packet_lifetime_vehicle_scope_and_size():
+  import json
+
+  from hud_protocol import HUD_SNAPSHOT_LIMIT, SnapshotBuilder, encode_snapshot, bsd_remaining_ns
+
+  class Inputs(dict):
+    valid = {'carState': True, 'carParams': True}
+    alive = {'carState': True}
+    logMonoTime = {'carState': 10_000_000_000}
+
+  builder = object.__new__(SnapshotBuilder)
+  source = NS(pv5HudBsdLeftUntil=10_060_000_000, pv5HudBsdRightUntil=0, canValid=True, canTimeout=False)
+  cp = NS(carFingerprint='KIA_PV5', notCar=False)
+  builder.sm = Inputs(carState=source, carParams=cp)
+  assert builder.early_bsd(10.02) == (40_000_000, 0)
+  assert builder.early_bsd(10.06) is None
+  assert builder.early_bsd(9.999) is None
+  source.pv5HudBsdLeftUntil += 10_000_000  # Past physical deadline.
+  assert builder.early_bsd(10.03) is None
+  assert bsd_remaining_ns(NS(canValid=True, canTimeout=False), 10_000_000_000, 10_020_000_000) == (0, 0)
+  source.pv5HudBsdLeftUntil = 10_060_000_000
+  cp.notCar = True
+  assert builder.early_bsd(10.02) is None
+  cp.notCar = False
+  cp.carFingerprint = 'KIA_EV6'
+  assert builder.early_bsd(10.02) is None
+
+  existing_packet = {'events': {}, 'cameras': {'image': 'x' * (HUD_SNAPSHOT_LIMIT - 50)}}
+  full = {**existing_packet, 'pv5_early_bsd_ns': (40_000_000, 0)}
+  assert json.loads(encode_snapshot(full)) == existing_packet
+
+
+def test_early_bsd_packet_charges_model_budget_and_builder_wait():
+  import json
+
+  from hud_protocol import age_early_bsd_packet
+
+  body = b'{"sent":100.0,"events":{},"pv5_early_bsd_ns":[40000000,20000000]}'
+  aged = json.loads(age_early_bsd_packet(body, 100.03))
+  assert aged == {'sent': 100.0, 'events': {}, 'pv5_early_bsd_ns': [10_000_000, 0]}
+  for stamp in (99.999, 100.04, 100.20):
+    assert json.loads(age_early_bsd_packet(body, stamp)) == {'sent': 100.0, 'events': {}}

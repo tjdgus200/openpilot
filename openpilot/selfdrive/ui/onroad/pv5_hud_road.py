@@ -7,6 +7,7 @@ import sys
 
 import pyray as rl
 
+from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import fresh_sample
 from openpilot.selfdrive.ui.onroad.pv5_summary_road import _radar_ok, _road_caption
@@ -243,7 +244,18 @@ def _radar_inputs(sample, stamps, now_ns, speed_kph, history, valid_car):
   return vehicles, display_points, follow_label
 
 
-def _scene_input(ui, now, radar_history=None):
+def _early_bsd_sides(ui, now):
+  cp = getattr(ui, 'CP', None)
+  if cp is None or cp.notCar or cp.carFingerprint != 'KIA_PV5':
+    return False, False
+  car = fresh_sample(ui.sm, 'carState', ui.started_frame, now, EARLY_MAX_AGE_NS / 1e9)
+  if car is None:
+    return False, False
+  left, right = bsd_remaining_ns(car, ui.sm.logMonoTime['carState'], round(now * 1e9))
+  return bool(left), bool(right)
+
+
+def _scene_input(ui, now, radar_history=None, early=(False, False)):
   def sample(name, age):
     return fresh_sample(ui.sm, name, ui.started_frame, now, age)
 
@@ -269,7 +281,8 @@ def _scene_input(ui, now, radar_history=None):
     left_road_edge_confidence=left_confidence, right_road_edge_confidence=right_confidence,
     left_road_edge_distance_m=left_distance, right_road_edge_distance_m=right_distance,
     left_signal=valid_car and car.leftBlinker, right_signal=valid_car and car.rightBlinker,
-    left_blindspot=valid_car and car.leftBlindspot, right_blindspot=valid_car and car.rightBlindspot,
+    left_blindspot=valid_car and (car.leftBlindspot or early[0]),
+    right_blindspot=valid_car and (car.rightBlindspot or early[1]),
     detected_vehicles=(*leads, *model_leads, *corner_detections), radar_points=points,
   )
   return state, _road_caption(ui, now, car), follow_label
@@ -287,6 +300,7 @@ class Pv5HudRoadView:
   def __init__(self):
     self._tile = None
     self._sample_time = -math.inf
+    self._early_bsd = (False, False)
     self._draw_strips = ()
     self._draw_markers = []
     self._vehicle_icons = []
@@ -347,9 +361,9 @@ class Pv5HudRoadView:
       'radar_source_color_mode': normalize_cluster_radar_source_color_mode(get(CLUSTER_RADAR_SOURCE_COLOR_PARAM)),
     }
 
-  def _sample(self, rect, ui, now):
+  def _sample(self, rect, ui, now, early=(False, False)):
     self._read_settings(ui, now)
-    state, self._caption, following_label = _scene_input(ui, now, self._radar_history)
+    state, self._caption, following_label = _scene_input(ui, now, self._radar_history, early)
     state = replace(state, **self._settings)
     self._has_data = bool(state.lanes or state.model_path or state.detected_vehicles or state.radar_points
                           or state.left_road_edge_points or state.right_road_edge_points)
@@ -537,9 +551,12 @@ class Pv5HudRoadView:
       return self._theme.is_dark
     self._radar_history.record(ui, now)
     key = (ui.started_frame, rect.x, rect.y, rect.width, rect.height)
-    if self._tile != key or not 0 <= now - self._sample_time < .125:
-      self._sample(rect, ui, now)
-      self._tile, self._sample_time = key, now
+    early = _early_bsd_sides(ui, now)
+    # The normal road tile caches geometry for 125ms. A short advisory may
+    # change between those samples and must be drawn/removed on the next frame.
+    if self._tile != key or early != self._early_bsd or not 0 <= now - self._sample_time < .125:
+      self._sample(rect, ui, now, early)
+      self._tile, self._early_bsd, self._sample_time = key, early, now
     rl.draw_rectangle_rec(rect, rl.Color(*self._theme.bg, 255))
     for points, count, color in self._draw_strips:
       rl.rl.DrawTriangleStrip(points, count, color)
