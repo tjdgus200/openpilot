@@ -12,6 +12,9 @@ import time
 from hud_rate import PARAM as FPS_PARAM, rate, selection, RATES, FrameRate
 from openpilot.common import pv5_parked_dashcam
 from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
+from openpilot.common.pv5_lane_departure_alert import (
+  OEM_LDW_BSD_CRITICAL_ALERT, OEM_LDW_MAX_AGE_NS, oem_ldw_bsd_critical_fresh,
+)
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 
 HUD_MESSAGE = 0x4000
@@ -137,7 +140,8 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
-      if b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body:
+      if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
+          or b'"pv5_ldw_critical_ns":' in body):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -322,6 +326,23 @@ class SnapshotBuilder:
     if age_ns < LDW_MAX_AGE_NS:
       return int(left) | (int(right) << 1), LDW_MAX_AGE_NS - age_ns
 
+  def lane_departure_critical(self, sent):
+    service = 'selfdriveState'
+    if not (self.sm.valid.get(service) is True and self.sm.alive.get(service) is True):
+      return 0
+    received = self.sm.recv_time.get(service, 0.)
+    if not 0 < received <= sent:
+      return 0
+    now_ns = round(sent * 1e9)
+    state = self.sm[service]
+    if (state.alertType != OEM_LDW_BSD_CRITICAL_ALERT or str(state.alertStatus) != 'critical'
+        or str(state.alertSize) != 'full' or not oem_ldw_bsd_critical_fresh(self.sm, now_ns)):
+      return 0
+    # The producer's absolute deadline remains on comma's clock. Budget the
+    # source receipt too so a queued envelope cannot extend the warning.
+    receive_age_ns = now_ns - round(received * 1e9)
+    return max(0, min(state.pv5OemLdwBsdUntil - now_ns, OEM_LDW_MAX_AGE_NS - receive_age_ns))
+
   def packet(self):
     from openpilot.cereal import log
     from openpilot.common.jetlink_status import badge, read_status
@@ -447,6 +468,9 @@ class SnapshotBuilder:
     lane_departure = self.lane_departure(record['sent'])
     if lane_departure is not None:
       record['pv5_ldw'] = lane_departure
+    critical_ldw = self.lane_departure_critical(record['sent'])
+    if critical_ldw:
+      record['pv5_ldw_critical_ns'] = critical_ldw
     return encode_snapshot(record)
 
 def age_warning_packet(body, now):
@@ -468,6 +492,9 @@ def age_warning_packet(body, now):
     if (type(sides) is int and sides in (1, 2, 3) and type(remaining_ns) is int
         and age_ns < remaining_ns <= LDW_MAX_AGE_NS):
       record['pv5_ldw'] = (sides, remaining_ns - age_ns)
+  critical_ldw = record.pop('pv5_ldw_critical_ns', None)
+  if type(critical_ldw) is int and 0 <= age_ns < critical_ldw <= OEM_LDW_MAX_AGE_NS:
+    record['pv5_ldw_critical_ns'] = critical_ldw - age_ns
   return json.dumps(record, separators=(',', ':')).encode()
 
 
@@ -476,7 +503,7 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
-  if 'pv5_early_bsd_ns' in record and 'pv5_ldw' not in record:
+  if 'pv5_early_bsd_ns' in record and 'pv5_ldw' not in record and 'pv5_ldw_critical_ns' not in record:
     # Keep existing early BSD admission when this path has no confirmed LDW.
     record.pop('pv5_early_bsd_ns')
     data = json.dumps(record, separators=(',', ':')).encode()
@@ -562,6 +589,8 @@ def encode_snapshot(record):
     size = without_field(record, 'pv5_ldw', size)
   if size > HUD_SNAPSHOT_LIMIT:
     size = without_field(record, 'pv5_early_bsd_ns', size)
+  if size > HUD_SNAPSHOT_LIMIT:
+    size = without_field(record, 'pv5_ldw_critical_ns', size)
   if size > HUD_SNAPSHOT_LIMIT:
     raise ValueError('HUD snapshot exceeds bounded display allocation')
   data = json.dumps(record, separators=(',', ':')).encode()

@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
 from openpilot.common.pv5_scc_warning import SccWarning, capture_inputs, write_inputs
 from opendbc.car.hyundai.tests.test_scc_decel import cp, primed_source
 
@@ -241,6 +244,10 @@ def sound_engine():
     'AudibleAlert': alerts,
     'MAX_VOLUME': 1.0,
     'SELFDRIVE_STATE_TIMEOUT': 5.0,
+    'MODEL_LDW_ALERT': MODEL_LDW_ALERT,
+    'OEM_LDW_ALERT': OEM_LDW_ALERT,
+    'OEM_LDW_BSD_CRITICAL_ALERT': OEM_LDW_BSD_CRITICAL_ALERT,
+    'oem_ldw_bsd_critical_fresh': oem_ldw_bsd_critical_fresh,
     'time': NS(monotonic=lambda: 100.0),
     'cloudlog': NS(error=lambda *a: None),
     'sound_list': {alerts.prompt: ('prompt.wav', 1, 1.0), alerts.warningImmediate: ('warning.wav', None, 1.0)},

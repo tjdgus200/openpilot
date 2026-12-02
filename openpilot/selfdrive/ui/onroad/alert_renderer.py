@@ -1,5 +1,8 @@
 import time
-from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh,
+  OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
 from openpilot.common.hud_scc_popup import draw_scc_info_popup
 import pyray as rl
 from dataclasses import dataclass
@@ -119,6 +122,9 @@ class AlertRenderer(Widget):
           if ss.enabled and (ss_missing - SELFDRIVE_STATE_TIMEOUT) < SELFDRIVE_UNRESPONSIVE_TIMEOUT:
             return ALERT_CRITICAL_TIMEOUT
           return ALERT_CRITICAL_REBOOT
+
+    if ss.alertType == OEM_LDW_BSD_CRITICAL_ALERT and not oem_ldw_bsd_critical_fresh(sm, time.monotonic_ns()):
+      return None
 
     title = ss.alertText1
     if (ss.alertType == OEM_LDW_ALERT or (ss.alertType == MODEL_LDW_ALERT and title in OEM_LDW_TITLES[1:])):

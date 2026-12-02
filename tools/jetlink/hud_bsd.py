@@ -3,6 +3,7 @@ import math
 import time
 
 from hud_protocol import LDW_MAX_AGE_NS
+from openpilot.common.pv5_lane_departure_alert import OEM_LDW_MAX_AGE_NS
 
 EARLY_MAX_AGE_NS = 65_000_000  # Existing carState publisher's early-BSD wire deadline.
 
@@ -50,26 +51,26 @@ class WarningPulse:
     return self.alpha
 
 
-def _car_state_ages(snapshot, now):
+def _service_ages(snapshot, now, service, max_age):
   if snapshot is None:
     return None
   try:
     received, record = snapshot
     sent = record['sent']
-    car_received = record['received']['carState']
+    source_received = record['received'][service]
     if (not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                for v in (now, received, sent, car_received))
-        or record['valid'].get('carState') is not True
-        or record['alive'].get('carState') is not True):
+                for v in (now, received, sent, source_received))
+        or record['valid'].get(service) is not True
+        or record['alive'].get(service) is not True):
       return None
-    ages = now - received, sent - car_received
-    return ages if all(0 <= age <= .3 for age in ages) and sum(ages) <= .3 else None
+    ages = now - received, sent - source_received
+    return ages if all(0 <= age <= max_age for age in ages) and sum(ages) <= max_age else None
   except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
     return None
 
 
 def warning_sides(state, snapshot, now, *, include_early=False):
-  ages = _car_state_ages(snapshot, now)
+  ages = _service_ages(snapshot, now, 'carState', .3)
   if ages is None:
     return False, False
   try:
@@ -89,7 +90,7 @@ def warning_sides(state, snapshot, now, *, include_early=False):
 
 
 def lane_departure_sides(snapshot, now):
-  ages = _car_state_ages(snapshot, now)
+  ages = _service_ages(snapshot, now, 'carState', .3)
   if ages is None:
     return False, False
   warning = snapshot[1].get('pv5_ldw')
@@ -100,3 +101,11 @@ def lane_departure_sides(snapshot, now):
       or not round(ages[0] * 1e9) < remaining_ns <= LDW_MAX_AGE_NS):
     return False, False
   return bool(sides & 1), bool(sides & 2)
+
+
+def lane_departure_critical_fresh(snapshot, now):
+  ages = _service_ages(snapshot, now, 'selfdriveState', OEM_LDW_MAX_AGE_NS / 1e9)
+  if ages is None:
+    return False
+  remaining = snapshot[1].get('pv5_ldw_critical_ns')
+  return type(remaining) is int and round(ages[0] * 1e9) < remaining <= OEM_LDW_MAX_AGE_NS

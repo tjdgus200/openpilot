@@ -12,6 +12,9 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
 from openpilot.common.hud_driving_feedback import wheel_slip_audio_state
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import OFFICIAL_SOUND_FILES, load_official_sound_pack
@@ -33,6 +36,10 @@ def production_class(text=None):
     'AudibleAlert': A,
     'log': log,
     'SELFDRIVE_STATE_TIMEOUT': 5.0,
+    'MODEL_LDW_ALERT': MODEL_LDW_ALERT,
+    'OEM_LDW_ALERT': OEM_LDW_ALERT,
+    'OEM_LDW_BSD_CRITICAL_ALERT': OEM_LDW_BSD_CRITICAL_ALERT,
+    'oem_ldw_bsd_critical_fresh': oem_ldw_bsd_critical_fresh,
     'time': NS(monotonic=lambda: 100.0),
     'Params': lambda: NS(get_int=lambda *_: 100),
     'cloudlog': NS(error=lambda *_: None, exception=lambda *_: None),

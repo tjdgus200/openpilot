@@ -234,3 +234,34 @@ def test_system_timeout_uses_pv5_critical_style_and_resumes_after_recovery(draw_
   ui.sm.updated['selfdriveState'] = True
   assert not display.draw_critical_alert(ui)
   assert draw_calls == []
+
+
+
+def test_combined_warning_draws_opaque_only_until_valid_deadline_and_preserves_timeout(display, draw_calls, monkeypatch):
+  from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
+
+  title = '왼쪽 차선 이탈 위험'
+  reason = '이탈 방향 사각지대에 물체 감지'
+  ui = make_ui(size='full', title=title, detail=reason)
+  state = ui.sm['selfdriveState']
+  state.alertType = OEM_LDW_BSD_CRITICAL_ALERT
+  state.pv5OemLdwBsdUntil = 100_030_000_000
+  state.enabled = True
+  ui.sm.valid = {'selfdriveState': True}
+  ui.sm.logMonoTime = {'selfdriveState': 100_000_000_000}
+  monkeypatch.setattr(display, 'TICI', True)
+  monkeypatch.setattr(display.time, 'monotonic', lambda: 100.029)
+  assert display.draw_critical_alert(ui)
+  assert draw_calls[0] == ('fill', (0, 0, WIDTH, HEIGHT), RED)
+  rendered = ' '.join(call[1] for call in draw_calls if call[0] == 'text')
+  assert title in rendered and reason in rendered
+
+  draw_calls.clear()
+  ui.sm.updated['selfdriveState'] = False
+  monkeypatch.setattr(display.time, 'monotonic', lambda: 100.03)
+  assert not display.draw_critical_alert(ui)
+  assert draw_calls == []
+
+  monkeypatch.setattr(display.time, 'monotonic', lambda: 106.0)
+  assert display.critical_alert_text(ui, 106.0) == (
+    display.ALERT_CRITICAL_TIMEOUT.text1, display.ALERT_CRITICAL_TIMEOUT.text2)

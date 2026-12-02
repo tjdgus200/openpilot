@@ -6,6 +6,9 @@ import time
 
 import numpy as np
 from openpilot.cereal import car, log
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
 
 
 def _checks():
@@ -24,6 +27,9 @@ def _checks():
   sounds.value.keys, sounds.value.values = map(list, zip(*entries, strict=True))
   namespace = dict(np=np, time=time, car=car, log=log, MAX_VOLUME=1., SELFDRIVE_STATE_TIMEOUT=5.,
                    AudibleAlert=car.CarControl.HUDControl.AudibleAlert, SimpleNamespace=SimpleNamespace,
+                   MODEL_LDW_ALERT=MODEL_LDW_ALERT, OEM_LDW_ALERT=OEM_LDW_ALERT,
+                   OEM_LDW_BSD_CRITICAL_ALERT=OEM_LDW_BSD_CRITICAL_ALERT,
+                   oem_ldw_bsd_critical_fresh=oem_ldw_bsd_critical_fresh,
                    cloudlog=SimpleNamespace(error=lambda *args: None))
   exec(compile(ast.fix_missing_locations(ast.Module(body=[sounds, *functions, cls], type_ignores=[])),
                'soundd-production-methods', 'exec'), namespace)

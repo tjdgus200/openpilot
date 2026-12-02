@@ -4,6 +4,7 @@ import pyray as rl
 
 from openpilot.cereal import log
 from openpilot.common.hud_attention_icon import CRITICAL_BACKGROUND, DriverAttentionIcon, draw_driver_attention_icon
+from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh
 from openpilot.selfdrive.ui.onroad.alert_renderer import (
   ALERT_CRITICAL_TIMEOUT, SELFDRIVE_STATE_TIMEOUT, SELFDRIVE_UNRESPONSIVE_TIMEOUT,
 )
@@ -33,6 +34,8 @@ def _critical_alert(ui_state, now: float) -> tuple[str, str, str] | None:
       if state.enabled and age < SELFDRIVE_UNRESPONSIVE_TIMEOUT:
         return ALERT_CRITICAL_TIMEOUT.text1, ALERT_CRITICAL_TIMEOUT.text2, ''
       return None
+  if state.alertType == OEM_LDW_BSD_CRITICAL_ALERT and not oem_ldw_bsd_critical_fresh(sm, int(now * 1e9)):
+    return None
   if state.alertStatus == log.SelfdriveState.AlertStatus.critical:
     return state.alertText1 or tr('TAKE CONTROL IMMEDIATELY'), state.alertText2, state.alertType
   return None

@@ -588,3 +588,82 @@ def test_oem_lane_departure_draws_same_side_below_red_and_critical(monkeypatch, 
   assert [(x, (color.r, color.g, color.b)) for x, color in shades] == [
     (x, colors[color]) for x, color in zip((0, 1280), expected, strict=True) if status != 2 or color == 'red']
   assert calls == [len(gradients)]
+
+
+@pytest.mark.parametrize('delay,valid,alive,critical,expected', [
+  (0., True, True, True, 150_000_000),
+  (.04, True, True, True, 110_000_000),
+  (.15, True, True, True, 0),
+  (0., False, True, True, 0),
+  (0., True, False, True, 0),
+  (0., True, True, False, 0),
+])
+def test_critical_oem_ldw_snapshot_budgets_c3_delay(delay, valid, alive, critical, expected):
+  import json
+
+  from openpilot.cereal import log
+  from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
+  from hud_bsd import lane_departure_critical_fresh
+  from hud_protocol import SnapshotBuilder, age_warning_packet, encode_snapshot
+
+  class Services(dict):
+    logMonoTime = {'selfdriveState': 100_000_000_000}
+    recv_time = {'selfdriveState': 100.}
+
+  state = log.SelfdriveState.new_message(alertStatus='critical', alertSize='full',
+    alertType=OEM_LDW_BSD_CRITICAL_ALERT if critical else 'stockCritical',
+    pv5OemLdwBsdUntil=100_150_000_000)
+  builder = object.__new__(SnapshotBuilder)
+  builder.sm = Services(selfdriveState=state)
+  builder.sm.valid = {'selfdriveState': valid}
+  builder.sm.alive = {'selfdriveState': alive}
+  sent = 100. + delay
+  assert builder.lane_departure_critical(sent) == expected
+  snapshot = dict(sent=sent, received=builder.sm.recv_time, valid=builder.sm.valid, alive=builder.sm.alive, events={})
+  if expected:
+    snapshot['pv5_ldw_critical_ns'] = expected
+  wire = encode_snapshot(snapshot)
+  sent_to_usb = .012
+  received = json.loads(age_warning_packet(wire, sent + sent_to_usb))
+  assert received.get('pv5_ldw_critical_ns', 0) == (expected - 12_000_000 if expected else 0)
+  assert lane_departure_critical_fresh((10., received), 10.05) is bool(expected)
+  assert not lane_departure_critical_fresh((10., received), 10.14)
+  assert not lane_departure_critical_fresh((10., received), 9.99)
+
+
+def test_critical_oem_ldw_expiry_clears_only_the_oem_overlay_and_brightness(monkeypatch):
+  from dataclasses import replace
+
+  from cluster_live import standby_state
+  from cluster_models import ClusterAlert
+  from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
+  import hud_health as hud
+  import hud_protocol
+
+  renderer = object.__new__(hud.HealthRenderer)
+  renderer.screen_mode = 8
+  record = {'sent': 100., 'received': {'selfdriveState': 99.99},
+            'valid': {'selfdriveState': True}, 'alive': {'selfdriveState': True}, 'pv5_ldw_critical_ns': 140_000_000}
+  frame = NS(now=10., snapshot=(10., record))
+  monkeypatch.setattr(hud_protocol, 'read_snapshot', lambda: frame.snapshot)
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: frame.now)
+  monkeypatch.setattr(hud, '_fresh', lambda *args: {})
+  rendered = []
+  monkeypatch.setattr(hud.ClusterUiRenderer, 'render', lambda self, state, *args: rendered.append(state.alert))
+  special = ClusterAlert('TAKE CONTROL', size=3, status=2, alert_type=OEM_LDW_BSD_CRITICAL_ALERT)
+  stock = replace(special, alert_type='stockCritical')
+  state = replace(standby_state(), alert=special)
+
+  for now, snap, alert, expected, brightness in (
+    (10.1, (10., record), special, special, 100),
+    (10.14, (10., record), special, None, 40),
+    (10.1, (10., {**record, 'pv5_ldw_critical_ns': True}), special, None, 40),
+    (10.1, (10., {**record, 'valid': {'selfdriveState': False}}), special, None, 40),
+    (10.1, None, special, None, 40),
+    (10.1, None, stock, stock, 40),
+  ):
+    frame.now, frame.snapshot = now, snap
+    current = replace(state, alert=alert)
+    renderer.render(current)
+    assert rendered[-1] == expected
+    assert renderer.usb_brightness_setting(current, 40) == brightness

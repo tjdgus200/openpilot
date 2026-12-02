@@ -159,7 +159,7 @@ class Alert:
                alert_text_2: str,
                alert_status: log.SelfdriveState.AlertStatus,
                alert_size: log.SelfdriveState.AlertSize,
-               priority: Priority,
+               priority: Priority | float,
                visual_alert: car.CarControl.HUDControl.VisualAlert,
                audible_alert: car.CarControl.HUDControl.AudibleAlert,
                duration: float,
@@ -628,6 +628,13 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "", "",
       AlertStatus.userPrompt, AlertSize.small,
       Priority.LOWER, VisualAlert.none, AudibleAlert.none, DT_CTRL),
+  },
+
+  EventName.pv5OemLaneDepartureBsd: {
+    ET.PERMANENT: Alert(
+      "", "",
+      AlertStatus.critical, AlertSize.full,
+      (Priority.LOW + Priority.MID) / 2, VisualAlert.none, AudibleAlert.warningSoft, DT_CTRL),
   },
 
   EventName.ldw: {

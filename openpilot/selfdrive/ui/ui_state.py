@@ -8,6 +8,7 @@ from openpilot.cereal import messaging, car, log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
+from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh
 from openpilot.common.obd_status import ObdBadgeStatus
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery, recovery_badge
@@ -361,7 +362,10 @@ class Device:
     parked_active = parked_brightness > 0 and ui_state.parked_dashcam_active
     if parked_active:
       if pv5_critical_alert_visible is None:
-        parked_active = ui_state.sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.critical
+        state = ui_state.sm['selfdriveState']
+        parked_active = state.alertStatus != log.SelfdriveState.AlertStatus.critical
+        if not parked_active and getattr(state, 'alertType', '') == OEM_LDW_BSD_CRITICAL_ALERT:
+          parked_active = not oem_ldw_bsd_critical_fresh(ui_state.sm, time.monotonic_ns())
       else:
         parked_active = not pv5_critical_alert_visible
     if parked_active:

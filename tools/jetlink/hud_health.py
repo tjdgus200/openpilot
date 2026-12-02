@@ -10,6 +10,7 @@ from hud_navi import MAP_KEY
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
+from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from cluster_battery import ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, format_pack_power_kw, remote_panel, valid_value
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO)
@@ -182,14 +183,15 @@ class HealthRenderer(ClusterUiRenderer):
 
   def usb_brightness_setting(self, state, setting):
     from hud_protocol import read_snapshot
-    from hud_bsd import flashing_sides, lane_departure_sides, warning_sides, WarningBrightness
+    from hud_bsd import flashing_sides, lane_departure_critical_fresh, lane_departure_sides, warning_sides, WarningBrightness
     if not hasattr(self, '_bsd_brightness'):
       self._bsd_brightness = WarningBrightness()
     snapshot, now = read_snapshot(), time.monotonic()
     warnings = warning_sides(state, snapshot, now)
     signals = (getattr(state, 'left_signal', False), getattr(state, 'right_signal', False))
     brightness = self._bsd_brightness.update(setting, warnings, signals)
-    if any(lane_departure_sides(snapshot, now)):
+    urgent = getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
+    if (urgent and lane_departure_critical_fresh(snapshot, now)) or any(lane_departure_sides(snapshot, now)):
       return 100
     if snapshot is None or any(flashing_sides(warnings, signals)):
       return brightness
@@ -330,10 +332,13 @@ class HealthRenderer(ClusterUiRenderer):
 
   def render(self, state, signal_lights=None):
     from hud_protocol import read_snapshot
-    from hud_bsd import lane_departure_sides, warning_sides, WarningPulse
+    from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, warning_sides, WarningPulse
     snapshot = read_snapshot()
     self._vehicle_data_current = vehicle_data_ready(snapshot)
     now = time.monotonic()
+    if (getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
+        and not lane_departure_critical_fresh(snapshot, now)):
+      state = replace(state, alert=None)
     # Saved flags in a fresh HUD packet. Older senders had the detector always on.
     self._yolo_enabled = (snapshot[1].get('params', {}).get('JetsonYoloEnabled', 'MQ==') == 'MQ=='
                           if snapshot is not None else None)

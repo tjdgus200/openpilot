@@ -28,7 +28,11 @@ from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVE
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
-from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, OEM_LDW_MAX_AGE_NS,
+  OEM_LDW_BSD_CRITICAL_ALERT, OEM_LDW_BSD_CRITICAL_TITLES, OEM_LDW_BSD_CRITICAL_REASON,
+)
+from openpilot.common.pv5_oem_bsd import boot_time_ns, oem_bsd_remaining_ns
 from opendbc.car.hyundai.collision_warning import OffCruiseWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -142,6 +146,9 @@ class SelfdriveD:
     self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
     self.oem_ldw_side = 0
     self.oem_ldw_episode = 0
+    self.oem_ldw_escalated = False
+    self.oem_ldw_bsd_side = 0
+    self.oem_ldw_bsd_until = 0
     self.model_ldw_active = False
     self.model_ldw_overlap = False
 
@@ -773,26 +780,56 @@ class SelfdriveD:
     fresh = pv5_parked_dashcam.fresh(self.car_state_valid and CS.canValid and not CS.canTimeout, self.car_state_mono_time, now)
     side = (int(CS.pv5OemLaneDepartureLeft) | (int(CS.pv5OemLaneDepartureRight) << 1)) if fresh else 0
 
+    # The CAN parser's BSD timestamps use boot time and selfdriveState uses monotonic time.
+    # Carry forward only the remaining validity duration in the consumer's clock.
+    critical_side = 0
+    critical_until = 0
+    if side:
+      left, right = oem_bsd_remaining_ns(CS, now if REPLAY else boot_time_ns())
+      critical_side = side & ((1 if left else 0) | (2 if right else 0))
+      if critical_side:
+        remaining = max(left if critical_side & 1 else 0, right if critical_side & 2 else 0)
+        critical_until = min(now + remaining, self.car_state_mono_time + OEM_LDW_MAX_AGE_NS)
+    if self.oem_ldw_bsd_side and not critical_side:
+      self.AM.alerts.pop(OEM_LDW_BSD_CRITICAL_ALERT, None)
+    self.oem_ldw_bsd_side = critical_side
+    self.oem_ldw_bsd_until = critical_until
+
     if side:
       if not self.oem_ldw_side:
         # A previously presented model LDW could already have played its prompt.
         model_entry = self.AM.alerts.get(MODEL_LDW_ALERT)
         model_already_covered = (not self.model_ldw_overlap and model_entry is not None and model_entry.active(self.sm.frame))
         self.oem_ldw_episode = 0 if model_already_covered else self.car_state_mono_time
-      self.events.add(EventName.pv5OemLaneDeparture)
+      if critical_side:
+        self.oem_ldw_episode = 0
+        self.oem_ldw_escalated = True
+        self.AM.alerts.pop(OEM_LDW_ALERT, None)
+        self.events.add(EventName.pv5OemLaneDepartureBsd)
+      else:
+        self.events.add(EventName.pv5OemLaneDeparture)
     elif self.oem_ldw_side:
       self.AM.alerts.pop(OEM_LDW_ALERT, None)
       self.oem_ldw_episode = 0
+      self.oem_ldw_escalated = False
 
     # If the model starts after the OEM cue, mute its copy of the tone while
     # retaining its original alert event, visualAlert and alert-manager duration.
-    if model_ldw and not self.model_ldw_active:
-      self.model_ldw_overlap = bool(side and self.oem_ldw_side and self.oem_ldw_episode)
+    if critical_side:
+      self.model_ldw_overlap = True
+    elif model_ldw and not self.model_ldw_active:
+      self.model_ldw_overlap = self.oem_ldw_escalated or bool(side and self.oem_ldw_side and self.oem_ldw_episode)
     self.model_ldw_active = model_ldw
     self.oem_ldw_side = side
 
   def apply_oem_ldw_alert(self, ss):
     ss.pv5OemLaneDepartureEpisode = self.oem_ldw_episode
+    ss.pv5OemLdwBsdUntil = self.oem_ldw_bsd_until
+    if ss.alertType == OEM_LDW_BSD_CRITICAL_ALERT:
+      ss.alertText1 = OEM_LDW_BSD_CRITICAL_TITLES[self.oem_ldw_bsd_side]
+      ss.alertText2 = OEM_LDW_BSD_CRITICAL_REASON
+      # Keep the existing stock HUD/CAN request even though this advisory won the screen.
+      ss.alertHudVisual = self.AM.top_alert_without(self.sm.frame, OEM_LDW_BSD_CRITICAL_ALERT).visual_alert
     if self.oem_ldw_side and ss.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT):
       ss.alertText1 = OEM_LDW_TITLES[self.oem_ldw_side]
     if self.model_ldw_overlap and ss.alertType == MODEL_LDW_ALERT:

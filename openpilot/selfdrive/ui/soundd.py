@@ -10,7 +10,9 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning, wheel_slip_audio_state
 from openpilot.common.params import Params
-from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, oem_ldw_alert_fresh
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, oem_ldw_alert_fresh, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
@@ -189,6 +191,7 @@ class Soundd:
     self.manual_bsd = ManualBsd()
     self._wheel_slip_episode = 0
     self._oem_ldw_episode = 0
+    self._oem_ldw_bsd_until = 0
     self.soundVolumeAdjust = 1.0
     self.carrot_count_down = 0
 
@@ -307,13 +310,17 @@ class Soundd:
       num_loops = 1 if alert_type == self.manual_bsd_type else sound_list[alert][1]
       sound_data = loaded_sounds[alert]
       written_frames = 0
+      playable_frames = frames
+      if alert_type == OEM_LDW_BSD_CRITICAL_ALERT:
+        remaining_ns = self._oem_ldw_bsd_until - time.monotonic_ns()
+        playable_frames = min(frames, max(0, remaining_ns * SAMPLE_RATE // 1_000_000_000))
 
       current_sound_frame = self.current_sound_frame % len(sound_data)
       loops = self.current_sound_frame // len(sound_data)
 
-      while written_frames < frames and (num_loops is None or loops < num_loops):
+      while written_frames < playable_frames and (num_loops is None or loops < num_loops):
         available_frames = sound_data.shape[0] - current_sound_frame
-        frames_to_write = min(available_frames, frames - written_frames)
+        frames_to_write = min(available_frames, playable_frames - written_frames)
         ret[written_frames:written_frames+frames_to_write] = sound_data[current_sound_frame:current_sound_frame+frames_to_write]
         written_frames += frames_to_write
         self.current_sound_frame += frames_to_write
@@ -391,9 +398,13 @@ class Soundd:
         self.update_alert(AudibleAlert.none)
         return
 
-    if state_updated or sm.updated['carrotMan'] or self.steering_attention_pending:
+    current_type = getattr(self, 'current_alert_type', '')
+    if state_updated or sm.updated['carrotMan'] or self.steering_attention_pending or current_type == OEM_LDW_BSD_CRITICAL_ALERT:
       state = sm['selfdriveState']
       state_fresh = state_updated or time.monotonic() - sm.recv_time['selfdriveState'] <= SELFDRIVE_STATE_TIMEOUT
+      if state.alertType == OEM_LDW_BSD_CRITICAL_ALERT:
+        state_fresh = oem_ldw_bsd_critical_fresh(sm, time.monotonic_ns())
+        self._oem_ldw_bsd_until = state.pv5OemLdwBsdUntil if state_fresh else 0
       new_alert = state.alertSound.raw if state_fresh else AudibleAlert.none
       critical = state_fresh and state.alertStatus == log.SelfdriveState.AlertStatus.critical
       scc_silent = state.alertType == 'pv5SccDecelSilent/warning'
@@ -408,7 +419,14 @@ class Soundd:
                  collision_pulse and not getattr(self, '_collision_pulse_active', False))
       self._scc_pulse_active = scc_pulse
       self._collision_pulse_active = collision_pulse
-      current_type = getattr(self, 'current_alert_type', '')
+      oem_ldw_bsd_cleared = current_type == OEM_LDW_BSD_CRITICAL_ALERT and (
+        not critical or state.alertType != OEM_LDW_BSD_CRITICAL_ALERT)
+      if oem_ldw_bsd_cleared:
+        # A continuous critical tone has no finishing tail when its source expires or preempts.
+        self.current_alert = AudibleAlert.none
+        self.current_alert_type = ""
+        self.current_alert_critical = False
+        self._oem_ldw_bsd_until = 0
       wheel_slip_preempted = current_type == self.wheel_slip_type and state.alertStatus != log.SelfdriveState.AlertStatus.normal
       oem_ldw_preempted = current_type == OEM_LDW_ALERT and state.alertType not in ("", OEM_LDW_ALERT, MODEL_LDW_ALERT)
       if state_fresh and new_alert == AudibleAlert.none and (wheel_slip_preempted or oem_ldw_preempted):

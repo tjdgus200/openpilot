@@ -173,6 +173,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     pv5CollisionRiskSilent @136;
     pv5SteeringZeroChecking @137;
     pv5OemLaneDeparture @138;
+    pv5OemLaneDepartureBsd @139;
 
     soundsUnavailableDEPRECATED @47;
   }
@@ -869,6 +870,7 @@ struct SelfdriveState {
   parkedDashcamBlocking @17 :Bool;  # Recording active or awaiting fresh outputs after exit.
   pv5ParkedResumeMonoTime @18 :UInt64;  # Latest recovery boundary, retained for this onroad session.
   pv5OemLaneDepartureEpisode @19 :UInt64;  # First carState boot timestamp of an audible OEM LDW episode, or zero.
+  pv5OemLdwBsdUntil @20 :UInt64;  # Monotonic expiry of validated concurrent OEM warnings, or zero.
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;
