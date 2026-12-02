@@ -177,6 +177,7 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height)
     )
 
+    dark_road_background = False
     _t = time.monotonic() if timing.enabled else 0.0
     if view == DrivingView.PARKED:
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
@@ -191,7 +192,6 @@ class AugmentedRoadView(CameraView):
       content = self._content_rect
       reserve = 150 * layout_scale(content)
       scene = rl.Rectangle(content.x, content.y, content.width, content.height - reserve)
-      rl.draw_rectangle_rec(rl.Rectangle(content.x, scene.y + scene.height, content.width, reserve), SUMMARY_BG)
       if view == DrivingView.SPLIT:
         left = rl.Rectangle(scene.x, scene.y, scene.width / 2, scene.height)
         if camera:
@@ -205,10 +205,12 @@ class AugmentedRoadView(CameraView):
       rl.end_scissor_mode()
       rl.begin_scissor_mode(int(scene.x), int(scene.y), int(scene.width), int(scene.height))
       try:
-        timing.call('road', self._pv5_road.render, scene, ui_state, now)
+        dark_road_background = timing.call('road', self._pv5_road.render, scene, ui_state, now)
       finally:
         rl.end_scissor_mode()
         rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))
+      footer = rl.Rectangle(content.x, scene.y + scene.height, content.width, reserve)
+      rl.draw_rectangle_rec(footer, rl.BLACK if dark_road_background else SUMMARY_BG)
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
     elif not preview_active and self._suppress_camera_for_cluster:
@@ -230,6 +232,7 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_driving_feedback_mode(
       large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
     )
+    self._pv5_layout.solid_bottom_bar = dark_road_background
     self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
     _t = time.monotonic() if timing.enabled else 0.0
     render_dashboard(self._content_rect, onroad=True, alert=alert_visible)

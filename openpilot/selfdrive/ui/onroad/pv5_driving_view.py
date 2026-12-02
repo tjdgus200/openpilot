@@ -155,12 +155,13 @@ def _control_caption(active: bool | None) -> str:
 
 
 def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None, *,
-                      health=(), control_status=(None, None), menu_available: bool = False):
+                      health=(), control_status=(None, None), menu_available: bool = False, solid_background: bool = False):
   scale = layout_scale(rect)
   y = bottom_bar_y(rect)
-  height = int(180 * scale)
-  rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + rect.height - height),
-                               int(rect.width), height, BAR_CLEAR, BAR_DARK)
+  if not solid_background:
+    height = int(180 * scale)
+    rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + rect.height - height),
+                                 int(rect.width), height, BAR_CLEAR, BAR_DARK)
   size = BAR_CLOCK_SIZE * scale
   if health:
     header_y = y - 51 * scale
@@ -206,6 +207,7 @@ class Pv5DrivingLayout:
     self._pressed_clock = False
     self._selector_deadline = None
     self.parked = False
+    self.solid_bottom_bar = False
     self.stats = (None, 0, None)
     self.park_summary_priority = False
 

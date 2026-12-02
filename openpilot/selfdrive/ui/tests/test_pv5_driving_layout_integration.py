@@ -290,6 +290,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
     assert dm_x + dm_width <= button.x or dm_y + dm_height <= button.y
 
 
+@pytest.mark.parametrize('theme', ['dark', 'light'])
 @pytest.mark.parametrize('page,lat,long,stale', [
   ('camera', True, True, False),
   ('road', True, False, False),
@@ -299,11 +300,17 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   ('summary', False, False, False),
   ('parked', False, False, False),
 ])
-def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale):
+def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale, theme):
   health, sm = device_health
   driving, hud = layout.driving, layout.hud
-  labels, gradients, chevron = [], [], []
+  labels, gradients, chevron, backgrounds = [], [], [], []
   draw_line = driving.rl.draw_line_ex
+  draw_rectangle = driving.rl.draw_rectangle_rec
+  layout.params['ClusterHudTheme'] = theme
+
+  def record_rectangle(rect, color):
+    backgrounds.append(((rect.x, rect.y, rect.width, rect.height), rgba(color)))
+    draw_rectangle(rect, color)
 
   def record_line(start, end, thickness, color):
     if rgba(color) == rgba(driving.MUTED):
@@ -316,6 +323,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
       layout.calls.append('health')
 
   monkeypatch.setattr(driving, 'layout_label', record_label)
+  monkeypatch.setattr(driving.rl, 'draw_rectangle_rec', record_rectangle)
   monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
   monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
   if page in ('road', 'map', 'split'):
@@ -356,6 +364,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   labels.clear()
   gradients.clear()
   chevron.clear()
+  backgrounds.clear()
   layout.view._render(layout.rect)
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
@@ -371,10 +380,21 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert layout.calls.index('road' if page == 'split' else page) < layout.calls.index('health')
   assert 'selector' not in layout.calls
   content = layout.view._content_rect
-  assert len(gradients) == 1
-  x, top, _, height, clear, shade = gradients[0]
-  assert x == content.x and top + height <= content.y + content.height
-  assert rgba(clear)[3] == 0 < rgba(shade)[3] < 255
+  if page in ('road', 'split') and theme == 'dark':
+    assert not gradients
+    scene, _ = layout.road_rects[-1]
+    top = scene.y + scene.height
+    height = content.y + content.height - top
+    black = (0, 0, 0, 255)
+    assert ((scene.x, scene.y, scene.width, scene.height), black) in backgrounds
+    assert any(x == content.x and w == content.width and y == top
+               and y + h == pytest.approx(content.y + content.height) and color == black
+               for (x, y, w, h), color in backgrounds)
+  else:
+    assert len(gradients) == 1
+    x, top, _, height, clear, shade = gradients[0]
+    assert x == content.x and top + height <= content.y + content.height
+    assert rgba(clear)[3] == 0 < rgba(shade)[3] < 255
   clock_hit = layout.view._pv5_layout._clock_rect(content)
   clock_lines = [(start, end, thickness) for start, end, thickness in chevron
                  if abs(start.x - clock_hit.x - clock_hit.width / 2) <= 12]

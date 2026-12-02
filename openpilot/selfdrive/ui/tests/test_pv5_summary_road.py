@@ -11,7 +11,7 @@ from openpilot.selfdrive.ui.onroad import pv5_summary_road as road
 class RoadMessages(dict):
   def __init__(self):
     super().__init__((name, log.Event.new_message().init(name)) for name in
-                     ('carState', 'modelV2', 'liveTracks', 'radarState', 'carrotNavi'))
+                     ('carState', 'modelV2', 'liveTracks', 'radarState', 'carControl', 'longitudinalPlan', 'carrotNavi'))
     self.alive = dict.fromkeys(self, True)
     self.valid = dict.fromkeys(self, True)
     self.seen = dict.fromkeys(self, True)
@@ -34,8 +34,14 @@ def scene():
     line.x, line.y = [0., 10., 20.], [offset] * 3
   model.position.x, model.position.y = [0., 10., 20.], [0.] * 3
   lead = sm['radarState'].leadOne
+  sm['radarState'].mdMonoTime = sm.logMonoTime['modelV2']
   lead.status, lead.radar, lead.radarTrackId = True, True, 7
   lead.dRel, lead.yRel = 18., 2.
+  sm['carControl'].longActive = True
+  plan = sm['longitudinalPlan']
+  plan.modelMonoTime = sm.logMonoTime['modelV2']
+  plan.deprecated.radarStateMonoTime = sm.logMonoTime['radarState']
+  plan.longitudinalPlanSource = 'lead0'
   sm['liveTracks'].points = [
     {'trackId': 7, 'dRel': 18., 'yRel': 2., 'measured': True},
     {'trackId': 8, 'dRel': 30., 'yRel': -2., 'measured': True},
@@ -105,19 +111,20 @@ def test_hud_uses_fresh_measured_tracks_and_both_leads(scene):
   lead2 = sm['radarState'].leadTwo
   lead2.status, lead2.radar, lead2.radarTrackId = True, True, 19
   lead2.dRel, lead2.yRel, lead2.vLead = 28., -3., 10.
-  state, _ = hud._scene_input(ui, 10.)
+  state, _, follow = hud._scene_input(ui, 10.)
   assert [obj.label for obj in state.detected_vehicles] == ['L1', 'L2']
-  assert [obj.front_track_id for obj in state.radar_points] == [7, 8]
+  assert [obj.front_track_id for obj in state.radar_points] == [8]
+  assert state.detected_vehicles[0].front_track_id == 7 and follow == 'L1'
   assert state.detected_vehicles[0].lateral_m < 0 < state.detected_vehicles[1].lateral_m
-  assert state.radar_points[0].lateral_m < 0 < state.radar_points[1].lateral_m
+  assert state.radar_points[0].lateral_m > 0
   assert [line.style for line in state.lanes] == ['dashed', 'solid']
 
   sm.logMonoTime['modelV2'] -= 260_000_000
-  state, _ = hud._scene_input(ui, 10.)
+  state, _, _ = hud._scene_input(ui, 10.)
   assert not state.lanes and not state.model_path and state.radar_points
   sm.logMonoTime['liveTracks'] -= 210_000_000
   sm['radarState'].radarErrors.radarFault = True
-  state, _ = hud._scene_input(ui, 10.)
+  state, _, _ = hud._scene_input(ui, 10.)
   assert not state.radar_points and not state.detected_vehicles
 
 
@@ -133,6 +140,7 @@ def test_hud_road_view_refreshes_geometry_and_settings_at_bounded_rates(scene, m
   view = hud.Pv5HudRoadView()
   draw = SimpleNamespace(DrawTriangleStrip=lambda *args: None)
   monkeypatch.setattr(hud.rl, 'rl', draw)
+  monkeypatch.setattr(hud.rl, 'is_window_ready', lambda: False)
   monkeypatch.setattr(hud.rl, 'draw_rectangle_rec', lambda *args: None)
   monkeypatch.setattr(hud.rl, 'draw_line_ex', lambda *args: None)
   monkeypatch.setattr(hud, 'draw_text_ui_style', lambda *args, **kwargs: None)
@@ -141,14 +149,14 @@ def test_hud_road_view_refreshes_geometry_and_settings_at_bounded_rates(scene, m
     times.append(now)
     sample(rect, ui, now)
   monkeypatch.setattr(view, '_sample', record)
-  for now in (10., 10.05, 10.1, 10.15):
+  for now in (10., 10.05, 10.1, 10.14):
     view.render(rect, ui, now)
-  assert times == [10., 10.15] and len(reads) == 5
+  assert times == [10., 10.14] and len(reads) == 5
   assert view._settings['camera_view_mode'] == 1 and view._settings['radar_info_mode'] == 4
-  distance, speed = view._labels[:2]
+  distance, speed = [line for line in view._labels if line[0] != '추종'][:2]
   assert distance[0] == '18 m' and speed[0] == '43 km/h'
   assert distance[1] == speed[1] and distance[2] < speed[2]
-  assert len(view._lead_outline) == 4
+  assert len(view._highlights) == 3
   view.render(rl.Rectangle(500, 0, 500, 500), ui, 10.16)
   assert times[-1] == 10.16 and len(reads) == 5
   view.render(rect, ui, 11.1)
@@ -169,7 +177,7 @@ def test_hud_shows_edge_only_scene_using_model_distance_and_confidence(scene):
   right.x, right.y = [0., 10., 20.], [4.] * 3
   model.meta.distanceToRoadEdgeLeft = .75
   model.meta.distanceToRoadEdgeRight = .5
-  state, _ = hud._scene_input(ui, 10.)
+  state, _, _ = hud._scene_input(ui, 10.)
   assert state.left_road_edge_distance_m == .75
   assert state.left_road_edge_confidence == pytest.approx(.91)
   assert not state.right_road_edge_points and state.right_road_edge_distance_m is None
@@ -183,33 +191,38 @@ def test_hud_label_layout_reserves_lead_one_and_hides_collisions():
   view = hud.Pv5HudRoadView()
   point = rl.Vector2(500., 200.)
   view._labels = [
-    (True, 6., point, '6 m', '19 km/h'),
-    (False, 15., point, '15 m', '52 km/h'),
-    (True, 18., rl.Vector2(650., 200.), '18 m', '21 km/h'),
+    (hud.ORDINARY, 6., point, '6 m', '19 km/h', '', None),
+    (hud.FOLLOWING, 15., point, '15 m', '52 km/h', '추종', None),
+    (hud.CUT_IN, 18., rl.Vector2(650., 200.), '18 m', '21 km/h', '끼어들기 후보', 236.),
+    (hud.ORDINARY, 26., rl.Vector2(850., 200.), '26 m', '28 km/h', '', None),
   ]
   view._layout_labels(rl.Rectangle(0., 0., 1000., 500.))
-  assert [text for text, *_ in view._labels] == ['15 m', '52 km/h', '18 m', '21 km/h']
+  assert [text for text, *_ in view._labels] == ['추종', '15 m', '52 km/h', '끼어들기 후보', '18 m', '21 km/h', '26 m', '28 km/h']
+  sizes = {text: size for text, _, _, size, _ in view._labels}
+  assert sizes['15 m'] == sizes['18 m'] > sizes['26 m']
+  assert sizes['52 km/h'] == sizes['21 km/h'] > sizes['28 km/h']
+  assert next(y for text, _, y, _, _ in view._labels if text == '끼어들기 후보') > 236.
 
 
-def test_ego_sprite_loads_one_pose_and_releases_it_when_road_view_closes(monkeypatch):
-  loaded, freed = [], []
-  def load(filename):
-    texture = SimpleNamespace(id=len(loaded) + 1, width=284, height=289)
-    loaded.append((filename, texture))
-    return texture
-  monkeypatch.setattr(rl, 'is_window_ready', lambda: True)
-  monkeypatch.setattr(rl, 'load_texture', load)
-  monkeypatch.setattr(rl, 'is_texture_valid', lambda _: True)
-  monkeypatch.setattr(rl, 'set_texture_filter', lambda *_: None)
-  monkeypatch.setattr(rl, 'unload_texture', freed.append)
-  wrapper = road.Pv5RoadView()
+@pytest.mark.parametrize('mode', [0, 1])
+@pytest.mark.parametrize('left,width', [(0, 1080), (540, 540)])
+def test_bonnet_meets_path_origin_inside_each_road_tile(scene, mode, left, width):
+  wrapper, _, ui = scene
+  ui.params = {'ClusterHudCameraViewMode': mode}
+  rect = rl.Rectangle(left, 18, width, 620)
   view = wrapper._drive_view = hud.Pv5HudRoadView()
-  anchor = rl.Vector2(300., 480.)
-  for mode in (0, 0, 1, 1):
-    assert view._place_ego(mode, anchor, 620.)
-  assert [name.split('pv5_comma_ego_')[-1] for name, _ in loaded] == ['default.png', 'bottom.png']
-  assert freed == [loaded[0][1]]
+  view._sample(rect, ui, 10.)
+  points, = [points for points, _, color in view._draw_strips if (color.r, color.g, color.b) == view._theme.muted]
+  xs, ys = [p.x for p in points], [p.y for p in points]
+  assert min(xs) > rect.x and max(xs) < rect.x + rect.width
+  assert (min(xs) + max(xs)) / 2 == pytest.approx(rect.x + rect.width / 2)
+  assert min(ys) == pytest.approx(rect.y + hud.BUMPER_SCREEN_Y * rect.height)
+  assert max(ys) == pytest.approx(rect.y + rect.height)
+  path_color = view._theme.path_body
+  path_y = [p.y for strip, _, color in view._draw_strips
+            if (color.r, color.g, color.b, color.a) == path_color for p in strip]
+  assert max(path_y) == pytest.approx(min(ys), abs=1.)
+  view._sample(rect, ui, 11.)
+  assert not view._has_data and not view._draw_strips
   wrapper.close()
-  wrapper.close()
-  assert wrapper._drive_view is None and view._ego_dest is None
-  assert freed == [t for _, t in loaded]
+  assert wrapper._drive_view is None

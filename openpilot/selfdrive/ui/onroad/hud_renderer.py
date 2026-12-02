@@ -365,7 +365,8 @@ class HudRenderer(Widget):
     if not self.layout_selector_visible:
       self._clean_layout.close_selector()
     render_bottom_bar(rect, self._font_display, self._pv5_clock_text, speed, 'km/h' if metric else 'mph', set_speed, steer,
-                      health=health, control_status=(lateral, longitudinal), menu_available=self.layout_selector_visible)
+                      health=health, control_status=(lateral, longitudinal), menu_available=self.layout_selector_visible,
+                      solid_background=self._clean_layout.solid_bottom_bar)
     if self.layout_selector_visible and (parked or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)
 
