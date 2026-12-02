@@ -27,6 +27,8 @@ WARNING = (255, 205, 70)
 TELEMETRY_ORANGE = (255, 165, 60)
 ERROR = (255, 90, 90)
 UNKNOWN = (190, 190, 190)
+BSD_RED = (255, 30, 30)
+LANE_DEPARTURE_AMBER = (255, 150, 30)
 
 
 class TripSocUsage:
@@ -180,13 +182,15 @@ class HealthRenderer(ClusterUiRenderer):
 
   def usb_brightness_setting(self, state, setting):
     from hud_protocol import read_snapshot
-    from hud_bsd import flashing_sides, warning_sides, WarningBrightness
+    from hud_bsd import flashing_sides, lane_departure_sides, warning_sides, WarningBrightness
     if not hasattr(self, '_bsd_brightness'):
       self._bsd_brightness = WarningBrightness()
     snapshot, now = read_snapshot(), time.monotonic()
     warnings = warning_sides(state, snapshot, now)
     signals = (getattr(state, 'left_signal', False), getattr(state, 'right_signal', False))
     brightness = self._bsd_brightness.update(setting, warnings, signals)
+    if any(lane_departure_sides(snapshot, now)):
+      return 100
     if snapshot is None or any(flashing_sides(warnings, signals)):
       return brightness
     received, record = snapshot
@@ -326,7 +330,7 @@ class HealthRenderer(ClusterUiRenderer):
 
   def render(self, state, signal_lights=None):
     from hud_protocol import read_snapshot
-    from hud_bsd import warning_sides, WarningPulse
+    from hud_bsd import lane_departure_sides, warning_sides, WarningPulse
     snapshot = read_snapshot()
     self._vehicle_data_current = vehicle_data_ready(snapshot)
     now = time.monotonic()
@@ -351,6 +355,10 @@ class HealthRenderer(ClusterUiRenderer):
     self._bsd_alpha = self._bsd_pulse.update(self._bsd_warning,
                                             (getattr(state, 'left_signal', False),
                                              getattr(state, 'right_signal', False)), now=now)
+    if not hasattr(self, '_lane_departure_pulse'):
+      self._lane_departure_pulse = WarningPulse()
+    lane_departure = lane_departure_sides(snapshot, now)
+    self._lane_departure_alpha = self._lane_departure_pulse.update(lane_departure, lane_departure, now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
     battery = remote_panel(snapshot, now)
@@ -490,7 +498,10 @@ class HealthRenderer(ClusterUiRenderer):
 
   def _draw_alert_overlay(self, alert):
     left, right = getattr(self, '_bsd_warning', (False, False))
-    if left or right:
+    lane_departure_alpha = getattr(self, '_lane_departure_alpha', (0, 0))
+    if getattr(alert, 'status', None) == 2:
+      lane_departure_alpha = (0, 0)
+    if left or right or any(lane_departure_alpha):
       # Finish the existing HUD batch before the gradient's native quad changes
       # drawing state; otherwise preceding panel text can be clipped. No GPU wait.
       rl.rl_draw_render_batch_active()
@@ -502,17 +513,19 @@ class HealthRenderer(ClusterUiRenderer):
       from hud_bsd import GRADIENT_ALPHA
       alphas = getattr(self, '_bsd_alpha', (255, 255))
       # Physical screen sides stay left/right even when the panels are swapped.
-      for side, active in enumerate((left, right)):
-        if active:
+      for side, bsd in enumerate((left, right)):
+        alpha = alphas[side] if bsd else lane_departure_alpha[side]
+        if bsd or alpha:
           # One constant, translucent native quad per side. No image buffers,
           # shader, thread or timer. The center third remains untinted.
-          # The same-side turn request pulses only the red bracket.
-          shade, clear = rl_color((255, 30, 30), GRADIENT_ALPHA), rl_color((255, 30, 30), 0)
+          # A same-side turn pulses the red bracket. Lane departure pulses its
+          # whole amber cue, while a red BSD has precedence even in its off phase.
+          rgb = BSD_RED if bsd else LANE_DEPARTURE_AMBER
+          shade, clear = rl_color(rgb, GRADIENT_ALPHA), rl_color(rgb, 0)
           width = int(DESIGN_WIDTH / 3)
           rl.draw_rectangle_gradient_h(0 if side == 0 else int(DESIGN_WIDTH) - width,
                                        0, width, int(DESIGN_HEIGHT),
                                        shade if side == 0 else clear, clear if side == 0 else shade)
-          alpha = alphas[side]
           if not alpha:
             continue
           # Three-sided brackets surround only the physical outer third.
@@ -521,7 +534,7 @@ class HealthRenderer(ClusterUiRenderer):
           corner_x = radius if side == 0 else int(DESIGN_WIDTH) - radius
           for edge_width, opacity in ((48, int(alpha * .3)), (24, alpha)):
             x = 0 if side == 0 else int(DESIGN_WIDTH) - edge_width
-            color = rl_color((255, 30, 30), opacity)
+            color = rl_color(rgb, opacity)
             rl.draw_rectangle(x, radius, edge_width, int(DESIGN_HEIGHT) - 2 * radius, color)
             for corner_y in (radius, int(DESIGN_HEIGHT) - radius):
               points, count = _BSD_CORNER_MESHES[corner_x, corner_y, edge_width]

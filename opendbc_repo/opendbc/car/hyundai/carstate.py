@@ -16,6 +16,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.pv5_bsd_display import EarlyBsdDisplay, MIRROR_MSG
+from opendbc.car.hyundai.pv5_lane_departure import Pv5LaneDeparture
 from opendbc.car.hyundai.rear_gap import pv5_oem_bsd_inputs, tbt_bsd_inputs
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
@@ -176,6 +177,7 @@ class CarState(CarStateBase):
 
     self.use_accelerator = self.gear_msg_canfd == "ACCELERATOR"
     self.pv5_gear_required = CP.carFingerprint == CAR.KIA_PV5
+    self.pv5_lane_departure = Pv5LaneDeparture() if self.pv5_gear_required and not CP.notCar and CP.flags & HyundaiFlags.CANFD else None
     self.pv5_wheel_slip = Pv5WheelSlip() if self.pv5_gear_required and not CP.notCar and CP.flags & HyundaiFlags.CANFD else None
     self.pv5_gear_valid = False
     self._pv5_gear_timestamp = 0

@@ -2,6 +2,8 @@
 import math
 import time
 
+from hud_protocol import LDW_MAX_AGE_NS
+
 EARLY_MAX_AGE_NS = 65_000_000  # Existing carState publisher's early-BSD wire deadline.
 
 GRADIENT_ALPHA = 96
@@ -48,24 +50,33 @@ class WarningPulse:
     return self.alpha
 
 
-def warning_sides(state, snapshot, now, *, include_early=False):
+def _car_state_ages(snapshot, now):
   if snapshot is None:
-    return False, False
+    return None
   try:
     received, record = snapshot
     sent = record['sent']
     car_received = record['received']['carState']
-    ages = (now - received, sent - car_received)
     if (not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                 for v in (now, received, sent, car_received))
-        or not all(0 <= age <= .3 for age in ages) or sum(ages) > .3
         or record['valid'].get('carState') is not True
         or record['alive'].get('carState') is not True):
-      return False, False
+      return None
+    ages = now - received, sent - car_received
+    return ages if all(0 <= age <= .3 for age in ages) and sum(ages) <= .3 else None
+  except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+    return None
+
+
+def warning_sides(state, snapshot, now, *, include_early=False):
+  ages = _car_state_ages(snapshot, now)
+  if ages is None:
+    return False, False
+  try:
     # carState already retains OEM BSD and ORs fresh optional ONNX results.
     # Neither a turn signal nor an available ONNX service gates this display.
     original = (state.left_blindspot is True, state.right_blindspot is True)
-    early = record.get('pv5_early_bsd_ns')
+    early = snapshot[1].get('pv5_early_bsd_ns')
     if not include_early or not isinstance(early, (list, tuple)) or len(early) != 2:
       return original
     # The sender already charged source age. Account for time since receive
@@ -75,3 +86,17 @@ def warning_sides(state, snapshot, now, *, include_early=False):
                  for active, remaining in zip(original, early, strict=True))
   except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
     return False, False
+
+
+def lane_departure_sides(snapshot, now):
+  ages = _car_state_ages(snapshot, now)
+  if ages is None:
+    return False, False
+  warning = snapshot[1].get('pv5_ldw')
+  if not isinstance(warning, (list, tuple)) or len(warning) != 2:
+    return False, False
+  sides, remaining_ns = warning
+  if (type(sides) is not int or sides not in (1, 2, 3) or type(remaining_ns) is not int
+      or not round(ages[0] * 1e9) < remaining_ns <= LDW_MAX_AGE_NS):
+    return False, False
+  return bool(sides & 1), bool(sides & 2)

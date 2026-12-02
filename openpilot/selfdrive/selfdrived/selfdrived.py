@@ -28,6 +28,7 @@ from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVE
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
+from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES
 from opendbc.car.hyundai.collision_warning import OffCruiseWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -138,6 +139,11 @@ class SelfdriveD:
     # read params
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+    self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    self.oem_ldw_side = 0
+    self.oem_ldw_episode = 0
+    self.model_ldw_active = False
+    self.model_ldw_overlap = False
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -399,10 +405,7 @@ class SelfdriveD:
       else:
         self.events.add(EventName.calibrationInvalid)
 
-    # Lane departure warning
-    if self.is_ldw_enabled and self.sm.valid['driverAssistance']:
-      if self.sm['driverAssistance'].leftLaneDeparture or self.sm['driverAssistance'].rightLaneDeparture:
-        self.events.add(EventName.ldw)
+    self.update_lane_departure_events(CS)
 
     if self.sm.updated['liveCalibration']:
       self.pose_calibrator.feed_live_calib(self.sm['liveCalibration'])
@@ -758,6 +761,43 @@ class SelfdriveD:
     if self.impact_dashcam.committed and not was_committed:
       cloudlog.warning("Impact dashcam countdown completed; openpilot disabled, reboot requested")
 
+  def update_lane_departure_events(self, CS):
+    model_ldw = (self.is_ldw_enabled and self.sm.valid['driverAssistance'] and
+                 (self.sm['driverAssistance'].leftLaneDeparture or self.sm['driverAssistance'].rightLaneDeparture))
+    if model_ldw:
+      self.events.add(EventName.ldw)
+    if not self.pv5_oem_ldw_supported:
+      return
+
+    now = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    fresh = pv5_parked_dashcam.fresh(self.car_state_valid and CS.canValid and not CS.canTimeout, self.car_state_mono_time, now)
+    side = (int(CS.pv5OemLaneDepartureLeft) | (int(CS.pv5OemLaneDepartureRight) << 1)) if fresh else 0
+
+    if side:
+      if not self.oem_ldw_side:
+        # A previously presented model LDW could already have played its prompt.
+        model_entry = self.AM.alerts.get(MODEL_LDW_ALERT)
+        model_already_covered = (not self.model_ldw_overlap and model_entry is not None and model_entry.active(self.sm.frame))
+        self.oem_ldw_episode = 0 if model_already_covered else self.car_state_mono_time
+      self.events.add(EventName.pv5OemLaneDeparture)
+    elif self.oem_ldw_side:
+      self.AM.alerts.pop(OEM_LDW_ALERT, None)
+      self.oem_ldw_episode = 0
+
+    # If the model starts after the OEM cue, mute its copy of the tone while
+    # retaining its original alert event, visualAlert and alert-manager duration.
+    if model_ldw and not self.model_ldw_active:
+      self.model_ldw_overlap = bool(side and self.oem_ldw_side and self.oem_ldw_episode)
+    self.model_ldw_active = model_ldw
+    self.oem_ldw_side = side
+
+  def apply_oem_ldw_alert(self, ss):
+    ss.pv5OemLaneDepartureEpisode = self.oem_ldw_episode
+    if self.oem_ldw_side and ss.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT):
+      ss.alertText1 = OEM_LDW_TITLES[self.oem_ldw_side]
+    if self.model_ldw_overlap and ss.alertType == MODEL_LDW_ALERT:
+      ss.alertSound = car.CarControl.HUDControl.AudibleAlert.none
+
   def update_alerts(self, CS):
     clear_event_types = set()
     if ET.WARNING not in self.state_machine.current_alert_types:
@@ -816,6 +856,7 @@ class SelfdriveD:
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
+    self.apply_oem_ldw_alert(ss)
     if (self.AM.current_alert.alert_type in LANE_CHANGE_EVENTS and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
         and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, ss_msg.logMonoTime)):
       apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)

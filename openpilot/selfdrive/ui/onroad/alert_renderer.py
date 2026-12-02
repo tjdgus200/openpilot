@@ -1,4 +1,5 @@
 import time
+from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh
 from openpilot.common.hud_scc_popup import draw_scc_info_popup
 import pyray as rl
 from dataclasses import dataclass
@@ -119,6 +120,13 @@ class AlertRenderer(Widget):
             return ALERT_CRITICAL_TIMEOUT
           return ALERT_CRITICAL_REBOOT
 
+    title = ss.alertText1
+    if (ss.alertType == OEM_LDW_ALERT or (ss.alertType == MODEL_LDW_ALERT and title in OEM_LDW_TITLES[1:])):
+      if not oem_ldw_alert_fresh(sm, time.monotonic_ns()):
+        if ss.alertType == OEM_LDW_ALERT:
+          return None
+        title = tr("Lane Departure Detected")
+
     # No alert if size is none
     if ss.alertSize == 0:
       return None
@@ -128,7 +136,7 @@ class AlertRenderer(Widget):
       return None
 
     # Return current alert
-    return Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+    return Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
                  alert_type=ss.alertType)
 
   def _render(self, rect: rl.Rectangle):

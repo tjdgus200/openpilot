@@ -1,4 +1,5 @@
 import time
+from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh
 from openpilot.common.hud_scc_popup import draw_scc_info_popup, is_scc_info_popup
 from enum import StrEnum
 from typing import NamedTuple
@@ -11,6 +12,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
 from openpilot.system.hardware import TICI
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
+from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 
@@ -139,12 +141,19 @@ class AlertRenderer(Widget):
             return ALERT_CRITICAL_TIMEOUT
           return ALERT_CRITICAL_REBOOT
 
+    title = ss.alertText1
+    if (ss.alertType == OEM_LDW_ALERT or (ss.alertType == MODEL_LDW_ALERT and title in OEM_LDW_TITLES[1:])):
+      if not oem_ldw_alert_fresh(sm, time.monotonic_ns()):
+        if ss.alertType == OEM_LDW_ALERT:
+          return None
+        title = tr("Lane Departure Detected")
+
     # No alert if size is none
     if ss.alertSize == 0:
       return None
 
     # Return current alert
-    ret = Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+    ret = Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
                 visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
     self._prev_alert = ret
     return ret

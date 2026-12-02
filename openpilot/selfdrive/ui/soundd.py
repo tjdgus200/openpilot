@@ -10,6 +10,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning, wheel_slip_audio_state
 from openpilot.common.params import Params
+from openpilot.common.pv5_lane_departure_alert import MODEL_LDW_ALERT, OEM_LDW_ALERT, oem_ldw_alert_fresh
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
@@ -187,6 +188,7 @@ class Soundd:
     self.params = Params()
     self.manual_bsd = ManualBsd()
     self._wheel_slip_episode = 0
+    self._oem_ldw_episode = 0
     self.soundVolumeAdjust = 1.0
     self.carrot_count_down = 0
 
@@ -343,7 +345,7 @@ class Soundd:
       self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     )
     current_type = getattr(self, 'current_alert_type', '')
-    if current_type in (self.manual_bsd_type, self.wheel_slip_type) and new_alert == self.current_alert and alert_type != current_type:
+    if current_type in (self.manual_bsd_type, self.wheel_slip_type, OEM_LDW_ALERT) and new_alert == self.current_alert and alert_type != current_type:
       restart = True
 
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
@@ -406,8 +408,10 @@ class Soundd:
                  collision_pulse and not getattr(self, '_collision_pulse_active', False))
       self._scc_pulse_active = scc_pulse
       self._collision_pulse_active = collision_pulse
-      if (state_fresh and state.alertStatus != log.SelfdriveState.AlertStatus.normal and new_alert == AudibleAlert.none
-          and getattr(self, 'current_alert_type', '') == self.wheel_slip_type):
+      current_type = getattr(self, 'current_alert_type', '')
+      wheel_slip_preempted = current_type == self.wheel_slip_type and state.alertStatus != log.SelfdriveState.AlertStatus.normal
+      oem_ldw_preempted = current_type == OEM_LDW_ALERT and state.alertType not in ("", OEM_LDW_ALERT, MODEL_LDW_ALERT)
+      if state_fresh and new_alert == AudibleAlert.none and (wheel_slip_preempted or oem_ldw_preempted):
         self.current_alert = AudibleAlert.none
         self.current_alert_type = ""
       if new_alert == AudibleAlert.none and self.steering_attention_pending:
@@ -421,7 +425,7 @@ class Soundd:
 
   def update_manual_bsd_audio(self, state, edge):
     quiet = state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
-    if edge and quiet and (self.current_alert == AudibleAlert.none or self.current_alert_type == self.wheel_slip_type):
+    if edge and quiet and (self.current_alert == AudibleAlert.none or self.current_alert_type in (self.wheel_slip_type, OEM_LDW_ALERT)):
       self.update_alert(AudibleAlert.prompt, self.manual_bsd_type)
     elif self.current_alert_type == self.manual_bsd_type and (not quiet or not self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
@@ -438,6 +442,20 @@ class Soundd:
     if (state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.normal
         and state.alertSound.raw == AudibleAlert.none and self.current_alert == AudibleAlert.none):
       self.update_alert(AudibleAlert.prompt, self.wheel_slip_type)
+
+  def update_oem_ldw_audio(self, sm, now):
+    if not sm.updated['selfdriveState'] or not oem_ldw_alert_fresh(sm, int(now * 1e9)):
+      return
+    state = sm['selfdriveState']
+    episode = state.pv5OemLaneDepartureEpisode
+    if not episode or episode == self._oem_ldw_episode:
+      return
+
+    # Consume the start even if a higher-priority cue won. Do not queue a late beep.
+    self._oem_ldw_episode = episode
+    if (state.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT) and state.alertStatus == log.SelfdriveState.AlertStatus.userPrompt
+        and state.alertSound.raw == AudibleAlert.none and self.current_alert == AudibleAlert.none):
+      self.update_alert(AudibleAlert.prompt, OEM_LDW_ALERT)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
@@ -483,6 +501,7 @@ class Soundd:
 
         self.update_manual_bsd_audio(sm['selfdriveState'], manual_bsd_edge)
         self.update_wheel_slip_audio(sm, now)
+        self.update_oem_ldw_audio(sm, now)
         rk.keep_time()
 
         assert stream.active

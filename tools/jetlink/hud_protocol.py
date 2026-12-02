@@ -23,6 +23,7 @@ HEADER = struct.Struct('<d')
 PUBLISHER_RATE = struct.Struct('<4sB')
 RATE_MAGIC = b'HFPS'
 PARKED_BRIGHTNESS_PARAM = 'Pv5ParkedHudBrightness'
+LDW_MAX_AGE_NS = 300_000_000
 SERVICES = ('carState', 'carParams', 'modelV2', 'radarState', 'liveTracks', 'longitudinalPlan',
             'lateralPlan', 'controlsState', 'selfdriveState', 'carControl', 'carOutput', 'deviceState',
             'roadCameraState', 'cameraOdometry', 'liveCalibration', 'livePose', 'drivingModelData',
@@ -136,7 +137,9 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
-      return age_early_bsd_packet(body, time.monotonic()) if b'"pv5_early_bsd_ns":' in body else body
+      if b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body:
+        return age_warning_packet(body, time.monotonic())
+      return body
     except (OSError, struct.error):
       self._snapshot_unavailable()
       return None
@@ -300,6 +303,25 @@ class SnapshotBuilder:
     remaining = bsd_remaining_ns(self.sm['carState'], self.sm.logMonoTime.get('carState', 0), round(sent * 1e9))
     return remaining if any(remaining) else None
 
+  def lane_departure(self, sent):
+    if not (self.sm.valid.get('carState') and self.sm.alive.get('carState') and self.sm.valid.get('carParams')):
+      return None
+    cp = self.sm['carParams']
+    if cp.carFingerprint != 'KIA_PV5' or cp.notCar:
+      return None
+    cs = self.sm['carState']
+    left = getattr(cs, 'pv5OemLaneDepartureLeft', False) is True
+    right = getattr(cs, 'pv5OemLaneDepartureRight', False) is True
+    if not (left or right) or not cs.canValid or cs.canTimeout:
+      return None
+    received = self.sm.recv_time.get('carState', 0.)
+    source_ns = self.sm.logMonoTime.get('carState', 0)
+    if not (0 < received <= sent and 0 < source_ns <= round(sent * 1e9)):
+      return None
+    age_ns = round(sent * 1e9) - min(source_ns, round(received * 1e9))
+    if age_ns < LDW_MAX_AGE_NS:
+      return int(left) | (int(right) << 1), LDW_MAX_AGE_NS - age_ns
+
   def packet(self):
     from openpilot.cereal import log
     from openpilot.common.jetlink_status import badge, read_status
@@ -422,9 +444,12 @@ class SnapshotBuilder:
     early_bsd = self.early_bsd(record['sent'])
     if early_bsd is not None:
       record['pv5_early_bsd_ns'] = early_bsd
+    lane_departure = self.lane_departure(record['sent'])
+    if lane_departure is not None:
+      record['pv5_ldw'] = lane_departure
     return encode_snapshot(record)
 
-def age_early_bsd_packet(body, now):
+def age_warning_packet(body, now):
   # The model-first transport may wait for idle time after the snapshot was
   # built. Charge that wait before sending, without altering older packet data.
   try:
@@ -437,6 +462,12 @@ def age_early_bsd_packet(body, now):
     left = tuple(value - age_ns if type(value) is int and age_ns < value <= EARLY_MAX_AGE_NS else 0 for value in remaining)
     if any(left):
       record['pv5_early_bsd_ns'] = left
+  lane_departure = record.pop('pv5_ldw', None)
+  if age_ns >= 0 and isinstance(lane_departure, list) and len(lane_departure) == 2:
+    sides, remaining_ns = lane_departure
+    if (type(sides) is int and sides in (1, 2, 3) and type(remaining_ns) is int
+        and age_ns < remaining_ns <= LDW_MAX_AGE_NS):
+      record['pv5_ldw'] = (sides, remaining_ns - age_ns)
   return json.dumps(record, separators=(',', ':')).encode()
 
 
@@ -445,8 +476,8 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
-  if 'pv5_early_bsd_ns' in record:
-    # A tentative display hint must never displace the original packet.
+  if 'pv5_early_bsd_ns' in record and 'pv5_ldw' not in record:
+    # Keep existing early BSD admission when this path has no confirmed LDW.
     record.pop('pv5_early_bsd_ns')
     data = json.dumps(record, separators=(',', ':')).encode()
     size = len(data)
@@ -525,6 +556,12 @@ def encode_snapshot(record):
     record['events'] = events
   if size > HUD_SNAPSHOT_LIMIT and 'parked_brightness' in record:
     size = without_field(record, 'parked_brightness', size)
+  if size > HUD_SNAPSHOT_LIMIT:
+    # Keep both warnings ahead of optional display imagery. If the core is
+    # still too large, drop LDW before the existing same-side BSD hint.
+    size = without_field(record, 'pv5_ldw', size)
+  if size > HUD_SNAPSHOT_LIMIT:
+    size = without_field(record, 'pv5_early_bsd_ns', size)
   if size > HUD_SNAPSHOT_LIMIT:
     raise ValueError('HUD snapshot exceeds bounded display allocation')
   data = json.dumps(record, separators=(',', ':')).encode()

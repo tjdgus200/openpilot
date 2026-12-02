@@ -175,14 +175,17 @@ def test_live_snapshot_timestamp_keeps_fresh_bsd_and_rejects_stale_data(monkeypa
   from openpilot.cereal import log
   import openpilot.common.jetlink_status as status
   import hud_protocol as protocol
+  from hud_bsd import lane_departure_sides
 
   clock = NS(now=100.)
-  event = log.Event.new_message(carState={'leftBlindspot': left, 'rightBlindspot': right})
+  event = log.Event.new_message(carState={'leftBlindspot': left, 'rightBlindspot': right, 'canValid': True,
+                                         'pv5OemLaneDepartureLeft': left, 'pv5OemLaneDepartureRight': right})
+  cp = NS(carFingerprint='KIA_PV5', notCar=False)
 
   class SubMaster:
     updated = dict.fromkeys(protocol.SERVICES, False)
     updated['carState'] = True
-    valid = alive = {'carState': True}
+    valid = alive = {'carState': True, 'carParams': True}
     logMonoTime = {'carState': 100_000_000_000}
     recv_time = {}
 
@@ -191,8 +194,7 @@ def test_live_snapshot_timestamp_keeps_fresh_bsd_and_rejects_stale_data(monkeypa
       self.recv_time['carState'] = clock.now - cached_age
 
     def __getitem__(self, key):
-      assert key == 'carState'
-      return event.carState
+      return {'carState': event.carState, 'carParams': cp}[key]
 
   builder = object.__new__(protocol.SnapshotBuilder)
   builder.sm = SubMaster()
@@ -217,6 +219,7 @@ def test_live_snapshot_timestamp_keeps_fresh_bsd_and_rejects_stale_data(monkeypa
     state = NS(left_blindspot=decoded.carState.leftBlindspot, right_blindspot=decoded.carState.rightBlindspot)
     expected = (left, right) if cached_age + build_delay + .05 <= .3 else (False, False)
     assert warning_sides(state, (10., record), 10.05) == expected
+    assert lane_departure_sides((10., record), 10.05) == expected
 
 
 @pytest.mark.parametrize('change', ['missing', 'stale_snapshot', 'stale_car', 'sum_stale', 'invalid', 'not_alive', 'nan', 'bad_type'])
@@ -457,10 +460,131 @@ def test_early_bsd_packet_lifetime_vehicle_scope_and_size():
 def test_early_bsd_packet_charges_model_budget_and_builder_wait():
   import json
 
-  from hud_protocol import age_early_bsd_packet
+  from hud_protocol import age_warning_packet
 
   body = b'{"sent":100.0,"events":{},"pv5_early_bsd_ns":[40000000,20000000]}'
-  aged = json.loads(age_early_bsd_packet(body, 100.03))
+  aged = json.loads(age_warning_packet(body, 100.03))
   assert aged == {'sent': 100.0, 'events': {}, 'pv5_early_bsd_ns': [10_000_000, 0]}
   for stamp in (99.999, 100.04, 100.20):
-    assert json.loads(age_early_bsd_packet(body, stamp)) == {'sent': 100.0, 'events': {}}
+    assert json.loads(age_warning_packet(body, stamp)) == {'sent': 100.0, 'events': {}}
+
+
+@pytest.mark.parametrize('side,mask', [((True, False), 1), ((False, True), 2), ((True, True), 3)])
+def test_oem_lane_departure_snapshot_is_scoped_and_expiring(side, mask):
+  import json
+
+  from hud_bsd import lane_departure_sides
+  from hud_protocol import SnapshotBuilder, age_warning_packet, encode_snapshot
+
+  class Inputs(dict):
+    valid = {'carState': True, 'carParams': True}
+    alive = {'carState': True}
+    logMonoTime = {'carState': 99_900_000_000}
+    recv_time = {'carState': 99.95}
+
+  builder = object.__new__(SnapshotBuilder)
+  car = NS(canValid=True, canTimeout=False, pv5OemLaneDepartureLeft=side[0], pv5OemLaneDepartureRight=side[1])
+  cp = NS(carFingerprint='KIA_PV5', notCar=False)
+  builder.sm = Inputs(carState=car, carParams=cp)
+  assert builder.lane_departure(100.) == (mask, 200_000_000)
+  record = {**snapshot()[1], 'pv5_ldw': builder.lane_departure(100.)}
+  aged = json.loads(age_warning_packet(encode_snapshot(record), 100.05))
+  assert aged['pv5_ldw'] == [mask, 150_000_000]
+  assert lane_departure_sides((10., aged), 10.14) == side
+  assert lane_departure_sides((10., aged), 10.15) == (False, False)
+  for value in (None, [True, 200_000_000], [4, 200_000_000], [mask, True], [mask, 300_000_001]):
+    assert lane_departure_sides((10., {**record, 'pv5_ldw': value}), 10.) == (False, False)
+  assert lane_departure_sides(snapshot(), 10.) == (False, False)
+  assert lane_departure_sides((10., {**record, 'valid': {'carState': False}}), 10.) == (False, False)
+  assert builder.lane_departure(100.2) is None
+  assert builder.lane_departure(99.94) is None
+  cp.carFingerprint = 'KIA_EV6'
+  assert builder.lane_departure(100.) is None
+  cp.carFingerprint, cp.notCar = 'KIA_PV5', True
+  assert builder.lane_departure(100.) is None
+  cp.notCar, car.canTimeout = False, True
+  assert builder.lane_departure(100.) is None
+
+
+def test_oem_lane_departure_flash_brightness_and_settings_restore(monkeypatch):
+  import hud_health as hud
+  import hud_protocol
+
+  renderer = object.__new__(hud.HealthRenderer)
+  renderer.screen_mode = 0
+  state = NS(left_blindspot=False, right_blindspot=False, left_signal=False, right_signal=False)
+  clock = NS(now=10.)
+  _, data = snapshot()
+  record = {**data, 'pv5_ldw': [1, 250_000_000]}
+  current = NS(snapshot=(10., record))
+  monkeypatch.setattr(hud_protocol, 'read_snapshot', lambda: current.snapshot)
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: clock.now)
+  monkeypatch.setattr(hud, '_fresh', lambda *args: {})
+  monkeypatch.setattr(hud.ClusterUiRenderer, 'render', lambda *args: None)
+
+  for now, alpha in ((10., 255), (10.1, 255), (10.2, 0), (10.3, 0), (10.4, 255)):
+    clock.now = now
+    current.snapshot = now, record
+    renderer.render(state)
+    assert renderer._lane_departure_alpha == (alpha, 0)
+    assert renderer.usb_brightness_setting(state, 40) == 100
+  clock.now, current.snapshot = 10.65, (10.4, record)
+  renderer.render(state)
+  assert renderer._lane_departure_alpha == (0, 0)
+  assert renderer.usb_brightness_setting(state, 40) == 40
+  current.snapshot = (clock.now, record)
+  renderer.render(state)
+  assert renderer._lane_departure_alpha == (255, 0)
+  current.snapshot = (clock.now, data)
+  assert renderer.usb_brightness_setting(state, 40) == 40
+
+
+def test_oem_lane_departure_survives_optional_snapshot_budget(monkeypatch):
+  import json
+
+  import hud_protocol
+
+  core = {'version': 1, 'events': {'carState': 'e' * 200}, 'cameras': {},
+          'pv5_early_bsd_ns': [10_000_000, 0], 'pv5_ldw': [1, 200_000_000]}
+  labels = [{'fixture': 'wide' * 40}, {'fixture': 'recent'}]
+  preferred = hud_protocol.encode_snapshot({**core, 'radar_labels': labels[1:]})
+  monkeypatch.setattr(hud_protocol, 'HUD_SNAPSHOT_LIMIT', len(preferred))
+  combined = {**core, 'cameras': {'jpeg': 'x' * 200}, 'radar_labels': labels}
+  assert hud_protocol.encode_snapshot(combined) == preferred
+  assert json.loads(preferred)['pv5_ldw'] == [1, 200_000_000]
+
+  # If even the minimal original packet would overflow with LDW, it has
+  # lower wire priority than the existing BSD and serialized carState.
+  original = {k: v for k, v in core.items() if k != 'pv5_ldw'}
+  original_body = hud_protocol.encode_snapshot(dict(original))
+  monkeypatch.setattr(hud_protocol, 'HUD_SNAPSHOT_LIMIT', len(original_body))
+  assert hud_protocol.encode_snapshot(dict(original)) == original_body
+  assert hud_protocol.encode_snapshot(dict(core)) == original_body
+
+
+@pytest.mark.parametrize('bsd, expected', [((False, False), ('amber', 'amber')),
+                                        ((True, False), ('red', 'amber')),
+                                        ((False, True), ('amber', 'red')),
+                                        ((True, True), ('red', 'red'))])
+@pytest.mark.parametrize('status', [0, 2])
+def test_oem_lane_departure_draws_same_side_below_red_and_critical(monkeypatch, bsd, expected, status):
+  import hud_health as hud
+
+  renderer = object.__new__(hud.HealthRenderer)
+  renderer.width, renderer.height, renderer.language = 1920, 480, 'ko'
+  renderer.host_health, renderer.host_telemetry_drawn = {'severity': 'ok'}, True
+  renderer._bsd_warning, renderer._bsd_alpha = bsd, (0, 0)
+  renderer._lane_departure_alpha = (255, 255)
+  for name in ('rl_draw_render_batch_active', 'rl_push_matrix', 'rl_pop_matrix', 'rl_scalef',
+               'draw_rectangle', 'draw_triangle_fan'):
+    monkeypatch.setattr(hud.rl, name, lambda *args: None)
+  gradients = []
+  monkeypatch.setattr(hud.rl, 'draw_rectangle_gradient_h', lambda *args: gradients.append(args))
+  calls = []
+  monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_alert_overlay', lambda *args: calls.append(len(gradients)))
+  renderer._draw_alert_overlay(NS(status=status, size=3, text1='ALERT', text2=''))
+  colors = {'amber': hud.LANE_DEPARTURE_AMBER, 'red': hud.BSD_RED}
+  shades = [(args[0], args[4] if args[0] == 0 else args[5]) for args in gradients if args[3] == 480]
+  assert [(x, (color.r, color.g, color.b)) for x, color in shades] == [
+    (x, colors[color]) for x, color in zip((0, 1280), expected, strict=True) if status != 2 or color == 'red']
+  assert calls == [len(gradients)]

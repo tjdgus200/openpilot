@@ -39,6 +39,8 @@ class CarInterface(CarInterfaceBase):
       ret.canValid = False
     if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CP.notCar:
       publish_pv5_display_marking(ret, self.can_parsers[Bus.cam], self.CS.adrv_0x161)
+    if (lane_departure := self.CS.pv5_lane_departure) is not None:
+      lane_departure.publish(self.can_parsers[Bus.cam], ret)
     if (wheel_slip := self.CS.pv5_wheel_slip) is not None:
       ret.pv5WheelSlipActive = wheel_slip.update(self.can_parsers[Bus.pt], ret)
       ret.pv5WheelSlipEpisode = wheel_slip.episode

@@ -307,6 +307,8 @@ struct CarState {
   pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # display-only camera CAN 0x1B5
   pv5HudBsdLeftUntil @122 :UInt64; # display-only early assertion expiry in the CarState source clock
   pv5HudBsdRightUntil @123 :UInt64; # zero means no early assertion
+  pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
+  pv5OemLaneDepartureRight @125 :Bool;
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
