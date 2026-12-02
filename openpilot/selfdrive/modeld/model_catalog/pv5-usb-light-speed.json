@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-early-bsd-light-speed-20261202-b808b309-6feb7b",
-  "source_commit": "b808b30962d0b83b692a096d00a77f319904f396",
+  "profile": "jetson-pv5-oem-ldw-light-speed-20261203-f2611721-ef6682",
+  "source_commit": "f2611721ceaf5ce2f80435b589fee068f3e7969f",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-early-bsd-light-speed-20261202-b808b309-6feb7b/host.tar.gz",
-    "sha256": "6feb7b6d9359d7430ed6f91162634cf253daf4f489395ce61bfd3d24836003ab",
-    "size": 70236080
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-ldw-light-speed-20261203-f2611721-ef6682/host.tar.gz",
+    "sha256": "ef66824a6a9154d56f31dea0f854e7ff1afaf384e451c087932f281a7c32bfdf",
+    "size": 70234843
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
