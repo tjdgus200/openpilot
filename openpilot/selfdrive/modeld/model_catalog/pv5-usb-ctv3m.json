@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-soc-size-ctv3m-20261201-06395f58-fe8995",
-  "source_commit": "06395f58be91a2a5f69af00ddcb506b5d99e93ec",
+  "profile": "jetson-pv5-early-bsd-ctv3m-20261202-7911b7af-4930d7",
+  "source_commit": "7911b7afa89ff7c43192f2ddb0d0d1a26acdc4a9",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-soc-size-ctv3m-20261201-06395f58-fe8995/host.tar.gz",
-    "sha256": "fe899590eeab631988ddfbc892c57d6cf6d456c9ff791f0a52ce096f805dac6e",
-    "size": 70220461
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-early-bsd-ctv3m-20261202-7911b7af-4930d7/host.tar.gz",
+    "sha256": "4930d7a299b2c646b8158915f28d634c0e0db223a8882c46c045a58fe474969a",
+    "size": 70236072
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",
