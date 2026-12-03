@@ -17,6 +17,7 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_TYPE, CHIME_WINDOW_NS, can_play_lane_change_chime
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import load_official_sound_pack
 
@@ -192,6 +193,7 @@ class Soundd:
     self._wheel_slip_episode = 0
     self._oem_ldw_episode = 0
     self._oem_ldw_bsd_until = 0
+    self._lane_change_chime_start = 0
     self.soundVolumeAdjust = 1.0
     self.carrot_count_down = 0
 
@@ -352,7 +354,8 @@ class Soundd:
       self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     )
     current_type = getattr(self, 'current_alert_type', '')
-    if current_type in (self.manual_bsd_type, self.wheel_slip_type, OEM_LDW_ALERT) and new_alert == self.current_alert and alert_type != current_type:
+    if (current_type in (self.manual_bsd_type, self.wheel_slip_type, OEM_LDW_ALERT, CHIME_TYPE)
+        and new_alert == self.current_alert and alert_type != current_type):
       restart = True
 
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
@@ -432,6 +435,9 @@ class Soundd:
       if state_fresh and new_alert == AudibleAlert.none and (wheel_slip_preempted or oem_ldw_preempted):
         self.current_alert = AudibleAlert.none
         self.current_alert_type = ""
+      if current_type == CHIME_TYPE and (not state_fresh or not can_play_lane_change_chime(state)):
+        self.current_alert = AudibleAlert.none
+        self.current_alert_type = ""
       if new_alert == AudibleAlert.none and self.steering_attention_pending:
         self.steering_attention_pending = False
         alert_type = 'pv5SteeringAngleLimit' if steering_limit else 'pv5SteeringAttention'
@@ -443,7 +449,8 @@ class Soundd:
 
   def update_manual_bsd_audio(self, state, edge):
     quiet = state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
-    if edge and quiet and (self.current_alert == AudibleAlert.none or self.current_alert_type in (self.wheel_slip_type, OEM_LDW_ALERT)):
+    if edge and quiet and (self.current_alert == AudibleAlert.none or
+                           self.current_alert_type in (self.wheel_slip_type, OEM_LDW_ALERT, CHIME_TYPE)):
       self.update_alert(AudibleAlert.prompt, self.manual_bsd_type)
     elif self.current_alert_type == self.manual_bsd_type and (not quiet or not self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
@@ -458,7 +465,8 @@ class Soundd:
     # Drop a preempted cue instead of playing it later in the same episode.
     self._wheel_slip_episode = episode
     if (state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.normal
-        and state.alertSound.raw == AudibleAlert.none and self.current_alert == AudibleAlert.none):
+        and state.alertSound.raw == AudibleAlert.none
+        and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE)):
       self.update_alert(AudibleAlert.prompt, self.wheel_slip_type)
 
   def update_oem_ldw_audio(self, sm, now):
@@ -472,8 +480,22 @@ class Soundd:
     # Consume the start even if a higher-priority cue won. Do not queue a late beep.
     self._oem_ldw_episode = episode
     if (state.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT) and state.alertStatus == log.SelfdriveState.AlertStatus.userPrompt
-        and state.alertSound.raw == AudibleAlert.none and self.current_alert == AudibleAlert.none):
+        and state.alertSound.raw == AudibleAlert.none
+        and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE)):
       self.update_alert(AudibleAlert.prompt, OEM_LDW_ALERT)
+
+  def update_lane_change_audio(self, sm, now_ns):
+    if not sm.updated['selfdriveState'] or not sm.valid['selfdriveState']:
+      return
+    state = sm['selfdriveState']
+    start = state.pv5LaneChangeChimeMonoTime
+    if not (start > 0 and 0 <= now_ns - start <= CHIME_WINDOW_NS and start > self._lane_change_chime_start):
+      return
+    # Consume edges masked by an existing warning instead of replaying them later.
+    self._lane_change_chime_start = start
+    if (can_play_lane_change_chime(state) and state.alertSound.raw == AudibleAlert.none
+        and self.current_alert == AudibleAlert.none and not self.manual_bsd.eligible):
+      self.update_alert(AudibleAlert.prompt, CHIME_TYPE)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
@@ -520,6 +542,7 @@ class Soundd:
         self.update_manual_bsd_audio(sm['selfdriveState'], manual_bsd_edge)
         self.update_wheel_slip_audio(sm, now)
         self.update_oem_ldw_audio(sm, now)
+        self.update_lane_change_audio(sm, int(now * 1e9))
         rk.keep_time()
 
         assert stream.active

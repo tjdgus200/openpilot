@@ -4,6 +4,8 @@ from openpilot.cereal import log
 
 WAIT_EVENTS = {'preLaneChangeLeft/warning': 'left', 'preLaneChangeRight/warning': 'right', 'laneChangeBlocked/warning': None}
 ACTIVE_EVENT = 'laneChange/warning'
+CHIME_TYPE = 'pv5LaneChangeStart'
+CHIME_WINDOW_NS = 200_000_000
 LANE_CHANGE_EVENTS = frozenset((*WAIT_EVENTS, ACTIVE_EVENT))
 DIRECTIONS = {'left': '왼쪽', 'right': '오른쪽'}
 WAIT_REASONS = {
@@ -19,6 +21,16 @@ WAIT_REASONS = {
   'steeringTorqueRequired': '변경 방향으로 핸들 조작 대기',
   'leverUndecided': '깜빡이 레버 입력 확인 중',
 }
+
+
+def can_play_lane_change_chime(state):
+  return state.active and state.alertStatus == 'normal' and state.alertType in ('', ACTIVE_EVENT)
+
+
+def carried_lane_change_wait_direction(state):
+  if state.active and state.alertStatus == 'normal' and state.alertSound == 'none':
+    return WAIT_EVENTS.get(state.alertType)
+  return None
 
 
 def apply_lane_change_popup(ss, car, sm, now_ns):

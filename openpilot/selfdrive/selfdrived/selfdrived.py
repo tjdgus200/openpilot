@@ -24,7 +24,10 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, EmptyAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
-from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVENTS, apply_lane_change_popup
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
+  ACTIVE_EVENT, LANE_CHANGE_EVENTS, apply_lane_change_popup, can_play_lane_change_chime, carried_lane_change_wait_direction,
+)
+from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
@@ -144,6 +147,7 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    self.lane_change_chime = LaneChangeChime() if self.pv5_oem_ldw_supported and not self.CP.passive else None
     self.oem_ldw_side = 0
     self.oem_ldw_episode = 0
     self.oem_ldw_escalated = False
@@ -897,6 +901,15 @@ class SelfdriveD:
     if (self.AM.current_alert.alert_type in LANE_CHANGE_EVENTS and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
         and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, ss_msg.logMonoTime)):
       apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)
+    if self.lane_change_chime is not None:
+      now = self.car_state_mono_time if REPLAY else ss_msg.logMonoTime
+      valid = (self.active and self.sm.all_checks(['modelV2', 'carControl'])
+               and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+               and pv5_parked_dashcam.fresh(self.sm.valid['carControl'], self.sm.logMonoTime['carControl'], now))
+      quiet = can_play_lane_change_chime(ss) and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none
+      ss.pv5LaneChangeChimeMonoTime = self.lane_change_chime.update(
+        now, CS, self.sm['modelV2'], self.sm['carControl'], stamp=self.sm.logMonoTime['modelV2'], valid=valid, quiet=quiet,
+        carried_pre_direction=carried_lane_change_wait_direction(ss), active_alert=ss.alertType == ACTIVE_EVENT)
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start
