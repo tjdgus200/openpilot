@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.jetlink_status import jetson_connection_state
+from openpilot.selfdrive.ui.carrot_param_cache import TimedSnapshotCache
 
 
 UI_STATE_PATH = Path(__file__).parents[1] / 'ui_state.py'
@@ -95,7 +97,7 @@ def test_brightness_setting_is_validated_only_on_supported_real_pv5(
                                                         alphaLongitudinalAvailable=False, openpilotLongitudinalControl=False)
   values = {'ShowCustomBrightness': setting, 'CarParamsPersistent': cp}
   ui = SimpleNamespace(CP=None, params=SimpleNamespace(get=values.get, get_int=lambda key: values.get(key, 0),
-                                                       get_bool=lambda key: False))
+                                                       get_bool=lambda key: False), _update_pv5_jetlink_status=lambda _: None)
   monkeypatch.setitem(sys.modules, 'openpilot.common.jetlink_status', SimpleNamespace(badge=lambda: None))
   env = {
     'TICI': tici,
@@ -118,6 +120,25 @@ def test_brightness_setting_is_validated_only_on_supported_real_pv5(
   env['update_params'](ui)
   assert ui.pv5_comma_brightness is pv5_comma
   assert ui.show_brightness_ratio == ratio
+
+
+def test_pv5_jetlink_status_reuses_one_poll_and_expires_at_render_time(monkeypatch, ui_state_tree):
+  reads, legacy_badge_snapshots = [], []
+  snapshot = ({'updated': 20., 'state': 'ready', 'peer': {'carrot_host': 'jetson'}, 'sha256': 'a' * 64},
+              {'updated': 20., 'active': True, 'sha256': 'a' * 64})
+  cache = TimedSnapshotCache(None, lambda: reads.append(1) or tuple(dict(value) for value in snapshot), interval=1.)
+  ui = SimpleNamespace(jetlink_status_snapshot=None, _jetlink_status_cache=cache)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.jetlink_status', SimpleNamespace(badge=legacy_badge_snapshots.append))
+  method = next(n for n in ast.walk(ui_state_tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_pv5_jetlink_status')
+  env = {}
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(UI_STATE_PATH), 'exec'), env)
+  update = env['_update_pv5_jetlink_status']
+  for now in (20., 20.05, 20.5, 20.99, 21., 21.05):
+    update(ui, now)
+  assert len(reads) == len(legacy_badge_snapshots) == 2
+  assert ui.jetlink_status_snapshot is legacy_badge_snapshots[-1]
+  assert jetson_connection_state(ui.jetlink_status_snapshot, 22.99, model_output_fresh=True) == 'active'
+  assert jetson_connection_state(ui.jetlink_status_snapshot, 23., model_output_fresh=True) == 'unknown'
 
 
 @pytest.mark.parametrize('light_sensor,expected', [(0., 10), (60., 28), (100., 100)])

@@ -4,13 +4,14 @@ import pyray as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
 from openpilot.common.hud_driving_feedback import STATIC_CAMERA_ASSET, STATIC_NOTICE_ASSET
+from openpilot.common.jetlink_status import jetson_connection_state
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
-  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_HEIGHT, MUTED, WHEEL_ANCHOR, CommaHealth, ControlStatus, bottom_bar_y,
+  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR, CommaHealth, ControlStatus, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -24,6 +25,7 @@ from openpilot.system.ui.lib.overlay_cache import OverlayLayer, DisplayClock
 
 # Constants
 SET_SPEED_NA = 255
+JETSON_MODEL_OUTPUT_AGE = .35
 KM_TO_MILE = 0.621371
 CRUISE_DISABLED_CHAR = '–'
 CRUISE_SPEED_ANIMATION_START = 120
@@ -410,7 +412,12 @@ class HudRenderer(Widget):
       render_parked_bar(rect, self._font_display, self._pv5_clock_text, speed, unit, set_speed, steer)
     else:
       health = self._comma_health.sample(sm, now)
-      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, self.layout_selector_visible)
+      jetlink_snapshot = getattr(ui_state, 'jetlink_status_snapshot', None)
+      model_output_fresh = (jetlink_snapshot is not None
+                            and fresh_sample(sm, 'modelV2', started_frame, now, JETSON_MODEL_OUTPUT_AGE) is not None
+                            and not ui_state.parked_dashcam_active)
+      jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
+      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible)
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, (lateral, longitudinal),
                         set_speed_scale=speed_scale, set_speed_direction=speed_direction)
     if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
@@ -428,12 +435,12 @@ class HudRenderer(Widget):
 
     if self._clean_layout.info_bar_only:
       if not self._driving_feedback.warning:
-        self._draw_egpu_badge(rect, warnings_only=True)
+        self._draw_egpu_badge(rect, warnings_only=True, compact_jetson=True)
       return
 
     self._plot_renderer.paint(rect, self._font_display)
     self._draw_mounting_angle(rect)
-    self._draw_egpu_badge(rect)
+    self._draw_egpu_badge(rect, compact_jetson=not parked)
     self._draw_bleobd_badge(rect)
     self._draw_carrot_traffic_light(int(rect.x + 70 * scale), int(rect.y + rect.height - 235 * scale - 270))
     if car_state is not None and self._show_tpms in (1, 2, 3):
@@ -496,7 +503,7 @@ class HudRenderer(Widget):
   def user_interacting(self) -> bool:
     return self._exp_button.is_pressed
 
-  def _draw_egpu_badge(self, rect: rl.Rectangle, *, warnings_only: bool = False) -> None:
+  def _draw_egpu_badge(self, rect: rl.Rectangle, *, warnings_only: bool = False, compact_jetson: bool = False) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
     if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
@@ -517,6 +524,8 @@ class HudRenderer(Widget):
       text, state = ui_state.usbgpu_recovery_badge
     if warnings_only and state != 'error':
       return
+    if compact_jetson and state in ('ready', 'active') and text.startswith('jetSON'):
+      return  # The compact header already shows the normal Jetson session.
     color = {
       "active": COLORS.GREEN_210,
       "loading": COLORS.YELLOW_210,
@@ -537,6 +546,10 @@ class HudRenderer(Widget):
       badge_w,
       text_size.y + pad_y * 2,
     )
+    if compact_jetson:
+      scale = layout_scale(rect)
+      if badge.x < rect.x + (39 + DRIVING_HEADER_WIDTH) * scale:
+        badge.y = rect.y + DRIVING_HEADER_HEIGHT * scale
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3, color)
     rl.draw_text_ex(

@@ -120,6 +120,32 @@ def test_unknown_failure_stage_never_exposes_remote_text():
     'Jetson 업데이트 실패 · 재시도 대기', 'error')
 
 
+@pytest.mark.parametrize('link_changes,model_changes,publishing,expected', [
+  ({}, {}, True, 'active'),
+  ({'peer': {'backend': 'trt', 'device': 'Orin-sm87'}}, {}, True, 'active'),
+  ({}, {}, False, 'ready'),
+  ({}, {'active': False}, True, 'ready'),
+  ({}, {'active': 'true'}, True, 'ready'),
+  ({}, {'sha256': 'b' * 64}, True, 'ready'),
+  ({}, {'updated': 7.}, True, 'ready'),
+  ({}, {'updated': 10.01}, True, 'ready'),
+  ({'sha256': None}, {}, True, 'ready'),
+  ({'updated': 7.}, {}, True, 'unknown'),
+  ({'updated': 10.01}, {}, True, 'unknown'),
+  ({'peer': {'carrot_host': 'mac'}}, {}, True, 'unknown'),
+  ({'peer': None}, {}, True, 'unknown'),
+  ({'state': 'waiting', 'peer': None}, {}, True, 'waiting'),
+  ({'state': 'connecting'}, {}, True, 'connecting'),
+  ({'state': 'loading'}, {}, True, 'loading'),
+  ({'state': 'updating'}, {}, True, 'updating'),
+  ({'state': 'retrying'}, {}, True, 'error'),
+])
+def test_jetson_connection_status_requires_fresh_matching_evidence(link_changes, model_changes, publishing, expected):
+  link = {'updated': 9.9, 'state': 'ready', 'peer': {'carrot_host': 'jetson'}, 'sha256': 'a' * 64} | link_changes
+  model = {'updated': 9.9, 'active': True, 'sha256': 'a' * 64} | model_changes
+  assert status.jetson_connection_state((link, model), 10., model_output_fresh=publishing) == expected
+
+
 def test_remote_badge_disappears_with_expired_snapshot(monkeypatch):
   import hud
   params = hud.DisplayParams()

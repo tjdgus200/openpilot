@@ -12,6 +12,7 @@ from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from openpilot.common.obd_status import ObdBadgeStatus
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery, recovery_badge
+from openpilot.common.jetlink_status import read_status as read_jetlink_status
 from openpilot.selfdrive.modeld.helpers import active_usbgpu_compiled_path, usbgpu_compile_pending
 from openpilot.selfdrive.modeld.big_model import model_cache_dir
 from openpilot.selfdrive.modeld.big_model_status import delivery_badge, read_big_model_status
@@ -128,6 +129,8 @@ class UIState:
     self.usbgpu_active: bool = False
     self.usbgpu_startup_failed: bool = False
     self.jetlink_badge = None
+    self.jetlink_status_snapshot = None
+    self._jetlink_status_cache = TimedSnapshotCache(None, read_jetlink_status, interval=1.0)
     self._obd_status = ObdBadgeStatus()
     self.bleobd_receiving = False
 
@@ -161,8 +164,11 @@ class UIState:
     self.bleobd_receiving = self._obd_status.update(
       time.monotonic(), self.started and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5',
       clock=time.monotonic)
-    if time.monotonic() - self._param_update_time > 5.0:
+    now = time.monotonic()
+    if now - self._param_update_time > 5.0:
       self.update_params()
+    elif self.started and self.pv5_comma_brightness:
+      self._update_pv5_jetlink_status(now)
     if update_device:
       device.update()
 
@@ -265,10 +271,21 @@ class UIState:
     self.usbgpu_active = self.params.get_bool("UsbGpuActive")
     self.usbgpu_startup_failed = self.params.get_bool("UsbGpuStartupFailed")
     self.usbgpu_recovery_badge = recovery_badge(read_egpu_recovery())
-    from openpilot.common.jetlink_status import badge
-    self.jetlink_badge = badge()
+    if self.pv5_comma_brightness:
+      self._update_pv5_jetlink_status(time.monotonic())
+    else:
+      from openpilot.common.jetlink_status import badge
+      self.jetlink_badge = badge()
+      self.jetlink_status_snapshot = None
 
     self._param_update_time = time.monotonic()
+
+  def _update_pv5_jetlink_status(self, now: float) -> None:
+    snapshot = self._jetlink_status_cache.refresh(now)
+    if snapshot is not None and snapshot is not self.jetlink_status_snapshot:
+      from openpilot.common.jetlink_status import badge
+      self.jetlink_status_snapshot = snapshot
+      self.jetlink_badge = badge(snapshot)
 
 
 class Device:

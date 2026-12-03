@@ -700,8 +700,36 @@ def test_info_bar_only_retains_gpu_fault_badges(hud_module, monkeypatch, failed,
   state.jetlink_badge = jetlink_badge
   drawn = []
   monkeypatch.setattr(module.rl, "draw_text_ex", lambda _, text, *args: drawn.append(text))
-  renderer._draw_egpu_badge(module.rl.Rectangle(0, 0, 2160, 1080), warnings_only=True)
+  renderer._draw_egpu_badge(module.rl.Rectangle(0, 0, 2160, 1080), warnings_only=True, compact_jetson=True)
   assert drawn == expected
+
+
+@pytest.mark.parametrize('badge', [('jetSON READY', 'ready'), ('jetSON 사용 중', 'active')])
+def test_compact_header_replaces_duplicate_healthy_jetson_badge(hud_module, monkeypatch, badge):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.jetlink_badge = badge
+  drawn = []
+  monkeypatch.setattr(module.rl, 'draw_text_ex', lambda _, text, *args: drawn.append(text))
+  rect = module.rl.Rectangle(0, 0, 2160, 1080)
+  renderer._draw_egpu_badge(rect, compact_jetson=True)
+  assert drawn == []
+  renderer._draw_egpu_badge(rect)
+  assert drawn == [badge[0]]
+
+
+def test_detailed_jetson_warning_clears_the_status_header(hud_module, monkeypatch):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.jetlink_badge = ('Jetson 업데이트 USB 전송 실패 · 재시도 대기', 'error')
+  boxes = []
+  monkeypatch.setattr(module.rl, 'draw_rectangle_rounded', lambda rect, *_: boxes.append(rect))
+  rect = module.rl.Rectangle(0, 0, 2100, 1020)
+  renderer._draw_egpu_badge(rect, warnings_only=True, compact_jetson=True)
+  assert len(boxes) == 1
+  assert boxes[0].y >= module.DRIVING_HEADER_HEIGHT
 
 
 def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_module):

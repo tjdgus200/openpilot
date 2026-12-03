@@ -38,6 +38,7 @@ BAR_DARK = rl.Color(10, 16, 21, 245)
 BAR_CLOCK_SIZE = 49
 DRIVING_BAR_HEIGHT = 264
 DRIVING_HEADER_HEIGHT = 96
+DRIVING_HEADER_WIDTH = 1430
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
 CONTROL_ACTIVE_BG = rl.Color(20, 44, 36, 255)
@@ -51,6 +52,16 @@ HEALTH_NORMAL = rl.Color(255, 255, 255, 255)
 HEALTH_CAUTION = rl.Color(255, 210, 80, 255)
 HEALTH_DANGER = rl.Color(255, 80, 80, 255)
 HEALTH_LABELS = ('CPU', 'MEM', '칩')
+JETSON_STATUS = {
+  'unknown': ('확인 불가', HEALTH_UNKNOWN),
+  'waiting': ('연결 대기', MUTED),
+  'connecting': ('연결 중', HEALTH_CAUTION),
+  'loading': ('모델 준비', HEALTH_CAUTION),
+  'updating': ('업데이트', HEALTH_CAUTION),
+  'ready': ('연결됨', CONTROL_OEM_INK),
+  'active': ('추론 중', ACCENT),
+  'error': ('연결 오류', HEALTH_DANGER),
+}
 WHEEL_ANCHOR = .95
 SELECTOR_SECONDS = 5.0
 
@@ -187,11 +198,11 @@ def driving_bar_height(rect):
   return DRIVING_BAR_HEIGHT * layout_scale(rect)
 
 
-def render_driving_header(rect, font, clock: str, health, menu_available: bool):
+def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool):
   scale = layout_scale(rect)
   clock_box = Pv5DrivingLayout._clock_rect(rect)
   y = clock_box.y + clock_box.height / 2
-  rl.draw_rectangle_rounded(rl.Rectangle(clock_box.x, clock_box.y, 1110 * scale, clock_box.height), .42, 6, DRIVING_HEADER_BG)
+  rl.draw_rectangle_rounded(rl.Rectangle(clock_box.x, clock_box.y, DRIVING_HEADER_WIDTH * scale, clock_box.height), .42, 6, DRIVING_HEADER_BG)
   layout_label(clock, clock_box.x + 20 * scale, y, 43 * scale, font, align='left_center')
   if menu_available:
     arrow_x = clock_box.x + clock_box.width - 19 * scale
@@ -203,6 +214,12 @@ def render_driving_header(rect, font, clock: str, health, menu_available: bool):
     rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
     layout_label(label, x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
     layout_label(value, x + value_offset * scale, y, 37 * scale, font, color, 'left_center')
+
+  x = clock_box.x + 1102 * scale
+  text, color = JETSON_STATUS[jetson_status]
+  rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
+  layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
+  layout_label(text, x + 128 * scale, y, 37 * scale, font, color, 'left_center')
 
 
 def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font):

@@ -359,6 +359,10 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     layout.state.parked_dashcam_active = page == 'parked'
 
   # Keep actual HUD and bottom-row code, stubbing unrelated HUD and draw resources.
+  layout.state.jetlink_status_snapshot = (
+    {'updated': 99.9, 'state': 'ready', 'peer': {'carrot_host': 'jetson'}, 'sha256': 'a' * 64},
+    {'updated': 99.9, 'active': True, 'sha256': 'a' * 64},
+  )
   real_hud = load_ui_module(monkeypatch, '_pv5_strip_test_hud', 'onroad/hud_renderer.py')
   real_hud.time = SimpleNamespace(localtime=lambda: time.struct_time((2026, 12, 1, 12, 5, 0, 1, 335, -1)), strftime=time.strftime)
   renderer = SimpleNamespace(
@@ -384,6 +388,10 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     if hud.clean_layout_visible:
       renderer._clean_layout = layout.view._pv5_layout
       renderer._driving_feedback.warning = not hud.layout_selector_visible
+      if lat:
+        sm['modelV2'] = log.ModelDataV2.new_message()
+        sm.seen['modelV2'] = sm.valid['modelV2'] = sm.alive['modelV2'] = True
+        sm.recv_frame['modelV2'], sm.recv_time['modelV2'], sm.logMonoTime['modelV2'] = 11, 100., 99_900_000_000
       real_hud.HudRenderer._draw_clean_layout(renderer, rect, layout.clock.now)
 
   monkeypatch.setattr(hud, 'render', draw_hud)
@@ -395,12 +403,14 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
   if page == 'parked':
-    assert not {'CPU', 'MEM', '칩'}.intersection(texts)
+    assert not {'CPU', 'MEM', '칩', '젯슨'}.intersection(texts)
     return
 
   steering = '상태 미확인' if stale else '콤마 보조' if lat else '콤마 꺼짐'
   cruise = '상태 미확인' if stale else '콤마 크루즈' if long else '콤마 꺼짐'
   assert {'CPU', 'MEM', '칩', '50%', '79%', '74°C', '조향', '가감속', '설정 속도', steering, cruise}.issubset(texts)
+  jetson_caption = '추론 중' if lat else '연결됨'
+  assert {'젯슨', jetson_caption}.issubset(texts)
   choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'}
   assert choices.isdisjoint(texts)
   background = {'split': 'road', 'dual_camera': 'camera', 'info_bar': 'rectangle'}.get(page, page)
@@ -427,6 +437,11 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   for text in ('CPU', 'MEM', '칩', '12:05 PM'):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
     assert content.x <= label_x <= content.x + content.width / 2 + 90 * scale
+    assert label_y == pytest.approx(content.y + 53 * scale)
+  jetson_labels = [label for label in labels if label[0] in ('젯슨', jetson_caption)]
+  assert len(jetson_labels) == 2
+  for _, label_x, label_y, *_ in jetson_labels:
+    assert clock_hit.x + 1102 * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
   for text, fraction, delta_y in (('실제 속도', .043, 65), ('조향', .381, 78), ('가감속', .645, 78), ('설정 속도', .886, 77)):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)

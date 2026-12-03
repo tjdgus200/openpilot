@@ -133,6 +133,28 @@ def _fresh(path, now=None, *, handshake=False, preparing=False):
   return fresh_value(value, time.monotonic() if now is None else now, handshake=handshake, preparing=preparing)
 
 
+def jetson_connection_state(snapshot, now: float, *, model_output_fresh: bool) -> str:
+  if snapshot is None:
+    return 'unknown'
+  link = fresh_value(snapshot[0], now, handshake=True, preparing=True)
+  state = link.get('state')
+  if state == 'waiting':
+    return state
+  if host_label(link.get('peer'), link.get('transport', 'usb')) != 'jetSON':
+    return 'unknown'
+  if state == 'ready':
+    model = fresh_value(snapshot[1], now)
+    digest = link.get('sha256')
+    if model_output_fresh and isinstance(digest, str) and digest and model.get('sha256') == digest and model.get('active') is True:
+      return 'active'
+    return 'ready'
+  if state in ('connecting', 'loading', 'updating'):
+    return state
+  if state in ('retrying', 'blocked', 'stopped'):
+    return 'error'
+  return 'unknown'
+
+
 def preparation_text(link, model):
   if model.get('active'):
     return ''
