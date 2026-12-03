@@ -669,6 +669,40 @@ def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, re
   ]) + ["button", "animation"]
 
 
+def test_info_bar_only_keeps_popup_and_indicator_above_the_bar(hud_module, monkeypatch):
+  module, _ = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  calls = []
+  renderer._clean_layout = SimpleNamespace(info_bar_only=True)
+  renderer._font_display = renderer._font_semi_bold = None
+  renderer._obd_debug = SimpleNamespace(draw=lambda *args: pytest.fail("OBD diagnostics replaced the bar"))
+  renderer._plot_renderer = SimpleNamespace(update=lambda mode: calls.append(("plot", mode)))
+  renderer._refresh_hud_params = lambda now: None
+  renderer._draw_clean_layout = lambda rect, now: calls.append("bar")
+  renderer._engaged = False
+  renderer._driving_feedback = SimpleNamespace(draw_popup=lambda *args: calls.append("popup"))
+  monkeypatch.setitem(sys.modules, "openpilot.common.indicator_display",
+                      SimpleNamespace(draw=lambda *args: calls.append("indicator")))
+  renderer._render(module.rl.Rectangle(0, 0, 2160, 1080))
+  assert calls == [("plot", 0), "bar", "indicator", "popup"]
+
+
+@pytest.mark.parametrize("failed,jetlink_badge,expected", (
+  (False, None, []), (True, None, ["eGPU ERROR"]), (False, ("JetLink error", "error"), ["JetLink error"]),
+))
+def test_info_bar_only_retains_gpu_fault_badges(hud_module, monkeypatch, failed, jetlink_badge, expected):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.usbgpu_present = state.usbgpu_compiled = True
+  state.usbgpu_startup_failed = failed
+  state.jetlink_badge = jetlink_badge
+  drawn = []
+  monkeypatch.setattr(module.rl, "draw_text_ex", lambda _, text, *args: drawn.append(text))
+  renderer._draw_egpu_badge(module.rl.Rectangle(0, 0, 2160, 1080), warnings_only=True)
+  assert drawn == expected
+
+
 def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_module):
   module, _ = hud_module
   sm = {
@@ -688,3 +722,56 @@ def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_mod
   assert override.label == "MAX"
   assert override.speed_color_mode == 0
   assert not override.force_persist
+
+
+def test_pv5_set_speed_steps_update_the_direction_without_restarting_the_pulse(hud_module):
+  module, _ = hud_module
+  feedback = module.SetSpeedFeedback()
+
+  assert feedback.update(70, True, 1, 10., True) == (1., 0)
+  assert feedback.update(71, True, 1, 11., True) == (1.2, 1)
+  scale, direction = feedback.update(75, True, 1, 11.5, True)
+  assert 1. < scale < 1.2 and direction == 1
+  assert feedback.update(80, True, 1, 12., True) == (1., 1)
+  assert feedback.update(80, True, 1, 12.81, True) == (1., 0)
+  assert feedback.update(79, True, 1, 13., True) == (1.2, -1)
+
+
+def test_pv5_set_speed_feedback_reseeds_across_alert_invalid_data_units_and_session(hud_module):
+  module, _ = hud_module
+  feedback = module.SetSpeedFeedback()
+
+  assert feedback.update(70, True, 1, 10., True) == (1., 0)
+  assert feedback.update(71, True, 1, 11., True) == (1.2, 1)
+  assert feedback.update(72, True, 1, 11.1, False) == (1., 0)
+  assert feedback.update(72, True, 1, 11.2, True) == (1., 0)
+  assert feedback.update(None, True, 1, 11.3, True) == (1., 0)
+  assert feedback.update(73, True, 1, 11.4, True) == (1., 0)
+  assert feedback.update(45, False, 1, 11.5, True) == (1., 0)
+  assert feedback.update(48, False, 2, 11.6, True) == (1., 0)
+  assert feedback.update(49, False, 2, 11.7, True) == (1.2, 1)
+
+
+@pytest.mark.parametrize('direction', (-1, 1))
+def test_pv5_set_speed_feedback_stays_at_set_anchor(hud_module, monkeypatch, direction):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  labels, lines = [], []
+  monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_line_ex', lambda *args: lines.append(args))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  kwargs = dict(health=drawing.UNKNOWN_HEALTH, solid_background=True)
+
+  module.render_bottom_bar(rect, None, '12:05 PM', '97', 'km/h', '104', None, **kwargs)
+  baseline = next(label for label in labels if label[0] == '104')
+  assert lines == []
+  labels.clear()
+
+  module.render_bottom_bar(rect, None, '12:05 PM', '97', 'km/h', '103', None,
+                           set_speed_scale=1.2, set_speed_direction=direction, **kwargs)
+  pulse = next(label for label in labels if label[0] == '103')
+  assert pulse[1:3] == baseline[1:3]
+  assert pulse[3] == pytest.approx(baseline[3] * 1.2)
+  assert len(lines) == 2 and all(line[3] == drawing.ACCENT for line in lines)
+  arrow_base, arrow_tip = lines[0][:2]
+  assert direction * (arrow_base.y - arrow_tip.y) > 0

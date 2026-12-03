@@ -91,6 +91,7 @@ ALERT_CRITICAL_REBOOT = Alert(
 class AlertRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self.footer_clearance = 0.
     self.font_regular: rl.Font = gui_app.font(FontWeight.NORMAL)
     self.font_bold: rl.Font = gui_app.font(FontWeight.BOLD)
     self._attention_icon = DriverAttentionIcon()
@@ -164,6 +165,9 @@ class AlertRenderer(Widget):
       color = rl.Color(75, 35, 7, 245) if alert.status == AlertStatus.userPrompt else rl.Color(21, 25, 32, 245)
       rl.draw_rectangle_rounded(alert_rect, ALERT_BORDER_RADIUS / (min(alert_rect.width, alert_rect.height) / 2), 10, color)
     else:
+      if alert.size in (AlertSize.small, AlertSize.mid) and alert.status != AlertStatus.critical and self.footer_clearance:
+        # The footer stays visible below ordinary banners in the info-bar-only view.
+        alert_rect.y -= min(self.footer_clearance, max(0., alert_rect.y - rect.y - ALERT_MARGIN))
       self._draw_background(alert_rect, alert)
 
     text_rect = rl.Rectangle(

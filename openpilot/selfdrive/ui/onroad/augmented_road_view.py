@@ -130,7 +130,8 @@ class AugmentedRoadView(CameraView):
     eligible = self._use_pv5_layout(now)
     sm = ui_state.sm
     selected = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
-    preview_suppressed = eligible and (selected == DrivingView.PARKED or self._pv5_layout.park_summary_priority)
+    info_bar_only = eligible and self._pv5_layout.info_bar_only
+    preview_suppressed = eligible and (info_bar_only or selected == DrivingView.PARKED or self._pv5_layout.park_summary_priority)
     if eligible and not preview_suppressed:
       # The explicit preview may activate while camera-mode buffers are absent.
       self._fov_preview.update(ui_state, sm.alive['roadCameraState'], sm.alive['wideRoadCameraState'], explicit_only=True)
@@ -168,6 +169,9 @@ class AugmentedRoadView(CameraView):
       rect.height - 2 * UI_BORDER_SIZE,
     )
 
+    if info_bar_only:
+      rl.draw_rectangle_rec(rect, rl.BLACK)
+
     # Enable scissor mode to clip all rendering within content rectangle boundaries
     # This creates a rendering viewport that prevents graphics from drawing outside the border
     rl.begin_scissor_mode(
@@ -177,9 +181,11 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height)
     )
 
-    dark_road_background = False
+    dark_road_background = info_bar_only
     _t = time.monotonic() if timing.enabled else 0.0
-    if view == DrivingView.PARKED:
+    if info_bar_only:
+      pass  # The background was cleared before clipping to include the outer border.
+    elif view == DrivingView.PARKED:
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
     elif view == DrivingView.SUMMARY:
       timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
@@ -237,20 +243,23 @@ class AugmentedRoadView(CameraView):
     self._pv5_layout.solid_bottom_bar = dark_road_background
     self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
     _t = time.monotonic() if timing.enabled else 0.0
-    render_dashboard(self._content_rect, onroad=True, alert=alert_visible)
+    if not info_bar_only:
+      render_dashboard(self._content_rect, onroad=True, alert=alert_visible)
     timing.call('hud', self._hud_renderer.render, self._content_rect)  # includes plot when enabled
     hud_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
+    self.alert_renderer.footer_clearance = 160 * layout_scale(self._content_rect) if info_bar_only else 0.
     timing.call('alert', self.alert_renderer.render, self._content_rect)
     alert_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
-    if self._hud_renderer.clean_layout_visible:
-      content = self._content_rect
-      _, _, dm_width, dm_height = preview_rect(content.x, content.y, content.width, content.height, compact=False)
-      dm_position = self._pv5_layout.driver_position(content, dm_width, dm_height)
-      timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible, dm_position)
-    else:
-      timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible)
+    if not info_bar_only:
+      if self._hud_renderer.clean_layout_visible:
+        content = self._content_rect
+        _, _, dm_width, dm_height = preview_rect(content.x, content.y, content.width, content.height, compact=False)
+        dm_position = self._pv5_layout.driver_position(content, dm_width, dm_height)
+        timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible, dm_position)
+      else:
+        timing.call('driver_state', self.driver_state_renderer.draw_onroad, self._content_rect, alert_visible)
     ds_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # Custom UI extension point - add custom overlays here
@@ -261,7 +270,8 @@ class AugmentedRoadView(CameraView):
 
     # Draw colored border based on driving state
     _t = time.monotonic() if timing.enabled else 0.0
-    timing.call('border', self._draw_border_carrot, rect)
+    if not info_bar_only:
+      timing.call('border', self._draw_border_carrot, rect)
     extras_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # publish uiDebug

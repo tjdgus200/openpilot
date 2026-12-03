@@ -151,6 +151,33 @@ class SetSpeedOverride:
     )
 
 
+@dataclass
+class SetSpeedFeedback:
+  value: int | None = None
+  metric: bool | None = None
+  session: int | None = None
+  started: float = -math.inf
+  changed: float = -math.inf
+  direction: int = 0
+
+  def update(self, value: int | None, metric: bool, session: int, now: float, visible: bool) -> tuple[float, int]:
+    previous = self.value
+    self.value = value
+    if not visible or value is None or previous is None or metric != self.metric or session != self.session:
+      self.metric, self.session = metric, session
+      self.started = self.changed = -math.inf
+      self.direction = 0
+    elif value != previous:
+      # A held cruise button can repeat at half-second intervals.
+      if now - self.changed > .55:
+        self.started = now
+      self.changed = now
+      self.direction = 1 if value > previous else -1
+
+    remaining = max(0., 1. - (now - self.started) / .8)
+    return 1. + .20 * remaining ** 2, self.direction if now - self.changed < .8 else 0
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
@@ -165,6 +192,7 @@ class HudRenderer(Widget):
     self._display_clock = DisplayClock()
     self._blink_phase = 0.0
     self._cruise_speed_animation_started = 0.0
+    self._set_speed_feedback = SetSpeedFeedback()
     self.is_cruise_set = False
     self.is_cruise_available = True
     self.set_speed = SET_SPEED_NA
@@ -308,6 +336,8 @@ class HudRenderer(Widget):
   def set_clean_layout(self, layout) -> None:
     if (self._clean_layout is None) != (layout is None):
       self._overlay.release_during_frame()
+      self._set_speed_feedback = SetSpeedFeedback()
+      self._cruise_speed_animation_time = -1
       if layout is None:
         self._exp_button.pv5_wheel_color = None
         self._exp_button.set_enabled(True)
@@ -316,14 +346,15 @@ class HudRenderer(Widget):
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
     self.clean_layout_visible = self.layout_selector_visible = False
-    if self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
+    info_bar_only = self._clean_layout is not None and self._clean_layout.info_bar_only
+    if not info_bar_only and self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
       if self._clean_layout is not None:
         self._clean_layout.close_selector()
       self._driving_feedback.popup_slide.reset()
       return
     now = time.monotonic()
     self._refresh_hud_params(now)
-    self._plot_renderer.update(self._show_plot_mode)
+    self._plot_renderer.update(0 if info_bar_only else self._show_plot_mode)
     if self._clean_layout is not None:
       self._draw_clean_layout(rect, now)
     else:
@@ -337,8 +368,7 @@ class HudRenderer(Widget):
       button_y = rect.y + UI_CONFIG.border_size
       self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
       self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
-    # Input handling and the short speed-change popup remain at camera cadence.
-    self._draw_cruise_speed_animation(rect)
+      self._draw_cruise_speed_animation(rect)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
@@ -355,19 +385,25 @@ class HudRenderer(Widget):
     self._refresh_date_time_text(time.localtime())
     metric = ui_state.is_metric
     speed = str(round(self.speed)) if car_state is not None and math.isfinite(self.speed) else '--'
-    set_speed = ('--' if car_state is None or selfdrive_state is None or not selfdrive_state.enabled or not self.is_cruise_set
-                 else str(round(self.set_speed * (1.0 if metric else KM_TO_MILE))))
-    parked = self._clean_layout.parked
+    set_value = (None if car_state is None or selfdrive_state is None or not selfdrive_state.enabled or not self.is_cruise_set
+                 else round(self.set_speed * (1.0 if metric else KM_TO_MILE)))
+    set_speed = '--' if set_value is None else str(set_value)
+    parked = self._clean_layout.parked and not self._clean_layout.info_bar_only
     steer = self._driving_feedback.sample(ui_state, now).steer if parked else None
     health = () if parked else self._comma_health.sample(sm, now)
     lateral, longitudinal = comma_control_status(car_state, car_control)
     self.layout_selector_visible = not self._driving_feedback.warning
     if not self.layout_selector_visible:
       self._clean_layout.close_selector()
+    speed_scale, speed_direction = self._set_speed_feedback.update(
+      set_value, metric, started_frame, now,
+      self.layout_selector_visible and not parked and car_state is not None and car_state.canValid and not car_state.canTimeout,
+    )
     render_bottom_bar(rect, self._font_display, self._pv5_clock_text, speed, 'km/h' if metric else 'mph', set_speed, steer,
                       health=health, control_status=(lateral, longitudinal), menu_available=self.layout_selector_visible,
-                      solid_background=self._clean_layout.solid_bottom_bar)
-    if self.layout_selector_visible and (parked or self._clean_layout.menu_open(now)):
+                      solid_background=self._clean_layout.solid_bottom_bar,
+                      set_speed_scale=speed_scale, set_speed_direction=speed_direction)
+    if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)
 
     scale = layout_scale(rect)
@@ -379,6 +415,11 @@ class HudRenderer(Widget):
     self._exp_button.render(rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size))
     if parked and car_control is not None and car_control.latActive:
       rl.draw_ring(rl.Vector2(center_x, center_y), size / 2 - 3 * scale, size / 2, 0, 360, 40, COLORS.ENGAGED)
+
+    if self._clean_layout.info_bar_only:
+      if not self._driving_feedback.warning:
+        self._draw_egpu_badge(rect, warnings_only=True)
+      return
 
     self._plot_renderer.paint(rect, self._font_display)
     self._draw_mounting_angle(rect)
@@ -445,7 +486,7 @@ class HudRenderer(Widget):
   def user_interacting(self) -> bool:
     return self._exp_button.is_pressed
 
-  def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
+  def _draw_egpu_badge(self, rect: rl.Rectangle, *, warnings_only: bool = False) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
     if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
@@ -464,6 +505,8 @@ class HudRenderer(Widget):
       text, state = ui_state.jetlink_badge
     if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.usbgpu_recovery_badge
+    if warnings_only and state != 'error':
+      return
     color = {
       "active": COLORS.GREEN_210,
       "loading": COLORS.YELLOW_210,

@@ -17,11 +17,12 @@ class DrivingView(IntEnum):
   MAP = 2
   SPLIT = 3
   DUAL_CAMERA = 4
-  SUMMARY = 5
-  PARKED = 6
+  INFO_BAR = 5
+  SUMMARY = 6
+  PARKED = 7
 
 
-DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT, DrivingView.DUAL_CAMERA)
+DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT, DrivingView.DUAL_CAMERA, DrivingView.INFO_BAR)
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
 INK = rl.Color(244, 247, 248, 255)
@@ -156,7 +157,8 @@ def _control_caption(active: bool | None) -> str:
 
 
 def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None, *,
-                      health=(), control_status=(None, None), menu_available: bool = False, solid_background: bool = False):
+                      health=(), control_status=(None, None), menu_available: bool = False, solid_background: bool = False,
+                      set_speed_scale: float = 1.0, set_speed_direction: int = 0):
   scale = layout_scale(rect)
   y = bottom_bar_y(rect)
   if not solid_background:
@@ -182,7 +184,13 @@ def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: 
     lateral, longitudinal = control_status
     set_x = rect.x + .82 * rect.width
     layout_label(f'SET  크루즈 {_control_caption(longitudinal)}', set_x, header_y, 24 * scale, font, ACCENT if longitudinal else MUTED)
-    layout_label(set_speed, set_x, y, 54 * scale, font)
+    layout_label(set_speed, set_x, y, 54 * scale * set_speed_scale, font)
+    if set_speed_direction:
+      arrow_x = set_x + 78 * scale
+      tip = rl.Vector2(arrow_x, y - set_speed_direction * 6 * scale)
+      base_y = y + set_speed_direction * 3 * scale
+      rl.draw_line_ex(rl.Vector2(arrow_x - 8 * scale, base_y), tip, 3 * scale, ACCENT)
+      rl.draw_line_ex(tip, rl.Vector2(arrow_x + 8 * scale, base_y), 3 * scale, ACCENT)
     wheel_x = rect.x + WHEEL_ANCHOR * rect.width
     layout_label(f'조향 {_control_caption(lateral)}', wheel_x, header_y, 24 * scale, font, ACCENT if lateral else MUTED)
     return
@@ -217,6 +225,14 @@ class Pv5DrivingLayout:
   def selected(self) -> DrivingView:
     return self._selection.value
 
+  @property
+  def info_bar_only(self) -> bool:
+    return self.selected == DrivingView.INFO_BAR
+
+  @property
+  def selector_pinned(self) -> bool:
+    return self.parked and not self.info_bar_only
+
   def road_target_fps(self, now: float) -> int:
     return self._hud_fps.refresh(now)
 
@@ -231,9 +247,11 @@ class Pv5DrivingLayout:
     self.park_summary_priority = False
     self.parked = getattr(state, 'parked_dashcam_active', False)
     if self.parked:
-      if self._selector_deadline is not None:
+      if self.selector_pinned and self._selector_deadline is not None:
         self.close_selector()
       return DrivingView.PARKED
+    if self.info_bar_only:
+      return DrivingView.INFO_BAR
     if (car_state is not None and car_state.gearShifter == 'park' and car_state.canValid and not car_state.canTimeout
         and math.isfinite(car_state.vEgoRaw) and math.isfinite(car_state.vEgo)):
       # Follow the same Park transition that controls inference and brightness.
@@ -285,10 +303,10 @@ class Pv5DrivingLayout:
 
   def press(self, rect, point, now: float) -> bool:
     open_menu = self.menu_open(now)
-    if not self.parked and rl.check_collision_point_rec(point, self._clock_rect(rect)):
+    if not self.selector_pinned and rl.check_collision_point_rec(point, self._clock_rect(rect)):
       self._pressed_clock = True
       return True
-    if self.parked or open_menu:
+    if self.selector_pinned or open_menu:
       for view in DISPLAY_VIEWS:
         if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)):
           self._pressed_view = view
@@ -300,7 +318,7 @@ class Pv5DrivingLayout:
     open_menu = self.menu_open(now)
     if self._pressed_clock and rl.check_collision_point_rec(point, self._clock_rect(rect)):
       self._selector_deadline = None if open_menu else now + SELECTOR_SECONDS
-    elif (self.parked or open_menu) and self._pressed_view is not None:
+    elif (self.selector_pinned or open_menu) and self._pressed_view is not None:
       view = self._pressed_view
       if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)) and self.selected != view:
         self._selection.store_pending(view, now)
@@ -315,7 +333,7 @@ class Pv5DrivingLayout:
   def draw_selector(self, rect, font):
     scale = layout_scale(rect)
     font_size = 31 * scale
-    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각'), strict=True):
+    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'), strict=True):
       box = self._button_rect(rect, view, self.parked)
       selected = view == self.selected
       rl.draw_rectangle_rounded(box, .38, 8, ACCENT if selected else SELECTOR_BG)

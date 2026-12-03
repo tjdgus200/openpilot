@@ -118,7 +118,7 @@ def layout(monkeypatch):
   def draw_hud(rect):
     paint.calls.append('hud')
     hud_rects.append(rect)
-    if hud.layout_selector_visible and (hud.clean_layout.parked or hud.clean_layout.menu_open(clock.now)):
+    if hud.layout_selector_visible and (hud.clean_layout.selector_pinned or hud.clean_layout.menu_open(clock.now)):
       paint.calls.append('selector')
 
   def set_clean_layout(clean_layout, *args, **kwargs):
@@ -297,6 +297,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   ('camera', True, True, False),
   ('road', True, False, False),
   ('split', True, True, False),
+  ('info_bar', True, True, False),
   ('map', False, True, False),
   ('map', True, True, True),
   ('summary', False, False, False),
@@ -328,7 +329,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   monkeypatch.setattr(driving.rl, 'draw_rectangle_rec', record_rectangle)
   monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
   monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
-  if page in ('road', 'map', 'split'):
+  if page in ('road', 'map', 'split', 'info_bar'):
     layout.view._render(layout.rect)
     tap_view(layout, layout.module.DrivingView[page.upper()])
   if page in ('summary', 'parked'):
@@ -340,11 +341,11 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   real_hud.time = SimpleNamespace(localtime=lambda: time.struct_time((2026, 12, 1, 12, 5, 0, 1, 335, -1)), strftime=time.strftime)
   renderer = SimpleNamespace(
     _font_display=None, _comma_health=health, speed=36., set_speed=50., is_cruise_set=True,
-    _show_tpms=0, _date_time_minute_key=None,
+    _show_tpms=0, _date_time_minute_key=None, _set_speed_feedback=real_hud.SetSpeedFeedback(),
     _driving_feedback=SimpleNamespace(warning=False, sample=lambda *_: SimpleNamespace(steer=.5)),
     _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=lambda *_: None),
     _plot_renderer=SimpleNamespace(paint=lambda *_: None),
-    _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_: None, _draw_bleobd_badge=lambda *_: None,
+    _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_, **_kw: None, _draw_bleobd_badge=lambda *_: None,
     _draw_carrot_traffic_light=lambda *_: None,
   )
   renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)
@@ -377,12 +378,17 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   steering = '조향 --' if stale else f"조향 {'ON' if lat else 'OFF'}"
   cruise = 'SET  크루즈 --' if stale else f"SET  크루즈 {'ON' if long else 'OFF'}"
   assert {'CPU', 'MEM', '온도', '50%', '79%', '74°C', steering, cruise}.issubset(texts)
-  choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각'}
+  choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'}
   assert choices.isdisjoint(texts)
-  assert layout.calls.index('road' if page == 'split' else page) < layout.calls.index('health')
+  background = {'split': 'road', 'info_bar': 'rectangle'}.get(page, page)
+  assert layout.calls.index(background) < layout.calls.index('health')
   assert 'selector' not in layout.calls
   content = layout.view._content_rect
-  if page in ('road', 'split') and theme == 'dark':
+  if page == 'info_bar':
+    assert not gradients
+    assert ((layout.rect.x, layout.rect.y, layout.rect.width, layout.rect.height), (0, 0, 0, 255)) in backgrounds
+    top, height = content.y + content.height - 180 * driving.layout_scale(content), 180 * driving.layout_scale(content)
+  elif page in ('road', 'split') and theme == 'dark':
     assert not gradients
     scene, _ = layout.road_rects[-1]
     top = scene.y + scene.height
@@ -447,7 +453,7 @@ def open_view_menu(layout):
 
 def tap_view(layout, selection):
   view, selector = layout.view, layout.view._pv5_layout
-  if not selector.parked and not selector.menu_open(layout.clock.now):
+  if not selector.selector_pinned and not selector.menu_open(layout.clock.now):
     open_view_menu(layout)
   tap(view, box_center(selector._button_rect(view._content_rect, selection, selector.parked)))
 
@@ -581,6 +587,55 @@ def test_camera_map_and_park_only_trip_summary(layout):
   sample(layout, time=100.9, speed=0., gear='drive', standstill=True)
   view._render(layout.rect)
   assert 'camera' in layout.calls and 'summary' not in layout.calls
+
+
+@pytest.mark.parametrize('gear,dashcam,alert_status', [
+  ('drive', False, 'normal'), ('park', False, 'userPrompt'), ('park', True, 'critical'),
+])
+def test_info_bar_only_keeps_alerts_and_never_opens_background_views(layout, gear, dashcam, alert_status):
+  view, modes = layout.view, layout.module.DrivingView
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'model' in layout.calls
+  tap_view(layout, modes.INFO_BAR)
+  assert layout.params['Pv5CommaDrivingView'] == 5
+  layout.preview.active = True  # Even an explicit FOV preview cannot cover the info bar.
+  layout.state.parked_dashcam_active = dashcam
+  sample(layout, speed=0.0, gear=gear)
+  alert = layout.state.sm['selfdriveState']
+  if alert_status != 'normal':
+    alert.alertSize = 'full' if alert_status == 'critical' else 'small'
+    alert.alertStatus = alert_status
+  view._render(layout.rect)
+
+  assert {'release_camera', 'release_model', 'rectangle', 'hud'} <= set(layout.calls)
+  assert {'camera', 'model', 'overlay', 'summary', 'road_compact', 'map', 'road',
+          'driver', 'dashboard', 'border', 'selector'}.isdisjoint(layout.calls)
+  assert ('alert' in layout.calls) == (alert_status != 'normal')
+  if alert_status != 'normal':
+    assert layout.calls.index('hud') < layout.calls.index('alert')
+  assert layout.hud.clean_layout_visible and view._pv5_layout.solid_bottom_bar
+  assert not layout.road_instances and not layout.subscriptions
+
+  alert.alertSize = 'none'
+  layout.preview.active = False
+  view._render(layout.rect)
+  assert 'selector' not in layout.calls
+  open_view_menu(layout)
+  view._render(layout.rect)
+  assert 'selector' in layout.calls
+  tap_view(layout, modes.CAMERA)
+  layout.state.parked_dashcam_active = False
+  sample(layout, gear='drive', speed=2.0)
+  view._render(layout.rect)
+  assert 'camera' in layout.calls and 'model' in layout.calls
+
+
+def test_info_bar_only_restores_saved_web_selection_before_camera_renders(layout):
+  layout.params[layout.driving.LAYOUT_PARAM] = 5
+  layout.view._render(layout.rect)
+  assert layout.view._pv5_layout.selected == layout.driving.DrivingView.INFO_BAR
+  assert 'hud' in layout.calls and 'camera' not in layout.calls
+  assert 'resume_camera' not in layout.calls and 'release_camera' not in layout.calls
 
 
 def test_confirmed_parked_dashcam_releases_summary_and_retains_alerts(layout):
@@ -813,7 +868,7 @@ def test_driving_view_param_resumes_reads_after_error_and_defaults_to_camera(lay
   assert view._pv5_layout.selected == modes.ROAD
 
   layout.state.params.get = get
-  for i, invalid in enumerate((None, "invalid", 5, 6, -1, 256), start=1):
+  for i, invalid in enumerate((None, "invalid", 6, 7, -1, 256), start=1):
     layout.params[key] = invalid
     sample(layout, time=100.5 + .5 * i)
     view._render(layout.rect)

@@ -40,6 +40,25 @@ def rgba(color):
   return color.r, color.g, color.b, color.a
 
 
+@pytest.mark.parametrize('size', ['small', 'mid'])
+def test_info_bar_clearance_lifts_ordinary_banner_without_resizing(display, monkeypatch, size):
+  alerts = sys.modules['openpilot.selfdrive.ui.onroad.alert_renderer']
+  state = make_ui(size=size, status='userPrompt')
+  monkeypatch.setattr(alerts, 'ui_state', state)
+  renderer = alerts.AlertRenderer.__new__(alerts.AlertRenderer)
+  renderer._attention_icon = SimpleNamespace(scale=lambda *_: 0.)
+  panels = []
+  renderer._draw_background = lambda panel, _: panels.append((panel.y, panel.height))
+  renderer._draw_text = lambda *args, **kwargs: None
+  view = alerts.rl.Rectangle(30, 30, 2100, 1020)
+  for clearance in (0., 160.):
+    renderer.footer_clearance = clearance
+    renderer._render(view)
+  (base_y, base_h), (new_y, new_h) = panels
+  assert new_y == base_y - 160 and new_h == base_h
+  assert new_y + new_h <= view.y + view.height - 160.
+
+
 def make_ui(size='small', status='critical', title='BRAKE!', detail='Risk of Collision'):
   state = log.Event.new_message().init('selfdriveState')
   state.alertSize = size

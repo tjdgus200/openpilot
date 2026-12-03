@@ -307,9 +307,9 @@ def test_comma_driving_view_exposes_only_selectable_layouts_in_pv5_menu(settings
   name = "Pv5CommaDrivingView"
   _, by_name, _ = group_index(settings)
   item = by_name[name]
-  assert (item["control"], item["min"], item["max"], item["unit"], item["default"]) == ("segmented", 0, 4, 1, 0)
-  assert item["options"]["ko"] == ["카메라", "HUD 도로", "네이버 지도", "카메라+레이더", "일반각+광각"]
-  assert all(len(item["options"][locale]) == 5 for locale in ("ko", "en", "zh"))
+  assert (item["control"], item["min"], item["max"], item["unit"], item["default"]) == ("segmented", 0, 5, 1, 0)
+  assert item["options"]["ko"] == ["카메라", "HUD 도로", "네이버 지도", "카메라+레이더", "일반각+광각", "정보 바만"]
+  assert all(len(item["options"][locale]) == 6 for locale in ("ko", "en", "zh"))
   categories = build_menu_categories(settings, by_name)
   locations = [(category["id"], group["id"]) for category in categories for group in category["groups"]
                for section in group["sections"] if name in section["items"]]
