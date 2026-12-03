@@ -20,7 +20,7 @@ from opendbc.car.hyundai.pv5_ccnc_display import PLAN_MAX_AGE_NS, plan_signal_st
 from opendbc.car.hyundai.scc_decel import feedback_active as scc_decel_feedback_active, eligible as scc_decel_eligible, stock_cancel_only
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
 
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -73,7 +73,8 @@ class Controls:
     self.pv5_scc_supported = scc_decel_eligible(self.CP)
     self.pv5_ccnc_display = pv5_ccnc_supported(self.CP)
     self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
-    if self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar:
+    self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    if self.is_real_pv5:
       self.pv5_lane_center = Pv5LaneBoundary(self.params)
       if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.pv5_steering_resume = Pv5SteeringResumeGate()
@@ -256,9 +257,10 @@ class Controls:
       else:
         curvature = get_lag_adjusted_curvature(self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, steer_actuator_delay + lat_smooth_seconds, lat_plan.distances)
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
-    else:      
+    else:
       model_curvature = model_v2.action.desiredCurvature
-      new_desired_curvature = smooth_value(model_curvature, self.desired_curvature, 0.1)
+      tau = laneless_curvature_smooth_tau(CS.vEgo, model_curvature, self.desired_curvature) if self.is_real_pv5 else 0.1
+      new_desired_curvature = smooth_value(model_curvature, self.desired_curvature, tau)
 
     if self.pv5_lane_center is not None and not boundary_evaluated:
       self.pv5_lane_center.update(self.sm, CS, model_v2, time.monotonic(), active=False, curvature=self.curvature)

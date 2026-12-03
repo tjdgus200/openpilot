@@ -30,6 +30,7 @@ def sources():
   ('preLaneChange', 'blindspot', '사각지대에 물체 감지'),
   ('preLaneChange', 'blindspotHold', '사각지대가 비었는지 재확인 중'),
   ('preLaneChange', 'adjacentVehicle', '옆 차선 차량과 간격 부족'),
+  ('preLaneChange', 'navigationUnavailable', '경로 안내 데이터 수신 확인 중'),
   ('preLaneChange', 'signalDelay', '설정한 깜빡이 대기시간 적용 중'),
   ('preLaneChange', 'steeringTorqueRequired', '변경 방향으로 핸들 조작 대기'),
   ('preLaneChange', 'checkingLaneChange', '차선 변경 조건 확인 중'),

@@ -899,13 +899,13 @@ def _cluster_bsd_warning(out):
 
 
 def _select_cluster_background(cruise_enabled, lat_active, paddle_pressed, paddle_mode, turning=False, *,
-                               bsd_warning=False, turn_background=6, signal_background=0):
+                               bsd_warning=False, signal_background=0):
   if paddle_mode > 0 and paddle_pressed:
     return 6
   if bsd_warning:
     return 5  # Steady red (same wire value used by the source branch's traffic-light display).
   if lat_active and turning:
-    return turn_background
+    return 6  # Native flashing red, matching Carrot's active model-turn display.
   if signal_background:
     return signal_background
   return 1 if cruise_enabled else 3 if lat_active else 7
@@ -1164,7 +1164,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             )
         values["BACKGROUND"] = _select_cluster_background(
           cruise_enabled, lat_active, CS.paddle_button_prev > 0, paddle_mode, turning=desire in (1, 2),
-          bsd_warning=bsd_warning, turn_background=7 if pv5_cluster else 6, signal_background=signal_background,
+          bsd_warning=bsd_warning, signal_background=signal_background,
         )
         if pv5_cluster:
           _apply_pv5_bsd_cluster_guide(values, CS.out, frame, stock_lane_highlight=real_pv5)

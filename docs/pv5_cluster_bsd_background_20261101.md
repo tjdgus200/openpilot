@@ -1,5 +1,11 @@
 # PV5 OEM cluster BSD background
 
+2026-12-03 update. PV5 uses the Carrot flashing-red background request (6)
+for an active model turn. `turnLeft` and `turnRight` trigger the indication
+while lateral control is active. Lane-change desires do not trigger it. The
+existing paddle and same-side BSD priorities remain in effect. The cue is
+sent on the existing OEM cluster frame for either inference backend.
+
 2026-11-04 follow-up. The PV5 native cluster now requests gray (7) for an
 active model turn and steady orange (3) for a same-side signal and BSD. The
 enabled paddle warning retains flashing-red (6) priority. The separate Jetson

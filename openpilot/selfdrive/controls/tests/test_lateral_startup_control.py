@@ -14,7 +14,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.common.constants import CV
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
@@ -36,6 +36,7 @@ def control_fixture(monotonic=time.monotonic):
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
+        'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
         'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
         'lateral_vehicle_parameters': lateral_vehicle_parameters,
         'cloudlog': NS(error=lambda msg: pytest.fail(msg))}
@@ -65,7 +66,7 @@ def control_fixture(monotonic=time.monotonic):
               get_bool=lambda k: bool(settings.get(k, False)))
   control = NS(CP=cp, CI=ci, sm=sm, params=params, VM=VehicleModel(cp), LaC=LatControlTorque(cp, ci),
                LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
-               carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
+               carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False, is_real_pv5=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
                steer_limited_by_safety=False, pv5_lane_center=None, pv5_steering_resume=None, pv5_scc_supported=False)
   return control, lambda: ns['state_control'](control)
@@ -207,3 +208,24 @@ def test_lane_tuning_reads_only_when_used_and_remains_live(active, lane, points,
     for key in ('LatSmoothSec', 'SteerActuatorDelay'):
       assert reads.count(key) == int(active and lane and points)
     assert 'SteerRatioRate' in reads and 'CustomSR' in reads
+
+
+@pytest.mark.parametrize('v,target,prev,expected', [
+  (30.0 / 3.6, 0.001, 0.001, 0.10), (25., 0.001, 0.001, 0.10),
+  (3., -0.002, 0.001, 0.26), (3., 0.020, 0.005, 0.10), (3., 0.002, -0.020, 0.10),
+  ((3. + 30. / 3.6) / 2., -0.0105, 0., 0.14),
+])
+def test_laneless_smoothing_speed_and_both_curvatures(v, target, prev, expected):
+  assert laneless_curvature_smooth_tau(v, target, prev) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('pv5,tau', [(False, 0.10), (True, 0.26)])
+def test_laneless_smoothing_applied_only_in_pv5_control_loop(pv5, tau):
+  control, step = control_fixture()
+  control.is_real_pv5 = pv5
+  control.lateral_startup.ready = control.lateral_started = True
+  control.sm['carState'].vEgo = 3.0
+  control.sm['modelV2'].action.desiredCurvature = 0.001
+  cc, _ = step()
+  assert cc.latActive
+  assert cc.actuators.curvature == pytest.approx(0.001 * (1 - math.exp(-DT_CTRL / tau)))

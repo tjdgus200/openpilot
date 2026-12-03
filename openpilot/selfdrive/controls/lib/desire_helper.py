@@ -9,7 +9,7 @@ from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, r
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
-from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_blinker_wait_reason
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_blinker_wait_reason, pv5_initial_boundary_distance, pv5_right_front_clear
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   LaneChangeState, LaneChangeDirection, TurnDirection,
@@ -73,6 +73,9 @@ class DesireHelper:
     # auto lane change
     self.auto_lane_change_enable = False
     self.next_lane_change = False
+    self.pv5_atc_dashed_since = None
+    self.pv5_atc_dashed_last = None
+    self.pv5_initial_boundary = None
 
     # turn-signal lever presses (carState.*BlinkerStalkCount): an explicit request for the next lane change
     self.stalk_counts = None
@@ -395,7 +398,7 @@ class DesireHelper:
   # main update
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *, indicator_valid=False, indicator_curvature=None,
-             pv5_lane_codes: tuple[int, int] | None = None, pv5_sensors_valid=False):
+             pv5_lane_codes: tuple[int, int] | None = None, pv5_sensors_valid=False, pv5_atc_valid=False, pv5_bsd_valid=False):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -461,8 +464,9 @@ class DesireHelper:
 
     # 선택된 side (FSM은 이 side만 참고)
     side = self._get_selected_side(blinker_state) if blinker_state in (BLINKER_LEFT, BLINKER_RIGHT) else None
-    pv5_driver_request = pv5_lane_codes is not None and driver_enabled and side is not None
-    pv5_wait = pv5_blinker_wait_reason(side, pv5_sensors_valid) if pv5_driver_request else ''
+    pv5_request = pv5_lane_codes is not None and side is not None
+    pv5_driver_request = pv5_request and driver_enabled
+    pv5_wait = pv5_blinker_wait_reason(side, pv5_sensors_valid) if pv5_request else ''
     if pv5_driver_request:
       available = not pv5_wait and not trailer_maneuver_blocked
       if blinker_state == BLINKER_LEFT:
@@ -479,6 +483,29 @@ class DesireHelper:
       self.atc_type in ("fork left", "atc left")
     )
     atc_lane_change_only = atc_lane_change_requested and not driver_enabled
+    pv5_navigation_wait = pv5_wait if pv5_request and not driver_enabled else ''
+    if pv5_request and not driver_enabled and not pv5_navigation_wait and not pv5_atc_valid:
+      pv5_navigation_wait = 'navigationUnavailable'
+    pv5_right_atc = (pv5_request and atc_lane_change_only and self.carrot_lane_change_count == 0 and
+                     self.atc_type in ('fork right', 'atc right'))
+    if (pv5_right_atc and self.lane_change_state == LaneChangeState.preLaneChange and
+        not pv5_navigation_wait and not pv5_right_front_clear(radarState)):
+      pv5_navigation_wait = 'adjacentVehicle'
+    pv5_atc_dashed_ready = False
+    if (pv5_right_atc and not pv5_navigation_wait and self.lane_change_state == LaneChangeState.preLaneChange and
+        self.laneChangeNeedTorque == 0 and not self.next_lane_change and lateral_active and
+        not below_lane_change_speed and not trailer_maneuver_blocked and not self.desire_disable_count and
+        not carstate.steeringPressed and not getattr(carstate, 'cruiseCancelState', False) and
+        not getattr(carstate, 'steerFaultTemporary', True) and not getattr(carstate, 'steerFaultPermanent', True) and
+        side.lane_line_info_raw == 10 and side.lane_change_available):
+      # The Jetson adapter publishes 10 for a fresh white dashed line and -1 when unavailable.
+      now = time.monotonic()
+      if self.pv5_atc_dashed_last is None or not 0 <= now - self.pv5_atc_dashed_last <= .15:
+        self.pv5_atc_dashed_since = now
+      self.pv5_atc_dashed_last = now
+      pv5_atc_dashed_ready = self.lane_change_delay == 0 and now - self.pv5_atc_dashed_since >= .2
+    elif self.pv5_atc_dashed_last is not None:
+      self.pv5_atc_dashed_since = self.pv5_atc_dashed_last = None
     # Do not treat a blocked->available retry as permission to cross solid/unknown lines.
     # Geometry-based ATC at the last lane still works when the lane/road edge opens up.
     atc_lane_change_retry_line_blocked = (
@@ -630,6 +657,8 @@ class DesireHelper:
               if (not pv5_wait and self.lane_change_delay == 0 and not lever_undecided
                   and (not needs_torque or torque_applied)):
                 self.lane_change_state = LaneChangeState.laneChangeStarting
+            elif pv5_navigation_wait or (pv5_request and self.next_lane_change and not torque_applied):
+              pass  # Wait without starting through any of the common torque/marking overrides.
             elif pv5_lane_codes is None or side.lane_line_info_raw >= 0:
               # 차선변경 시작 조건:
               # - side.lane_change_available는 BSD+object 포함(요구사항)
@@ -643,7 +672,7 @@ class DesireHelper:
               block_released_auto = block_released and (driver_enabled or self.auto_lane_change_enable) and \
                                     not atc_lane_change_retry_line_blocked
               start_gate = (side.lane_change_available_geom and self.lane_change_delay == 0) or \
-                           side.lane_line_info_edge_detect or solid_line_blocked or block_released_auto or atc_line_release
+                           side.lane_line_info_edge_detect or solid_line_blocked or block_released_auto or atc_line_release or pv5_atc_dashed_ready
               # Only automatic Tesla requests wait for their own echoed, physically confirmed lamp session.
               signal_ready = (not self.tesla_auto_signals or driver_enabled or
                               (self.auto_signal_request_id != 0 and
@@ -665,7 +694,7 @@ class DesireHelper:
                     self.lane_change_state = LaneChangeState.laneChangeStarting
                 else:
                   if torque_applied or ((not atc_lane_change_manual_only) and (
-                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto
+                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto or pv5_atc_dashed_ready
                   )):
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
@@ -677,12 +706,31 @@ class DesireHelper:
           # ~1.5 s past the crossing, so waiting for laneChangeFinishing missed them (2026-10-05 drive: 4/4 next-lane
           # presses came 0.1-1.1 s after the crossing, all still in laneChangeStarting).
           since_crossing = self.crossing.update(modeldata, self.lane_change_direction == LaneChangeDirection.left)
-          if stalk_press != BLINKER_NONE and since_crossing >= 0.0:
-            self.queued_lane_change = stalk_press
-          self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
-          if lane_change_prob < 0.02 and self.lane_change_ll_prob < 0.01:
-            self.lane_change_state = LaneChangeState.laneChangeFinishing
-            self.finishing_timer = 0.0
+          if self.pv5_initial_boundary is not None:
+            # Never reacquire the original boundary after a gap, a jump or a close approach.
+            previous_distance, previous_time, start_time = self.pv5_initial_boundary
+            now = time.monotonic()
+            continuous = 0 <= now - previous_time <= .15 and now - start_time <= .4
+            distance = (pv5_initial_boundary_distance(modeldata, self.lane_change_direction == LaneChangeDirection.left)
+                        if indicator_valid and continuous and since_crossing < 0 else None)
+            self.pv5_initial_boundary = ((distance, now, start_time)
+                                         if distance is not None and abs(distance - previous_distance) <= .6 else None)
+          same_side_oem_bsd = self.pv5_initial_boundary is not None and pv5_bsd_valid and (
+            carstate.pv5OemBlindspotLeft if self.lane_change_direction == LaneChangeDirection.left
+            else carstate.pv5OemBlindspotRight)
+          if same_side_oem_bsd:
+            self.lane_change_state = LaneChangeState.preLaneChange if desire_enabled else LaneChangeState.off
+            self.lane_change_ll_prob = 1.0
+            self.lane_change_delay = self.laneChangeDelay
+            if not desire_enabled:
+              self.lane_change_direction = LaneChangeDirection.none
+          else:
+            if stalk_press != BLINKER_NONE and since_crossing >= 0.0:
+              self.queued_lane_change = stalk_press
+            self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
+            if lane_change_prob < 0.02 and self.lane_change_ll_prob < 0.01:
+              self.lane_change_state = LaneChangeState.laneChangeFinishing
+              self.finishing_timer = 0.0
 
         elif self.lane_change_state == LaneChangeState.laneChangeFinishing:
           self.finishing_timer += DT_MDL
@@ -700,6 +748,17 @@ class DesireHelper:
               self.queued_wait = 0.0
             else:
               self.lane_change_state = LaneChangeState.off
+
+    if self.lane_change_state == LaneChangeState.laneChangeStarting and prev_lane_change_state == LaneChangeState.preLaneChange:
+      if pv5_request and not driver_enabled and indicator_valid:
+        distance = pv5_initial_boundary_distance(modeldata, self.lane_change_direction == LaneChangeDirection.left)
+        if distance is not None:
+          now = time.monotonic()
+          self.pv5_initial_boundary = distance, now, now
+    elif self.lane_change_state != LaneChangeState.laneChangeStarting:
+      self.pv5_initial_boundary = None
+      if pv5_request and not driver_enabled and self.lane_change_state == LaneChangeState.preLaneChange:
+        self.lane_change_direction = LaneChangeDirection.left if blinker_state == BLINKER_LEFT else LaneChangeDirection.right
 
     # timer
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
@@ -755,7 +814,18 @@ class DesireHelper:
       self._auto_app_direction = BLINKER_NONE
 
     self.lane_change_wait_reason = ''
-    if driver_enabled and side is not None and self.lane_change_state == LaneChangeState.preLaneChange:
+    if pv5_request and not driver_enabled and self.lane_change_state == LaneChangeState.preLaneChange:
+      if pv5_navigation_wait:
+        self.lane_change_wait_reason = pv5_navigation_wait
+      elif self.next_lane_change or self.laneChangeNeedTorque > 0 or atc_lane_change_manual_only:
+        self.lane_change_wait_reason = 'steeringTorqueRequired'
+      elif self.lane_change_delay > 0:
+        self.lane_change_wait_reason = 'signalDelay'
+      elif not side.lane_change_available_geom:
+        self.lane_change_wait_reason = 'laneBoundary'
+      else:
+        self.lane_change_wait_reason = 'checkingLaneChange'
+    elif driver_enabled and side is not None and self.lane_change_state == LaneChangeState.preLaneChange:
       if pv5_driver_request:
         if pv5_wait:
           self.lane_change_wait_reason = pv5_wait

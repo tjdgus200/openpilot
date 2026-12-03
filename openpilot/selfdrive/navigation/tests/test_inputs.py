@@ -57,6 +57,89 @@ def test_unknown_tbt_does_not_become_straight_and_distance_is_finite():
     assert not navigation_input([NS(type='turn', modifier='right', distance=distance)], 0).any()
 
 
+@pytest.mark.parametrize('maneuver_type,modifier,distance,traveled,command', [
+  ('notification', 'straight', 500, 0, None),
+  ('continue', 'straight', 15000, 0, None),
+  ('fork', 'right', 3001, 0, None),
+  ('fork', 'right', 3001, 1, 23),
+  ('turn', 'right', 10, 10, 10),
+])
+def test_pv5_n16_navigation_command_window(maneuver_type, modifier, distance, traveled, command):
+  maneuver = NS(type=maneuver_type, modifier=modifier, distance=distance)
+  result = navigation_input([maneuver], traveled, filter_n16_maneuvers=True)
+  expected = np.zeros(47, np.float32)
+  if command is not None:
+    expected[command], expected[-1] = 1, (distance - traveled) / 100
+  np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize('pv5,identity,command', [
+  (True, 'jetlink', 20), (True, 'egpu', 20), (True, 'other', 28), (False, 'jetlink', 28),
+])
+def test_map_input_filters_only_pv5_n16_without_hiding_map(monkeypatch, pv5, identity, command):
+  from openpilot.selfdrive.navigation import map_client
+  monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.)
+  n16 = map_client.model_spec('n16')
+  client = MapInput(pv5=pv5)
+  client.client = NS(is_connected=lambda: True, recv=lambda _: None)
+  client.image, client.image_time, client.route_time = np.ones((256, 256), np.uint8), 9.8, 123
+  model = NS(views={'nav_map': None, 'navigation': None})
+  if identity == 'jetlink':
+    model.spec = NS(sha256=n16['sha256'])
+  elif identity == 'egpu':
+    model.checkpoint = n16['checkpoint'] + '/12800'
+  else:
+    model.spec = NS(sha256='other')
+
+  class SM(dict):
+    pass
+  sm = SM(navInstructionCarrot=NS(allManeuvers=[
+    NS(type='notification', modifier='straight', distance=500),
+    NS(type='off ramp', modifier='right', distance=1200),
+  ]), navRoute=NS(carrotRouteId=123))
+  sm.valid = {'navInstructionCarrot': True, 'navRoute': True}
+  sm.recv_time = {'navInstructionCarrot': 9.9}
+  result = client.update(model, sm, 0)
+  assert result['navigation'][command] == 1
+  assert result['navigation'][-1] == (12. if command == 20 else 5.)
+  assert result['nav_map'] is client.image
+
+  sm['navInstructionCarrot'].allManeuvers = [NS(type='fork', modifier='right', distance=3010)]
+  result = client.update(model, sm, 0)
+  assert bool(result['navigation'].any()) == (command == 28)
+  assert result['nav_map'] is client.image
+
+
+@pytest.mark.parametrize('failure', ['missing', 'malformed_json', 'invalid_identity'])
+def test_pv5_map_input_keeps_running_when_n16_catalog_is_unavailable(monkeypatch, failure):
+  from openpilot.selfdrive.navigation import map_client
+  calls = []
+
+  def load_spec(key):
+    calls.append(key)
+    if failure == 'missing':
+      raise FileNotFoundError
+    if failure == 'malformed_json':
+      raise json.JSONDecodeError('invalid JSON', '', 0)
+    return {'sha256': 'invalid', 'checkpoint': None}
+
+  monkeypatch.setattr(map_client, 'model_spec', load_spec)
+  monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.)
+  client = MapInput(pv5=True)
+  assert client.update(NS(views={}), NS(), 0) == {}
+  client.client = NS(is_connected=lambda: True, recv=lambda _: None)
+
+  class SM(dict):
+    pass
+  sm = SM(navInstructionCarrot=NS(allManeuvers=[NS(type='notification', modifier='straight', distance=500)]))
+  sm.valid = {'navInstructionCarrot': True}
+  sm.recv_time = {'navInstructionCarrot': 9.9}
+  model = NS(views={'nav_map': None, 'navigation': None})
+  result = client.update(model, sm, 0)
+  assert result['navigation'][28] == 1 and result['navigation'][-1] == 5.
+  assert calls == ['n16']
+
+
 def test_source_priority_no_route_mixing_and_disconnect_resumes_saved_mapbox():
   source = RouteSource()
   source.mapbox = ((37., 127.), (37.1, 127.1))

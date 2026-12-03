@@ -1,13 +1,28 @@
 """Nonblocking model map input. Unsupported driving models do no map work."""
+import logging
+import re
 import time
 
 import numpy as np
 
+from openpilot.common.big_model_catalog import model_spec
 from openpilot.selfdrive.navigation.helpers import navigation_input
 
 
 class MapInput:
-  def __init__(self):
+  def __init__(self, *, pv5: bool = False):
+    self.n16_onnx_sha = self.n16_egpu_checkpoint = None
+    if pv5:
+      try:
+        n16 = model_spec('n16')
+        sha256, checkpoint = n16['sha256'], n16['checkpoint']
+        if re.fullmatch('[0-9a-f]{64}', sha256) is None or not isinstance(checkpoint, str) or not checkpoint.strip():
+          raise ValueError('invalid N16 model identity')
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).warning('Using legacy navigation inputs: N16 catalog unavailable (%s)', type(exc).__name__)
+      else:
+        self.n16_onnx_sha = sha256
+        self.n16_egpu_checkpoint = checkpoint + '/12800'
     self.client = None
     self.retry_at = 0.
     self.image = None
@@ -40,8 +55,13 @@ class MapInput:
           self.route_time = self.client.timestamp_sof
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
+      # Jetlink exposes the negotiated ONNX hash. The precompiled eGPU artifact exposes its checkpoint and step.
+      filter_n16_maneuvers = self.n16_onnx_sha is not None and (
+        getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
+        or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
       result['navigation'] = navigation_input(sm['navInstructionCarrot'].allManeuvers,
-                                             max(0., speed) * (now - sm.recv_time['navInstructionCarrot']))
+                                             max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
+                                             filter_n16_maneuvers=filter_n16_maneuvers)
       if (self.image is not None and 0 <= now - self.image_time < .5
           and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']):
         result['nav_map'] = self.image

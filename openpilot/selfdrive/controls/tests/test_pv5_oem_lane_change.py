@@ -19,7 +19,7 @@ def scenario(monkeypatch):
     helper.laneChangeBsd = 1
     car = SimpleNamespace(
       canValid=True, vEgo=20., aEgo=0., trailerConnected=False, gearShifter='drive', vehicleSensorsInvalid=False,
-      steeringAngleDeg=0., steeringPressed=False, steeringTorque=0., leftBlinker=False, rightBlinker=False,
+      steeringAngleDeg=0., steerFaultTemporary=False, steerFaultPermanent=False, steeringPressed=False, steeringTorque=0., leftBlinker=False, rightBlinker=False,
       leftLaneLine=10, rightLaneLine=10, leftBlindspot=False, rightBlindspot=False,
       pv5OemBlindspotLeft=False, pv5OemBlindspotRight=False,
     )
@@ -48,9 +48,10 @@ def scenario(monkeypatch):
       ),))
       setattr(radar, 'pv5' + side.title() + 'LaneRadarBlocked', True)
 
-    def step(codes=(-1, -1), *, sensors_valid=True, active=True):
+    def step(codes=(-1, -1), *, sensors_valid=True, atc_valid=True, bsd_valid=True, active=True, indicator_valid=True):
       helper.update(car, model, active, .5, nav, radar, pv5_lane_codes=codes if pv5 else None,
-                    pv5_sensors_valid=sensors_valid if pv5 else False)
+                    pv5_sensors_valid=pv5 and sensors_valid, pv5_atc_valid=pv5 and atc_valid, pv5_bsd_valid=pv5 and bsd_valid,
+                    indicator_valid=indicator_valid)
 
     for _ in range(24):
       step()
@@ -280,3 +281,142 @@ def test_pv5_app_only_keeps_stock_marking_gate(scenario, codes, starts):
   step(codes)
   expected = log.LaneChangeState.laneChangeStarting if starts else log.LaneChangeState.preLaneChange
   assert helper.lane_change_state == expected
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('request_kind', ['navigation', 'app'])
+@pytest.mark.parametrize('blocked', ['occupied', 'invalid-sensors', 'stale-navigation'])
+def test_pv5_automatic_requests_cannot_bypass_current_sensor_gate(scenario, side, request_kind, blocked):
+  helper, car, _, nav, _, step = scenario(side, 2, 10, obstacle='bsd' if blocked == 'occupied' else None,
+                                           torque=True, pv5=True)
+  setattr(car, side + 'Blinker', False)
+  helper.laneChangeBsd = -1
+  if request_kind == 'navigation':
+    nav.atcType = 'fork ' + side
+  else:
+    nav.carrotCmd, nav.carrotArg, nav.carrotCmdIndex = 'LANECHANGE', side.upper(), 1
+  for _ in range(3):
+    step((10, 10), sensors_valid=blocked != 'invalid-sensors', atc_valid=blocked != 'stale-navigation')
+    assert helper.desire == log.Desire.none
+    assert helper.lane_change_state != log.LaneChangeState.laneChangeStarting
+  assert helper.lane_change_direction == getattr(log.LaneChangeDirection, side)
+  assert helper.lane_change_wait_reason == {
+    'occupied': 'blindspot', 'invalid-sensors': 'laneSensorsUnavailable', 'stale-navigation': 'navigationUnavailable',
+  }[blocked]
+
+
+def test_pv5_right_atc_rechecks_clear_white_dashed_without_repeating(scenario, monkeypatch):
+  helper, car, _, nav, radar, step = scenario('right', 1, 10, pv5=True)
+  car.rightBlinker = False
+  nav.atcType = 'fork right'
+  clock = 10.0
+  monkeypatch.setattr(desire_helper.time, 'monotonic', lambda: clock)
+  radar.leadsRight = [SimpleNamespace(status=True, dRel=20., vRel=-6.)]
+  for _ in range(9):
+    clock += .05
+    step((10, 10))
+    assert helper.lane_change_state != log.LaneChangeState.laneChangeStarting
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  assert helper.lane_change_wait_reason == 'adjacentVehicle'
+
+  radar.leadsRight = []
+  for _ in range(2):
+    clock += .05
+    step((10, 10))
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  clock += .05
+  step((10, 10), atc_valid=False)
+  for _ in range(4):
+    clock += .05
+    step((10, 10))
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  for _ in range(2):
+    clock += .05
+    step((10, 10))
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+  helper.lane_change_state = log.LaneChangeState.laneChangeFinishing
+  helper.lane_change_ll_prob = .99
+  step((10, 10))
+  assert helper.next_lane_change
+  for _ in range(12):
+    clock += .05
+    step((10, 10))
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+
+
+@pytest.mark.parametrize('already_crossed', [False, True])
+@pytest.mark.parametrize('same_side,bsd_valid', [(True, True), (False, True), (True, False)])
+def test_pv5_live_bsd_withdraws_only_before_same_side_crossing(scenario, already_crossed, same_side, bsd_valid):
+  helper, car, _, nav, _, step = scenario('left', 1, 10, pv5=True)
+  car.leftBlinker = False
+  nav.carrotCmd, nav.carrotArg, nav.carrotCmdIndex = 'LANECHANGE', 'LEFT', 1
+  step((10, 10))
+  step((10, 10))
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+  if already_crossed:
+    helper.crossing.since = 0.
+  setattr(car, 'pv5OemBlindspotLeft' if same_side else 'pv5OemBlindspotRight', True)
+  step((10, 10), bsd_valid=bsd_valid)
+  if not already_crossed and same_side and bsd_valid:
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.desire == log.Desire.none
+    assert helper.lane_change_ll_prob == 1.
+    step((10, 10))
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert helper.lane_change_wait_reason == 'blindspot'
+  else:
+    assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+
+
+def test_pv5_driver_signaled_change_keeps_existing_handoff(scenario):
+  helper, car, _, _, _, step = scenario('left', 1, -1, pv5=True)
+  step()
+  step()
+  car.pv5OemBlindspotLeft = True
+  step()
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+
+def test_pv5_intersection_turn_remains_separate_from_lane_change(scenario):
+  helper, car, _, nav, _, step = scenario('right', 1, 10, obstacle='bsd', pv5=True)
+  car.rightBlinker = False
+  car.vEgo = 5.
+  nav.atcType = 'turn right'
+  step((10, 10))
+  step((10, 10), sensors_valid=False)
+  assert helper.desire == log.Desire.turnRight
+  assert helper.lane_change_state == log.LaneChangeState.off
+
+
+@pytest.mark.parametrize('fault', ['untrusted-at-start', 'missing', 'near', 'relabel', 'invalid-frame', 'clock-gap', 'elapsed'])
+def test_pv5_navigation_bsd_requires_continuous_early_boundary_tracking(scenario, monkeypatch, fault):
+  helper, car, model, nav, _, step = scenario('right', 1, 10, pv5=True)
+  clock = 10.0
+  monkeypatch.setattr(desire_helper.time, 'monotonic', lambda: clock)
+  car.rightBlinker = False
+  nav.carrotCmd, nav.carrotArg, nav.carrotCmdIndex = 'LANECHANGE', 'RIGHT', 1
+  step((10, 10))
+  step((10, 10), indicator_valid=fault != 'untrusted-at-start')
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+  if fault == 'missing':
+    model.laneLineProbs[2] = 0.
+  elif fault == 'near':
+    model.laneLines[2].y = [1.15] * 33
+  elif fault == 'relabel':
+    model.laneLines[2].y = [2.6] * 33
+  elif fault == 'clock-gap':
+    clock += .16
+  elif fault == 'elapsed':
+    for _ in range(5):
+      clock += .1
+      step((10, 10))
+  step((10, 10), indicator_valid=fault != 'invalid-frame')
+  model.laneLineProbs[2] = .99
+  model.laneLines[2].y = [1.8] * 33
+  car.pv5OemBlindspotRight = True
+  step((10, 10))
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+  assert helper.desire == log.Desire.laneChangeRight

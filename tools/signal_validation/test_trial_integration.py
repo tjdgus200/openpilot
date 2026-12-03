@@ -53,4 +53,5 @@ def test_model_publishes_both_indicators_without_losing_nav_initialization():
        {'modelv2_send': NS(modelV2=msg), 'DH': h})
   assert str(msg.meta.autoTurnSignal) == 'left' and msg.meta.autoTurnSignalLaneChange
   assert str(msg.meta.autoTurnSignalDirection) == 'right' and msg.meta.autoTurnSignalRequestId == 71
-  assert any(isinstance(n, ast.Assign) and ast.unparse(n) == 'nav_input = MapInput()' for n in ast.walk(tree))
+  assert any(isinstance(n, ast.Assign) and any(ast.unparse(t) == 'nav_input' for t in n.targets)
+             and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == 'MapInput' for n in ast.walk(tree))

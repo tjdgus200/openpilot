@@ -11,6 +11,7 @@ WAIT_REASONS = {
   'blindspotHold': '사각지대가 비었는지 재확인 중',
   'adjacentVehicle': '옆 차선 차량과 간격 부족',
   'adjacentVehicleHold': '옆 차선 차량과의 간격 재확인 중',
+  'navigationUnavailable': '경로 안내 데이터 수신 확인 중',
   'laneSensorsUnavailable': '사각지대·전방 레이더 수신 확인 중',
   'adjacentLaneUnavailable': '옆 차선 진입 폭 확인 중',
   'laneBoundary': '차선 경계 조건 미충족',

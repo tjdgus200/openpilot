@@ -193,9 +193,11 @@ def test_speed_changes_through_old_threshold_and_to_zero_keep_finite_output():
 def test_production_constructor_admits_only_actual_pv5(car, not_car):
   source = (Path(__file__).parents[1] / 'controlsd.py').read_text(encoding='utf-8')
   tree = ast.parse(source)
+  scope = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'self.is_real_pv5')
   block = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and 'Pv5LaneBoundary(self.params)' in ast.unparse(n))
   calls = []
-  owner = NS(CP=NS(carFingerprint=car, notCar=not_car), params=None, pv5_lane_center=None)
-  exec(compile(ast.Module(body=[block], type_ignores=[]), '<production vehicle scope>', 'exec'),
+  owner = NS(CP=NS(carFingerprint=car, notCar=not_car, brand='hyundai', passive=True), params=None, pv5_lane_center=None)
+  exec(compile(ast.Module(body=[scope, block], type_ignores=[]), '<production vehicle scope>', 'exec'),
        {'self': owner, 'Pv5LaneBoundary': lambda _: calls.append(1)})
+  assert owner.is_real_pv5 == (car == 'KIA_PV5' and not not_car)
   assert len(calls) == int(car == 'KIA_PV5' and not not_car)

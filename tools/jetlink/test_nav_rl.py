@@ -57,7 +57,9 @@ def test_n16_pin_keeps_nav_parser_shapes_and_matching_signed_release():
   if path.with_name('usb_host_sha256_release.json').is_file():
     from usb_release import validate
     assert validate(selection)['delivery'] == 'usb'
-    assert selection['profile'].startswith('pv5-') and 'signature' not in selection
+    n16 = validate(json.loads((ROOT / 'openpilot/selfdrive/modeld/model_catalog/pv5-usb-n16.json').read_text()))
+    assert (selection['profile'], selection['bundle']) == (n16['profile'], n16['bundle'])
+    assert 'signature' not in selection
     assert selection['bundle']['url'].startswith('https://github.com/tjdgus200/openpilot/releases/download/')
   else:
     assert selection == official

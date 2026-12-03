@@ -7,6 +7,7 @@ import numpy as np
 
 # convert mapbox steps to valhalla enums the model was trained on
 VALHALLA_COMMAND_COUNT = 46
+N16_MAX_MANEUVER_DISTANCE_M = 3000.0
 VALHALLA_SIDED_TYPES = {  # (straight, right, left)
   'depart': (1, 2, 3), 'arrive': (4, 5, 6),
   'on ramp': (17, 18, 19), 'off ramp': (20, 20, 21), 'fork': (22, 23, 24),
@@ -28,11 +29,16 @@ def valhalla_type(maneuver_type: str, modifier: str) -> int | None:
   return VALHALLA_TURN_TYPES.get(modifier, 8)
 
 
-def navigation_input(maneuvers: Any, traveled: float) -> np.ndarray:
+def navigation_input(maneuvers: Any, traveled: float, *, filter_n16_maneuvers: bool = False) -> np.ndarray:
   navigation = np.zeros(VALHALLA_COMMAND_COUNT + 1, dtype=np.float32)
   for maneuver in maneuvers:
+    # Mapbox and stock straight/tollgate notices otherwise map to Valhalla FerryEnter.
+    if filter_n16_maneuvers and maneuver.type == 'notification':
+      continue
     command, distance = valhalla_type(maneuver.type, maneuver.modifier), maneuver.distance - traveled
     if command is not None and command > 6 and math.isfinite(distance) and distance >= 0:
+      if filter_n16_maneuvers and distance > N16_MAX_MANEUVER_DISTANCE_M:
+        continue
       navigation[command], navigation[-1] = 1, distance / 100
       break
   return navigation

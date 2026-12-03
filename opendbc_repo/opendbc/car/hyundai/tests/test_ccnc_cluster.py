@@ -37,17 +37,17 @@ def test_model_turn_background_requires_active_steering(cruise_enabled, lat_acti
 
 @pytest.mark.parametrize('enabled,lat_active', ((False, False), (False, True), (True, False), (True, True)))
 @pytest.mark.parametrize('turning', (False, True))
-def test_pv5_turn_is_gray_bsd_is_steady_red_and_paddle_takes_priority(enabled, lat_active, turning):
+def test_pv5_turn_is_flashing_red_bsd_is_steady_red_and_paddle_takes_priority(enabled, lat_active, turning):
   palette = CANDefine('hyundai_canfd_generated').dv['ADRV_0x161']['BACKGROUND']
   assert palette[3] == 'ORANGE'
   assert palette[6] == 'FLASHING_RED'
   assert palette[7] == 'GRAY'
   normal = 1 if enabled else 3 if lat_active else 7
   args = (enabled, lat_active, False, 0, turning)
-  assert _select_cluster_background(*args, turn_background=7) == (7 if lat_active and turning else normal)
-  assert _select_cluster_background(*args, turn_background=7, bsd_warning=True) == 5
-  assert _select_cluster_background(enabled, lat_active, True, 1, turning, turn_background=7) == 6
-  assert _select_cluster_background(enabled, lat_active, True, 1, turning, turn_background=7, bsd_warning=True) == 6
+  assert _select_cluster_background(*args) == (6 if lat_active and turning else normal)
+  assert _select_cluster_background(*args, bsd_warning=True) == 5
+  assert _select_cluster_background(enabled, lat_active, True, 1, turning) == 6
+  assert _select_cluster_background(enabled, lat_active, True, 1, turning, bsd_warning=True) == 6
 
 
 @pytest.mark.parametrize('signals', ((False, False), (True, False), (False, True), (True, True)))
@@ -96,7 +96,7 @@ def test_bsd_background_can_frames_preserve_payload_and_restore_on_event_end(mon
     return decoded
 
   normal = 1 if enabled else 3 if lat_active else 7
-  fallback = (7 if pv5 else 6) if lat_active and desire in (1, 2) else normal
+  fallback = 6 if lat_active and desire in (1, 2) else normal
   selector = hyundaicanfd._select_cluster_background
   previous_counter = None
   # Compare the selector at the identical frame/state, allowing existing icons
@@ -109,7 +109,7 @@ def test_bsd_background_can_frames_preserve_payload_and_restore_on_event_end(mon
     actual = messages(frame)
     with monkeypatch.context() as patch:
       patch.setattr(hyundaicanfd, '_select_cluster_background',
-                    lambda *args, **kwargs: selector(*args, **dict(kwargs, bsd_warning=False, turn_background=6)))
+                    lambda *args, **kwargs: selector(*args, **dict(kwargs, bsd_warning=False)))
       baseline = messages(frame, baseline_packer)
     warning = pv5 and out.canValid and out.leftBlinker and out.leftBlindspot
     assert actual['BACKGROUND'] == (5 if warning else fallback)
@@ -507,7 +507,7 @@ def test_bsd_background_stays_steady_without_extra_can_frames_or_paddle_changes(
     counters.append(values['COUNTER'])
 
   normal = 1 if enabled else 3 if lat_active else 7
-  fallback = (7 if pv5 else 6) if lat_active and desire == 1 else normal
+  fallback = 6 if lat_active and desire == 1 else normal
   expected = [6 if paddle else 5 if pv5 else fallback] * 40
   assert backgrounds == expected
   assert all(b == (a + 1) % 256 for a, b in zip(counters[:-1], counters[1:], strict=True))
@@ -548,7 +548,7 @@ def test_turn_changes_only_background_in_existing_cluster_frame(monkeypatch, des
   def decode(message):
     return {key: get_raw_value(message[1], sig) for key, sig in definition.sigs.items()}
   values, old = decode(actual[0]), decode(baseline[0])
-  assert values['BACKGROUND'] == ((7 if pv5 else 6) if lat_active and desire in (1, 2) else 1)
+  assert values['BACKGROUND'] == (6 if lat_active and desire in (1, 2) else 1)
   assert {k: v for k, v in values.items() if k not in ('BACKGROUND', 'CHECKSUM')} == {
     k: v for k, v in old.items() if k not in ('BACKGROUND', 'CHECKSUM')}
   assert values['CHECKSUM'] == hyundaicanfd.hkg_can_fd_checksum(0x161, None, bytearray(actual[0][1]))
