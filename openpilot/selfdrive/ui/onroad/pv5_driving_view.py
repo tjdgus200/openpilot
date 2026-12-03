@@ -36,15 +36,40 @@ DIVIDER = rl.Color(56, 74, 82, 255)
 BAR_CLEAR = rl.Color(10, 16, 21, 0)
 BAR_DARK = rl.Color(10, 16, 21, 245)
 BAR_CLOCK_SIZE = 49
+DRIVING_BAR_HEIGHT = 264
+DRIVING_HEADER_HEIGHT = 96
+DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
+DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
+CONTROL_ACTIVE_BG = rl.Color(20, 44, 36, 255)
+CONTROL_ACTIVE_BORDER = rl.Color(42, 88, 71, 255)
+CONTROL_IDLE_BG = rl.Color(27, 34, 42, 255)
+CONTROL_OEM_BG = rl.Color(21, 40, 55, 255)
+CONTROL_OEM_INK = rl.Color(169, 217, 248, 255)
 DEVICE_STATE_MAX_AGE = 1.5
 HEALTH_UNKNOWN = rl.Color(155, 160, 165, 255)
 HEALTH_NORMAL = rl.Color(255, 255, 255, 255)
 HEALTH_CAUTION = rl.Color(255, 210, 80, 255)
 HEALTH_DANGER = rl.Color(255, 80, 80, 255)
-HEALTH_LABELS = ('CPU', 'MEM', '온도')
-CLOCK_ANCHOR = .48
+HEALTH_LABELS = ('CPU', 'MEM', '칩')
 WHEEL_ANCHOR = .95
 SELECTOR_SECONDS = 5.0
+
+
+class ControlStatus(IntEnum):
+  UNKNOWN = 0
+  INACTIVE = 1
+  COMMA = 2
+  STOCK = 3
+  DRIVER = 4
+
+
+CONTROL_TILE_STYLE = {
+  ControlStatus.UNKNOWN: (CONTROL_IDLE_BG, DIVIDER, MUTED, '상태 미확인'),
+  ControlStatus.INACTIVE: (CONTROL_IDLE_BG, DIVIDER, INK, '콤마 꺼짐'),
+  ControlStatus.COMMA: (CONTROL_ACTIVE_BG, CONTROL_ACTIVE_BORDER, ACCENT, ''),
+  ControlStatus.STOCK: (CONTROL_OEM_BG, DIVIDER, CONTROL_OEM_INK, '순정 크루즈'),
+  ControlStatus.DRIVER: (CONTROL_IDLE_BG, DIVIDER, INK, '운전자'),
+}
 
 
 def _read_selection(params) -> DrivingView:
@@ -65,11 +90,19 @@ def format_pv5_clock(now: time.struct_time) -> str:
   return f"{now.tm_hour % 12 or 12}:{now.tm_min:02d} {'AM' if now.tm_hour < 12 else 'PM'}"
 
 
-def comma_control_status(car_state, car_control) -> tuple[bool | None, bool | None]:
+def comma_control_status(car_state, car_control, cp, now: float) -> tuple[ControlStatus, ControlStatus]:
   if car_state is None or car_control is None or not car_state.canValid or car_state.canTimeout:
-    return None, None
-  # longActive already accounts for openpilot ownership and longitudinal override.
-  return car_control.latActive, car_control.longActive
+    return ControlStatus.UNKNOWN, ControlStatus.UNKNOWN
+  lateral = ControlStatus.COMMA if car_control.latActive else ControlStatus.INACTIVE
+  if car_control.longActive:
+    return lateral, ControlStatus.COMMA
+  # ACC_REQ on the openpilot-longitudinal path is not the stock SCC mode.
+  if getattr(cp, 'openpilotLongitudinalControl', False):
+    return lateral, ControlStatus.INACTIVE
+  stamp = car_state.pv5OemCruiseMonoTime
+  if stamp > 0 and 0 <= now - stamp * 1e-9 <= CAR_STATE_AGE:
+    return lateral, ControlStatus.STOCK if car_state.cruiseState.enabled else ControlStatus.DRIVER
+  return lateral, ControlStatus.UNKNOWN
 
 
 def _health_field(value, unit, caution):
@@ -150,51 +183,77 @@ def bottom_bar_y(rect):
   return rect.y + rect.height - 89 * layout_scale(rect)
 
 
-def _control_caption(active: bool | None) -> str:
-  if active is None:
-    return '--'
-  return 'ON' if active else 'OFF'
+def driving_bar_height(rect):
+  return DRIVING_BAR_HEIGHT * layout_scale(rect)
 
 
-def render_bottom_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None, *,
-                      health=(), control_status=(None, None), menu_available: bool = False, solid_background: bool = False,
+def render_driving_header(rect, font, clock: str, health, menu_available: bool):
+  scale = layout_scale(rect)
+  clock_box = Pv5DrivingLayout._clock_rect(rect)
+  y = clock_box.y + clock_box.height / 2
+  rl.draw_rectangle_rounded(rl.Rectangle(clock_box.x, clock_box.y, 1110 * scale, clock_box.height), .42, 6, DRIVING_HEADER_BG)
+  layout_label(clock, clock_box.x + 20 * scale, y, 43 * scale, font, align='left_center')
+  if menu_available:
+    arrow_x = clock_box.x + clock_box.width - 19 * scale
+    lower = rl.Vector2(arrow_x, y + 4 * scale)
+    rl.draw_line_ex(rl.Vector2(arrow_x - 7 * scale, y - 4 * scale), lower, 2 * scale, MUTED)
+    rl.draw_line_ex(lower, rl.Vector2(arrow_x + 7 * scale, y - 4 * scale), 2 * scale, MUTED)
+  for (offset, value_offset), label, (value, color) in zip(((292, 137), (551, 145), (830, 91)), HEALTH_LABELS, health, strict=True):
+    x = clock_box.x + offset * scale
+    rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
+    layout_label(label, x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
+    layout_label(value, x + value_offset * scale, y, 37 * scale, font, color, 'left_center')
+
+
+def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font):
+  background, border, color, label = CONTROL_TILE_STYLE[status]
+  rl.draw_rectangle_rounded(rect, .26, 8, background)
+  rl.draw_rectangle_rounded_lines_ex(rect, .26, 8, 2 * scale, border)
+  x = rect.x + rect.width / 2
+  layout_label(title, x, rect.y + 52 * scale, 42 * scale, font, MUTED)
+  layout_label(label or active_label, x, rect.y + 117 * scale, 64 * scale, font, color)
+
+
+def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control_status: tuple[ControlStatus, ControlStatus], *,
                       set_speed_scale: float = 1.0, set_speed_direction: int = 0):
   scale = layout_scale(rect)
-  y = bottom_bar_y(rect)
-  if not solid_background:
-    height = int(180 * scale)
-    rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + rect.height - height),
-                                 int(rect.width), height, BAR_CLEAR, BAR_DARK)
-  size = BAR_CLOCK_SIZE * scale
-  if health:
-    header_y = y - 51 * scale
-    for i, (label, (value, color)) in enumerate(zip(HEALTH_LABELS, health, strict=True)):
-      x = rect.x + (.15 + .10 * i) * rect.width
-      layout_label(label, x, header_y, 24 * scale, font, MUTED)
-      layout_label(value, x, y, size, font, color)
-    clock_x = rect.x + CLOCK_ANCHOR * rect.width
-    layout_label(clock, clock_x, y, size, font)
-    if menu_available:
-      top = rl.Vector2(clock_x, header_y - 5 * scale)
-      rl.draw_line_ex(rl.Vector2(clock_x - 9 * scale, header_y + 3 * scale), top, 2 * scale, MUTED)
-      rl.draw_line_ex(top, rl.Vector2(clock_x + 9 * scale, header_y + 3 * scale), 2 * scale, MUTED)
-    speed_x = rect.x + .65 * rect.width
-    layout_label(speed, speed_x, y, 80 * scale, font)
-    layout_label(unit, speed_x + .047 * rect.width, y + 10 * scale, 30 * scale, font, MUTED, 'left_center')
-    lateral, longitudinal = control_status
-    set_x = rect.x + .82 * rect.width
-    layout_label(f'SET  크루즈 {_control_caption(longitudinal)}', set_x, header_y, 24 * scale, font, ACCENT if longitudinal else MUTED)
-    layout_label(set_speed, set_x, y, 54 * scale * set_speed_scale, font)
-    if set_speed_direction:
-      arrow_x = set_x + 78 * scale
-      tip = rl.Vector2(arrow_x, y - set_speed_direction * 6 * scale)
-      base_y = y + set_speed_direction * 3 * scale
-      rl.draw_line_ex(rl.Vector2(arrow_x - 8 * scale, base_y), tip, 3 * scale, ACCENT)
-      rl.draw_line_ex(tip, rl.Vector2(arrow_x + 8 * scale, base_y), 3 * scale, ACCENT)
-    wheel_x = rect.x + WHEEL_ANCHOR * rect.width
-    layout_label(f'조향 {_control_caption(lateral)}', wheel_x, header_y, 24 * scale, font, ACCENT if lateral else MUTED)
-    return
+  height = driving_bar_height(rect)
+  top = rect.y + rect.height - height
+  rl.draw_rectangle_rec(rl.Rectangle(rect.x, top, rect.width, height), DRIVING_BAR_BG)
+  rl.draw_rectangle_rec(rl.Rectangle(rect.x, top, rect.width, 2 * scale), DIVIDER)
+  for fraction in (.233, .79):
+    rl.draw_rectangle_rec(rl.Rectangle(rect.x + fraction * rect.width, top + 53 * scale, 2 * scale, 158 * scale), DIVIDER)
 
+  speed_x = rect.x + .043 * rect.width
+  layout_label('실제 속도', speed_x, top + 65 * scale, 43 * scale, font, MUTED, 'left_center')
+  layout_label(speed, speed_x, top + 172 * scale, (126 if len(speed) > 2 else 142) * scale, font, align='left_center')
+  # Reserve room for a three-digit actual speed and a metric or imperial unit.
+  unit_x = rect.x + .187 * rect.width
+  layout_label(unit, unit_x, top + 205 * scale, 38 * scale, font, MUTED)
+
+  for fraction, title, status, label in zip((.256, .52), ('조향', '가감속'), control_status, ('콤마 보조', '콤마 크루즈'), strict=True):
+    tile = rl.Rectangle(rect.x + fraction * rect.width, top + 26 * scale, .25 * rect.width, height - 52 * scale)
+    _render_control_tile(tile, title, status, label, scale, font)
+
+  set_x = rect.x + .886 * rect.width
+  layout_label('설정 속도', set_x, top + 77 * scale, 43 * scale, font, MUTED)
+  value_y = top + 175 * scale
+  layout_label(set_speed, set_x, value_y, 98 * scale * set_speed_scale, font, MUTED if set_speed == '--' else ACCENT)
+  if set_speed_direction:
+    arrow_x = set_x + 113 * scale
+    tip = rl.Vector2(arrow_x, value_y - set_speed_direction * 10 * scale)
+    base_y = value_y + set_speed_direction * 6 * scale
+    rl.draw_line_ex(rl.Vector2(arrow_x - 13 * scale, base_y), tip, 4 * scale, ACCENT)
+    rl.draw_line_ex(tip, rl.Vector2(arrow_x + 13 * scale, base_y), 4 * scale, ACCENT)
+
+
+def render_parked_bar(rect, font, clock: str, speed: str, unit: str, set_speed: str, steer: float | None):
+  scale = layout_scale(rect)
+  y = bottom_bar_y(rect)
+  height = int(180 * scale)
+  rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + rect.height - height),
+                               int(rect.width), height, BAR_CLEAR, BAR_DARK)
+  size = BAR_CLOCK_SIZE * scale
   layout_label(clock, rect.x + .51 * rect.width, y - 12 * scale, size, font)
   x = rect.x + .668 * rect.width
   layout_label(speed, x, y, 80 * scale, font, align='right_center')
@@ -217,7 +276,6 @@ class Pv5DrivingLayout:
     self._pressed_clock = False
     self._selector_deadline = None
     self.parked = False
-    self.solid_bottom_bar = False
     self.stats = (None, 0, None)
     self.park_summary_priority = False
 
@@ -263,15 +321,14 @@ class Pv5DrivingLayout:
   @staticmethod
   def _button_rect(rect, view: DrivingView, parked: bool = False):
     scale = layout_scale(rect)
+    y = bottom_bar_y(rect) - 128 * scale if parked else rect.y + rect.height - driving_bar_height(rect) - 82 * scale
     return rl.Rectangle(rect.x + (.205 + .121 * view) * rect.width,
-                        bottom_bar_y(rect) - (128 if parked else 141) * scale,
-                        .106 * rect.width, 66 * scale)
+                        y, .106 * rect.width, 66 * scale)
 
   @staticmethod
   def _clock_rect(rect):
     scale = layout_scale(rect)
-    return rl.Rectangle(rect.x + CLOCK_ANCHOR * rect.width - 149 * scale,
-                        bottom_bar_y(rect) - 63 * scale, 298 * scale, 108 * scale)
+    return rl.Rectangle(rect.x + 39 * scale, rect.y + 21 * scale, 278 * scale, 64 * scale)
 
   def driver_position(self, rect, width: float, height: float) -> tuple:
     if self.parked:
@@ -285,8 +342,8 @@ class Pv5DrivingLayout:
     scale = layout_scale(rect)
     width = min(width, 150 * scale)
     height = min(height, 112 * scale)
-    return (rect.x + .05 * rect.width - width / 2, bottom_bar_y(rect) - height / 2 - 12 * scale,
-            width, height)
+    return (rect.x + WHEEL_ANCHOR * rect.width - width - 45 * scale,
+            rect.y + 12 * scale, width, height)
 
   def cancel_press(self):
     self._pressed_view = None
@@ -345,8 +402,8 @@ class Pv5DrivingLayout:
   def draw_summary(self, rect, state, now, font, road_view):
     rl.draw_rectangle_rec(rect, SUMMARY_BG)
     scale = layout_scale(rect)
-    top = rect.y + rect.height * .23
-    height = rect.height * .50
+    top = rect.y + rect.height * .21
+    height = rect.height * .49
     left = rl.Rectangle(rect.x + rect.width * .036, top, rect.width * .442, height)
     road_view.render(left, state, now, compact=True)
 

@@ -309,6 +309,7 @@ struct CarState {
   pv5HudBsdRightUntil @123 :UInt64; # zero means no early assertion
   pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
   pv5OemLaneDepartureRight @125 :Bool;
+  pv5OemCruiseMonoTime @126 :UInt64; # accepted non-openpilot SCC_CONTROL timestamp, zero if unknown
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock

@@ -12,7 +12,7 @@ from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
-from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, fresh_sample, layout_label, layout_scale
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, driving_bar_height, fresh_sample, layout_label, layout_scale
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
@@ -181,7 +181,6 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height)
     )
 
-    dark_road_background = info_bar_only
     _t = time.monotonic() if timing.enabled else 0.0
     if info_bar_only:
       pass  # The background was cleared before clipping to include the outer border.
@@ -198,8 +197,7 @@ class AugmentedRoadView(CameraView):
       target_fps = self._pv5_layout.road_target_fps(now)
       target_fps = min(target_fps, gui_app.request_render_fps(target_fps))
       content = self._content_rect
-      reserve = 150 * layout_scale(content)
-      scene = rl.Rectangle(content.x, content.y, content.width, content.height - reserve)
+      scene = rl.Rectangle(content.x, content.y, content.width, content.height - driving_bar_height(content))
       if view == DrivingView.SPLIT:
         left = rl.Rectangle(scene.x, scene.y, scene.width / 2, scene.height)
         if camera:
@@ -213,12 +211,10 @@ class AugmentedRoadView(CameraView):
       rl.end_scissor_mode()
       rl.begin_scissor_mode(int(scene.x), int(scene.y), int(scene.width), int(scene.height))
       try:
-        dark_road_background = timing.call('road', self._pv5_road.render, scene, ui_state, now, False, target_fps)
+        timing.call('road', self._pv5_road.render, scene, ui_state, now, False, target_fps)
       finally:
         rl.end_scissor_mode()
         rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))
-      footer = rl.Rectangle(content.x, scene.y + scene.height, content.width, reserve)
-      rl.draw_rectangle_rec(footer, rl.BLACK if dark_road_background else SUMMARY_BG)
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
     elif not preview_active and self._suppress_camera_for_cluster:
@@ -240,15 +236,17 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_driving_feedback_mode(
       large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
     )
-    self._pv5_layout.solid_bottom_bar = dark_road_background
     self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
+    clean_footer = driving_bar_height(self._content_rect) if self._using_pv5_layout and not self._pv5_layout.selector_pinned else 0.
     _t = time.monotonic() if timing.enabled else 0.0
     if not info_bar_only:
-      render_dashboard(self._content_rect, onroad=True, alert=alert_visible)
+      content = self._content_rect
+      dashboard_rect = rl.Rectangle(content.x, content.y, content.width, content.height - clean_footer) if clean_footer else content
+      render_dashboard(dashboard_rect, onroad=True, alert=alert_visible)
     timing.call('hud', self._hud_renderer.render, self._content_rect)  # includes plot when enabled
     hud_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
-    self.alert_renderer.footer_clearance = 160 * layout_scale(self._content_rect) if info_bar_only else 0.
+    self.alert_renderer.footer_clearance = clean_footer
     timing.call('alert', self.alert_renderer.render, self._content_rect)
     alert_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0

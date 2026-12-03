@@ -166,7 +166,7 @@ class AlertRenderer(Widget):
       rl.draw_rectangle_rounded(alert_rect, ALERT_BORDER_RADIUS / (min(alert_rect.width, alert_rect.height) / 2), 10, color)
     else:
       if alert.size in (AlertSize.small, AlertSize.mid) and alert.status != AlertStatus.critical and self.footer_clearance:
-        # The footer stays visible below ordinary banners in the info-bar-only view.
+        # Keep the PV5 control-status tiles visible below ordinary banners.
         alert_rect.y -= min(self.footer_clearance, max(0., alert_rect.y - rect.y - ALERT_MARGIN))
       self._draw_background(alert_rect, alert)
 

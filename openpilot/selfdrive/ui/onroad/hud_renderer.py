@@ -10,8 +10,8 @@ from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
-  ACCENT, CAR_STATE_AGE, MUTED, WHEEL_ANCHOR, CommaHealth, bottom_bar_y, comma_control_status, format_pv5_clock,
-  fresh_sample, layout_scale, render_bottom_bar,
+  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_HEIGHT, MUTED, WHEEL_ANCHOR, CommaHealth, ControlStatus, bottom_bar_y,
+  comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
@@ -373,8 +373,9 @@ class HudRenderer(Widget):
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
                    badge_width, self._font_display, 26 if rect.width > 1200 else 19)
+    top_reserved = DRIVING_HEADER_HEIGHT * layout_scale(rect) if self.clean_layout_visible and not self._clean_layout.selector_pinned else 0.
     self._driving_feedback.draw_popup(rect, self._font_display, ui_state,
-                                      self.set_speed if self._engaged and self.is_cruise_set else None)
+                                      self.set_speed if self._engaged and self.is_cruise_set else None, top_reserved=top_reserved)
 
   def _draw_clean_layout(self, rect: rl.Rectangle, now: float) -> None:
     self.clean_layout_visible = True
@@ -384,33 +385,42 @@ class HudRenderer(Widget):
     car_control = fresh_sample(sm, 'carControl', started_frame, now, .3)
     self._refresh_date_time_text(time.localtime())
     metric = ui_state.is_metric
-    speed = str(round(self.speed)) if car_state is not None and math.isfinite(self.speed) else '--'
-    set_value = (None if car_state is None or selfdrive_state is None or not selfdrive_state.enabled or not self.is_cruise_set
-                 else round(self.set_speed * (1.0 if metric else KM_TO_MILE)))
+    can_valid = car_state is not None and car_state.canValid and not car_state.canTimeout
+    speed = str(round(self.speed)) if can_valid and math.isfinite(self.speed) else '--'
+    unit = 'km/h' if metric else 'mph'
+    lateral, longitudinal = comma_control_status(car_state, car_control, ui_state.CP, now)
+    set_value = None
+    if longitudinal == ControlStatus.STOCK:
+      stock_kph = car_state.cruiseState.speed * CV.MS_TO_KPH
+      if 0 < stock_kph < SET_SPEED_NA:
+        set_value = round(stock_kph * (1.0 if metric else KM_TO_MILE))
+    elif can_valid and selfdrive_state is not None and selfdrive_state.enabled and self.is_cruise_set:
+      set_value = round(self.set_speed * (1.0 if metric else KM_TO_MILE))
     set_speed = '--' if set_value is None else str(set_value)
-    parked = self._clean_layout.parked and not self._clean_layout.info_bar_only
-    steer = self._driving_feedback.sample(ui_state, now).steer if parked else None
-    health = () if parked else self._comma_health.sample(sm, now)
-    lateral, longitudinal = comma_control_status(car_state, car_control)
+    parked = self._clean_layout.selector_pinned
     self.layout_selector_visible = not self._driving_feedback.warning
     if not self.layout_selector_visible:
       self._clean_layout.close_selector()
     speed_scale, speed_direction = self._set_speed_feedback.update(
       set_value, metric, started_frame, now,
-      self.layout_selector_visible and not parked and car_state is not None and car_state.canValid and not car_state.canTimeout,
+      self.layout_selector_visible and not parked and can_valid,
     )
-    render_bottom_bar(rect, self._font_display, self._pv5_clock_text, speed, 'km/h' if metric else 'mph', set_speed, steer,
-                      health=health, control_status=(lateral, longitudinal), menu_available=self.layout_selector_visible,
-                      solid_background=self._clean_layout.solid_bottom_bar,
-                      set_speed_scale=speed_scale, set_speed_direction=speed_direction)
+    if parked:
+      steer = self._driving_feedback.sample(ui_state, now).steer
+      render_parked_bar(rect, self._font_display, self._pv5_clock_text, speed, unit, set_speed, steer)
+    else:
+      health = self._comma_health.sample(sm, now)
+      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, self.layout_selector_visible)
+      render_bottom_bar(rect, self._font_display, speed, unit, set_speed, (lateral, longitudinal),
+                        set_speed_scale=speed_scale, set_speed_direction=speed_direction)
     if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)
 
     scale = layout_scale(rect)
     size = (92 if parked else 68) * scale
     center_x = rect.x + (rect.width - 75 * scale if parked else WHEEL_ANCHOR * rect.width)
-    center_y = bottom_bar_y(rect)
-    self._exp_button.pv5_wheel_color = None if parked else ACCENT if lateral else MUTED
+    center_y = bottom_bar_y(rect) if parked else rect.y + 53 * scale
+    self._exp_button.pv5_wheel_color = None if parked else ACCENT if lateral == ControlStatus.COMMA else MUTED
     self._exp_button.set_enabled(self.layout_selector_visible)
     self._exp_button.render(rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size))
     if parked and car_control is not None and car_control.latActive:

@@ -1551,7 +1551,12 @@ class CarState(CarStateBase):
       ret.cruiseState.standstill = False
     else:
       cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
-      ret.cruiseState.enabled = cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"] in (1, 2)
+      acc_mode = cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"]
+      ret.cruiseState.enabled = acc_mode in (1, 2)
+      # The display only identifies explicit OFF/active modes. Override and
+      # fault/transition values do not establish which source is in control.
+      if self.CP.carFingerprint == CAR.KIA_PV5 and acc_mode in (0, 1):
+        ret.pv5OemCruiseMonoTime = cp_cruise_info.ts_nanos.get("SCC_CONTROL", {}).get("ACCMode", 0)
       if cp_cruise_info.vl["SCC_CONTROL"]["MainMode_ACC"] == 1: # carrot
         ret.cruiseState.available = self.main_enabled = True
         ret.pcmCruiseGap = int(np.clip(cp_cruise_info.vl["SCC_CONTROL"]["DISTANCE_SETTING"], 1, 4))

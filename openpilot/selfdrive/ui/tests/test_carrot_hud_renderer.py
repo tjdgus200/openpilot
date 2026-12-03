@@ -46,6 +46,7 @@ def hud_module(monkeypatch):
   for name in (
     "draw_line_ex",
     "draw_rectangle_gradient_v",
+    "draw_rectangle_rec",
     "draw_rectangle_rounded",
     "draw_rectangle_rounded_lines_ex",
     "draw_text_ex",
@@ -680,7 +681,7 @@ def test_info_bar_only_keeps_popup_and_indicator_above_the_bar(hud_module, monke
   renderer._refresh_hud_params = lambda now: None
   renderer._draw_clean_layout = lambda rect, now: calls.append("bar")
   renderer._engaged = False
-  renderer._driving_feedback = SimpleNamespace(draw_popup=lambda *args: calls.append("popup"))
+  renderer._driving_feedback = SimpleNamespace(draw_popup=lambda *args, **kwargs: calls.append("popup"))
   monkeypatch.setitem(sys.modules, "openpilot.common.indicator_display",
                       SimpleNamespace(draw=lambda *args: calls.append("indicator")))
   renderer._render(module.rl.Rectangle(0, 0, 2160, 1080))
@@ -760,15 +761,15 @@ def test_pv5_set_speed_feedback_stays_at_set_anchor(hud_module, monkeypatch, dir
   monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
   monkeypatch.setattr(drawing.rl, 'draw_line_ex', lambda *args: lines.append(args))
   rect = module.rl.Rectangle(30, 20, 2100, 1020)
-  kwargs = dict(health=drawing.UNKNOWN_HEALTH, solid_background=True)
+  status = (drawing.ControlStatus.COMMA, drawing.ControlStatus.COMMA)
 
-  module.render_bottom_bar(rect, None, '12:05 PM', '97', 'km/h', '104', None, **kwargs)
+  module.render_bottom_bar(rect, None, '97', 'km/h', '104', status)
   baseline = next(label for label in labels if label[0] == '104')
   assert lines == []
   labels.clear()
 
-  module.render_bottom_bar(rect, None, '12:05 PM', '97', 'km/h', '103', None,
-                           set_speed_scale=1.2, set_speed_direction=direction, **kwargs)
+  module.render_bottom_bar(rect, None, '97', 'km/h', '103', status,
+                           set_speed_scale=1.2, set_speed_direction=direction)
   pulse = next(label for label in labels if label[0] == '103')
   assert pulse[1:3] == baseline[1:3]
   assert pulse[3] == pytest.approx(baseline[3] * 1.2)

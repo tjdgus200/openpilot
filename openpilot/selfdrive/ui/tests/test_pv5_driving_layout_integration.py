@@ -281,6 +281,27 @@ def test_bottom_bar_health_handles_missing_sensors_independently(device_health):
   assert rgba(readings[0][1]) == (155, 160, 165, 255)
 
 
+@pytest.mark.parametrize('openpilot_long,lat_active,long_active,stock_enabled,stamp,expected', [
+  (True, True, True, True, 0, ('COMMA', 'COMMA')),
+  (True, True, False, True, 0, ('COMMA', 'INACTIVE')),
+  (True, True, False, True, 99_900_000_000, ('COMMA', 'INACTIVE')),
+  (False, False, False, True, 99_900_000_000, ('INACTIVE', 'STOCK')),
+  (False, True, False, False, 99_900_000_000, ('COMMA', 'DRIVER')),
+  (False, True, False, True, 0, ('COMMA', 'UNKNOWN')),
+  (False, True, False, True, 99_749_000_000, ('COMMA', 'UNKNOWN')),
+  (False, True, False, True, 100_010_000_000, ('COMMA', 'UNKNOWN')),
+])
+def test_a_bar_uses_fresh_ownership_evidence(layout, openpilot_long, lat_active, long_active, stock_enabled, stamp, expected):
+  cp = SimpleNamespace(openpilotLongitudinalControl=openpilot_long)
+  state = car.CarState.new_message(canValid=True, pv5OemCruiseMonoTime=stamp)
+  state.cruiseState.enabled = stock_enabled
+  control = car.CarControl.new_message(latActive=lat_active, longActive=long_active)
+  status = layout.driving.comma_control_status(state, control, cp, 100.)
+  assert tuple(value.name for value in status) == expected
+  state.canTimeout = True
+  assert tuple(value.name for value in layout.driving.comma_control_status(state, control, cp, 100.)) == ('UNKNOWN', 'UNKNOWN')
+
+
 def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   driving = layout.driving
   content = driving.rl.Rectangle(30, 30, 1440, 810)
@@ -297,6 +318,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   ('camera', True, True, False),
   ('road', True, False, False),
   ('split', True, True, False),
+  ('dual_camera', True, True, False),
   ('info_bar', True, True, False),
   ('map', False, True, False),
   ('map', True, True, True),
@@ -306,7 +328,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
 def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale, theme):
   health, sm = device_health
   driving, hud = layout.driving, layout.hud
-  labels, gradients, chevron, backgrounds = [], [], [], []
+  labels, gradients, chevron, backgrounds, wheels = [], [], [], [], []
   draw_line = driving.rl.draw_line_ex
   draw_rectangle = driving.rl.draw_rectangle_rec
   layout.params['ClusterHudTheme'] = theme
@@ -329,7 +351,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   monkeypatch.setattr(driving.rl, 'draw_rectangle_rec', record_rectangle)
   monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
   monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
-  if page in ('road', 'map', 'split', 'info_bar'):
+  if page in ('road', 'map', 'split', 'dual_camera', 'info_bar'):
     layout.view._render(layout.rect)
     tap_view(layout, layout.module.DrivingView[page.upper()])
   if page in ('summary', 'parked'):
@@ -343,13 +365,14 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _font_display=None, _comma_health=health, speed=36., set_speed=50., is_cruise_set=True,
     _show_tpms=0, _date_time_minute_key=None, _set_speed_feedback=real_hud.SetSpeedFeedback(),
     _driving_feedback=SimpleNamespace(warning=False, sample=lambda *_: SimpleNamespace(steer=.5)),
-    _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=lambda *_: None),
+    _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=wheels.append),
     _plot_renderer=SimpleNamespace(paint=lambda *_: None),
     _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_, **_kw: None, _draw_bleobd_badge=lambda *_: None,
     _draw_carrot_traffic_light=lambda *_: None,
   )
   renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)
   sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long)
+  layout.state.CP.openpilotLongitudinalControl = True
   sm['carState'].cruiseState.enabled = True
   sm.seen['carControl'] = sm.valid['carControl'] = sm.alive['carControl'] = True
   sm.recv_frame['carControl'] = 11
@@ -372,45 +395,45 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
   if page == 'parked':
-    assert not {'CPU', 'MEM', '온도'}.intersection(texts)
+    assert not {'CPU', 'MEM', '칩'}.intersection(texts)
     return
 
-  steering = '조향 --' if stale else f"조향 {'ON' if lat else 'OFF'}"
-  cruise = 'SET  크루즈 --' if stale else f"SET  크루즈 {'ON' if long else 'OFF'}"
-  assert {'CPU', 'MEM', '온도', '50%', '79%', '74°C', steering, cruise}.issubset(texts)
+  steering = '상태 미확인' if stale else '콤마 보조' if lat else '콤마 꺼짐'
+  cruise = '상태 미확인' if stale else '콤마 크루즈' if long else '콤마 꺼짐'
+  assert {'CPU', 'MEM', '칩', '50%', '79%', '74°C', '조향', '가감속', '설정 속도', steering, cruise}.issubset(texts)
   choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'}
   assert choices.isdisjoint(texts)
-  background = {'split': 'road', 'info_bar': 'rectangle'}.get(page, page)
+  background = {'split': 'road', 'dual_camera': 'camera', 'info_bar': 'rectangle'}.get(page, page)
   assert layout.calls.index(background) < layout.calls.index('health')
   assert 'selector' not in layout.calls
   content = layout.view._content_rect
+  scale = driving.layout_scale(content)
+  height = driving.DRIVING_BAR_HEIGHT * scale
+  top = content.y + content.height - height
+  assert not gradients
+  assert ((content.x, top, content.width, height), rgba(driving.DRIVING_BAR_BG)) in backgrounds
   if page == 'info_bar':
-    assert not gradients
     assert ((layout.rect.x, layout.rect.y, layout.rect.width, layout.rect.height), (0, 0, 0, 255)) in backgrounds
-    top, height = content.y + content.height - 180 * driving.layout_scale(content), 180 * driving.layout_scale(content)
-  elif page in ('road', 'split') and theme == 'dark':
-    assert not gradients
+  if page in ('road', 'split') and theme == 'dark':
     scene, _ = layout.road_rects[-1]
-    top = scene.y + scene.height
-    height = content.y + content.height - top
-    black = (0, 0, 0, 255)
-    assert ((scene.x, scene.y, scene.width, scene.height), black) in backgrounds
-    assert any(x == content.x and w == content.width and y == top
-               and y + h == pytest.approx(content.y + content.height) and color == black
-               for (x, y, w, h), color in backgrounds)
-  else:
-    assert len(gradients) == 1
-    x, top, _, height, clear, shade = gradients[0]
-    assert x == content.x and top + height <= content.y + content.height
-    assert rgba(clear)[3] == 0 < rgba(shade)[3] < 255
+    assert scene.y + scene.height == pytest.approx(top)
+    assert ((scene.x, scene.y, scene.width, scene.height), (0, 0, 0, 255)) in backgrounds
+  assert layout.view.alert_renderer.footer_clearance == pytest.approx(height)
   clock_hit = layout.view._pv5_layout._clock_rect(content)
   clock_lines = [(start, end, thickness) for start, end, thickness in chevron
-                 if abs(start.x - clock_hit.x - clock_hit.width / 2) <= 12]
+                 if clock_hit.x <= start.x <= clock_hit.x + clock_hit.width
+                 and clock_hit.y <= start.y <= clock_hit.y + clock_hit.height]
   assert len(clock_lines) == 2 and all(0 < thickness <= 3 for _, _, thickness in clock_lines)
-  for text in ('CPU', 'MEM', '온도', '12:05 PM', steering, cruise):
+  for text in ('CPU', 'MEM', '칩', '12:05 PM'):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
-    assert content.x <= label_x <= content.x + content.width
-    assert top <= label_y <= top + height
+    assert content.x <= label_x <= content.x + content.width / 2 + 90 * scale
+    assert label_y == pytest.approx(content.y + 53 * scale)
+  for text, fraction, delta_y in (('실제 속도', .043, 65), ('조향', .381, 78), ('가감속', .645, 78), ('설정 속도', .886, 77)):
+    _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
+    assert label_x == pytest.approx(content.x + fraction * content.width)
+    assert label_y == pytest.approx(top + delta_y * scale)
+  assert wheels[-1].y + wheels[-1].height < content.y + driving.DRIVING_HEADER_HEIGHT * scale
+  assert wheels[-1].x > content.x + content.width * .9
 
   open_view_menu(layout)
   labels.clear()
@@ -613,7 +636,8 @@ def test_info_bar_only_keeps_alerts_and_never_opens_background_views(layout, gea
   assert ('alert' in layout.calls) == (alert_status != 'normal')
   if alert_status != 'normal':
     assert layout.calls.index('hud') < layout.calls.index('alert')
-  assert layout.hud.clean_layout_visible and view._pv5_layout.solid_bottom_bar
+  assert layout.hud.clean_layout_visible
+  assert view.alert_renderer.footer_clearance == pytest.approx(layout.driving.driving_bar_height(view._content_rect))
   assert not layout.road_instances and not layout.subscriptions
 
   alert.alertSize = 'none'
@@ -720,9 +744,9 @@ def test_road_scene_and_compact_summary_clear_the_bottom_controls(layout):
   view._render(layout.rect)
   full, compact = layout.road_rects[-1]
   content = view._content_rect
-  footer_top = layout.driving.bottom_bar_y(content) - 51 * layout.driving.layout_scale(content)
+  footer_top = content.y + content.height - layout.driving.driving_bar_height(content)
   assert not compact
-  assert full.y + full.height < footer_top
+  assert full.y + full.height == pytest.approx(footer_top)
 
   sample(layout, time=100.25, gear='park', speed=0.)
   view._render(layout.rect)

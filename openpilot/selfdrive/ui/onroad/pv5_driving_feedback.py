@@ -237,7 +237,7 @@ class Pv5DrivingFeedbackOverlay:
       self._data = sample_driving_feedback(ui_state.sm, self._started_frame, now, ui_state.CP.maxLateralAccel)
     return self._data
 
-  def draw_popup(self, rect, font, ui_state, set_speed_kph: float | None) -> None:
+  def draw_popup(self, rect, font, ui_state, set_speed_kph: float | None, *, top_reserved: float = 0.) -> None:
     if not self._pv5_started(ui_state):
       self.popup_slide.reset()
       self._driving_notices.reset()
@@ -283,29 +283,41 @@ class Pv5DrivingFeedbackOverlay:
     # Leave space at the right for the Jetson badge on the wide display.
     if not self.compact and (dots or static) and getattr(ui_state, 'jetlink_badge', None):
       x = max(rect.x, x - (44 + (icon_space - 84) / 2) * scale)
-    y = self.popup_slide.top(now, rect.y + (6 if self.compact else 24), height, urgent=warning >= 2, clip_top=rect.y)
-    background, accent = (rl.Color(*color) for color in driving_popup_colors(warning, motion))
-    box = rl.Rectangle(x, y, width, height)
-    rl.draw_rectangle_rounded(box, 0.26, 8, background)
-    rl.draw_rectangle_rounded_lines_ex(box, 0.26, 8, (2 if warning else 3) * scale, accent)
-    texture = self.camera_texture if camera else self.notice_texture
-    if static and texture is not None and texture.id > 0:
-      radius = (10 if self.compact else 24 * DRIVING_POPUP_ICON_SCALE) * scale
-      cx, cy = x + icon_space * (.63 if self.compact else .5) * scale, y + height / 2
-      tile_w, tile_h = STATIC_NOTICE_SIZE
-      source = rl.Rectangle(0, 0 if camera else STATIC_NOTICE_ROWS[motion] * tile_h, tile_w, tile_h)
-      rl.draw_texture_pro(texture, source,
-                          rl.Rectangle(cx - 1.35 * radius, cy - 1.0125 * radius, 2.7 * radius, 2.025 * radius),
-                          rl.Vector2(0, 0), 0., accent)
-    elif dots:
-      radius = (10 if self.compact else 24 * DRIVING_POPUP_ICON_SCALE) * scale
-      for dot_x, dot_y in dots:
-        position = rl.Vector2(x + icon_space * (.63 if self.compact else .5) * scale + dot_x * radius,
-                             y + height / 2 + dot_y * radius)
-        rl.draw_circle_v(position, radius * .12, accent)
-    text_center = x + (width + icon_space * scale) / 2
-    draw_text_ui_style(title, text_center, y + height * (.34 if detail else .5), size, rl.WHITE,
-                       font=font, border_width=0, shadow_offset=0, align='center', y_offset=0)
-    if detail:
-      draw_text_ui_style(detail, text_center, y + height * .73, size * .8, rl.WHITE,
+    y = self.popup_slide.top(now, rect.y + top_reserved + (6 if self.compact else 24), height,
+                             urgent=warning >= 2, clip_top=rect.y + top_reserved)
+    clip_top = rect.y + top_reserved
+    if top_reserved and y + height <= clip_top:
+      return
+    clipping = top_reserved > 0. and y < clip_top
+    if clipping:
+      rl.begin_scissor_mode(int(rect.x), math.ceil(clip_top), int(rect.width), int(rect.y + rect.height - math.ceil(clip_top)))
+    try:
+      background, accent = (rl.Color(*color) for color in driving_popup_colors(warning, motion))
+      box = rl.Rectangle(x, y, width, height)
+      rl.draw_rectangle_rounded(box, 0.26, 8, background)
+      rl.draw_rectangle_rounded_lines_ex(box, 0.26, 8, (2 if warning else 3) * scale, accent)
+      texture = self.camera_texture if camera else self.notice_texture
+      if static and texture is not None and texture.id > 0:
+        radius = (10 if self.compact else 24 * DRIVING_POPUP_ICON_SCALE) * scale
+        cx, cy = x + icon_space * (.63 if self.compact else .5) * scale, y + height / 2
+        tile_w, tile_h = STATIC_NOTICE_SIZE
+        source = rl.Rectangle(0, 0 if camera else STATIC_NOTICE_ROWS[motion] * tile_h, tile_w, tile_h)
+        rl.draw_texture_pro(texture, source,
+                            rl.Rectangle(cx - 1.35 * radius, cy - 1.0125 * radius, 2.7 * radius, 2.025 * radius),
+                            rl.Vector2(0, 0), 0., accent)
+      elif dots:
+        radius = (10 if self.compact else 24 * DRIVING_POPUP_ICON_SCALE) * scale
+        for dot_x, dot_y in dots:
+          position = rl.Vector2(x + icon_space * (.63 if self.compact else .5) * scale + dot_x * radius,
+                               y + height / 2 + dot_y * radius)
+          rl.draw_circle_v(position, radius * .12, accent)
+      text_center = x + (width + icon_space * scale) / 2
+      draw_text_ui_style(title, text_center, y + height * (.34 if detail else .5), size, rl.WHITE,
                          font=font, border_width=0, shadow_offset=0, align='center', y_offset=0)
+      if detail:
+        draw_text_ui_style(detail, text_center, y + height * .73, size * .8, rl.WHITE,
+                           font=font, border_width=0, shadow_offset=0, align='center', y_offset=0)
+    finally:
+      if clipping:
+        rl.end_scissor_mode()
+        rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))

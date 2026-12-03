@@ -67,6 +67,36 @@ def test_pv5_camera_lane_display_follows_live_rx_without_a_lane_change(make_stat
         (0, 1) if counter == 2 else (-1, 0))
 
 
+def test_pv5_stock_cruise_display_stamp_requires_an_accepted_scc_mode(make_state):
+  ci, packer, now = make_state()
+  camera = ci.can_parsers[Bus.cam]
+  camera._add_message('SCC_CONTROL', 50)
+  assert update(ci, now, frame(ci, packer)).pv5OemCruiseMonoTime == 0
+
+  def scc(counter, mode):
+    return packer.make_can_msg('SCC_CONTROL', camera.bus, {'COUNTER': counter, 'ACCMode': mode})
+
+  def sample(counter, scc_message):
+    stamp = now + counter * 20_000_000
+    return stamp, update(ci, stamp, frame(ci, packer, counter=2 * counter + 1), scc_message)
+
+  active_stamp, state = sample(1, scc(1, 1))
+  assert state.pv5OemCruiseMonoTime == active_stamp and state.cruiseState.enabled
+  addr, payload, bus = scc(2, 0)
+  corrupted = (addr, bytes([payload[0] ^ 0x01]) + payload[1:], bus)
+  _, state = sample(2, corrupted)
+  assert state.pv5OemCruiseMonoTime == active_stamp and state.cruiseState.enabled
+
+  _, state = sample(3, scc(2, 2))  # Keep existing behavior for the OEM driver-override mode.
+  assert state.pv5OemCruiseMonoTime == 0 and state.cruiseState.enabled
+  off_stamp, state = sample(4, scc(3, 0))
+  assert state.pv5OemCruiseMonoTime == off_stamp and not state.cruiseState.enabled
+
+  ci.CP.openpilotLongitudinalControl = True
+  _, state = sample(5, scc(4, 1))
+  assert state.pv5OemCruiseMonoTime == 0
+
+
 @pytest.mark.parametrize("gear69", [False, True])
 @pytest.mark.parametrize("raw,expected", [(0, Gear.park), (5, Gear.drive), (6, Gear.neutral), (7, Gear.reverse)])
 def test_first_real_frame_sets_exact_gear_without_readiness_delay(make_state, gear69, raw, expected):
