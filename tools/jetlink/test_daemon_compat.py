@@ -9,6 +9,69 @@ from openpilot.selfdrive.modeld.jetlink.compat import ProtocolChoice
 from jetlink.transport.base import LinkTimeout
 
 
+def test_parked_lease_reader_only_polls_eligible_pv5_at_two_hz(monkeypatch):
+  from openpilot import cereal
+  from openpilot.cereal import car
+  from openpilot.common import pv5_parked_dashcam as dashcam
+  now = [10_000_000_000]
+  polls = []
+  settings = {'CarParams': car.CarParams.new_message(brand='hyundai', carFingerprint='other').to_bytes(),
+              dashcam.PARAM: True, dashcam.TELEMETRY_ONLY_PARAM: True}
+
+  class ManagerSource(dict):
+    logMonoTime = {'managerState': now[0]}
+    valid = {'managerState': True}
+
+    def update(self, timeout):
+      assert timeout == 0
+      polls.append(now[0])
+
+  source = ManagerSource(managerState=SimpleNamespace(pv5ParkTelemetryOnly=True))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(
+    Params=lambda: SimpleNamespace(get=settings.get, get_bool=lambda key: settings.get(key) is True)))
+  monkeypatch.setattr(dashcam, 'supported', lambda *args: True)
+  messaging = SimpleNamespace(SubMaster=lambda services: source)
+  monkeypatch.setattr(cereal, 'messaging', messaging, raising=False)
+  monkeypatch.setitem(sys.modules, 'openpilot.cereal.messaging', messaging)
+  monkeypatch.setattr(daemon.time, 'monotonic_ns', lambda: now[0])
+  requested = daemon.parked_telemetry_reader()
+  assert not requested() and not polls
+
+  settings['CarParams'] = car.CarParams.new_message(brand='hyundai', carFingerprint='KIA_PV5').to_bytes()
+  now[0] += 1_000_000_000
+  source.logMonoTime['managerState'] = now[0]
+  for _ in range(100):
+    assert requested()
+  assert polls == [now[0]]
+  now[0] += 500_000_000
+  assert requested() and len(polls) == 2
+
+  settings[dashcam.TELEMETRY_ONLY_PARAM] = False
+  now[0] += 500_000_000
+  assert not requested() and len(polls) == 2
+
+
+@pytest.mark.parametrize('failure', ['get_bool', 'CarParams', 'malformed'])
+def test_parked_lease_reader_unavailable_settings_allow_normal_inference(monkeypatch, failure):
+  from openpilot.common import pv5_parked_dashcam as dashcam
+  def get(key):
+    if key == 'CarParams':
+      if failure == 'CarParams':
+        raise OSError('cannot read CarParams')
+      return b'not a CarParams packet'
+    return True
+
+  def get_bool(key):
+    if failure == 'get_bool':
+      raise OSError('cannot read opt-in')
+    return True
+
+  monkeypatch.setattr(dashcam, 'supported', lambda: True)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(
+    Params=lambda: SimpleNamespace(get=get, get_bool=get_bool)))
+  assert not daemon.parked_telemetry_reader()()
+
+
 def test_parked_display_sends_without_engine_or_media_and_exits_on_wake(monkeypatch):
   calls = []
   peer = {'carrot_host': 'jetson', daemon.HUD_USB_CAPABILITY: True}
@@ -19,10 +82,10 @@ def test_parked_display_sends_without_engine_or_media_and_exits_on_wake(monkeypa
   monkeypatch.setattr(daemon, 'host_attached', lambda: True)
   monkeypatch.setattr(daemon, 'display_publisher', lambda *args: publisher)
   monkeypatch.setattr(daemon, 'publish', lambda state, **fields: calls.append(state))
-  monkeypatch.setattr(daemon, 'publish_hud', lambda *args, include_media: calls.append(include_media))
+  monkeypatch.setattr(daemon, 'publish_hud', lambda *args, include_media, parked_only: calls.append((include_media, parked_only)))
   monkeypatch.setattr(daemon.time, 'sleep', lambda delay: None)
   daemon.serve_parked_display(client, peer, lambda: next(awake), params)
-  assert calls == [('ClusterHudConnected', True), 'parked', False, False, 'closed']
+  assert calls == [('ClusterHudConnected', True), 'parked', (False, True), (False, True), 'closed']
 
 
 def test_warm_usb_session_keeps_hud_and_defers_local_model_connections(monkeypatch):
@@ -39,6 +102,7 @@ def test_warm_usb_session_keeps_hud_and_defers_local_model_connections(monkeypat
   monkeypatch.setattr(daemon, 'publish', lambda state, **fields: calls.append(state))
   monkeypatch.setattr(daemon, 'check_loaded', lambda *a: calls.append('check loaded'))
   monkeypatch.setattr(daemon, 'publish_idle_hud', lambda *a, navigation, **kw: calls.append(('hud', navigation)))
+  monkeypatch.setattr(daemon, 'publish_hud', lambda *a, include_media, parked_only: calls.append(('parked hud', include_media, parked_only)))
   monkeypatch.setattr(daemon.time, 'monotonic', lambda: 20.)
 
   class EarlyModelSocket:
@@ -59,10 +123,21 @@ def test_warm_usb_session_keeps_hud_and_defers_local_model_connections(monkeypat
 
   monkeypatch.setattr(daemon, 'host_attached', lambda: next(attached))
   daemon._serve_local(SimpleNamespace(accept=accept), client, peer, SimpleNamespace(), None,
-                      parked_telemetry=lambda: next(parked))
-  assert calls == ['update', 'ready', 'library', ('hud', True),
-                   'parked', 'refused local', ('hud', False),
-                   'check loaded', 'update', 'ready', 'library', ('hud', True)]
+                      parked_telemetry=lambda: next(parked), set_parked=lambda active: calls.append(('state', active)))
+  assert calls == [('state', False), 'update', 'ready', 'library', ('hud', True),
+                   ('state', True), 'parked', 'refused local', ('parked hud', False, True),
+                   ('state', False), 'check loaded', 'update', 'ready', 'library', ('hud', True)]
+
+
+def test_parked_display_rejects_last_road_packet_and_keeps_can_snapshot():
+  frames = []
+  client = SimpleNamespace(t=SimpleNamespace(send=lambda kind, seq, data: frames.append(data[0])), _next_seq=lambda: 1)
+  publisher = SimpleNamespace(park_telemetry_only=False, packet=lambda: b'road')
+  daemon.publish_hud(client, publisher, include_media=False, parked_only=True)
+  assert frames == []
+  publisher.park_telemetry_only, publisher.packet = True, lambda: b'can'
+  daemon.publish_hud(client, publisher, include_media=False, parked_only=True)
+  assert frames == [b'can']
 
 
 @pytest.mark.parametrize('state,level', [('loading', 20), ('connecting', 20), ('ready', 20), ('retrying', 40), ('blocked', 40)])

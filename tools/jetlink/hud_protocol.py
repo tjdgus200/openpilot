@@ -79,17 +79,33 @@ class Publisher:
     self.park_telemetry_only = False
     self.snapshot_child = None
     self.media_socket = self.media_process = None
-    if navi:
-      self.media_socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-      self.media_socket.setblocking(False)
+    self.navi = navi
+    self.map_demand = map_demand
+    self.set_media_paused(False)
+    self.snapshot_child = ExitedChild(self._start_snapshot, self._clear_snapshot)
+
+  def set_media_paused(self, paused):
+    from hud_recovery import stop_child
+    if paused:
+      process, source = self.media_process, self.media_socket
+      self.media_process = self.media_socket = None
+      if source is not None:
+        source.close()
+      stop_child(process)
+    elif self.navi and self.media_process is None:
+      source, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
       try:
+        source.setblocking(False)
         self.media_process = subprocess.Popen(['chrt', '--other', '0', sys.executable,
           str(Path(__file__).with_name('hud_navi.py')), str(child.fileno()),
-          *(['--map-demand'] if map_demand else [])], pass_fds=(child.fileno(),),
+          *(['--map-demand'] if self.map_demand else [])], pass_fds=(child.fileno(),),
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.media_socket = source
+      except BaseException:
+        source.close()
+        raise
       finally:
         child.close()
-    self.snapshot_child = ExitedChild(self._start_snapshot, self._clear_snapshot)
 
   @property
   def process(self):
@@ -155,13 +171,10 @@ class Publisher:
       return None
 
   def close(self):
-    from hud_recovery import stop_child
     if self.snapshot_child is not None:
       self.snapshot_child.closed.set()
     try:
-      stop_child(self.media_process)
-      if self.media_socket is not None:
-        self.media_socket.close()
+      self.set_media_paused(True)
     finally:
       if self.snapshot_child is not None:
         self.snapshot_child.close()

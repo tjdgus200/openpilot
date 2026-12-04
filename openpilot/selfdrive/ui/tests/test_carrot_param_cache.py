@@ -67,6 +67,9 @@ def main_layout_module(monkeypatch):
     def is_recording(self):
       return self.recording
 
+    def screen_recording_available(self):
+      return True
+
     def start_recording(self):
       self.calls.append("start")
       self.recording = True

@@ -23,8 +23,11 @@ class Messages(UserDict):
     control = SimpleNamespace(enabled=False, latActive=False, longActive=False)
     state = SimpleNamespace(enabled=False, active=False, state='disabled', alertStatus='normal',
                             parkedDashcamRequested=False, parkedDashcamBlocking=False)
+    panda = SimpleNamespace(pandaType='tres', ignitionLine=False, ignitionCan=True, faultStatus='none',
+                            heartbeatLost=False, safetyRxChecksInvalid=False, controlsAllowed=False)
     super().__init__(carParams=SimpleNamespace(brand='hyundai', carFingerprint='KIA_PV5', notCar=False, passive=False),
                      deviceState=SimpleNamespace(started=True, startedMonoTime=1),
+                     pandaStates=[panda],
                      carState=car, carControl=control, selfdriveState=state,
                      parkedDashcamState=SimpleNamespace(inferencePaused=False),
                      managerState=SimpleNamespace(pv5ParkTelemetryOnly=False),
@@ -52,6 +55,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.settings = {dashcam.TELEMETRY_ONLY_PARAM: True, dashcam.PARAM: True}
     self.params = SimpleNamespace(get=self.settings.get, get_bool=lambda key: self.settings.get(key, False))
     self.now = 0
+    self.boot_offset = 0
     self.events = SimpleNamespace(names=[])
     self.events.add = self.events.names.append
     self.selfdrived = SimpleNamespace(sm=self.messages, events=self.events, parked_dashcam_enabled=True,
@@ -69,13 +73,15 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.update_request = namespace['update_parked_dashcam']
     self.selfdrived._parked_camera_stop_expected = MethodType(namespace['_parked_camera_stop_expected'], self.selfdrived)
 
-  def tick(self, *, model_running=True, live_can=True):
+  def tick(self, *, model_running=True, live_can=True, live_panda=True):
     self.now += TICK_NS
     sm = self.messages
     if self.now == TICK_NS or self.now % (5 * TICK_NS) == 0:
       sm.logMonoTime['deviceState'] = self.now
     if live_can:
       sm.logMonoTime['carState'] = sm.logMonoTime['carControl'] = self.now
+    if live_panda:
+      sm.logMonoTime['pandaStates'] = self.now + self.boot_offset
     self.selfdrived.car_state_mono_time = sm.logMonoTime['carState']
     self.events.names[:] = ['existing_alert']
     self.update_request(self.selfdrived, sm['carState'])
@@ -86,7 +92,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     if model_running:
       sm['parkedDashcamState'].inferencePaused = request.requested
       sm.logMonoTime['parkedDashcamState'] = self.now
-    active = self.gate.update(sm, self.params, self.now)
+    active = self.gate.update(sm, self.params, self.now, self.now + self.boot_offset)
     sm['managerState'].pv5ParkTelemetryOnly = active
     sm.logMonoTime['managerState'] = self.now
     return active
@@ -171,9 +177,62 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.assertFalse(self.tick(model_running=False))
     self.assertFalse(self.gate.active)
 
+  def test_ignition_off_wakes_while_hardware_state_still_reports_started(self):
+    self.enter()
+    panda = self.messages['pandaStates'][0]
+    panda.ignitionCan = False
+    self.assertFalse(self.tick(model_running=False))
+    self.assertTrue(self.messages['deviceState'].started)
+    panda.ignitionLine = True
+    self.assertFalse(self.tick())  # A new continuous Park interval is required.
+
+  def test_lost_panda_heartbeat_stream_revokes_while_can_still_updates(self):
+    self.enter()
+    for _ in range(2):
+      self.assertTrue(self.tick(model_running=False, live_panda=False))
+    self.assertFalse(self.tick(model_running=False, live_panda=False))
+
+  def test_native_clock_offset_and_suspend_gap(self):
+    self.boot_offset = 30_000_000_000
+    self.enter()
+    self.assertTrue(self.tick(model_running=False))
+    self.boot_offset += 2_000_000_000  # No contiguous supervision across sleep.
+    self.assertFalse(self.tick(model_running=False))
+
+  def test_panda_control_permission_revokes_deep_park(self):
+    self.enter()
+    self.messages['pandaStates'][0].controlsAllowed = True
+    self.assertFalse(self.tick(model_running=False))
+
+  def test_panda_fault_prevents_entry_and_revokes_active_standby(self):
+    self.enter()
+    panda = self.messages['pandaStates'][0]
+    panda.heartbeatLost = True
+    self.assertFalse(self.tick(model_running=False))
+    for _ in range((dashcam.SCREEN_OFF_DELAY_NS // TICK_NS) + 1):
+      self.assertFalse(self.tick())
+
+  def test_vehicle_motion_wakes_even_with_gear_still_in_park(self):
+    self.enter()
+    self.messages['carState'].vEgoRaw = 0.02
+    self.assertFalse(self.tick(model_running=False))
+
+  def test_disabling_standby_wakes_without_disabling_parked_dashcam(self):
+    self.enter()
+    self.settings[dashcam.TELEMETRY_ONLY_PARAM] = False
+    self.assertFalse(self.tick(model_running=False))
+    self.assertTrue(self.messages['selfdriveState'].parkedDashcamRequested)
+
+  def test_other_fingerprint_never_reaches_deep_standby(self):
+    self.messages['carParams'].carFingerprint = 'KIA_EV9'
+    for _ in range((dashcam.PARK_ENTRY_DELAY_NS + dashcam.SCREEN_OFF_DELAY_NS) // TICK_NS + 1):
+      self.assertFalse(self.tick())
+
   def test_process_set_stops_cold_dependencies_and_keeps_park_safety_sources(self):
-    cold_processes = {'camerad', 'encoderd', 'loggerd', 'modeld', 'locationd', 'plannerd', 'dmonitoringmodeld'}
-    park_sources = {'card', 'controlsd', 'selfdrived', 'pandad', 'hardwared', 'ui', 'soundd', 'jetlinkd', 'sensord'}
+    cold_processes = {'camerad', 'encoderd', 'loggerd', 'modeld', 'locationd', 'plannerd', 'dmonitoringmodeld',
+                      'feedbackd', 'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'carrot_bluetooth', 'cweb_push'}
+    park_sources = {'card', 'controlsd', 'selfdrived', 'pandad', 'hardwared', 'ui', 'soundd', 'beep', 'jetlinkd',
+                    'sensord', 'dmonitoringd', 'carrot_server', 'manage_athenad'}
     self.assertLessEqual(cold_processes, PARK_TELEMETRY_STOP)
     self.assertFalse(park_sources & PARK_TELEMETRY_STOP)
 

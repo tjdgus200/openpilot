@@ -72,7 +72,13 @@ class MiciMainLayout(Scroller):
       ui_state.params.put_bool_nonblocking("ScreenRecord", recording)
     return recording
 
+  def discard_record_command(self, sm):
+    self._last_carrot_cmd_idx = int(sm['carrotMan'].carrotCmdIndex)
+
   def _handle_carrot_record_cmd(self, sm) -> bool:
+    if not gui_app.screen_recording_available():
+      self.discard_record_command(sm)
+      return False
     screen_record = ui_state.params.get_bool("ScreenRecord")
     if screen_record:
       gui_app.start_recording()

@@ -38,6 +38,32 @@ def joined(slot):
     assert not slot.worker.is_alive()
 
 
+def test_park_pause_retires_media_and_keeps_snapshot_child(monkeypatch):
+  children = []
+  def start(*args, **kwargs):
+    child = Child()
+    children.append(child)
+    return child
+
+  monkeypatch.setattr(protocol.subprocess, 'Popen', start)
+  publisher = protocol.Publisher(navi=True, map_demand=True)
+  try:
+    media, snapshot = children
+    old_socket = publisher.media_socket
+    publisher.set_media_paused(True)
+    publisher.set_media_paused(True)
+    assert old_socket.fileno() == -1 and media.stops == 1
+    assert publisher.process is snapshot and snapshot.stops == 0
+    assert publisher.media_packet() is None
+    publisher.set_media_paused(False)
+    publisher.set_media_paused(False)
+    assert len(children) == 3 and publisher.media_process is children[2]
+    assert publisher.process is snapshot
+  finally:
+    publisher.close()
+  assert all(child.stops == 1 for child in children)
+
+
 def test_exited_publisher_recovers_fresh_frames_without_recreating_session(tmp_path, monkeypatch):
   calls = []
   def start(command, **kwargs):

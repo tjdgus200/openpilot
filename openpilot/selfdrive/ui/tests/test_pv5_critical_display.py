@@ -213,6 +213,7 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
   monkeypatch.setattr(app, 'gui_app', gui)
   monkeypatch.setattr(app, 'device', SimpleNamespace(update=lambda *, pv5_critical_alert_visible: backlight.append(pv5_critical_alert_visible)))
   monkeypatch.setattr(app, 'ui_state', state)
+  state.park_telemetry_only = False
   monkeypatch.setattr(app, 'BIG_UI', True)
   monkeypatch.setattr(app, 'MainLayout', lambda: None)
   monkeypatch.setattr(app, 'gc', SimpleNamespace(disable=lambda: None))

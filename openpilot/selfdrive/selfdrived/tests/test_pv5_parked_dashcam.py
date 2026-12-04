@@ -466,7 +466,7 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   sm.recv_time = dict.fromkeys(sm, .1)
   sm.recv_frame = dict.fromkeys(sm, 1)
   ui = NS(parked_dashcam_brightness=31, started=True, started_frame=1, started_time=.1, light_sensor=-1, sm=sm,
-          CP=NS(carFingerprint='KIA_PV5', notCar=False, passive=False), parked_dashcam_active=False,
+          CP=NS(brand='hyundai', carFingerprint='KIA_PV5', notCar=False, passive=False), parked_dashcam_active=False,
           pv5_comma_brightness=True, show_brightness_ratio=0.,
           params=NS(get=lambda key: DrivingView.MAP))
   sm.update = lambda timeout: None
@@ -480,12 +480,14 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   ui._param_update_time = 0.
   ui.update_params = lambda: None
   sent = []
+  recording_inhibits = []
   hardware = NS(set_screen_brightness=sent.append)
   thread = lambda *, target, args: NS(start=lambda: target(*args), is_alive=lambda: False)
   log = NS(SelfdriveState=NS(AlertStatus=NS(critical='critical')))
   clock = [TICK]
   env = dict(ui_state=ui, time=NS(monotonic_ns=lambda: clock[0], monotonic=lambda: clock[0] * 1e-9),
              pv5_parked_dashcam=park, log=log, device=NS(update=lambda: None),
+             gui_app=NS(set_recording_inhibited=recording_inhibits.append),
              can_charge_active=charge_display.can_charge_active, charge_display_parked=charge_display.charge_display_parked,
              charge_source_now_ns=lambda: clock[0],
              HARDWARE=hardware, threading=NS(Thread=thread))
@@ -566,6 +568,20 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   port[0] = None
   assert tick(detected + TICK, detected + TICK) == DrivingView.INFO_BAR
   assert layout.info_bar_only and not layout.selector_pinned
+
+  # The recording lease also applies on other panel families while the
+  # C3-specific parked brightness policy remains disabled.
+  ui.pv5_comma_brightness = False
+  sm['selfdriveState'].parkedDashcamRequested = True
+  sm['selfdriveState'].parkedDashcamBlocking = True
+  sm['managerState'] = NS(pv5ParkTelemetryOnly=True)
+  sm.valid['managerState'] = True
+  sm.logMonoTime['managerState'] = clock[0]
+  env['update'](ui, update_device=False)
+  assert ui.park_telemetry_only and recording_inhibits[-1]
+  ui.CP.carFingerprint = 'OTHER'
+  env['update'](ui, update_device=False)
+  assert not ui.park_telemetry_only and not recording_inhibits[-1]
 
 
 def test_parked_view_releases_active_trip_summary_resources():

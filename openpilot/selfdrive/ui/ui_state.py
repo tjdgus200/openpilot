@@ -161,9 +161,12 @@ class UIState:
     self.sm.update(0)
     self._update_state()
     self._update_status()
+    cp = self.CP
     self.park_telemetry_only = (
-      self.started and self.pv5_comma_brightness and pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
+      self.started and cp is not None and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5'
+      and not cp.notCar and not cp.passive and pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
     )
+    gui_app.set_recording_inhibited(self.park_telemetry_only)
     if self.park_telemetry_only:
       self.recording_audio = False
     self.parked_dashcam_active = (
@@ -426,7 +429,7 @@ class Device:
 
   def _parked_dashcam_screen_due(self, *, touched: bool, critical_alert_visible: bool | None) -> bool:
     sm = ui_state.sm
-    if getattr(ui_state, 'park_telemetry_only', False):
+    if ui_state.pv5_comma_brightness and getattr(ui_state, 'park_telemetry_only', False):
       # The manager already measured the 10 minutes. Touch wakes the display
       # for its normal interactive window without starting the cameras.
       self._parked_screen_timeout.update(0, 0)

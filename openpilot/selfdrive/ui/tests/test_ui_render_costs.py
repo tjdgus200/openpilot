@@ -43,7 +43,7 @@ def recording():
     _nav_stack_widgets_to_render=1, _show_fps=False, _show_touches=False, _grid_size=0, _record_frame_idx=2,
     _record_every_n=3, _ffmpeg_queue=queue.Queue(maxsize=1), _record_t0=0, _record_max_sec=60, _frame=0,
     width=100, height=50, _scaled_width=100, _scaled_height=50, _monitor_fps=lambda: None,
-    _read_framebuffer=lambda: 73)
+    _read_framebuffer=lambda: 73, _apply_frame_target_fps=lambda: None)
   return app, calls, scope
 
 

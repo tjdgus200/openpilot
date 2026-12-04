@@ -56,7 +56,13 @@ class MainLayout(Widget):
       self._screen_record_param.store_pending(recording, time.monotonic())
     return recording
 
+  def discard_record_command(self, sm):
+    self._last_carrot_cmd_idx = int(sm['carrotMan'].carrotCmdIndex)
+
   def _handle_carrot_record_cmd(self, sm) -> bool:
+    if not gui_app.screen_recording_available():
+      self.discard_record_command(sm)
+      return False
     screen_record = self._screen_record_param.refresh(time.monotonic())
     if screen_record and ui_state.started:
       gui_app.start_recording()

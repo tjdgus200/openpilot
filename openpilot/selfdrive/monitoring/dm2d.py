@@ -188,8 +188,10 @@ def cancel_echo_filter_required(cp):
   return cp is None or cp.brand != "hyundai" or not cp.openpilotLongitudinalControl
 
 
-def record_automatic_cancel_requests(sock, automatic_cancel, now, replay, filter_required):
+def record_automatic_cancel_requests(sock, automatic_cancel, now, replay, filter_required, after_ns=0):
   for packet in messaging.drain_sock(sock, wait_for_one=False):
+    if after_ns and packet.logMonoTime <= after_ns:
+      continue
     event_time = packet.logMonoTime / 1e9
     packet_now = now if replay else time.monotonic()
     # card actuates every alive carControl packet, including one whose validity
@@ -232,15 +234,35 @@ def run_dm2(params, experimental, initial_car_params=None):
   disable_write_pending = False
   last_fresh_car_state = -math.inf
   parked_previous = False
+  deep_idle = False
+  last_deep_wake_ns = 0
   resume_after_ns = 0
   next_mode_check = time.monotonic() + 0.5
   while True:
-    sm.update(int(DT_DMON * 1000))
+    # No driver-camera frames in deep park. Block on the existing poll and
+    # recheck motion / lease loss, without driving the 20 Hz policy loop.
+    sm.update(100 if deep_idle else int(DT_DMON * 1000))
     now = dm_clock(sm, replay)
     if parked_supported:
       stamp_ns = time.monotonic_ns()
-      if (pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns)
-          or pv5_parked_dashcam.telemetry_only_requested(sm, stamp_ns)):
+      if pv5_parked_dashcam.telemetry_only_requested(sm, stamp_ns):
+        if not deep_idle:
+          deep_idle = parked_previous = True
+          # Release both unconflated readers; nothing from the parked period
+          # may accumulate and later count as a driver intervention.
+          input_sock = control_sock = None
+          dm.update_parked_reset(now, False)
+          pm.send('driverMonitoringState', dm.get_state_packet(valid=False))
+        continue
+      if deep_idle:
+        deep_idle = False
+        last_deep_wake_ns = stamp_ns
+        input_sock = messaging.sub_sock('carState', conflate=False)
+        control_sock = messaging.sub_sock('carControl', conflate=False)
+        # Exclude Bluetooth events created during standby as well.
+        bluetooth = CommandReader('attention')
+        last_fresh_car_state = -math.inf
+      if pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns):
         parked_previous = True
         # Do not interpret stopped-camera data or retain parked input as credit.
         messaging.drain_sock(input_sock, wait_for_one=False)
@@ -303,13 +325,15 @@ def run_dm2(params, experimental, initial_car_params=None):
     if replay:
       valid = valid and replay_services_fresh(sm, state_services, now)
     response = False
-    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel)
+    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel, last_deep_wake_ns)
     state_packets = messaging.drain_sock(input_sock, wait_for_one=False)
     # carControl causes the transmitted CANCEL. Drain once more after taking
     # the carState snapshot so a cross-socket delivery race cannot make the
     # resulting gateway echo look like a physical press.
-    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel)
+    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel, last_deep_wake_ns)
     for packet in state_packets:
+      if last_deep_wake_ns and packet.logMonoTime <= last_deep_wake_ns:
+        continue
       sample = packet.carState
       event_time = packet.logMonoTime / 1e9
       packet_now = now if replay else time.monotonic()
@@ -383,7 +407,8 @@ def run_dm2(params, experimental, initial_car_params=None):
     camera_ok = camera_health.update(now, after_resume and camera_sample_usable(sm, dm.wheel_on_right, demo_mode,
                                                               replay_now=now if replay else None) and
                                      0 <= now - sm.logMonoTime['driverStateV2'] / 1e9 < 0.5)
-    touch_held, touch_edge = touch_evidence.update(now, cs.steeringTouch, valid)
+    touch_held, touch_edge = touch_evidence.update(now, cs.steeringTouch, valid and
+                                                   (not last_deep_wake_ns or cs.steeringTouch.sampleMonoTime > last_deep_wake_ns))
     if touch_edge:
       inputs.last_response = max(inputs.last_response, cs.steeringTouch.sampleMonoTime / 1e9)
       response = True

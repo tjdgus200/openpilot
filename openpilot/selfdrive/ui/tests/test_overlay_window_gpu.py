@@ -59,7 +59,7 @@ def test_camera_and_both_layers_survive_every_window_frame(monkeypatch, width, h
     _show_fps=False, _show_touches=False, _grid_size=0, _record_frame_idx=0, _record_every_n=1000,
     _ffmpeg_queue=queue.Queue(maxsize=1), _record_t0=time.monotonic(), _record_max_sec=600, _frame=0,
     width=width, height=height, _scaled_width=width, _scaled_height=height, _monitor_fps=lambda: None,
-    _read_framebuffer=rl.rl_get_active_framebuffer, render_framebuffer=0)
+    _read_framebuffer=rl.rl_get_active_framebuffer, _apply_frame_target_fps=lambda: None, render_framebuffer=0)
   stub = ModuleType('openpilot.system.ui.lib.application')
   stub.gui_app = app
   monkeypatch.setitem(sys.modules, stub.__name__, stub)

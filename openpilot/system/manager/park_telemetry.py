@@ -4,13 +4,25 @@ import time
 from openpilot.common import pv5_parked_dashcam as dashcam
 
 PARK_TELEMETRY_STOP = frozenset({
-  'camerad', 'webcamerad', 'encoderd', 'carrot_vision_encoderd', 'carrot_webrtcd',
+  'camerad', 'webcamerad', 'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'carrot_webrtcd',
   'loggerd', 'proclogd', 'journald', 'micd', 'modeld', 'dmonitoringmodeld', 'signalcolord',
   'locationd', 'plannerd', 'radard', 'radarcan', 'xiaoge_data', 'carrot_obd_battery', 'carrot_cluster',
+  'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'carrot_bluetooth', 'feedbackd', 'cweb_push',
 })
-PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState')
+PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
 _DEVICE_FRESH_NS = 1_500_000_000
 _PARKED_SERVICES = (*PARK_TELEMETRY_SERVICES, 'parkedDashcamState')
+
+
+def _parked_panda_ready(sm, boot_ns):
+  # pandad is native: its Event.logMonoTime is CLOCK_BOOTTIME, which
+  # advances during suspend. Python carControl/deviceState use MONOTONIC.
+  if not dashcam.fresh(sm.valid['pandaStates'], sm.logMonoTime['pandaStates'], boot_ns):
+    return False
+  pandas = sm['pandaStates']
+  return (len(pandas) > 0 and any(p.ignitionLine or p.ignitionCan for p in pandas)
+          and all(str(p.pandaType) != 'unknown' and str(p.faultStatus) == 'none'
+                  and not p.controlsAllowed and not p.heartbeatLost and not p.safetyRxChecksInvalid for p in pandas))
 
 
 class ParkTelemetry:
@@ -36,17 +48,16 @@ class ParkTelemetry:
     state = sm['selfdriveState']
     self.watching = self.active or (state.parkedDashcamRequested
                                     and dashcam.fresh(sm.valid['selfdriveState'], sm.logMonoTime['selfdriveState'], now_ns))
-    if (not dashcam.recording_requested(sm, now_ns) or not dashcam.telemetry_stationary(sm['carState'])
+    if boot_ns is None:
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+    if (not _parked_panda_ready(sm, boot_ns)
+        or not dashcam.recording_requested(sm, now_ns) or not dashcam.telemetry_stationary(sm['carState'])
         or not state.parkedDashcamBlocking or str(state.alertStatus) == 'critical'
         or params.get_bool('IsDriverViewEnabled') or params.get_bool('CarrotVisionActive')):
       return self._reset()
 
-    # Linux's boottime clock ages through suspend. Message stamps still use
-    # monotonic time and must be compared only against that clock.
-    if boot_ns is None:
-      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
     # In the deep stage modeld is stopped. A live selfdrived request, a live
-    # disabled carControl and a fresh parked CAN state retain the lease.
+    # disabled carControl, live ignition and a fresh parked CAN state retain the lease.
     if self.active and self._continuous(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES):
       self._observe(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
       return True

@@ -35,14 +35,14 @@ def main():
     gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD))
   else:
     gui_app.init_window("UI")
-  if BIG_UI:
-    MainLayout()
-  else:
-    MiciMainLayout()
+  layout = MainLayout() if BIG_UI else MiciMainLayout()
   impact_prompt = ImpactDashcamPrompt()
 
   for rendered in gui_app.render():
+    was_parked = ui_state.park_telemetry_only
     ui_state.update(update_device=False)
+    if was_parked or ui_state.park_telemetry_only:
+      layout.discard_record_command(ui_state.sm)
     scheduler.update(ui_state.started)
     critical_drawn = rendered and draw_critical_alert(ui_state)
     pv5_critical_visible = None
