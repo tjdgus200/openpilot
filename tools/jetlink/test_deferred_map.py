@@ -143,6 +143,7 @@ def test_real_session_uses_old_map_current_camera_and_cancels(monkeypatch):
   session.deferred_negotiated=True
   session.telemetry.health=None
   client._deferred_map=True; client._nav_u8=True
+  client.retain_nav_pixels = True
   client.t.handler=lambda message: session._infer(loaded,message)
   original_send=client.t.send
   def send(kind,seq,parts=(),flags=0,**kw):
@@ -152,12 +153,40 @@ def test_real_session_uses_old_map_current_camera_and_cancels(monkeypatch):
   for frame,value in enumerate([11,22,0],1):
     now=D.time.monotonic_ns()
     metadata=(77,now,now+500_000_000) if value else (0,0,0)
-    seq=client.infer_begin(np.full(SPEC.warped_shape,frame,np.uint8),packed(value),frame,nav_metadata=metadata)
+    seq=client.infer_begin(np.full(SPEC.warped_shape,frame,np.uint8),packed(value),frame,nav_metadata=metadata,
+                           capture_inline_nav=True)
     assert client.last_map_used==(frame==2)
+    if client.last_map_used:
+      assert client.preview_inline_map is None
+      submitted = client.map_sender.cached['pixels']
+    else:
+      submitted, compact = client.preview_inline_map
+      assert compact
     client.flush_map(); assert np.isfinite(client.infer_end(seq)).all()
     assert np.all(loaded.host_inputs['nav_map']==(11 if frame==2 else value))
+    assert bytes(submitted) == loaded.host_inputs['nav_map'].astype(np.uint8).tobytes()
     assert np.any(loaded.host_inputs['new_img'])
   assert session.deferred_maps.cached is None
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('preview', [False, True])
+@pytest.mark.parametrize('value', [0, 9])
+def test_inline_diagnostic_is_immutable_before_shared_slot_release(compact, preview, value):
+  client, _, loaded, _ = pair()
+  client._nav_u8 = compact
+  values = packed(value)
+  seq = client.infer_begin(np.zeros(SPEC.warped_shape, np.uint8), values,
+                           capture_inline_nav=True, retain_inline_nav_pixels=preview)
+  assert np.isfinite(client.infer_end(seq)).all()
+  values.fill(4)
+  if not compact and not preview:
+    assert client.preview_inline_map is bool(value)
+  else:
+    raw, encoded = client.preview_inline_map
+    dtype = np.uint8 if compact else np.float32
+    assert encoded == compact
+    assert bytes(raw) == loaded.host_inputs['nav_map'].astype(dtype).tobytes()
 
 
 @pytest.mark.parametrize('direct', [False, True])

@@ -327,6 +327,23 @@ def serve_local(listener, client, peer, wifi=None):
       publisher.close()
 
 
+def jetson_nav_preview(spec, params, peer):
+  from jetlink import output_projection
+  if peer.get('carrot_host') != 'jetson' or not output_projection.eligible(spec):
+    return None
+  try:
+    from openpilot.cereal import car, messaging
+    raw = params.get('CarParams')
+    cp = messaging.log_from_bytes(raw, car.CarParams) if raw else None
+    if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+      from openpilot.selfdrive.navigation.model_input_preview import JetsonNavInputPreview
+      return JetsonNavInputPreview(spec, params)
+  except Exception:
+    # An optional local preview must never obstruct the inference connection.
+    pass
+  return None
+
+
 def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None):
   from openpilot.common.params import Params
   from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
@@ -389,6 +406,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
       reader = PacketReader(REQUEST.size + spec.warped_nbytes + spec.packed_nbytes + deferred_map.META.size)
       from openpilot.selfdrive.modeld.jetlink import shared_input
       shared = None
+      nav_preview = None
       first_request = True
       try:
         if not requested:
@@ -417,6 +435,11 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           hello[projection.IPC_CAPABILITY] = projection.descriptor()
         if deferred_available:
           hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor()
+        nav_preview = jetson_nav_preview(spec, params, peer)
+        if nav_preview is not None:
+          client.retain_nav_pixels = True
+          if client.map_sender is not None:
+            client.map_sender.retain_pixels = True
         send(connection, json.dumps(hello).encode())
         while host_attached():
           park_update.tick(client)
@@ -510,11 +533,19 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             map_options['wide_labels'] = True
           if reset & WIDE_YOLO_PREVIEW_IPC_FLAG:
             map_options['wide_yolo_preview'] = True
+          sample_nav = nav_preview is not None and nav_preview.due(int(received * 1e9))
+          if sample_nav and shared_request:
+            map_options['capture_inline_nav'] = True
+            map_options['retain_inline_nav_pixels'] = nav_preview.preview_requested
           seq = client.infer_begin(images, packed, frame, reset=bool(reset & 1), want_state=(frame % 20 == 0), **map_options)
           sent = time.monotonic()
           if peer.get('carrot_host') == 'jetson':
             phase.sent(source_sof)
           phase_done = time.monotonic()
+          # flush_map may replace the selected reference with the next frame's
+          # image. Keep the immutable original cache entry for this sample.
+          deferred_sample = sample_nav and client.last_map_used
+          sent_map = client.map_sender.cached if deferred_sample else None
           map_bytes = client.flush_map() if nav_meta is not None else 0
           map_done = time.monotonic()
           display_metrics = {}
@@ -531,6 +562,12 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             telemetry_updated = time.monotonic()
           completed = time.monotonic()
           idle_budget.completed(completed, completed - started)
+          shared_nav = None
+          if sample_nav and shared_request:
+            try:
+              shared_nav = packed[nav_preview.navigation_slice].copy()
+            except MemoryError:
+              pass
           try:
             lane_tail = ()
             if color:
@@ -545,6 +582,21 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
               log.warning('USB frame %d: send %.1f response %.1f IPC %.1f ms', frame,
                           (sent-started)*1000, (completed-sent)*1000, (time.monotonic()-completed)*1000)
           replied = time.monotonic()
+          if sample_nav:
+            try:
+              inline_map = client.preview_inline_map if shared_request and not deferred_sample else None
+              have_map = ('pixels' in sent_map if sent_map is not None else not shared_request or inline_map is not None)
+              have_navigation = not shared_request or shared_nav is not None
+              if have_map and have_navigation and idle_budget.allowed(replied) and not request_ready(connection, 0.):
+                nav_preview.publish(nav_preview.sample(packed, int(received * 1e9), int(completed * 1e9),
+                                                       shared_nav=shared_nav, inline_map=inline_map,
+                                                       deferred_cache=sent_map, metadata=nav_meta))
+            except Exception:
+              # Optional display data must not interfere with the active connection.
+              nav_preview.next_sample = int(replied * 1e9) + 1_000_000_000
+            finally:
+              if shared_request:
+                client.preview_inline_map = None
           if blinker is not None:
             blinker.send(client)
           # Reply first. If the next model request is already queued, or this
@@ -594,6 +646,13 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
       except (ConnectionError, BrokenPipeError, ValueError) as exc:
         log.info('local client ended: %s', exc)
       finally:
+        if nav_preview is not None:
+          client.retain_nav_pixels = False
+          if client.map_sender is not None:
+            client.map_sender.retain_pixels = False
+            if client.map_sender.cached is not None:
+              client.map_sender.cached.pop('pixels', None)
+          nav_preview.close()
         if shared is not None:
           shared.close()
     last_ping = time.monotonic()

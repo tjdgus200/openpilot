@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, driving_bar_height, fresh_sample, layout_label, layout_scale
+from openpilot.selfdrive.ui.onroad.pv5_model_nav_display import Pv5ModelNavDisplay
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
@@ -60,6 +61,7 @@ class AugmentedRoadView(CameraView):
     self._content_rect = rl.Rectangle()
     self._suppress_camera_for_cluster = False
     self._pv5_layout = Pv5DrivingLayout(ui_state.params)
+    self._pv5_model_nav = Pv5ModelNavDisplay(ui_state.params)
     self._pv5_nav = None
     self._map_retry_after = 0.
     self._pv5_road = None
@@ -169,6 +171,12 @@ class AugmentedRoadView(CameraView):
       rect.height - 2 * UI_BORDER_SIZE,
     )
 
+    alert_visible = self.alert_renderer.get_alert(sm) is not None
+    model_nav_visible = self._using_pv5_layout and not alert_visible and view not in (DrivingView.SUMMARY, DrivingView.PARKED)
+    self._pv5_layout.model_nav_labels = self._pv5_model_nav.update(
+      now, ui_state.started_frame, ui_state.started_time, visible=model_nav_visible, preview_allowed=view == DrivingView.INFO_BAR,
+    )
+
     if info_bar_only:
       rl.draw_rectangle_rec(rect, rl.BLACK)
 
@@ -183,7 +191,9 @@ class AugmentedRoadView(CameraView):
 
     _t = time.monotonic() if timing.enabled else 0.0
     if info_bar_only:
-      pass  # The background was cleared before clipping to include the outer border.
+      if self._pv5_model_nav.preview_visible:
+        content = self._content_rect
+        timing.call('model_nav_input', self._pv5_model_nav.render, content, driving_bar_height(content), self._pv5_font)
     elif view == DrivingView.PARKED:
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
     elif view == DrivingView.SUMMARY:
@@ -232,7 +242,6 @@ class AugmentedRoadView(CameraView):
       _t = time.monotonic() if timing.enabled else 0.0
       timing.call('model', self.model_renderer.render, self._content_rect)
       model_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
-    alert_visible = self.alert_renderer.get_alert(ui_state.sm) is not None
     self._hud_renderer.set_driving_feedback_mode(
       large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
     )
@@ -427,6 +436,7 @@ class AugmentedRoadView(CameraView):
       pass
 
   def _release_pv5_views(self) -> None:
+    self._pv5_model_nav.close()
     if self._active_pv5_session:
       self._sync_view_resources(DrivingView.CAMERA, False, False, time.monotonic())
       self._active_pv5_session = self._using_pv5_layout = False
@@ -452,6 +462,8 @@ class AugmentedRoadView(CameraView):
       self._click_callback()
 
   def close(self):
+    if model_nav := getattr(self, '_pv5_model_nav', None):
+      model_nav.close()
     if getattr(self, '_pv5_wide_camera', None) is not None:
       self._release_dual_camera()
     if getattr(self, '_pv5_nav', None) is not None:

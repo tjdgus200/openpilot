@@ -226,6 +226,105 @@ def test_bottom_bar_clock_12_hour_boundaries(layout, hour, expected):
   assert layout.driving.format_pv5_clock(local_time) == expected
 
 
+@pytest.mark.parametrize('page,setting,gear,warning,parked_dashcam,expected', [
+  ('INFO_BAR', True, 'drive', '', False, (True, True)),
+  ('INFO_BAR', False, 'drive', '', False, (True, False)),
+  ('INFO_BAR', True, 'park', '', False, (True, True)),
+  ('INFO_BAR', True, 'drive', 'Take control', False, (False, False)),
+  ('INFO_BAR', True, 'drive', '', True, (False, False)),
+  ('CAMERA', True, 'drive', '', False, (True, False)),
+  ('CAMERA', True, 'park', '', False, (False, False)),
+  ('MAP', True, 'drive', '', False, (True, False)),
+])
+def test_model_nav_input_preview_is_confined_to_pv5_info_only(layout, monkeypatch, page, setting, gear,
+                                                             warning, parked_dashcam, expected):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  status_reads, settings, image_reads = [], [], []
+  layout.params[display.PREVIEW_PARAM] = setting
+  layout.params[layout.driving.LAYOUT_PARAM] = int(getattr(layout.driving.DrivingView, page))
+  layout.state.sm['carState'].gearShifter = gear
+  ss = layout.state.sm['selfdriveState']
+  ss.alertText1, ss.alertSize = warning, 'small' if warning else 'none'
+  layout.state.parked_dashcam_active = parked_dashcam
+  def get(key):
+    if key == display.PREVIEW_PARAM:
+      settings.append(key)
+    return layout.params.get(key)
+  monkeypatch.setattr(layout.state.params, 'get', get)
+  monkeypatch.setattr(display, 'read_status', lambda *, now_ns: status_reads.append(now_ns) or {
+    'updated_ns': now_ns, 'expires_ns': now_ns + 750_000_000, 'map_expires_ns': now_ns + 500_000_000,
+    'map_state': 'ready', 'preview': True, 'map_image_ns': now_ns,
+    'navigation_state': 'command', 'command': 15, 'distance_m': 100.,
+  })
+  monkeypatch.setattr(display, 'read_preview', lambda status, *, now_ns: image_reads.append(now_ns))
+  monkeypatch.setattr(display, 'layout_label', lambda title, *a, **k: layout.calls.append(title))
+
+  layout.view._render(layout.rect)
+  show_status, show_map = expected
+  assert bool(status_reads) == show_status
+  assert bool(image_reads) == show_map
+  assert len(settings) == int(page == 'INFO_BAR' and not warning and not parked_dashcam)
+  shown_status = layout.view._pv5_layout.model_nav_labels
+  assert shown_status == (('좌회전 100m', '지도 입력 있음') if show_status else None)
+  assert ('모델 지도 입력' in layout.calls) == show_map
+  if show_map:
+    assert layout.calls.index('모델 지도 입력') < layout.calls.index('hud')
+  if warning:
+    assert 'alert' in layout.calls
+
+
+def test_model_nav_map_upload_once_and_release_at_source_expiry(layout, monkeypatch):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  layout.params[display.PREVIEW_PARAM] = True
+  sample = {
+    'updated_ns': 100_000_000_000, 'expires_ns': 100_750_000_000, 'map_expires_ns': 100_300_000_000,
+    'map_state': 'ready', 'preview': True, 'map_image_ns': 99_990_000_000,
+    'navigation_state': 'zero', 'command': None, 'distance_m': None,
+  }
+  pixels = bytes([0, 255] * 32768)
+  image_reads, uploads, unloaded, draws = [], [], [], []
+  texture = SimpleNamespace(id=1)
+  monkeypatch.setattr(display, 'read_status', lambda *, now_ns: sample)
+  monkeypatch.setattr(display, 'read_preview', lambda status, *, now_ns: image_reads.append(now_ns) or pixels)
+  monkeypatch.setattr(display.rl, 'load_texture_from_image', lambda image: uploads.append(
+    bytes(display.rl.ffi.buffer(image.data, len(pixels)))) or texture)
+  monkeypatch.setattr(display.rl, 'set_texture_filter', lambda *a: None)
+  monkeypatch.setattr(display.rl, 'unload_texture', unloaded.append)
+  monkeypatch.setattr(display.rl, 'draw_texture_pro', lambda *args: draws.append(args))
+  monkeypatch.setattr(display, 'layout_label', lambda *a: None)
+  preview = layout.view._pv5_model_nav
+  assert preview.update(100., 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 있음')
+  preview.render(layout.rect, 264., None)
+  assert uploads == [pixels]
+  _, source, dest, *_ = draws[-1]
+  assert (source.width, source.height) == (256, 256)
+  assert dest.x > layout.rect.width / 2 and dest.x + dest.width <= layout.rect.width
+  assert dest.y > 96 and dest.y + dest.height < layout.rect.height - 264.
+  preview.update(100.25, 1, 99., visible=True, preview_allowed=True)
+  assert len(image_reads) == len(uploads) == 1 and not unloaded
+  assert preview.update(100.31, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 없음')
+  preview.render(layout.rect, 264., None)
+  assert unloaded == [texture] and len(draws) == 1
+
+
+def test_model_nav_status_distinguishes_unknown_and_zero_input(layout, monkeypatch):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  layout.params[display.PREVIEW_PARAM] = True
+  sample = {
+    'updated_ns': 100_000_000_000, 'expires_ns': 100_750_000_000, 'map_expires_ns': 100_750_000_000,
+    'map_state': 'blank', 'preview': False, 'map_image_ns': 99_990_000_000,
+    'navigation_state': 'zero', 'command': None, 'distance_m': None,
+  }
+  monkeypatch.setattr(display, 'read_status', lambda *, now_ns: sample)
+  monkeypatch.setattr(display, 'read_preview', lambda *a, **k: pytest.fail('blank or expired image must not be read'))
+  preview = layout.view._pv5_model_nav
+  assert preview.update(100., 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 빈 입력')
+  assert preview.update(100.75, 1, 99., visible=True, preview_allowed=True) == ('안내 확인 불가', '지도 확인 불가')
+  layout.params[display.PREVIEW_PARAM] = False
+  preview.update(101., 1, 99., visible=True, preview_allowed=True)
+  assert not preview.preview_visible and preview._texture is None
+
+
 @pytest.fixture
 def device_health(layout):
   sm = layout.state.sm

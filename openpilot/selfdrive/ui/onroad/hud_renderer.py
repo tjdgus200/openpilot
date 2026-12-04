@@ -11,7 +11,8 @@ from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
-  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR, CommaHealth, ControlStatus, bottom_bar_y,
+  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
+  CommaHealth, ControlStatus, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -417,7 +418,8 @@ class HudRenderer(Widget):
                             and fresh_sample(sm, 'modelV2', started_frame, now, JETSON_MODEL_OUTPUT_AGE) is not None
                             and not ui_state.parked_dashcam_active)
       jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
-      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible)
+      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
+                            getattr(self._clean_layout, 'model_nav_labels', None))
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, (lateral, longitudinal),
                         set_speed_scale=speed_scale, set_speed_direction=speed_direction)
     if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
@@ -548,7 +550,9 @@ class HudRenderer(Widget):
     )
     if compact_jetson:
       scale = layout_scale(rect)
-      if badge.x < rect.x + (39 + DRIVING_HEADER_WIDTH) * scale:
+      layout = getattr(self, '_clean_layout', None)
+      header_width = DRIVING_HEADER_WIDTH if getattr(layout, 'model_nav_labels', None) else DRIVING_HEADER_BASE_WIDTH
+      if badge.x < rect.x + (39 + header_width) * scale:
         badge.y = rect.y + DRIVING_HEADER_HEIGHT * scale
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3, color)

@@ -686,7 +686,7 @@
           "ko": "콤마 화면",
           "en": "comma Display",
           "zh": "comma 屏幕",
-          "params": ["Pv5CommaDrivingView"]
+          "params": ["Pv5CommaDrivingView", "Pv5ModelNavMapPreview"]
         },
         {
           "id": "PV5_MAINTENANCE",
@@ -752,6 +752,23 @@
         "en": ["Camera", "HUD Road", "Naver Map", "Camera + Radar", "Narrow + Wide", "Info Bar Only"],
         "zh": ["摄像头", "HUD 道路", "Naver 地图", "摄像头+雷达", "标准视角+广角", "仅信息栏"]
       }
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5ModelNavMapPreview",
+      "title": "주행 모델 내비 지도 미리보기",
+      "descr": "‘정보 바만’ 화면 오른쪽에 젯슨 N16 추론에 사용된 흑백 경로 지도를 표시합니다. 기본값은 꺼짐입니다. 이 설정은 내비 안내와 모델 동작을 바꾸지 않습니다.",
+      "egroup": "PV5",
+      "etitle": "Driving Model Navigation Map Preview",
+      "edescr": "Show the grayscale route map used by Jetson N16 inference on the right of Info Bar Only. Off by default. This setting does not change navigation or model operation.",
+      "cgroup": "PV5",
+      "ctitle": "驾驶模型导航地图预览",
+      "cdescr": "在仅信息栏模式的右侧显示 Jetson N16 推理使用的灰度路线地图。默认关闭。此设置不影响导航或模型运行。",
+      "control": "toggle",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
     },
     {
       "group": "PV5",

@@ -19,6 +19,7 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
 
   now = [10.]
   calls, events, replies = [], [], []
+  preview_enabled = navigation and fast_receiver and projection_request and response_s < .045
 
   def step(name, duration):
     calls.append(name)
@@ -72,6 +73,23 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
     step('usb_response', response_s)
     return output
 
+  map_cache = {'pixels': b'exact submitted map'}
+  sender = NS(cached=map_cache)
+
+  def flush_map():
+    step('map_stage', .001)
+    sender.cached = {'pixels': b'new staged map'}
+    return map_staging
+
+  def sample_nav(_packed, _receive_ns, _reply_ns, **kwargs):
+    assert len(replies) == 1
+    assert kwargs['deferred_cache'] is (map_cache if map_staging is not None else None)
+    step('sample_nav', 0.)
+    return None
+
+  preview = NS(due=lambda _: True, sample=sample_nav, publish=lambda _: step('publish_nav', 0.), close=lambda: None)
+  monkeypatch.setattr(daemon, 'jetson_nav_preview', lambda *_: preview if preview_enabled else None)
+
   def reply(conn, header, result):
     assert conn is connection and result is output
     replies.append(daemon.REPLY.unpack(header))
@@ -83,7 +101,8 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
     return {'display_hud_send_ms': 4.}
   monkeypatch.setattr(daemon, 'publish_hud', hud)
   monkeypatch.setattr(daemon, 'send_ready_after_reply', lambda *a, **kw: step('tail', .006))
-  client = NS(deferred_map_available=True, flush_map=lambda: step('map_stage', .001) or map_staging, last_map_used=True, spec=link.SPEC, output_projection_available=projection_request, last_state=None, last_timings=(20000, 1000, 22000), infer_begin=begin, infer_end=end,
+  client = NS(deferred_map_available=True, flush_map=flush_map, last_map_used=map_staging is not None, map_sender=sender,
+              spec=link.SPEC, output_projection_available=projection_request, last_state=None, last_timings=(20000, 1000, 22000), infer_begin=begin, infer_end=end,
               t=NS(last_receive={'prepare': .002, 'read_wait': .025, 'handoff': .009}))
   peer = {'carrot_host': 'jetson', daemon.NAVI_CAPABILITY: navigation, daemon.PUMP_CAPABILITY: fast_receiver,
           daemon.HUD_USB_CAPABILITY: usb}
@@ -95,7 +114,8 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
   if tail and navigation:
     tail.append('tail')
   # Slow inference suppresses display. A slow display cannot postpone the reply.
-  assert calls == ['receive', 'usb_send', 'phase', *(['map_stage'] if map_staging is not None else []), 'usb_response', 'reply', *tail, 'wifi']
+  assert calls == ['receive', 'usb_send', 'phase', *(['map_stage'] if map_staging is not None else []), 'usb_response', 'reply',
+                   *(['sample_nav', 'publish_nav'] if preview_enabled else []), *tail, 'wifi']
   assert len(events) == 1 and events[0]['component'] == 'jetlinkd'
   assert events[0]['frame_id'] == 42 and events[0]['usb_seq'] == 99
   metrics = events[0]['metrics']

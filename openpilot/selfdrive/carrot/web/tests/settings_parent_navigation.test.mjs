@@ -244,6 +244,26 @@ test("stock ONNX lane settings replace the retired PV5 lane options", () => {
 });
 
 
+test("PV5 model navigation map preview is a localized default-off comma display toggle", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const name = "Pv5ModelNavMapPreview";
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const display = pv5.groups.find((entry) => entry.id === "PV5_COMMA_DISPLAY");
+  assert.equal(display.params.filter((param) => param === name).length, 1);
+  const items = catalog.params.filter((entry) => entry.name === name);
+  assert.equal(items.length, 1);
+  const [item] = items;
+  const context = vm.createContext({ SETTING_CONTROL_KINDS: ["toggle", "segmented", "select", "slider"] });
+  vm.runInContext(functionSource(settings, "getSettingControlConfig"), context);
+  const control = context.getSettingControlConfig(item);
+  assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
+  for (const field of ["title", "descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field]?.trim(), field);
+  }
+  assert.ok(keys.includes('{"Pv5ModelNavMapPreview", {PERSISTENT, BOOL, "0"}}'));
+});
+
 test("PV5 CCNC settings use independent integer defaults and localized choices", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");

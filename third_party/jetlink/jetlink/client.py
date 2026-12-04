@@ -466,7 +466,8 @@ class JetlinkClient:
 
   def infer_begin(self, warped: np.ndarray, packed: np.ndarray, frame_id: int = 0,
                   reset: bool = False, want_state: bool = False, deadline: float | None = None,
-                  nav_metadata=None, wide_labels=False, wide_yolo_preview=False, lane_review_side=0, lane_color_side=0) -> int:
+                  nav_metadata=None, wide_labels=False, wide_yolo_preview=False, lane_review_side=0, lane_color_side=0,
+                  capture_inline_nav=False, retain_inline_nav_pixels=False) -> int:
     """Send a frame and return immediately with its sequence number.
 
     Split from infer_end so the caller can work while the Jetson is busy;
@@ -508,7 +509,7 @@ class JetlinkClient:
         if not self.deferred_map_available or version != 2:
           raise LinkError('deferred map was not negotiated')
         if getattr(self, 'map_sender', None) is None:
-          self.map_sender = Sender(self.spec)
+          self.map_sender = Sender(self.spec, retain_pixels=getattr(self, 'retain_nav_pixels', False))
         packed, map_flags = self.map_sender.prepare(packed, frame_id, reset, nav_metadata)
         flags |= map_flags
         self.last_map_used = self.map_sender.used
@@ -519,6 +520,25 @@ class JetlinkClient:
         packed, compressed = encode(packed, self.spec)
         if compressed:
           flags |= FLAG
+      if capture_inline_nav:
+        self.preview_inline_map = None
+        if not self.last_map_used:
+          try:
+            from jetlink import packed_codec
+            offset = packed_codec._layout(self.spec)
+            compact_map = bool(flags & packed_codec.FLAG)
+            size = packed_codec.MAP_PIXELS * (1 if compact_map else 4)
+            raw_map = memoryview(packed)[offset:offset + size]
+            # The encoder's immutable payload can survive the IPC reply. For a
+            # mutable shared slot, snapshot pixels only when the preview uses them.
+            if isinstance(packed, bytes):
+              self.preview_inline_map = (raw_map, compact_map)
+            elif retain_inline_nav_pixels:
+              self.preview_inline_map = (bytes(raw_map), compact_map)
+            else:
+              self.preview_inline_map = bool(np.frombuffer(raw_map, np.float32).any())
+          except Exception:
+            pass
       parts = (warped, packed)
       if version == 2 and self.spec.stateful and self._lz4 and not flags & 64:
         from jetlink.block_codec import encode as encode_block, FLAG as LZ4_FLAG

@@ -38,7 +38,8 @@ BAR_DARK = rl.Color(10, 16, 21, 245)
 BAR_CLOCK_SIZE = 49
 DRIVING_BAR_HEIGHT = 264
 DRIVING_HEADER_HEIGHT = 96
-DRIVING_HEADER_WIDTH = 1430
+DRIVING_HEADER_WIDTH = 1720
+DRIVING_HEADER_BASE_WIDTH = 1430
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
 CONTROL_ACTIVE_BG = rl.Color(20, 44, 36, 255)
@@ -198,11 +199,13 @@ def driving_bar_height(rect):
   return DRIVING_BAR_HEIGHT * layout_scale(rect)
 
 
-def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool):
+def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool,
+                          nav_input_labels: tuple[str, str] | None = None):
   scale = layout_scale(rect)
   clock_box = Pv5DrivingLayout._clock_rect(rect)
   y = clock_box.y + clock_box.height / 2
-  rl.draw_rectangle_rounded(rl.Rectangle(clock_box.x, clock_box.y, DRIVING_HEADER_WIDTH * scale, clock_box.height), .42, 6, DRIVING_HEADER_BG)
+  width = DRIVING_HEADER_WIDTH if nav_input_labels is not None else DRIVING_HEADER_BASE_WIDTH
+  rl.draw_rectangle_rounded(rl.Rectangle(clock_box.x, clock_box.y, width * scale, clock_box.height), .42, 6, DRIVING_HEADER_BG)
   layout_label(clock, clock_box.x + 20 * scale, y, 43 * scale, font, align='left_center')
   if menu_available:
     arrow_x = clock_box.x + clock_box.width - 19 * scale
@@ -220,6 +223,11 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
   rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
   layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
   layout_label(text, x + 128 * scale, y, 37 * scale, font, color, 'left_center')
+  if nav_input_labels is not None:
+    x = clock_box.x + DRIVING_HEADER_BASE_WIDTH * scale
+    rl.draw_rectangle_rec(rl.Rectangle(x, y - 22 * scale, 2 * scale, 44 * scale), DIVIDER)
+    layout_label(f'N16 {nav_input_labels[0]}', x + 18 * scale, y - 14 * scale, 23 * scale, font, INK, 'left_center')
+    layout_label(nav_input_labels[1], x + 18 * scale, y + 14 * scale, 24 * scale, font, MUTED, 'left_center')
 
 
 def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font):
@@ -295,6 +303,7 @@ class Pv5DrivingLayout:
     self.parked = False
     self.stats = (None, 0, None)
     self.park_summary_priority = False
+    self.model_nav_labels = None
 
   @property
   def selected(self) -> DrivingView:

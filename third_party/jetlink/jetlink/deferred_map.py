@@ -49,11 +49,12 @@ def metadata(value, now=None):
 
 
 class Sender:
-  def __init__(self, spec, *, clock=time.monotonic_ns):
+  def __init__(self, spec, *, clock=time.monotonic_ns, retain_pixels=False):
     if not output_projection.eligible(spec):
       raise ValueError('deferred map requires the exact N16 contract')
     self.spec, self.clock = spec, clock
     self.offset = packed_codec._layout(spec)
+    self.retain_pixels = retain_pixels
     self.clear()
 
   def clear(self):
@@ -110,6 +111,8 @@ class Sender:
     send(MESSAGE, sequence, (body,), timeout=timeout)
     # Starting the TTL before send is stricter than the receiver's arrival time.
     self.cached = {'sequence':sequence, 'meta':meta, 'until':now + ttl * 1_000_000}
+    if self.retain_pixels:
+      self.cached['pixels'] = pixels
     return len(body)
 
 

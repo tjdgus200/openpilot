@@ -1,0 +1,132 @@
+"""Read-only display of the Jetson N16 input on the PV5 comma driving UI."""
+import pyray as rl
+
+from openpilot.common.params import UnknownKeyName
+from openpilot.selfdrive.navigation.model_input_preview import PREVIEW_PARAM, read_preview, read_status
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import CARD_BG, DIVIDER, MUTED, layout_label, layout_scale
+
+MAP_SIZE = 256
+POLL_SECONDS = .25
+MANEUVERS = {
+  8: '직진', 9: '완만한 우회전', 10: '우회전', 11: '급우회전', 12: '유턴', 13: '유턴',
+  14: '급좌회전', 15: '좌회전', 16: '완만한 좌회전',
+  17: '진입로', 18: '우측 진입로', 19: '좌측 진입로', 20: '우측 출구', 21: '좌측 출구',
+  22: '직진 분기', 23: '우측 분기', 24: '좌측 분기', 26: '회전교차로', 27: '회전로 출구',
+}
+MAP_LABELS = {'ready': '지도 입력 있음', 'blank': '지도 빈 입력', 'missing': '지도 입력 없음', 'unknown': '지도 확인 불가'}
+MAP_PLACEHOLDERS = {'ready': '미리보기 대기', 'blank': '빈 지도 입력', 'missing': '최근 지도 입력 없음',
+                    'unknown': 'N16 입력 확인 불가'}
+
+
+def model_nav_labels(status, map_state: str) -> tuple[str, str]:
+  if status is None:
+    return '안내 확인 불가', MAP_LABELS[map_state]
+  nav_state = status['navigation_state']
+  if nav_state == 'command':
+    maneuver = MANEUVERS.get(status['command'], '방향 안내')
+    if status['distance_m'] is not None:
+      maneuver = f"{maneuver} {status['distance_m']:.0f}m"
+  else:
+    maneuver = '안내 없음' if nav_state == 'zero' else '안내 입력 없음'
+  return maneuver, MAP_LABELS[map_state]
+
+
+class Pv5ModelNavDisplay:
+  def __init__(self, params):
+    self._params = params
+    self._next_status = self._next_setting = self._next_image = 0.
+    self._session = None
+    self._status = None
+    self._enabled = False
+    self._texture = None
+    self._image_ns = None
+    self.preview_visible = False
+    self.map_state = 'unknown'
+
+  def _release_texture(self):
+    if self._texture is not None:
+      rl.unload_texture(self._texture)
+      self._texture = None
+    self._image_ns = None
+    self._next_image = 0.
+
+  def close(self):
+    self._release_texture()
+    self._next_status = self._next_setting = 0.
+    self._session = self._status = None
+    self._enabled = self.preview_visible = False
+    self.map_state = 'unknown'
+
+  def update(self, now: float, session: int, session_start: float, *, visible: bool,
+             preview_allowed: bool) -> tuple[str, str] | None:
+    if not visible:
+      self.close()
+      return None
+    if self._session != session:
+      self.close()
+      self._session = session
+    now_ns = int(now * 1e9)
+    if now >= self._next_status:
+      self._next_status = now + POLL_SECONDS
+      self._status = read_status(now_ns=now_ns)
+    status = self._status
+    if status is not None and not int(session_start * 1e9) <= status['updated_ns'] <= now_ns < status['expires_ns']:
+      status = None
+    self.map_state = 'unknown' if status is None else (
+      status['map_state'] if now_ns < status['map_expires_ns'] else 'missing')
+    if preview_allowed and now >= self._next_setting:
+      self._next_setting = now + POLL_SECONDS
+      try:
+        self._enabled = self._params.get(PREVIEW_PARAM) is True
+      except (UnknownKeyName, OSError, ValueError):
+        self._enabled = False
+    self.preview_visible = preview_allowed and self._enabled
+    if not self.preview_visible or self.map_state != 'ready' or not status['preview']:
+      self._release_texture()
+    elif status['map_image_ns'] != self._image_ns and now >= self._next_image:
+      self._next_image = now + POLL_SECONDS
+      self._update_texture(status, now_ns)
+    return model_nav_labels(status, self.map_state)
+
+  def _update_texture(self, status, now_ns: int):
+    pixels = read_preview(status, now_ns=now_ns)
+    if pixels is None or len(pixels) != MAP_SIZE * MAP_SIZE:
+      self._release_texture()
+      self._next_image = now_ns * 1e-9 + POLL_SECONDS
+      return
+    buffer = rl.ffi.from_buffer(pixels)
+    pointer = rl.ffi.cast('void *', buffer)
+    if self._texture is None:
+      image = rl.Image(pointer, MAP_SIZE, MAP_SIZE, 1, rl.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+      texture = rl.load_texture_from_image(image)
+      if texture.id == 0:
+        return
+      self._texture = texture
+      rl.set_texture_filter(texture, rl.TEXTURE_FILTER_POINT)
+    else:
+      rl.update_texture(self._texture, pointer)
+    self._image_ns = status['map_image_ns']
+
+  def render(self, rect, footer: float, font):
+    if not self.preview_visible:
+      return
+    scale = layout_scale(rect)
+    inset = 16 * scale
+    title_height = 50 * scale
+    available = rect.height - footer - 186 * scale
+    size = min(448 * scale, rect.width * .32, available - title_height - 2 * inset)
+    if size <= 0:
+      return
+    width, height = size + 2 * inset, size + 2 * inset + title_height
+    x = rect.x + rect.width * .95 - width
+    y = rect.y + 132 * scale + (available - height) / 2
+    card = rl.Rectangle(x, y, width, height)
+    tile = rl.Rectangle(x + inset, y + title_height, size, size)
+    rl.draw_rectangle_rounded(card, .08, 8, CARD_BG)
+    rl.draw_rectangle_rounded_lines_ex(card, .08, 8, 2 * scale, DIVIDER)
+    layout_label('모델 지도 입력', x + width / 2, y + title_height / 2, 31 * scale, font)
+    rl.draw_rectangle_rec(tile, rl.BLACK)
+    if self._texture is not None and self._status is not None and self._image_ns == self._status['map_image_ns']:
+      rl.draw_texture_pro(self._texture, rl.Rectangle(0, 0, MAP_SIZE, MAP_SIZE), tile, rl.Vector2(0, 0), 0., rl.WHITE)
+    else:
+      layout_label(MAP_PLACEHOLDERS[self.map_state], x + width / 2, tile.y + size / 2, 27 * scale, font, MUTED)
