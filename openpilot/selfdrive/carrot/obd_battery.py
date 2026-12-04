@@ -28,8 +28,8 @@ RETRY_INTERVAL = 0.1
 ATTEMPT_TIMEOUT = 60.0
 REQUEST_GAP_MIN = 0.05
 REQUEST_GAP_MAX = 0.5
-PV5_LIVE_COMMANDS = ('220101', '220106')
-PV5_LIVE_FIELDS = frozenset(('pack_voltage_v', 'pack_current_a', 'charge_mode', 'coolant_inlet_c'))
+PV5_LIVE_COMMANDS = ('220101',)
+PV5_LIVE_FIELDS = frozenset(('pack_voltage_v', 'pack_current_a', 'charge_mode'))
 FIELDS = frozenset(('max_temp_c', 'min_temp_c', 'pack_power_kw', 'cell_delta_mv', 'coolant_inlet_c',
                     'soc_percent', 'thermal_mode', 'temp_change_5min_c', 'pack_voltage_v', 'pack_current_a',
                     'charge_mode', 'cell_voltages_v', 'module_temps_c'))
@@ -804,8 +804,8 @@ async def run():
           try:
             await link.connect()
             poller = MetricPoller()
-            # Native CAN supplies SOC, module temperatures and cell voltages.
-            # Keep ordinary BLE requests for charge state, pack V/A and coolant.
+            # Native CAN supplies coolant, SOC, module temperatures and cell voltages.
+            # Ordinary BLE polling still supplies charge state and pack V/A.
             poller.core_commands = PV5_LIVE_COMMANDS
             publish = metric_publisher(address, confirmed, identity, link, poller, startup_timeout)
             # Configuration is immutable for this session. A config change causes

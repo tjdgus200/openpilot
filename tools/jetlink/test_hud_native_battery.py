@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_battery as h
-from test_hud_can_cells import event, frame, sweep, temp_page
+from test_hud_can_cells import current_frame, event, frame, sweep, temp_page
 from openpilot.selfdrive.carrot.cluster.cluster_battery import panel_from_wire, remote_panel
 
 
@@ -37,11 +37,10 @@ class TestNativeBatteryFields(unittest.TestCase):
             self.publisher.sweeps.consume(sample, sample.logMonoTime / 1e9)
 
     def test_auxiliary_sources_cannot_fill_native_fields_when_can_is_absent(self):
-        fields = {'coolant_inlet_c', 'pack_current_a', 'pack_voltage_v'}
+        fields = {'pack_current_a', 'pack_voltage_v'}
         result = self.merge(100.2)
         self.assertEqual(set(result['fields']), fields)
         self.assertEqual(result['unverified_fields'], sorted(fields))
-        self.assertAlmostEqual(result['fields']['coolant_inlet_c']['age_s'], .2)
         self.assertEqual(set(self.auxiliary['fields']), fields | h.NATIVE_CAN_FIELDS)
         self.publisher.sweeps = None
         self.assertIs(self.merge(100.2), self.auxiliary)
@@ -90,7 +89,6 @@ class TestNativeBatteryFields(unittest.TestCase):
         delayed = self.publisher.prepare_for_send(battery, 102.10)
         self.assertEqual(delayed['sampled_at'], battery['sampled_at'])
         self.assertEqual(delayed['fields']['cell_delta_mv'], battery['fields']['cell_delta_mv'])
-        self.assertEqual(delayed['fields']['coolant_inlet_c'], battery['fields']['coolant_inlet_c'])
         self.assertEqual(delayed['unverified_fields'], battery['unverified_fields'])
         self.assertNotIn('max_temp_c', delayed['fields'])
         self.assertNotIn('min_temp_c', delayed['fields'])
@@ -103,6 +101,18 @@ class TestNativeBatteryFields(unittest.TestCase):
         expired_cells = self.publisher.prepare_for_send(battery, 102.8)
         self.assertNotIn('cell_delta_mv', expired_cells['fields'])
         self.assertNotIn('cell_voltages_v', expired_cells['fields'])
+
+    def test_coolant_can_age_is_preserved_through_send_and_legacy_receipt_cache(self):
+        self.feed(event(100., current_frame(0, coolant=22)))
+        battery = self.merge(100.6)
+        fresh = self.publisher.prepare_for_send(battery, 100.69)
+        self.assertIs(fresh, battery)
+        record = {'sent': 100.69, 'battery_hud': fresh}
+        self.assertEqual(remote_panel((500., record), 500.49).value('coolant_inlet_c'), 22)
+        expired_at_send = self.publisher.prepare_for_send(battery, 100.71)
+        self.assertNotIn('coolant_inlet_c', expired_at_send['fields'])
+        self.assertEqual(set(expired_at_send['unverified_fields']), {'pack_current_a', 'pack_voltage_v'})
+        self.assertNotIn('coolant_inlet_c', self.merge(101.21)['fields'])
 
     def test_send_age_preserves_unrelated_packets_but_expires_untagged_can_detail(self):
         self.feed(event(100., frame(temp_page(1, (2500,) * 13))),

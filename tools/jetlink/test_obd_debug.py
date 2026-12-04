@@ -424,6 +424,7 @@ def test_mode_handoff_keeps_one_connection_and_restores_filter_before_normal_pol
       assert getattr(link, 'diagnostic', False) is (count[0] == 1)
       events.append('poll')
       if 'publish' in kwargs:
+        assert self.core_commands == ('220101',)
         kwargs['publish'](100., {'soc_percent': 77.}, {'soc_percent': 100.})
       if count[0] == 1:
         link.debug_rx = '7BB'

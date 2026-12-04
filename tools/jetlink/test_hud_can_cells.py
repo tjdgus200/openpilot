@@ -36,11 +36,12 @@ def voltage_frame(volts, *, bus=0, dlc=32):
     return frame(bytes(data), bus=bus, address=0x120)
 
 
-def current_frame(deciamps, *, soc=100):
+def current_frame(deciamps, *, soc=100, coolant=-1, bus=0, dlc=32):
     data = bytearray(32)
+    data[5] = coolant & 0xff
     data[8:10] = deciamps.to_bytes(2, 'little', signed=True)
     data[15] = soc
-    return frame(bytes(data), address=0x2FA)
+    return frame(bytes(data[:dlc]), bus=bus, address=0x2FA)
 
 
 def second_soc_frame(soc, *, fine=0, flags=0):
@@ -193,7 +194,7 @@ class CellBroadcastTest(unittest.TestCase):
             self.source.update('KIA_PV5', True, 101.4, clock=self.clock, receive_cells=True)
             self.assertEqual(self.receives - reads, 1)
 
-    def test_cells_and_soc_never_fall_back_to_ble_on_native_screen(self):
+    def test_cells_soc_and_coolant_never_fall_back_to_ble_on_native_screen(self):
         obd_battery.CONFIG.touch()
         ble_cells = [3.81] * 108
         def ble_packet(_record, _identity, now):
@@ -210,12 +211,18 @@ class CellBroadcastTest(unittest.TestCase):
             self.assertEqual(report['fields']['cell_voltages_v']['value'][0], 3.701)
             self.assertEqual(report['fields']['cell_voltages_v']['source'], 'can')
             self.assertNotIn('soc_percent', report['fields'])
+            self.assertNotIn('coolant_inlet_c', report['fields'])
+            self.assertNotIn('unverified_fields', report)
+            self.queue.append(event(101.05, current_frame(0, coolant=24)))
+            report = self.poll(101.1)
+            self.assertEqual(report['fields']['coolant_inlet_c']['value'], 24)
+            self.assertEqual(report['fields']['coolant_inlet_c']['source'], 'can')
             self.assertEqual(report['unverified_fields'], ['coolant_inlet_c'])
             report = self.poll(102.6)
             self.assertNotIn('cell_voltages_v', report['fields'])
             self.assertNotIn('cell_delta_mv', report['fields'])
-            self.assertEqual(report['fields']['coolant_inlet_c']['value'], 11.)
-            self.assertEqual(report['unverified_fields'], ['coolant_inlet_c'])
+            self.assertNotIn('coolant_inlet_c', report['fields'])
+            self.assertNotIn('unverified_fields', report)
         self.assertEqual(len(self.opens), 1)
 
     def test_temperature_pair_is_independent_and_keeps_slot_order_and_age(self):
@@ -297,24 +304,68 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(len(self.opens), 1)
 
     def test_shared_passive_scalar_socket_rejects_pre_activation_replies(self):
-        signal = {'name': 'coolant_inlet_c', 'bus': 1, 'response_id': 0x612, 'did': 0xABCD,
-                  'offset': 0, 'size': 1, 'signed': False}
+        signals = [{'name': name, 'bus': 1, 'response_id': 0x612, 'did': 0xABCD,
+                    'offset': 0, 'size': 1, 'signed': False}
+                   for name in ('thermal_power_kw', 'coolant_inlet_c')]
         self.source.path.write_text(json.dumps({'version': 1, 'vehicle': 'KIA_PV5',
                                                 'validated': True, 'validation_reference': 'fixture',
-                                                'signals': [signal]}), encoding='utf-8')
+                                                'signals': signals}), encoding='utf-8')
         self.poll(100.)
         def reply(stamp):
             return event(stamp, frame(b'\x04\x62\xab\xcd\x20', bus=1, address=0x612))
         self.queue.append(reply(100.05))
         self.poll(100.55)
-        self.assertEqual(self.poll(101.06)['fields']['coolant_inlet_c']['value'], 32)
+        fields = self.poll(101.06)['fields']
+        self.assertEqual(fields['thermal_power_kw']['value'], 32)
+        self.assertNotIn('coolant_inlet_c', fields)
         self.poll(101.1, active=False)
         self.queue.append(reply(101.15))
-        self.assertNotIn('coolant_inlet_c', self.poll(101.2)['fields'])
+        self.assertNotIn('thermal_power_kw', self.poll(101.2)['fields'])
         self.queue.append(reply(101.3))
         self.poll(101.4)
-        self.assertEqual(self.poll(102.25)['fields']['coolant_inlet_c']['value'], 32)
+        fields = self.poll(102.25)['fields']
+        self.assertEqual(fields['thermal_power_kw']['value'], 32)
+        self.assertNotIn('coolant_inlet_c', fields)
         self.assertEqual(len(self.opens), 1)
+
+    def test_coolant_validity_and_lifecycle_are_independent_of_pack_power(self):
+        self.poll(100.)
+        self.queue.append(event(100.01, voltage_frame(389), current_frame(123, coolant=-12),
+                                second_soc_frame(136)))
+        packet = self.poll(100.04)
+        self.assertEqual(packet['fields']['coolant_inlet_c']['value'], -12)
+        self.assertAlmostEqual(packet['fields']['coolant_inlet_c']['age_s'], .03)
+        self.assertEqual(packet['can_estimates']['can_pack_power_kw']['value'], 4.7847)
+        self.assertEqual(packet['can_estimates']['can_soc_235_percent']['value'], 68.)
+        self.assertEqual(remote_panel((150., {'sent': 100.04, 'battery_hud': packet}), 150.).status,
+                         'unverified')
+        self.queue.extend((event(100.05, current_frame(0, coolant=28, bus=1)),
+                           event(100.06, current_frame(0, coolant=29, bus=128)),
+                           event(100.07, current_frame(0, coolant=30), valid=False),
+                           event(100.08, second_soc_frame(139))))
+        self.assertEqual(self.poll(100.09)['fields']['coolant_inlet_c']['value'], -12)
+        for index, bad in enumerate((current_frame(121, coolant=28, dlc=31),
+                                     current_frame(121, coolant=-51),
+                                     current_frame(121, coolant=-1))):
+            with self.subTest(bad=bad):
+                stamp = 100.1 + index * .02
+                self.queue.append(event(stamp, voltage_frame(389), current_frame(123, coolant=0)))
+                self.assertEqual(self.poll(stamp + .001)['fields']['coolant_inlet_c']['value'], 0)
+                self.queue.append(event(stamp + .005, bad))
+                report = self.poll(stamp + .006)
+                self.assertNotIn('coolant_inlet_c', report['fields'])
+                self.assertNotIn('unverified_fields', report)
+                self.assertIn('can_pack_power_kw', report['can_estimates'])
+        self.queue.append(event(100.15, current_frame(12000, coolant=5)))
+        report = self.poll(100.16)
+        self.assertEqual(report['fields']['coolant_inlet_c']['value'], 5)
+        self.assertNotIn('can_pack_power_kw', report['can_estimates'])
+        self.assertIsNone(self.poll(100.17, active=False))
+        self.queue.append(event(100.16, current_frame(0, coolant=51)))
+        self.assertNotIn('coolant_inlet_c', self.poll(100.18)['fields'])
+        self.queue.append(event(100.19, current_frame(0, coolant=32)))
+        self.assertEqual(self.poll(100.2)['fields']['coolant_inlet_c']['value'], 32)
+        self.assertNotIn('coolant_inlet_c', self.poll(100.21, vehicle='KIA_EV6')['fields'])
 
     def test_builder_requires_valid_real_carparams_for_can(self):
         builder = SnapshotBuilder.__new__(SnapshotBuilder)
@@ -357,11 +408,12 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertIsNone(builder.battery_snapshot(self.now))
         self.queue.extend((
             event(100.01, voltage_frame(389), frame(page(1)), second_soc_frame(136)),
-            event(100.02, current_frame(-123, soc=131)),
+            event(100.02, current_frame(-123, soc=131, coolant=31)),
         ))
         self.now = 100.03
         wire = builder.battery_snapshot(self.now)
         self.assertFalse(wire['fields'])
+        self.assertIsNone(self.source.sweeps.coolant_sample)
         self.assertEqual(set(wire['can_estimates']), {'can_pack_power_kw'})
         self.assertEqual(remote_panel((150., {'sent': self.now, 'battery_hud': wire}), 150.).value('can_pack_power_kw'),
                          -4.7847)

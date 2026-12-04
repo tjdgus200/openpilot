@@ -25,7 +25,7 @@ def save(value):
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   sub = parser.add_subparsers(dest='action', required=True)
-  enable = sub.add_parser('enable', help='enable BLE charge state, pack voltage/current and coolant observations')
+  enable = sub.add_parser('enable', help='enable BLE charge state and pack voltage/current observations')
   enable.add_argument('--address', required=True)
   sub.add_parser('status', help='show fresh BLE candidates and confirmation state; native CAN fields are separate')
   sub.add_parser('disable', help='disable this reader; leave all other Bluetooth users unchanged')

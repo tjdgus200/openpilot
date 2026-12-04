@@ -1,9 +1,9 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages, module temperatures, their derived statistics, pack power and
-displayed 0x235 SOC come from receive-only CAN broadcasts. Optional scalar UDS
-replies still require a validated profile; the worker sends no diagnostic requests
-or flow control.
+PV5 cell voltages, module temperatures, their derived statistics, pack power,
+displayed 0x235 SOC and the owner's raw coolant candidate use receive-only CAN
+broadcasts. Optional scalar UDS replies still require a validated profile, and
+the worker sends no diagnostic requests or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
 worker itself never opens Bluetooth or issues diagnostic requests.
 """
@@ -33,20 +33,22 @@ POWER_BROADCASTS = frozenset((VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS))
 MAX_POWER_PAIR_GAP_S = 0.1
 CAN_VOLTAGE_RANGE_V = 280, 500
 CAN_CURRENT_LIMIT_DECIAMPS = 10000
+CAN_COOLANT_MAX_AGE_S = 1.2
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
 TEMP_MAX_PAGE_GAP_S = 0.85
 NATIVE_CAN_FIELDS = frozenset((
     'cell_voltages_v', 'cell_delta_mv', 'module_temps_c', 'max_temp_c', 'min_temp_c',
-    'soc_percent', 'pack_power_kw', 'temp_change_5min_c',
+    'soc_percent', 'pack_power_kw', 'temp_change_5min_c', 'coolant_inlet_c',
 ))
-NATIVE_SWEEP_MAX_AGE_S = {
+NATIVE_FIELD_MAX_AGE_S = {
     'cell_voltages_v': CAN_CELL_VOLTAGES_MAX_AGE_S,
     'cell_delta_mv': CAN_CELL_VOLTAGES_MAX_AGE_S,
     'module_temps_c': CAN_MODULE_TEMPS_MAX_AGE_S,
     'max_temp_c': CAN_MODULE_TEMPS_MAX_AGE_S,
     'min_temp_c': CAN_MODULE_TEMPS_MAX_AGE_S,
+    'coolant_inlet_c': CAN_COOLANT_MAX_AGE_S,
 }
 SOURCE_LIMITS = {
     'pack_voltage_v': (0.0, 1500.0), 'pack_current_a': (-2000.0, 2000.0),
@@ -246,6 +248,7 @@ class BatterySweeps:
         self.temp_sample = None
         self.temp_interrupted = False
         self.voltage_sample = None
+        self.coolant_sample = None
         self.scalar_samples = {}
 
     def consume(self, event, now):
@@ -267,6 +270,14 @@ class BatterySweeps:
                 self._feed_scalar_frame(address, data, stamp)
 
     def _feed_scalar_frame(self, address, data, stamp):
+        if address == CURRENT_SOC_ADDRESS and not self.power_only:
+            self.coolant_sample = None
+            if len(data) == 32 and data[5] != 0xFF:
+                # Owner-selected signed byte at index 5. The all-ones
+                # pattern is conservatively omitted pending a sentinel map.
+                raw = int.from_bytes(data[5:6], 'little', signed=True)
+                if valid_value('coolant_inlet_c', raw):
+                    self.coolant_sample = raw, stamp
         if len(data) != 32:
             return
         if address == VOLTAGE_ADDRESS:
@@ -514,13 +525,22 @@ class BatteryPublisher:
         # Rebase the base report ages to the same clock as the CAN fields.
         # Each HUD tick can carry the latest passive samples at their native cadence.
         elapsed = now - report['sampled_at']
+        pending = set(report.get('unverified_fields', ())) - NATIVE_CAN_FIELDS
+        if self.sweeps.coolant_sample is not None:
+            value, stamp = self.sweeps.coolant_sample
+            age = now - stamp
+            if 0 <= age <= CAN_COOLANT_MAX_AGE_S:
+                # Retain the v1 inlet slot for installed HUDs. This candidate
+                # has no verified sensor location or temperature calibration.
+                observed['coolant_inlet_c'] = {'value': value, 'age_s': age, 'source': 'can'}
+                pending.add('coolant_inlet_c')
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
                   for name, item in report['fields'].items() if name not in NATIVE_CAN_FIELDS}
         fields.update(observed)
         result = {**report, 'sampled_at': now, 'fields': fields}
         if observed or estimates:
             result['status'] = 'receiving'
-        pending = set(result.pop('unverified_fields', ())) - NATIVE_CAN_FIELDS
+        result.pop('unverified_fields', None)
         result.pop('can_estimates', None)
         if estimates:
             result['can_estimates'] = estimates
@@ -536,11 +556,15 @@ class BatteryPublisher:
         # window available at the original CAN age, including snapshot work.
         elapsed = sent - report['sampled_at']
         fields = report['fields']
-        expired = {name for name, ttl in NATIVE_SWEEP_MAX_AGE_S.items()
+        expired = {name for name, ttl in NATIVE_FIELD_MAX_AGE_S.items()
                    if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
         if not expired:
             return report
-        return {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
+        result = {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
+        pending = [name for name in result.pop('unverified_fields', ()) if name not in expired]
+        if pending:
+            result['unverified_fields'] = pending
+        return result
 
     def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
         if not enabled:

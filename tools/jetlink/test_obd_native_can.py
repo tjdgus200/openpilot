@@ -6,16 +6,16 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.selfdrive.carrot import obd_battery, obd_debug
-from test_obd_battery import coolant_payload, payload, response
+from test_obd_battery import payload, response
 
 
-def test_live_battery_polls_only_shared_dids_with_saved_confirmations(monkeypatch):
+def test_live_battery_polls_only_charge_did_with_saved_confirmations(monkeypatch):
   import jeepney.io.asyncio
 
   now = 100.
   commands, snapshots = [], []
   config = {'version': 1, 'address': '00:11:22:33:44:55',
-            'confirmed_fields': ['cell_voltages_v', 'module_temps_c', 'soc_percent']}
+            'confirmed_fields': ['cell_voltages_v', 'coolant_inlet_c', 'module_temps_c', 'soc_percent']}
 
   @asynccontextmanager
   async def router(_):
@@ -30,7 +30,8 @@ def test_live_battery_polls_only_shared_dids_with_saved_confirmations(monkeypatc
 
     async def command(self, command):
       commands.append(command)
-      return response({'220101': payload(), '220106': coolant_payload()}[command])
+      assert command == '220101'
+      return response(payload())
 
     async def close(self):
       return True
@@ -61,8 +62,6 @@ def test_live_battery_polls_only_shared_dids_with_saved_confirmations(monkeypatc
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(obd_battery.run())
 
-  assert set(commands) == {'220101', '220106'}
-  assert commands.count('220101') > commands.count('220106') >= 2
-  assert {'pack_voltage_v', 'pack_current_a', 'charge_mode', 'coolant_inlet_c'} <= snapshots[-1].keys()
-  assert not {'cell_voltages_v', 'module_temps_c', 'soc_percent', 'max_temp_c', 'min_temp_c',
-              'cell_delta_mv', 'pack_power_kw'} & snapshots[-1].keys()
+  assert commands == ['220101'] * 10
+  assert len(snapshots) == len(commands)
+  assert all(values.keys() == {'pack_voltage_v', 'pack_current_a', 'charge_mode'} for values in snapshots)
