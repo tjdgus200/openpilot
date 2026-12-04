@@ -2,6 +2,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from openpilot.common.pv5_parked_dashcam import SCREEN_OFF_PARAM
+
 
 CARROT_PARAM_REFRESH_INTERVAL = 0.5
 PARAM_READ_RETRY_INTERVAL = 0.05
@@ -81,6 +83,7 @@ class RealtimeUiParamSnapshot:
   record_audio: bool = False
   is_metric: bool = False
   always_on_dm: bool = False
+  pv5_dashcam_screen_off: bool = False
 
 
 def read_border_params(params, params_memory) -> BorderParamSnapshot:
@@ -111,6 +114,7 @@ def read_realtime_ui_params(params) -> RealtimeUiParamSnapshot:
     record_audio=params.get_bool("RecordAudio"),
     is_metric=params.get_bool("IsMetric"),
     always_on_dm=params.get_bool("AlwaysOnDM"),
+    pv5_dashcam_screen_off=params.get_bool(SCREEN_OFF_PARAM),
   )
 
 

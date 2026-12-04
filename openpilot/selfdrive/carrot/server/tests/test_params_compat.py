@@ -126,6 +126,21 @@ def test_unregistered_json_setting_uses_atomic_file_fallback(tmp_path, monkeypat
   assert params_service._read_param_value(stale_params, "FutureIntSetting", 0) == 42
 
 
+def test_dashcam_screen_off_toggle_persists_with_stale_native_registry(tmp_path, monkeypatch):
+  key = "Pv5DashcamScreenOff10Min"
+  setting = {"min": 0, "max": 1, "default": 0, "control": "toggle"}
+  stale_params = StaleParams(tmp_path)
+  monkeypatch.setattr(params_service, "HAS_PARAMS", True)
+  monkeypatch.setattr(params_service, "Params", lambda: stale_params)
+  monkeypatch.setattr(params_service, "UnknownKeyName", FakeUnknownKeyName)
+
+  assert params_service._read_param_value(stale_params, key, setting["default"]) == 0
+  for enabled in (True, False):
+    params_service.set_param_value(key, enabled, setting)
+    assert (tmp_path / key).read_bytes() == (b"1" if enabled else b"0")
+    assert params_service._read_param_value(stale_params, key, setting["default"]) == int(enabled)
+
+
 def test_unregistered_fallback_rejects_names_outside_settings(tmp_path, monkeypatch):
   stale_params = StaleParams(tmp_path)
   monkeypatch.setattr(params_service, "HAS_PARAMS", True)

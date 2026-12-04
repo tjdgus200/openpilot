@@ -104,6 +104,7 @@ def main_layout_module(monkeypatch):
     ),
     "openpilot.system.ui.lib.application": SimpleNamespace(gui_app=gui_app),
     "openpilot.system.ui.widgets": SimpleNamespace(Widget=Widget),
+    "openpilot.selfdrive.ui.widgets.carrot_web_dialog": SimpleNamespace(CarrotWebDialog=Placeholder),
     "openpilot.selfdrive.ui.layouts.onboarding": SimpleNamespace(OnboardingWindow=Placeholder),
   }
   for name, stub in stubs.items():
@@ -219,14 +220,15 @@ def test_border_snapshot_prepares_op_long_text_without_changing_order():
 
 
 def test_realtime_ui_snapshot_reads_all_values_once():
-  params = FakeParams({"RecordAudio": 1, "IsMetric": 1, "AlwaysOnDM": 0})
+  params = FakeParams({"RecordAudio": 1, "IsMetric": 1, "AlwaysOnDM": 0, "Pv5DashcamScreenOff10Min": 1})
 
   assert read_realtime_ui_params(params) == RealtimeUiParamSnapshot(
     record_audio=True,
     is_metric=True,
     always_on_dm=False,
+    pv5_dashcam_screen_off=True,
   )
-  assert params.calls == ["RecordAudio", "IsMetric", "AlwaysOnDM"]
+  assert params.calls == ["RecordAudio", "IsMetric", "AlwaysOnDM", "Pv5DashcamScreenOff10Min"]
 
 
 def test_pending_store_rejects_stale_screen_record_until_acknowledged():

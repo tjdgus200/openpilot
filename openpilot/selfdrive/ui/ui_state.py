@@ -8,7 +8,7 @@ from openpilot.cereal import messaging, car, log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
-from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked, charge_source_now_ns
+from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked, charge_source_now_ns, stationary_park
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh
 from openpilot.common.obd_status import ObdBadgeStatus
 from openpilot.common.swaglog import cloudlog
@@ -105,6 +105,7 @@ class UIState:
     self.ignition: bool = False
     self.recording_audio: bool = False
     self.parked_dashcam_active: bool = False
+    self.parked_dashcam_screen_off_enabled = realtime_params.pv5_dashcam_screen_off
     self.charge_dashcam_active: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
@@ -211,6 +212,7 @@ class UIState:
     self.recording_audio = self._record_audio_param and self.started
     self.is_metric = realtime_params.is_metric
     self.always_on_dm = realtime_params.always_on_dm
+    self.parked_dashcam_screen_off_enabled = realtime_params.pv5_dashcam_screen_off
 
   def _update_status(self) -> None:
     if self.started and self.sm.updated["selfdriveState"]:
@@ -305,6 +307,8 @@ class Device:
     self._interactive_timeout_callbacks: list[Callable] = []
     self._prev_timed_out = False
     self._awake: bool = True
+    self._rendering: bool = True
+    self._parked_screen_timeout = pv5_parked_dashcam.ParkedScreenTimeout()
 
     self._offroad_brightness: int = BACKLIGHT_OFFROAD
     self._last_brightness: int = 0
@@ -341,8 +345,8 @@ class Device:
     if self._interaction_time <= 0:
       self._reset_interactive_timeout()
 
+    self._update_wakefulness(pv5_critical_alert_visible)
     self._update_brightness(pv5_critical_alert_visible=pv5_critical_alert_visible)
-    self._update_wakefulness()
 
   def set_offroad_brightness(self, brightness: int | None):
     if brightness is None:
@@ -414,12 +418,30 @@ class Device:
         self._brightness_thread.start()
         self._last_brightness = brightness
 
-  def _update_wakefulness(self):
+  def _parked_dashcam_screen_due(self, *, touched: bool, critical_alert_visible: bool | None) -> bool:
+    sm = ui_state.sm
+    if (not ui_state.pv5_comma_brightness or not ui_state.parked_dashcam_screen_off_enabled
+        or not ui_state.parked_dashcam_active or touched or critical_alert_visible
+        or not stationary_park(sm['carState'])
+        or sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.normal
+        or sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none):
+      return self._parked_screen_timeout.update(0, 0)
+    # Python publishers use CLOCK_MONOTONIC. Use BOOTTIME for the lease itself
+    # so a suspend counts as a gap even if the next messages are already fresh.
+    source_now_ns = time.monotonic_ns()
+    if not pv5_parked_dashcam.monitoring_pause_allowed(sm, source_now_ns):
+      return self._parked_screen_timeout.update(0, 0)
+    oldest_ns = min(sm.logMonoTime[k] for k in ('carState', 'carControl', 'selfdriveState', 'parkedDashcamState'))
+    remaining_ns = oldest_ns + pv5_parked_dashcam.FRESH_NS - source_now_ns
+    return self._parked_screen_timeout.update(charge_source_now_ns(), remaining_ns)
+
+  def _update_wakefulness(self, pv5_critical_alert_visible: bool | None = None):
     # Handle interactive timeout
     ignition_just_turned_off = not ui_state.ignition and self._ignition
     self._ignition = ui_state.ignition
 
-    if ignition_just_turned_off or any(ev.left_down for ev in gui_app.mouse_events):
+    touched = any(ev.left_down for ev in gui_app.mouse_events)
+    if ignition_just_turned_off or touched:
       self._reset_interactive_timeout()
       self._brightness_timer = 20
 
@@ -429,14 +451,19 @@ class Device:
         callback()
     self._prev_timed_out = interaction_timeout
 
-    self._set_awake(ui_state.ignition or not interaction_timeout or PC)
+    park_screen_off = self._parked_dashcam_screen_due(touched=touched, critical_alert_visible=pv5_critical_alert_visible)
+    self._set_awake((ui_state.ignition or not interaction_timeout or PC) and not park_screen_off,
+                    render_while_off=park_screen_off and gui_app.is_recording())
 
-  def _set_awake(self, on: bool):
+  def _set_awake(self, on: bool, *, render_while_off: bool = False):
     if on != self._awake:
       self._awake = on
       cloudlog.debug(f"setting display power {int(on)}")
       HARDWARE.set_display_power(on)
-      gui_app.set_should_render(on)
+    render = on or render_while_off
+    if render != self._rendering:
+      self._rendering = render
+      gui_app.set_should_render(render)
 
 
 # Global instance

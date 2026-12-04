@@ -10,6 +10,7 @@ from hud_navi import MAP_KEY
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
+from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from cluster_battery import ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, format_pack_power_kw, remote_panel, valid_value
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
@@ -196,6 +197,14 @@ class HealthRenderer(ClusterUiRenderer):
     if snapshot is None or any(flashing_sides(warnings, signals)):
       return brightness
     received, record = snapshot
+    remaining_ns = record.get('parked_screen_off_ns')
+    if (type(remaining_ns) is int and 0 <= (now - received) * 1e9 < remaining_ns <= PARKED_FRESH_NS
+        and getattr(state, 'pv5_hud_gear', None) == 'P' and getattr(state, 'onroad', False)):
+      alert = getattr(state, 'alert', None)
+      if getattr(alert, 'status', None) == 2:
+        return 100
+      if not getattr(alert, 'size', 0):
+        return None  # The USB resolver uses this for hardware backlight off.
     parked = record.get('parked_brightness')
     if isinstance(parked, list) and len(parked) == 2:
       percent, remaining = parked

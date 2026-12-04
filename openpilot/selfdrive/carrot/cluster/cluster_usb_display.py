@@ -238,6 +238,7 @@ class TuringUsbDisplay:
         expected_product_id: int | None = None,
     ) -> None:
         self.brightness = int(clamp(brightness, 0, 100))
+        self._screen_brightness_retry = False
         self.orientation = 0
         self.display_fps = int(clamp(display_fps, 0, 255))
         self.jpeg_quality = int(clamp(jpeg_quality, 1, 95))
@@ -370,14 +371,18 @@ class TuringUsbDisplay:
 
     def set_brightness(self, brightness: int, *, force: bool = False) -> bool:
         next_brightness = int(clamp(brightness, 0, 100))
-        if next_brightness == self.brightness and not force:
+        if next_brightness == self.brightness and not force and not self._screen_brightness_retry:
             return False
-        self.brightness = next_brightness
         if self.dev is not None:
-            value = int(self.brightness / 100 * TURZX_BRIGHTNESS_COMMAND_MAX)
-            self._send_display_setting(14, "brightness", {8: value})
-            return True
-        return False
+            screen_transition = self._screen_brightness_retry or (next_brightness == 0) != (self.brightness == 0)
+            value = int(next_brightness / 100 * TURZX_BRIGHTNESS_COMMAND_MAX)
+            sent = self._send_display_setting(14, "brightness", {8: value})
+            self._screen_brightness_retry = screen_transition and not sent
+            if self._screen_brightness_retry:
+                # Keep the prior value so the regular poll retries a failed wake/off write.
+                return False
+        self.brightness = next_brightness
+        return self.dev is not None
 
     def set_orientation(self, orientation: int, *, force: bool = False) -> bool:
         if orientation not in (0, 2):
@@ -511,9 +516,9 @@ class TuringUsbDisplay:
         command_id: int,
         name: str,
         fields: dict[int, int],
-    ) -> None:
+    ) -> bool:
         with self._usb_lock:
-            self._send_optional_command(
+            synced = self._send_optional_command(
                 10,
                 "sync",
                 log=False,
@@ -521,7 +526,7 @@ class TuringUsbDisplay:
                 no_ack_drain_attempts=0,
             )
             time.sleep(USB_SETTING_SYNC_GAP_S)
-            self._send_optional_command(
+            sent = self._send_optional_command(
                 command_id,
                 name,
                 fields,
@@ -529,6 +534,7 @@ class TuringUsbDisplay:
                 no_ack_gap_s=0.0,
                 no_ack_drain_attempts=0,
             )
+            return synced and sent
 
     def _send_command(
         self,
@@ -575,7 +581,7 @@ class TuringUsbDisplay:
         log: bool = True,
         no_ack_gap_s: float = USB_COMMAND_GAP_S,
         no_ack_drain_attempts: int = 5,
-    ) -> None:
+    ) -> bool:
         try:
             self._send_command(
                 command_id,
@@ -588,6 +594,8 @@ class TuringUsbDisplay:
             )
         except RuntimeError as exc:
             print(f"Warning: optional TURZX USB {name} command skipped: {exc}")
+            return False
+        return True
 
     def _reset_and_reconnect(self) -> None:
         import usb.util

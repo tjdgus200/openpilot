@@ -585,6 +585,9 @@ def resolved_usb_brightness(
     brightness_override = getattr(renderer, "usb_brightness_setting", None)
     if brightness_override is not None:
         setting = brightness_override(state, setting)
+        if setting is None:
+            # Explicit screen-off is distinct from the saved auto setting (0).
+            return 0
         auto_enabled = auto_enabled or setting == 0
     normalized = normalize_cluster_brightness_percent(setting)
     if normalized > 0 or not auto_enabled:

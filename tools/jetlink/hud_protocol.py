@@ -143,7 +143,8 @@ class Publisher:
       if child is not None:
         child.healthy()
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
-          or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body):
+          or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
+          or b'"parked_screen_off_ns":' in body):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -175,6 +176,8 @@ class SnapshotBuilder:
     self.settings = {}
     self.steering_car_params = None
     self.parked_brightness_percent = 0
+    self.parked_screen_off_enabled = False
+    self.parked_screen_timeout = None
     self.charge_obd = ObdBadgeStatus()
     self.next_params = self.next_send = 0.
     self.target_fps, self.requested_fps = 10, 10
@@ -353,6 +356,28 @@ class SnapshotBuilder:
     remaining = (pv5_parked_dashcam.FRESH_NS - (now_ns - oldest)) / 1e9
     return [percent, remaining]
 
+  def parked_screen_off_deadline(self, sent, boot_now):
+    from openpilot.common.pv5_charge_display import stationary_park
+
+    # The monitored publishers stamp Python messages in CLOCK_MONOTONIC.
+    # Use BOOTTIME separately to detect a broken session across suspend.
+    source_now = round(sent * 1e9)
+    remaining = 0
+    if self.parked_screen_timeout is None:
+      self.parked_screen_timeout = pv5_parked_dashcam.ParkedScreenTimeout()
+    cp = self.steering_car_params
+    if (self.parked_screen_off_enabled and cp is not None and pv5_parked_dashcam.supported_for(cp)
+        and self.brightness_source_fresh('deviceState', sent, source_now, 1.) and self.sm['deviceState'].started
+        and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, source_now)
+        and stationary_park(self.sm['carState'])):
+      state = self.sm['selfdriveState']
+      oldest = min(self.sm.logMonoTime[name] for name in
+                   ('carState', 'carControl', 'selfdriveState', 'parkedDashcamState'))
+      if str(state.alertStatus) != 'critical' and str(state.alertSize) == 'none':
+        remaining = pv5_parked_dashcam.FRESH_NS - (source_now - oldest)
+    if self.parked_screen_timeout.update(boot_now, remaining):
+      return boot_now + remaining
+
   def early_bsd(self, sent):
     if not (self.sm.valid.get('carState') and self.sm.alive.get('carState') and self.sm.valid.get('carParams')):
       return None
@@ -429,6 +454,12 @@ class SnapshotBuilder:
       except Exception:
         percent = None
       self.parked_brightness_percent = percent if type(percent) is int and 1 <= percent <= 100 else 0
+      try:
+        self.parked_screen_off_enabled = self.params.get(pv5_parked_dashcam.SCREEN_OFF_PARAM) is True
+      except Exception:
+        self.parked_screen_off_enabled = False
+      if not self.parked_screen_off_enabled:
+        self.parked_screen_timeout = None
       car_params = self.settings.get('CarParams')
       if car_params != previous_car_params:
         self.steering_car_params = None
@@ -504,6 +535,10 @@ class SnapshotBuilder:
     parked_brightness = self.parked_brightness(record['sent'], charging_source_now=charging_source_now)
     if parked_brightness is not None:
       record['parked_brightness'] = parked_brightness
+    if getattr(self, 'parked_screen_off_enabled', False):
+      screen_off_deadline = self.parked_screen_off_deadline(record['sent'], source_now)
+      if screen_off_deadline is not None:
+        record['parked_screen_off_ns'] = screen_off_deadline
     # Only the advisory crosses the link, never the driver-monitoring event.
     if self.settings.get('IsOnroad') == 'MQ==':
       from openpilot.common.hud_driving_feedback import pv5_steering_warning
@@ -561,6 +596,13 @@ def age_warning_packet(body, now):
     age = age_ns / 1e9
     if type(percent) is int and 1 <= percent <= 100 and type(remaining) in (int, float) and age < remaining <= .25:
       record['parked_brightness'] = (percent, remaining - age)
+  screen_off_deadline = record.pop('parked_screen_off_ns', None)
+  if age_ns >= 0 and type(screen_off_deadline) is int:
+    from openpilot.common.pv5_charge_display import charge_source_now_ns
+    remaining = screen_off_deadline - charge_source_now_ns()
+    if 0 < remaining <= pv5_parked_dashcam.FRESH_NS:
+      # Only the relative lease crosses the link. The two hosts' clocks differ.
+      record['parked_screen_off_ns'] = remaining
   return json.dumps(record, separators=(',', ':')).encode()
 
 
@@ -649,6 +691,8 @@ def encode_snapshot(record):
     record['events'] = events
   if size > HUD_SNAPSHOT_LIMIT and 'parked_brightness' in record:
     size = without_field(record, 'parked_brightness', size)
+  if size > HUD_SNAPSHOT_LIMIT:
+    size = without_field(record, 'parked_screen_off_ns', size)
   if size > HUD_SNAPSHOT_LIMIT:
     # Keep both warnings ahead of optional display imagery. If the core is
     # still too large, drop LDW before the existing same-side BSD hint.

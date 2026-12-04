@@ -3,7 +3,6 @@ import ast
 from types import SimpleNamespace
 from pathlib import Path
 
-import usb.util
 import pytest
 
 CLUSTER_DIR = Path(__file__).resolve().parents[1] / "cluster"
@@ -28,6 +27,7 @@ def test_connection_clears_before_encoder_teardown_can_fail():
     raise RuntimeError('encoder failure')
   noop = SimpleNamespace(close=lambda: None)
   scope = dict(usb_display=SimpleNamespace(close=lambda: calls.append('display.close')),
+               usb_pipeline=None,
                _set_cluster_hud_connected=lambda value: calls.append(value),
                restore_gc_after_run=lambda _: None, previous_gc_thresholds=None,
                scheduler=SimpleNamespace(update=lambda *a, **kw: None),
@@ -68,6 +68,56 @@ def test_runtime_brightness_uses_captured_sync_then_command_14(monkeypatch):
   assert all(call[3]["expect_response"] is False for call in calls)
   assert calls[1][2] == {8: int(64 / 100 * TURZX_BRIGHTNESS_COMMAND_MAX)}
   assert display.brightness == 64
+
+
+def test_screen_off_uses_hardware_brightness_zero_and_restores_once(monkeypatch):
+  from cluster_config import normalize_cluster_brightness_percent
+
+  tree = ast.parse((CLUSTER_DIR / 'main.py').read_text(encoding='utf8'))
+  resolver = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'resolved_usb_brightness')
+  scope = dict(OpenpilotLiveSource=object, DEFAULT_USB_BRIGHTNESS=80,
+               normalize_cluster_brightness_percent=normalize_cluster_brightness_percent)
+  exec(compile(ast.Module(body=[resolver], type_ignores=[]), '<brightness>', 'exec'), scope)
+  resolve = scope['resolved_usb_brightness']
+  display, calls = recording_display(brightness=65)
+  monkeypatch.setattr('cluster_usb_display.time.sleep', lambda _: None)
+  state = SimpleNamespace(sleep=True)
+  renderer = SimpleNamespace(usb_brightness_setting=lambda state, setting: None if state.sleep else setting)
+  live_source = SimpleNamespace(screen_brightness_percent=lambda: 65)
+
+  def poll():
+    brightness = resolve(0, live_source, auto_enabled=True, renderer=renderer, state=state)
+    return display.set_brightness(brightness)
+
+  assert poll()
+  assert not poll()
+  state.sleep = False
+  assert poll()
+  assert not poll()
+  assert [call[:3] for call in calls] == [
+    (10, 'sync', None), (14, 'brightness', {8: 0}),
+    (10, 'sync', None), (14, 'brightness', {8: int(65 / 100 * TURZX_BRIGHTNESS_COMMAND_MAX)}),
+  ]
+
+
+@pytest.mark.parametrize('initial, first, retry', [(0, 65, 65), (65, 0, 65)])
+def test_failed_screen_transition_is_retried_by_the_existing_poll(monkeypatch, initial, first, retry):
+  display, calls = recording_display(brightness=initial)
+  send = display._send_command
+  monkeypatch.setattr('cluster_usb_display.time.sleep', lambda _: None)
+
+  def fail_first_brightness(command_id, name, fields=None, **kwargs):
+    result = send(command_id, name, fields, **kwargs)
+    if command_id == 14 and len(calls) == 2:
+      raise RuntimeError('transient USB write failure')
+    return result
+
+  display._send_command = fail_first_brightness
+  assert not display.set_brightness(first)
+  assert display.brightness == initial
+  assert display.set_brightness(retry)
+  assert not display.set_brightness(retry)
+  assert [call[0] for call in calls] == [10, 14, 10, 14]
 
 
 def test_runtime_orientation_uses_captured_sync_then_command_13(monkeypatch):
@@ -180,6 +230,8 @@ def test_h264_stop_uses_bounded_nonblocking_status_drain():
 
 
 def test_reconnect_does_not_reset_shared_usb_path_while_egpu_is_active(monkeypatch):
+  import usb.util
+
   display = TuringUsbDisplay()
   calls = []
 
@@ -199,6 +251,8 @@ def test_reconnect_does_not_reset_shared_usb_path_while_egpu_is_active(monkeypat
 
 
 def test_reconnect_keeps_device_reset_when_egpu_is_not_in_use(monkeypatch):
+  import usb.util
+
   display = TuringUsbDisplay()
   calls = []
 

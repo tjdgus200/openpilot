@@ -326,6 +326,13 @@ def test_parked_dashcam_trial_uses_default_off_toggle_in_pv5_menu(settings):
   pv5 = next(category for category in categories if category["id"] == "PV5")
   dashcam = next(group for group in pv5["groups"] if group["id"] == "PV5_PARKED_DASHCAM")
   assert any(PARAM in section["items"] for section in dashcam["sections"])
+  screen_off = "Pv5DashcamScreenOff10Min"
+  item = by_name[screen_off]
+  assert (item["control"], item["min"], item["max"], item["default"], item["unit"]) == ("toggle", 0, 1, 0, 1)
+  items = [name for section in dashcam["sections"] for name in section["items"]]
+  assert items[:2] == [PARAM, screen_off]
+  assert all("10" in item[field] for field in ("title", "etitle", "ctitle"))
+  assert f'{{"{screen_off}", {{PERSISTENT, BOOL, "0"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in ("Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"):
     value = by_name[name]
     assert (value["min"], value["max"], value["default"], value["unit"]) == (0, 100, 0, 1)

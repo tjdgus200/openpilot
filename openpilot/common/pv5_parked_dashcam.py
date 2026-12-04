@@ -2,9 +2,11 @@
 import os
 
 PARAM = 'PV5ParkedDashcamTrial'
+SCREEN_OFF_PARAM = 'Pv5DashcamScreenOff10Min'
 FRESH_NS = 250_000_000
 PARK_ENTRY_DELAY_NS = 10_000_000_000
 PEDAL_REARM_NS = 2_000_000_000
+SCREEN_OFF_DELAY_NS = 600_000_000_000
 
 
 def supported(replay=False):
@@ -48,6 +50,23 @@ def monitoring_pause_allowed(sm, now):
   return (recording_requested(sm, now)
           and fresh(sm.valid['parkedDashcamState'], sm.logMonoTime['parkedDashcamState'], now)
           and sm['parkedDashcamState'].inferencePaused)
+
+
+class ParkedScreenTimeout:
+  """Track continuous, fresh parked dashcam observations on an existing display loop."""
+  def __init__(self):
+    self._since = None
+    self._last = self._expires = 0
+
+  def update(self, now_ns, remaining_ns):
+    if not 0 < remaining_ns <= FRESH_NS:
+      self._since = None
+      return False
+    if self._since is None or not self._last <= now_ns < self._expires:
+      self._since = now_ns
+    self._last = now_ns
+    self._expires = now_ns + remaining_ns
+    return now_ns - self._since >= SCREEN_OFF_DELAY_NS
 
 
 def monitoring_ready(sm, now, after):

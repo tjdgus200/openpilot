@@ -703,7 +703,7 @@
           "ko": "P단 대시캠",
           "en": "Parked Dashcam",
           "zh": "驻车记录",
-          "params": ["PV5ParkedDashcamTrial", "Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"]
+          "params": ["PV5ParkedDashcamTrial", "Pv5DashcamScreenOff10Min", "Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"]
         },
         {
           "id": "PV5_CAMERA",
@@ -3514,6 +3514,23 @@
       "unit": 1,
       "control": "toggle",
       "risk": "high"
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5DashcamScreenOff10Min",
+      "title": "P단 대시캠 10분 후 화면 끄기",
+      "descr": "P단 대시캠이 10분간 계속 작동하면 콤마와 Jetson HUD 화면을 끕니다. 녹화는 계속되며, 대시캠 모드에서 나오거나 이 설정을 끄면 화면이 다시 켜집니다.",
+      "egroup": "PV5",
+      "etitle": "Turn Off Dashcam Displays After 10 Minutes",
+      "edescr": "Turns off the comma and Jetson HUD displays after 10 continuous minutes in Parked Dashcam mode. Recording continues. The displays turn back on when Parked Dashcam mode ends or this setting is turned off.",
+      "cgroup": "PV5",
+      "ctitle": "驻车记录 10 分钟后关闭屏幕",
+      "cdescr": "驻车记录模式持续运行 10 分钟后关闭 comma 和 Jetson HUD 屏幕，录像继续。退出驻车记录模式或关闭此设置后，屏幕重新点亮。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     },
     {
       "group": "PV5",

@@ -2,6 +2,7 @@ import ast
 import sys
 import time
 from collections import UserDict
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,8 @@ import pytest
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.jetlink_status import jetson_connection_state
+from openpilot.common import pv5_parked_dashcam
+from openpilot.common.pv5_charge_display import stationary_park
 from openpilot.selfdrive.ui.carrot_param_cache import TimedSnapshotCache
 
 
@@ -219,3 +222,111 @@ def test_backlight_retries_latest_target_after_busy_write(backlight_writer):
   update(True)
   complete()
   assert commands[-1] == 0 and not live
+
+
+@pytest.fixture
+def parked_screen(ui_state_tree):
+  clock = SimpleNamespace(now_ns=1_000_000_000, suspend_ns=0)
+  state = SimpleNamespace(alertStatus='normal', alertSize='none', parkedDashcamRequested=True,
+                          enabled=False, active=False, state='disabled')
+  car = SimpleNamespace(gearShifter='park', canValid=True, canTimeout=False, gasPressed=False, stockAeb=False,
+                        cruiseState=SimpleNamespace(enabled=False), standstill=True, vEgo=0., vEgoRaw=0.)
+  sm = UserDict(carState=car, selfdriveState=state, parkedDashcamState=SimpleNamespace(inferencePaused=True),
+                carControl=SimpleNamespace(enabled=False, latActive=False, longActive=False))
+  sm.valid = dict.fromkeys(sm, True)
+  sm.logMonoTime = dict.fromkeys(sm, clock.now_ns)
+  ui = SimpleNamespace(ignition=True, sm=sm, parked_dashcam_active=True, pv5_comma_brightness=True,
+                       parked_dashcam_screen_off_enabled=True, charge_dashcam_active=True)
+  power, render = [], []
+  gui = SimpleNamespace(target_fps=20, big_ui=lambda: True, mouse_events=[], is_recording=lambda: False,
+                        set_should_render=render.append)
+  env = {
+    'BACKLIGHT_OFFROAD': 50, 'FirstOrderFilter': FirstOrderFilter, 'Callable': Callable,
+    'gui_app': gui, 'threading': SimpleNamespace(Thread=object), 'PC': False, 'ui_state': ui,
+    'time': SimpleNamespace(monotonic=lambda: clock.now_ns / 1e9, monotonic_ns=lambda: clock.now_ns),
+    'charge_source_now_ns': lambda: clock.now_ns + clock.suspend_ns,
+    'HARDWARE': SimpleNamespace(set_display_power=power.append), 'cloudlog': SimpleNamespace(debug=lambda _: None),
+    'pv5_parked_dashcam': pv5_parked_dashcam, 'stationary_park': stationary_park,
+    'log': SimpleNamespace(SelfdriveState=SimpleNamespace(AlertStatus=SimpleNamespace(normal='normal'),
+                                                         AlertSize=SimpleNamespace(none='none'))),
+  }
+  cls = next(n for n in ui_state_tree.body if isinstance(n, ast.ClassDef) and n.name == 'Device')
+  exec(compile(ast.Module(body=[cls], type_ignores=[]), str(UI_STATE_PATH), 'exec'), env)
+  dev = env['Device']()
+  dev._update_brightness = lambda **_: None
+
+  def step(delta_ns=125_000_000, *, stale=(), critical_visible=False, suspend_ns=0):
+    clock.now_ns += delta_ns
+    clock.suspend_ns += suspend_ns
+    for source in sm.keys() - set(stale):
+      sm.logMonoTime[source] = clock.now_ns
+    dev.update(pv5_critical_alert_visible=critical_visible)
+
+  def reach_timeout(*, include_boundary=True):
+    step(0)
+    for _ in range(4799):
+      step()
+    assert dev.awake
+    if include_boundary:
+      step()
+
+  return ui, dev, gui, power, render, step, reach_timeout
+
+
+def test_parked_screen_power_off_at_ten_minutes_with_touch_rearm(parked_screen):
+  _, dev, gui, power, render, step, reach_timeout = parked_screen
+  reach_timeout(include_boundary=False)
+  step(124_999_999)
+  assert dev.awake and power == []
+  step(1)
+  assert not dev.awake and power == [False] and render == [False]
+  gui.mouse_events = [SimpleNamespace(left_down=True)]
+  step()
+  assert dev.awake and power == [False, True] and render == [False, True]
+  gui.mouse_events.clear()
+  step()
+  assert dev.awake
+
+
+@pytest.mark.parametrize('wake', ['disabled', 'drive', 'unknown', 'moving', 'stale', 'no_ack', 'critical', 'prompt', 'clock_gap',
+                                  'suspend'])
+def test_parked_screen_wakes_and_restarts_on_lost_confirmation_or_alert(parked_screen, wake):
+  ui, dev, _, power, _, step, reach_timeout = parked_screen
+  reach_timeout()
+  assert not dev.awake
+  if wake == 'disabled':
+    ui.parked_dashcam_screen_off_enabled = False
+  elif wake in ('drive', 'unknown'):
+    ui.sm['carState'].gearShifter = wake
+  elif wake == 'moving':
+    ui.sm['carState'].vEgoRaw = .2
+  elif wake == 'no_ack':
+    ui.sm['parkedDashcamState'].inferencePaused = False
+  elif wake == 'critical':
+    ui.sm['selfdriveState'].alertStatus = 'critical'
+  elif wake == 'prompt':
+    ui.sm['selfdriveState'].alertSize = 'mid'
+  step(250_000_000 if wake in ('stale', 'clock_gap') else 125_000_000,
+       stale=('carState',) if wake == 'stale' else (), suspend_ns=10_000_000_000 if wake == 'suspend' else 0)
+  assert dev.awake and power == [False, True]
+
+
+@pytest.mark.parametrize('reason', ['other_car', 'charge_only'])
+def test_parked_screen_leaves_panel_on_outside_supported_mode(parked_screen, reason):
+  ui, dev, _, power, _, step, reach_timeout = parked_screen
+  if reason == 'other_car':
+    ui.pv5_comma_brightness = False
+  else:
+    ui.parked_dashcam_active = False  # Charging display alone has no parked dashcam ACK.
+  reach_timeout()
+  assert dev.awake and power == []
+
+
+def test_parked_screen_preserves_active_ui_recording(parked_screen):
+  _, dev, gui, power, render, step, reach_timeout = parked_screen
+  gui.is_recording = lambda: True
+  reach_timeout()
+  assert not dev.awake and power == [False] and render == []
+  gui.is_recording = lambda: False
+  step()
+  assert not dev.awake and power == [False] and render == [False]
