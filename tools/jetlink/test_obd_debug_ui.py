@@ -123,6 +123,8 @@ def test_active_full_screen_diagnostic_bypasses_normal_hud_paint_only(variant):
   state, rect = object(), object()
   env = {'rl': NS(Rectangle=object), 'ui_state': state}
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), env)
-  renderer = NS(_font_semi_bold='font', _obd_debug=NS(draw=lambda *args: calls.append(args) or True))
+  renderer = NS(_clean_layout=None, _font_semi_bold='font',
+                _obd_debug=NS(draw=lambda *args: calls.append(args) or True),
+                _driving_feedback=NS(popup_slide=NS(reset=lambda: calls.append('reset'))))
   env['_render'](renderer, rect)
-  assert calls == [(rect, 'font', state)]
+  assert calls == [(rect, 'font', state), 'reset']

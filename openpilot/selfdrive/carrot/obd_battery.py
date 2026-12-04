@@ -28,6 +28,8 @@ RETRY_INTERVAL = 0.1
 ATTEMPT_TIMEOUT = 60.0
 REQUEST_GAP_MIN = 0.05
 REQUEST_GAP_MAX = 0.5
+PV5_LIVE_COMMANDS = ('220101', '220106')
+PV5_LIVE_FIELDS = frozenset(('pack_voltage_v', 'pack_current_a', 'charge_mode', 'coolant_inlet_c'))
 FIELDS = frozenset(('max_temp_c', 'min_temp_c', 'pack_power_kw', 'cell_delta_mv', 'coolant_inlet_c',
                     'soc_percent', 'thermal_mode', 'temp_change_5min_c', 'pack_voltage_v', 'pack_current_a',
                     'charge_mode', 'cell_voltages_v', 'module_temps_c'))
@@ -190,6 +192,14 @@ def prefixed_tail_reply(reply, command):
           and tuple(frame[0] for frame in frames) == (0x26, 0x10, 0x21, 0x22, 0x23, 0x24))
 
 
+def pack_electrical_metrics(data):
+  current = int.from_bytes(data[10:12], 'big', signed=True) / 10
+  voltage = int.from_bytes(data[12:14], 'big') / 10
+  if 150 <= voltage <= 550 and -1000 <= current <= 1000:
+    return {'pack_voltage_v': voltage, 'pack_current_a': current}
+  return {}
+
+
 def candidate_metrics(payload):
   """0101 data offsets exclude 62 01 01. Never substitute coolant/SOC meanings.
 
@@ -199,16 +209,15 @@ def candidate_metrics(payload):
   if len(payload) != 62 or payload[:3] != b'\x62\x01\x01':
     raise ValueError('payload layout')
   data = payload[3:]
-  current = int.from_bytes(data[10:12], 'big', signed=True) / 10
-  voltage = int.from_bytes(data[12:14], 'big') / 10
+  electrical = pack_electrical_metrics(data)
   maximum = int.from_bytes(data[14:15], 'big', signed=True)
   minimum = int.from_bytes(data[15:16], 'big', signed=True)
   high, low = data[23] / 50, data[25] / 50
   result = {}
   if -40 <= minimum <= maximum <= 90:
     result.update(max_temp_c=maximum, min_temp_c=minimum)
-  if 150 <= voltage <= 550 and -1000 <= current <= 1000:
-    result['pack_power_kw'] = voltage * current / 1000
+  if electrical:
+    result['pack_power_kw'] = electrical['pack_voltage_v'] * electrical['pack_current_a'] / 1000
   if 2.0 <= low <= high <= 4.5:
     result['cell_delta_mv'] = round((high - low) * 1000, 3)
   return {name: value for name, value in result.items() if valid_value(name, value)}
@@ -286,7 +295,8 @@ class MetricPoller:
   """One sequential request stream; fixed-size values and per-field timestamps."""
   def __init__(self, details=False):
     self.values, self.observed = {}, {}
-    self.due = dict.fromkeys(('220101', '220105', '220106'), 0.)
+    self.core_commands = ('220101', '220105', '220106')
+    self.due = dict.fromkeys(self.core_commands, 0.)
     self.last_core = None
     self.power_limited = False
     self.first_temperature_page = None
@@ -354,7 +364,7 @@ class MetricPoller:
     return True, value
 
   def next_core(self, now):
-    ready = [cmd for cmd in self.due if now >= max(self.due[cmd], self.retry_at.get(cmd, 0.))]
+    ready = [cmd for cmd in self.core_commands if now >= max(self.due[cmd], self.retry_at.get(cmd, 0.))]
     others = [cmd for cmd in ready if cmd != '220101']
     # Power first, but a slow power transaction cannot starve every other DID.
     if '220101' in ready and (self.last_core != '220101' or not self.power_limited or not others):
@@ -373,7 +383,7 @@ class MetricPoller:
 
   def delay(self, link):
     now = time.monotonic()
-    next_due = min(max(due, self.retry_at.get(cmd, 0.)) for cmd, due in self.due.items())
+    next_due = min(max(self.due[cmd], self.retry_at.get(cmd, 0.)) for cmd in self.core_commands)
     if self.details and self.cells_allowed:
       next_due = min(next_due, self.cell_due(now, getattr(link, 'next_request', 0.)))
     # Sleep to the next opportunity, not a fixed half-second after a group.
@@ -412,20 +422,19 @@ class MetricPoller:
     attempted, reply = await self.read(link, command)
     self.read_seconds = max(0., time.monotonic() - stamp)
     if command in self.due:
+      collect_legacy_battery = '220105' in self.core_commands
       self.last_core = command
       self.due[command] = stamp + (POWER_PERIOD if command == '220101' else PERIOD)
       if command == '220101':
         self.power_limited = max(time.monotonic() + REQUEST_GAP_MIN, getattr(link, 'next_request', 0.)) >= self.due[command]
-        self.first_temperature_page = (stamp, reply) if reply is not None else None
+        self.first_temperature_page = (stamp, reply) if collect_legacy_battery and reply is not None else None
       if reply is not None:
         if command == '220101':
-          values = candidate_metrics(reply) | charge_candidate(reply)
-          fields = ('pack_power_kw', 'max_temp_c', 'min_temp_c', 'cell_delta_mv',
-                    'pack_voltage_v', 'pack_current_a', 'charge_mode')
-          if 'pack_power_kw' in values:
-            data = reply[3:]
-            values.update(pack_voltage_v=int.from_bytes(data[12:14], 'big') / 10,
-                          pack_current_a=int.from_bytes(data[10:12], 'big', signed=True) / 10)
+          values = charge_candidate(reply) | pack_electrical_metrics(reply[3:])
+          fields = ('pack_voltage_v', 'pack_current_a', 'charge_mode')
+          if collect_legacy_battery:
+            values.update(candidate_metrics(reply))
+            fields += ('pack_power_kw', 'max_temp_c', 'min_temp_c', 'cell_delta_mv')
         elif command == '220105':
           values, fields = soc_candidate(reply), ('soc_percent',)
           first = self.first_temperature_page
@@ -795,11 +804,9 @@ async def run():
           try:
             await link.connect()
             poller = MetricPoller()
-            details = 'charge_mode' in (confirmed | CHARGING_PREVIEW_FIELDS)
-            monitor = None
-            if details:
-              monitor = vehicle_monitor()
-              poller.details = True
+            # Native CAN supplies SOC, module temperatures and cell voltages.
+            # Keep ordinary BLE requests for charge state, pack V/A and coolant.
+            poller.core_commands = PV5_LIVE_COMMANDS
             publish = metric_publisher(address, confirmed, identity, link, poller, startup_timeout)
             # Configuration is immutable for this session. A config change causes
             # a clean reconnect before any further poll or publication.
@@ -813,9 +820,8 @@ async def run():
                 await obd_debug.switch_mode(link, requested, allowed)
                 lease = requested
                 poller = MetricPoller() if lease is None else obd_debug.Poller(lease, identity, allowed)
-                monitor = vehicle_monitor() if details and lease is None else None
                 if lease is None:
-                  poller.details = details
+                  poller.core_commands = PV5_LIVE_COMMANDS
                   publish = metric_publisher(address, confirmed, identity, link, poller, startup_timeout)
                 write_snapshot('waiting_data' if lease is None else 'diagnostic', identity=identity)
               try:
@@ -824,8 +830,6 @@ async def run():
                     write_snapshot('diagnostic_receiving' if poller.last_valid is not None else 'diagnostic',
                                    identity=identity, observed_at=poller.last_valid)
                     startup_timeout.reschedule(None)
-                elif monitor is not None:
-                  await poller.poll(link, parked=lambda monitor=monitor: current_stopped_state(monitor), publish=publish)
                 else:
                   await poller.poll(link, publish=publish)
               except obd_debug.ModeChanged:

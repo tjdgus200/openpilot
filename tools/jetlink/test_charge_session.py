@@ -215,6 +215,39 @@ def test_parked_overview_keeps_original_temperature_source(monkeypatch):
   assert [t for t in texts if t.endswith('°C') and t != '--°C'] == ['68°C', '60°C', 'Spread 8°C']
 
 
+def test_layout8_temperature_text_follows_native_pages_even_when_obd_disagrees(monkeypatch):
+  import json
+  import cluster_renderer as renderer
+  from cluster_live import standby_state
+  from hud_battery import BatteryPublisher, BatterySweeps
+  from test_hud_can_cells import temp_page
+
+  publisher = BatteryPublisher()
+  publisher.sweeps = BatterySweeps(90.)
+  publisher.sweeps.feed(temp_page(1, (1700,) * 13), 99.)
+  ui = renderer.ClusterUiRenderer(language='en', screen_mode=8)
+  texts = []
+  ui._draw_text = lambda text, *args, **kwargs: texts.append(text)
+  ui._rounded_rect = lambda *args: None
+  ui._ellipsize_text = lambda text, *args: text
+  monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *args: None)
+
+  def draw(now):
+    texts.clear()
+    aux = packet_from_metrics({'max_temp_c': (56, now), 'min_temp_c': (42, now)}, now)
+    packet = publisher._with_can_battery(aux, now)
+    wire = json.loads(json.dumps({'sent': now, 'battery_hud': packet}))
+    ui._draw_battery_panel(replace(standby_state(), battery=remote_panel((500., wire), 500.01)))
+    return tuple(texts)
+
+  assert 'Spread --°C' in draw(99.2)
+  publisher.sweeps.feed(temp_page(14, (1400, 2300)), 99.6)
+  fresh = draw(99.8)
+  assert {'14°C', '23°C', 'Spread 9°C'} <= set(fresh)
+  assert '56°C' not in fresh and '42°C' not in fresh
+  assert 'Spread --°C' in draw(102.)
+
+
 def test_session_totals_use_observation_time_and_capture_subsecond_peak():
   tracker = ChargeSession()
   initial = start(tracker)

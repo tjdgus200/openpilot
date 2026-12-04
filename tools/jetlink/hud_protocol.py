@@ -259,6 +259,12 @@ class SnapshotBuilder:
       vehicle = cp.carFingerprint
       live_pv5 = (vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False
                   and getattr(self.sm, 'valid', {}).get('carParams') is True)
+      if details and vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False and not live_pv5:
+        # A temporary loss of vehicle identity must not switch the display
+        # to the auxiliary temperature readings or carry a previous CAN sweep.
+        if self.battery is not None and self.battery.vehicle is not None:
+          self.battery.close(keep_can=True)
+        return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
       power_only = live_pv5 and mode not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI) and not details
       if not (details or power_only):
         if self.battery is not None and self.battery.vehicle is not None:
@@ -439,6 +445,8 @@ class SnapshotBuilder:
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
     if battery is not None:
+      if self.battery is not None:
+        battery = self.battery.prepare_for_send(battery, record['sent'])
       parked = battery_parked(self.sm, record['sent'])
       record['battery_hud'] = battery if parked is None else {**battery, 'parked': parked}
     parked_brightness = self.parked_brightness(record['sent'])

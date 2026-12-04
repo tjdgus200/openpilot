@@ -1,8 +1,9 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages, module temperatures, pack power and displayed 0x235 SOC come from
-receive-only CAN broadcasts. Optional scalar UDS replies still require a validated
-profile; the worker sends no diagnostic requests or flow control.
+PV5 cell voltages, module temperatures, their derived statistics, pack power and
+displayed 0x235 SOC come from receive-only CAN broadcasts. Optional scalar UDS
+replies still require a validated profile; the worker sends no diagnostic requests
+or flow control.
 A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
 worker itself never opens Bluetooth or issues diagnostic requests.
 """
@@ -21,6 +22,8 @@ MAX_SIGNALS = 16
 MAX_MESSAGE_BYTES = 1024
 REPORT_INTERVAL_S = 1.0
 POWER_INTERVAL_S = 0.5
+# Match the existing v1 remote_panel receipt cache lifetime.
+HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
 VOLTAGE_ADDRESS = 0x120
 CURRENT_SOC_ADDRESS = 0x2FA
@@ -34,6 +37,17 @@ CAN_CURRENT_LIMIT_DECIAMPS = 10000
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
 TEMP_MAX_PAGE_GAP_S = 0.85
+NATIVE_CAN_FIELDS = frozenset((
+    'cell_voltages_v', 'cell_delta_mv', 'module_temps_c', 'max_temp_c', 'min_temp_c',
+    'soc_percent', 'pack_power_kw', 'temp_change_5min_c',
+))
+NATIVE_SWEEP_MAX_AGE_S = {
+    'cell_voltages_v': CAN_CELL_VOLTAGES_MAX_AGE_S,
+    'cell_delta_mv': CAN_CELL_VOLTAGES_MAX_AGE_S,
+    'module_temps_c': CAN_MODULE_TEMPS_MAX_AGE_S,
+    'max_temp_c': CAN_MODULE_TEMPS_MAX_AGE_S,
+    'min_temp_c': CAN_MODULE_TEMPS_MAX_AGE_S,
+}
 SOURCE_LIMITS = {
     'pack_voltage_v': (0.0, 1500.0), 'pack_current_a': (-2000.0, 2000.0),
     'max_cell_v': (0.0, 5.0), 'min_cell_v': (0.0, 5.0),
@@ -227,6 +241,7 @@ class BatterySweeps:
         self.first_stamp = None
         self.pages = {}
         self.cell_sample = None
+        self.cell_delta_mv = None
         self.temp_first = None
         self.temp_sample = None
         self.temp_interrupted = False
@@ -315,10 +330,11 @@ class BatterySweeps:
             self.first_stamp = None
             self.pages.clear()
             return
-        self.pages[start] = tuple(value / 1000 for value in cells_mv)
+        self.pages[start] = cells_mv
         if len(self.pages) == len(CELL_STARTS):
             cells = tuple(value for page in sorted(self.pages) for value in self.pages[page])
-            self.cell_sample = cells, self.first_stamp, stamp
+            self.cell_sample = tuple(value / 1000 for value in cells), self.first_stamp, stamp
+            self.cell_delta_mv = max(cells) - min(cells)
             self.first_stamp = None
             self.pages.clear()
 
@@ -349,8 +365,8 @@ class BatterySweeps:
             self.temp_interrupted = False
 
     def fresh_temperature_source(self, now):
-        # Keep the legacy last-complete array's lifetime while removing its
-        # CAN header eligibility if the latest attempted sweep was interrupted.
+        # An interrupted sweep disqualifies the last pair as a current
+        # temperature source. The detail chart may still show the aged pair.
         if self.temp_first is not None and now - self.temp_first[1] > TEMP_MAX_PAGE_GAP_S:
             self.temp_first = None
             self.temp_interrupted = True
@@ -473,7 +489,7 @@ class BatteryPublisher:
         return clock() if self.sweeps is not None and clock is not None else now
 
     def _with_can_battery(self, report, now):
-        if self.sweeps is None:
+        if self.sweeps is None or self.sweeps.power_only:
             return report
         estimates = packet_from_metrics(self.sweeps.scalar_samples, now).get('can_estimates')
         observed = {}
@@ -482,28 +498,49 @@ class BatteryPublisher:
             if sample is not None:
                 values, first, last = sample
                 ttl = CAN_MODULE_TEMPS_MAX_AGE_S if name == 'module_temps_c' else CAN_CELL_VOLTAGES_MAX_AGE_S
-                if 0 <= now - last <= now - first <= ttl:
-                    item = {'value': values, 'age_s': now - first}
-                    if name == 'cell_voltages_v' or self.sweeps.fresh_temperature_source(now):
-                        item['source'] = 'can'
-                    observed[name] = item
-        if not observed and not estimates:
-            return report
+                if not 0 <= now - last <= now - first <= ttl:
+                    continue
+                item = {'value': values, 'age_s': now - first}
+                observed[name] = item
+                if name == 'cell_voltages_v':
+                    item['source'] = 'can'
+                    observed['cell_delta_mv'] = {**item, 'value': self.sweeps.cell_delta_mv}
+                elif self.sweeps.fresh_temperature_source(now):
+                    item['source'] = 'can'
+                    observed['max_temp_c'] = {**item, 'value': max(values)}
+                    observed['min_temp_c'] = {**item, 'value': min(values)}
+        # Only native CAN supplies these fields on screen 8. An absent or
+        # expired broadcast must not bring a BLE or UDS sample back into view.
         # Rebase the base report ages to the same clock as the CAN fields.
         # Each HUD tick can carry the latest passive samples at their native cadence.
         elapsed = now - report['sampled_at']
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
-                  for name, item in report['fields'].items()}
+                  for name, item in report['fields'].items() if name not in NATIVE_CAN_FIELDS}
         fields.update(observed)
         result = {**report, 'sampled_at': now, 'fields': fields}
-        if observed:
+        if observed or estimates:
             result['status'] = 'receiving'
-        pending = set(result.pop('unverified_fields', ())) - observed.keys()
+        pending = set(result.pop('unverified_fields', ())) - NATIVE_CAN_FIELDS
+        result.pop('can_estimates', None)
         if estimates:
             result['can_estimates'] = estimates
         if pending:
             result['unverified_fields'] = sorted(pending)
         return result
+
+    def prepare_for_send(self, report, sent):
+        if self.sweeps is None or self.sweeps.power_only:
+            return report
+        # The installed v1 renderer can retain a received frame for 0.5s
+        # and uses a longer generic TTL for these fields. Leave that receipt
+        # window available at the original CAN age, including snapshot work.
+        elapsed = sent - report['sampled_at']
+        fields = report['fields']
+        expired = {name for name, ttl in NATIVE_SWEEP_MAX_AGE_S.items()
+                   if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
+        if not expired:
+            return report
+        return {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
 
     def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
         if not enabled:

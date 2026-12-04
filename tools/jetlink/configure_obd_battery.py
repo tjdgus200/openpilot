@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from openpilot.selfdrive.carrot.obd_battery import (CONFIG, SNAPSHOT, FIELDS, DISPLAY_PREVIEW_FIELDS,
+from openpilot.selfdrive.carrot.obd_battery import (CONFIG, SNAPSHOT, FIELDS, PV5_LIVE_FIELDS,
                                                   config_id, configuration, read_json)
 
 
@@ -25,9 +25,9 @@ def save(value):
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   sub = parser.add_subparsers(dest='action', required=True)
-  enable = sub.add_parser('enable', help='enable candidate collection; HUD fields remain blank until confirmed')
+  enable = sub.add_parser('enable', help='enable BLE charge state, pack voltage/current and coolant observations')
   enable.add_argument('--address', required=True)
-  sub.add_parser('status', help='show fresh candidate values and confirmation state, without raw replies')
+  sub.add_parser('status', help='show fresh BLE candidates and confirmation state; native CAN fields are separate')
   sub.add_parser('disable', help='disable this reader; leave all other Bluetooth users unchanged')
   confirm = sub.add_parser('confirm', help='only after independent PV5 field/sign comparison')
   confirm.add_argument('--fields', required=True, nargs='+', choices=sorted(FIELDS))
@@ -57,7 +57,7 @@ def main():
       fresh = record.get('config_id') == identity and 0 <= age <= 5 and record.get('state') == 'receiving'
       print(json.dumps({'state': record.get('state'), 'fresh': fresh,
                         'candidate_values_NOT_YET_CALIBRATED': record.get('candidates', {}) if fresh else {},
-                        'enabled_unverified_display_fields': sorted(DISPLAY_PREVIEW_FIELDS - set(value['confirmed_fields'])),
+                        'enabled_unverified_display_fields': sorted(PV5_LIVE_FIELDS - set(value['confirmed_fields'])),
                         'confirmed_fields': value['confirmed_fields']}, ensure_ascii=True))
     except (OSError, ValueError, KeyError, TypeError):
       print('WAITING: no readable fresh snapshot')
