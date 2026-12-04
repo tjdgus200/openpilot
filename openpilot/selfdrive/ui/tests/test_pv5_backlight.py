@@ -288,6 +288,58 @@ def test_parked_screen_power_off_at_ten_minutes_with_touch_rearm(parked_screen):
   assert dev.awake
 
 
+def test_deep_park_screen_uses_manager_timeout_and_wakes_for_alerts(parked_screen):
+  ui, dev, gui, power, render, step, _ = parked_screen
+  step(0)
+  ui.parked_dashcam_screen_off_enabled = ui.parked_dashcam_active = False
+  ui.park_telemetry_only = True
+  gui.is_recording = lambda: True
+  step(11_000_000_000)
+  assert not dev.awake and power == [False] and render == [False]
+  gui.mouse_events = [SimpleNamespace(left_down=True)]
+  step()
+  gui.mouse_events = []
+  step()
+  assert dev.awake
+  step(11_000_000_000)
+  assert not dev.awake
+  ui.sm['selfdriveState'].alertSize = 'small'
+  ui.sm['selfdriveState'].alertType = 'overheat/permanent'
+  step()
+  assert dev.awake
+  ui.sm['selfdriveState'].alertType = 'dashcamMode/permanent'
+  step()
+  assert not dev.awake
+  ui.park_telemetry_only = False
+  step()
+  assert dev.awake
+
+
+def test_deep_park_requires_manager_and_independent_vehicle_evidence(parked_screen):
+  ui, _, _, _, _, _, _ = parked_screen
+  sm = ui.sm
+  now = sm.logMonoTime['selfdriveState']
+  sm['managerState'] = SimpleNamespace(pv5ParkTelemetryOnly=True)
+  sm['selfdriveState'].parkedDashcamBlocking = True
+  sm.valid['managerState'] = True
+  sm.logMonoTime['managerState'] = now
+  assert pv5_parked_dashcam.telemetry_only_requested(sm, now)
+  sm['carState'].vEgoRaw = .03
+  assert not pv5_parked_dashcam.telemetry_only_requested(sm, now)
+  sm['carState'].vEgoRaw = 0.
+  sm['carControl'].latActive = True
+  assert not pv5_parked_dashcam.telemetry_only_requested(sm, now)
+  sm['carControl'].latActive = False
+  sm['selfdriveState'].alertStatus = 'critical'
+  assert not pv5_parked_dashcam.telemetry_only_requested(sm, now)
+  sm['selfdriveState'].alertStatus = 'normal'
+  sm['managerState'] = SimpleNamespace()
+  assert not pv5_parked_dashcam.telemetry_only_requested(sm, now)
+  sm['managerState'].pv5ParkTelemetryOnly = True
+  sm.logMonoTime['managerState'] = now + 1
+  assert not pv5_parked_dashcam.telemetry_only_requested(sm, now)
+
+
 @pytest.mark.parametrize('wake', ['disabled', 'drive', 'unknown', 'moving', 'stale', 'no_ack', 'critical', 'prompt', 'clock_gap',
                                   'suspend'])
 def test_parked_screen_wakes_and_restarts_on_lost_confirmation_or_alert(parked_screen, wake):

@@ -105,6 +105,7 @@ class UIState:
     self.ignition: bool = False
     self.recording_audio: bool = False
     self.parked_dashcam_active: bool = False
+    self.park_telemetry_only = False
     self.parked_dashcam_screen_off_enabled = realtime_params.pv5_dashcam_screen_off
     self.charge_dashcam_active: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
@@ -160,6 +161,11 @@ class UIState:
     self.sm.update(0)
     self._update_state()
     self._update_status()
+    self.park_telemetry_only = (
+      self.started and self.pv5_comma_brightness and pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
+    )
+    if self.park_telemetry_only:
+      self.recording_audio = False
     self.parked_dashcam_active = (
       self.started and self.CP is not None and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
       and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, time.monotonic_ns())
@@ -420,11 +426,16 @@ class Device:
 
   def _parked_dashcam_screen_due(self, *, touched: bool, critical_alert_visible: bool | None) -> bool:
     sm = ui_state.sm
+    if getattr(ui_state, 'park_telemetry_only', False):
+      # The manager already measured the 10 minutes. Touch wakes the display
+      # for its normal interactive window without starting the cameras.
+      self._parked_screen_timeout.update(0, 0)
+      return (not touched and not critical_alert_visible and time.monotonic() > self._interaction_time
+              and pv5_parked_dashcam.quiet_park_notice(sm['selfdriveState']))
     if (not ui_state.pv5_comma_brightness or not ui_state.parked_dashcam_screen_off_enabled
         or not ui_state.parked_dashcam_active or touched or critical_alert_visible
         or not stationary_park(sm['carState'])
-        or sm['selfdriveState'].alertStatus != log.SelfdriveState.AlertStatus.normal
-        or sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none):
+        or not pv5_parked_dashcam.quiet_park_notice(sm['selfdriveState'])):
       return self._parked_screen_timeout.update(0, 0)
     # Python publishers use CLOCK_MONOTONIC. Use BOOTTIME for the lease itself
     # so a suspend counts as a gap even if the next messages are already fresh.
@@ -453,7 +464,7 @@ class Device:
 
     park_screen_off = self._parked_dashcam_screen_due(touched=touched, critical_alert_visible=pv5_critical_alert_visible)
     self._set_awake((ui_state.ignition or not interaction_timeout or PC) and not park_screen_off,
-                    render_while_off=park_screen_off and gui_app.is_recording())
+                    render_while_off=park_screen_off and not getattr(ui_state, 'park_telemetry_only', False) and gui_app.is_recording())
 
   def _set_awake(self, on: bool, *, render_while_off: bool = False):
     if on != self._awake:

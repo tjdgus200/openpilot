@@ -247,7 +247,7 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   process = UserDict(carControl=control(), controlsState=NS(pv5SteeringZeroWaiting=False),
                      deviceState=NS(started=True), parkedDashcamState=NS(inferencePaused=False),
                      modelV2=NS(timestampEof=0), longitudinalPlan=NS(modelMonoTime=0),
-                     livePose=NS(inputsOK=True, sensorsOK=True, posenetOK=True),
+                     livePose=NS(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=0),
                      driverMonitoringState=NS(dm2Disabled=False, cameraUnavailable=False, cameraFrameMonoTime=0))
   process.all_checks = lambda services: True
   process.valid = dict.fromkeys(process, True)
@@ -306,6 +306,9 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   process.logMonoTime['driverMonitoringState'] = fresh_model+TICK
   process['driverMonitoringState'].cameraFrameMonoTime = fresh_model
   tick(fresh_model+2*TICK)
+  assert events.names == ['existing_alert','initializing']
+  process['livePose'].timestamp = fresh_model
+  tick(fresh_model+2*TICK+1)
   assert events.names == ['existing_alert']
   assert st.parked_dashcam.last_resume == resume
   steering_wait = fresh_model+3*TICK
@@ -336,6 +339,37 @@ def test_monitoring_never_pauses_in_drive_or_on_stale_road_confirmation():
   sm.logMonoTime['parkedDashcamState'] = 2*TICK
   sm['carState'].gearShifter = 'drive'
   assert not park.monitoring_pause_allowed(sm, 2*TICK)
+
+
+def test_camera_loss_is_expected_only_with_live_park_and_manager_approval():
+  import ast
+  from collections import UserDict
+  from pathlib import Path
+
+  path = Path(__file__).resolve().parents[1] / 'selfdrived.py'
+  tree = ast.parse(path.read_text())
+  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_parked_camera_stop_expected')
+  now = 30*TICK
+  ns = dict(time=NS(monotonic_ns=lambda: now), pv5_parked_dashcam=park, State=NS(disabled='disabled'))
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), ns)
+  camera_stop_expected = ns[method.name]
+
+  sm = UserDict(carControl=control(), managerState=NS(pv5ParkTelemetryOnly=True))
+  sm.valid = dict.fromkeys(sm, True)
+  sm.logMonoTime = dict.fromkeys(sm, now)
+  ss = NS(sm=sm, enabled=False, active=False, state_machine=NS(state='disabled'),
+          parked_dashcam=NS(requested=True), parked_dashcam_enabled=True, car_state_valid=True, car_state_mono_time=now)
+  assert camera_stop_expected(ss, state())
+  assert not camera_stop_expected(ss, state(gearShifter='drive'))
+  assert not camera_stop_expected(ss, state(vEgoRaw=0.01))
+  sm['carControl'].latActive = True
+  assert not camera_stop_expected(ss, state())
+  sm['carControl'].latActive = False
+  sm.logMonoTime['managerState'] -= park.MANAGER_LEASE_NS
+  assert not camera_stop_expected(ss, state())
+  sm.logMonoTime['managerState'] = now
+  sm['managerState'].pv5ParkTelemetryOnly = False
+  assert not camera_stop_expected(ss, state())
 
 
 def test_park_ignores_sustained_motion_signals_on_entry_and_hold():
@@ -376,6 +410,7 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
   state = NS(sm=sm, AM=manager, events=current, events_prev=[], enabled=False, active=False,
              state_machine=NS(state='disabled'), parked_dashcam=park.ParkedDashcamRequest(start_after=1),
              experimental_mode=False, personality=1, distance_traveled=0., atc_turn_start=0, atc_turn_direction=0,
+             oem_ldw_episode=0, oem_ldw_bsd_until=0, oem_ldw_side=0, model_ldw_overlap=False, lane_change_chime=None,
              pm=NS(send=lambda k, msg: holder.update({k:msg.to_bytes()})))
 
   def method(path, name, namespace):
@@ -384,11 +419,16 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
     exec(compile(ast.Module([node], type_ignores=[]), path, 'exec'), namespace)
     return namespace[name]
 
+  from openpilot.common import pv5_lane_departure_alert as ldw
   from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVENTS
+  ldw_names = dict(OEM_LDW_BSD_CRITICAL_ALERT=ldw.OEM_LDW_BSD_CRITICAL_ALERT,
+                   MODEL_LDW_ALERT=ldw.MODEL_LDW_ALERT, OEM_LDW_ALERT=ldw.OEM_LDW_ALERT)
+  apply_ldw = method('selfdrived/selfdrived.py', 'apply_oem_ldw_alert', ldw_names.copy())
+  state.apply_oem_ldw_alert = lambda ss: apply_ldw(state, ss)
   publish = method('selfdrived/selfdrived.py', 'publish_selfdriveState',
                    dict(messaging=messaging, ET=events.ET, DT_CTRL=0.01, LANE_CHANGE_EVENTS=LANE_CHANGE_EVENTS))
   get_alert = method('ui/onroad/alert_renderer.py', 'get_alert',
-                     dict(messaging=messaging, Alert=NS, ui_state=NS(started_frame=1)))
+                     dict(messaging=messaging, Alert=NS, ui_state=NS(started_frame=1), **ldw_names))
   sm.updated = {'selfdriveState': True}
   sm.recv_frame = {'selfdriveState': 1}
   publish(state, None)

@@ -1,4 +1,5 @@
 import ast
+import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -6,7 +7,7 @@ import time
 
 import pytest
 
-from hud_protocol import SnapshotBuilder, age_warning_packet, encode_snapshot
+from hud_protocol import HEADER, PARK_TELEMETRY_SERVICES, Publisher, SnapshotBuilder, age_warning_packet, encode_snapshot
 from openpilot.common import pv5_charge_display, pv5_parked_dashcam
 
 
@@ -106,6 +107,81 @@ def test_transport_sends_only_remaining_boottime_lease(monkeypatch):
   assert 'parked_screen_off_ns' not in json.loads(age_warning_packet(wire, 99.99))
   monkeypatch.setattr(pv5_charge_display, 'charge_source_now_ns', lambda: deadline)
   assert 'parked_screen_off_ns' not in json.loads(age_warning_packet(wire, 100.03))
+
+
+def test_deep_park_snapshot_carries_can_and_no_model_or_video(monkeypatch):
+  camera_calls = []
+  builder = object.__new__(SnapshotBuilder)
+  builder.camera = NS(close=lambda: camera_calls.append('closed'))
+  builder.battery_retry_at = 0.
+  builder.cached = {'modelV2': 'stale geometry', 'carState': 'park'}
+  builder.settings = {'IsOnroad': 'MQ=='}
+  builder.parked_screen_timeout = object()
+  state = NS(alertStatus='normal', alertSize='small', alertType='dashcamMode/permanent')
+  class SubMaster(dict):
+    recv_time = dict.fromkeys(PARK_TELEMETRY_SERVICES, 99.99)
+    logMonoTime = {**dict.fromkeys(PARK_TELEMETRY_SERVICES, 99_990_000_000), 'carControl': 99_980_000_000}
+    valid = alive = dict.fromkeys(PARK_TELEMETRY_SERVICES, True)
+  builder.sm = SubMaster(selfdriveState=state)
+  battery = {'version': 1, 'sampled_at': 100., 'status': 'receiving',
+             'fields': {'max_temp_c': {'value': 26., 'age_s': 1.96, 'source': 'can'}}}
+  builder.battery = NS(parked_can=lambda now, clock: battery, prepare_for_send=lambda value, now: value)
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.)
+  packet = builder.parked_telemetry_packet(100., 110_000_000_000)
+  record = json.loads(packet)
+  assert record['events'] == {'carState': 'park'}
+  assert 'cameras' not in record and 'nav_map_preview' not in record
+  assert record['battery_hud'] == {**battery, 'parked': True}
+  assert builder.target_fps == 10 and builder.next_send == 100.1
+  assert builder.camera is None and camera_calls == ['closed']
+  monkeypatch.setattr(pv5_charge_display, 'charge_source_now_ns', lambda: 110_050_000_000)
+  sent = json.loads(age_warning_packet(packet, 100.05))
+  assert sent['sent'] == 100.05 and sent['parked_screen_off_ns'] == 180_000_000
+  assert 'max_temp_c' not in sent['battery_hud']['fields']  # Already too old after queuing.
+  assert 'park_telemetry_only' not in sent
+  state.alertType = 'differentWarning'
+  assert 'parked_screen_off_ns' not in json.loads(builder.parked_telemetry_packet(100., 110_000_000_000))
+
+
+@pytest.mark.parametrize('alert_type, size', (('dashcamMode/permanent', 'none'), ('other/permanent', 'small')))
+def test_deep_wire_hides_only_normal_dashcam_label(monkeypatch, alert_type, size):
+  from openpilot.cereal import log
+  builder = object.__new__(SnapshotBuilder)
+  builder.next_send, builder.next_params = 0., float('inf')
+  builder.was_deep_park = True
+  builder.cached = {}
+  state = log.SelfdriveState.new_message(alertType=alert_type, alertSize='small', alertStatus='normal')
+  class SubMaster(dict):
+    valid = dict.fromkeys(PARK_TELEMETRY_SERVICES, True)
+    logMonoTime = dict.fromkeys(PARK_TELEMETRY_SERVICES, 99_990_000_000)
+    updated = {**dict.fromkeys(PARK_TELEMETRY_SERVICES, False), 'selfdriveState': True}
+
+    def update(self, _):
+      pass
+
+  builder.sm = SubMaster(selfdriveState=state)
+  builder.parked_telemetry_packet = lambda *_: builder.cached['selfdriveState']
+  monkeypatch.setattr(pv5_parked_dashcam, 'telemetry_only_requested', lambda *_: True)
+  event = base64.b64decode(builder.packet())
+  with log.Event.from_bytes(event) as decoded:
+    assert str(decoded.selfdriveState.alertSize) == size
+  assert str(state.alertSize) == 'small'
+
+
+def test_snapshot_publisher_pauses_media_until_a_regular_packet_returns(monkeypatch, tmp_path):
+  publisher = object.__new__(Publisher)
+  publisher.path = tmp_path / 'snapshot'
+  publisher.last_sent = 0.
+  publisher.media_socket = NS(recv=lambda _: b'media')
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.2)
+  park = {'version': 1, 'sent': 100.1, 'park_telemetry_only': True,
+          'battery_hud': {'sampled_at': 100.1, 'fields': {}}}
+  publisher.path.write_bytes(HEADER.pack(100.1) + encode_snapshot(park))
+  assert publisher.packet()
+  assert publisher.media_packet() is None
+  publisher.path.write_bytes(HEADER.pack(100.2) + encode_snapshot({'version': 1, 'sent': 100.2}))
+  assert publisher.packet()
+  assert publisher.media_packet() == b'media'
 
 
 @pytest.mark.parametrize('field, elapsed, gear, status, size, expected', (

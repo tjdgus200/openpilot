@@ -244,6 +244,20 @@ class SelfdriveD:
     self.big_model_active = active
     return loading or time.monotonic() < self.big_model_ready_t + 5.0
 
+  def _parked_camera_stop_expected(self, CS) -> bool:
+    if self.parked_dashcam is None or not self.parked_dashcam.requested or not self.parked_dashcam_enabled:
+      return False
+    sm = self.sm
+    now = time.monotonic_ns()
+    stamp = sm.logMonoTime['managerState']
+    return (sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS
+            and sm['managerState'].pv5ParkTelemetryOnly
+            and not self.enabled and not self.active and self.state_machine.state == State.disabled
+            and pv5_parked_dashcam.telemetry_stationary(CS)
+            and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+            and pv5_parked_dashcam.fresh(sm.valid['carControl'], sm.logMonoTime['carControl'], now)
+            and pv5_parked_dashcam.parked(CS, sm['carControl']))
+
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
 
@@ -487,7 +501,7 @@ class SelfdriveD:
     if self.sm.recv_frame['managerState'] and (not_running - self.ignored_processes - dm_fallback_processes):
       self.events.add(EventName.processNotRunning)
     else:
-      if not SIMULATION and not self.rk.lagging:
+      if not SIMULATION and not self.rk.lagging and not self._parked_camera_stop_expected(CS):
         if not self.sm.all_alive(self.camera_packets):
           self.events.add(EventName.cameraMalfunction)
         elif not self.sm.all_freq_ok(self.camera_packets):
@@ -952,6 +966,7 @@ class SelfdriveD:
                              for k in ('longitudinalPlan', 'livePose'))
       downstream = (self.sm.all_checks(downstream_services) and new_plan_and_pose
                     and pose.inputsOK and pose.sensorsOK and pose.posenetOK
+                    and pv5_parked_dashcam.pose_measurement_ready(self.sm, now, after)
                     and pv5_parked_dashcam.monitoring_ready(self.sm, now, after))
     else:
       downstream = False

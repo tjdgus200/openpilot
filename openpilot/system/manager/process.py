@@ -196,6 +196,7 @@ class PythonProcess(ManagerProcess):
     self.sigkill = sigkill
     self.launcher = launcher
     self.process_factory = get_context('spawn').Process if spawn else Process
+    self._spawn_next = False
     self.restart_if_crash = restart_if_crash
 
   def prepare(self) -> None:
@@ -205,6 +206,9 @@ class PythonProcess(ManagerProcess):
         importlib.import_module(self.module)
       except Exception as e:
         print(f"failed to import {self.module}: {e}")
+
+  def spawn_on_next_start(self) -> None:
+    self._spawn_next = True
 
   def start(self) -> None:
     # Reap the previous child before restarting, without stalling supervision.
@@ -219,8 +223,10 @@ class PythonProcess(ManagerProcess):
     name = self.name if "modeld" not in self.name else "MainProcess"
 
     cloudlog.info(f"starting python {self.module}")
-    self.proc = self.process_factory(name=name, target=self.launcher, args=(self.module, self.name))
+    factory = get_context('spawn').Process if self._spawn_next else self.process_factory
+    self.proc = factory(name=name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    self._spawn_next = False
     self.shutting_down = False
 
 

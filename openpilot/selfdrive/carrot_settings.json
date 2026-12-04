@@ -703,7 +703,7 @@
           "ko": "P단 대시캠",
           "en": "Parked Dashcam",
           "zh": "驻车记录",
-          "params": ["PV5ParkedDashcamTrial", "Pv5DashcamScreenOff10Min", "Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"]
+          "params": ["PV5ParkedDashcamTrial", "Pv5DashcamScreenOff10Min", "Pv5ParkTelemetryOnly10Min", "Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"]
         },
         {
           "id": "PV5_CAMERA",
@@ -3591,6 +3591,24 @@
       "cgroup": "启动设置",
       "ctitle": "仪表 CAN 直接发送",
       "cdescr": "现代、起亚、捷尼赛思 CAN-FD CameraSCC 车辆出现间歇性仪表警告时，可开启此项以对比原有的仪表消息直接发送方式。所有车辆默认关闭。更改后须重启设备。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5ParkTelemetryOnly10Min",
+      "title": "P단 대시캠 10분 후 저전력 대기",
+      "descr": "P단 대시캠이 10분간 계속되면 카메라와 주행 모델을 종료하고 녹화를 멈춥니다. 이 시간의 주차 영상은 남지 않습니다. CAN 배터리 정보는 Jetson HUD로 계속 보내며, P단 해제 후 모델 등이 다시 준비될 때까지 주행 보조를 사용할 수 없습니다. 화면만 끄고 녹화를 유지하려면 이 옵션을 꺼 두세요.",
+      "egroup": "PV5",
+      "etitle": "Low-Power Standby After 10 Minutes in Parked Dashcam",
+      "edescr": "Stops cameras, driving models and recording after 10 continuous minutes in Parked Dashcam. There is no parking footage during standby. CAN battery data continues to the Jetson HUD. Driving assistance stays unavailable until the driving stack is ready after leaving Park. Leave off to keep recording with the displays asleep.",
+      "cgroup": "PV5",
+      "ctitle": "驻车记录 10 分钟后进入低功耗待机",
+      "cdescr": "驻车记录持续 10 分钟后关闭摄像头和驾驶模型并停止录像，待机时不会保存停车影像。继续向 Jetson HUD 发送 CAN 电池数据。离开 P 挡后，需要等待驾驶系统重新就绪才能使用辅助驾驶。如需息屏继续录像，请关闭此选项。",
       "min": 0,
       "max": 1,
       "default": 0,

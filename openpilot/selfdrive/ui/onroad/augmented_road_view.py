@@ -121,6 +121,14 @@ class AugmentedRoadView(CameraView):
     if not ui_state.started:
       self._release_pv5_views()
       return
+    if getattr(ui_state, 'park_telemetry_only', False):
+      self._release_pv5_views()
+      rl.draw_rectangle_rec(rect, rl.BLACK)
+      layout_label('주차 저전력 대기 · 녹화 중지', rect.x + rect.width / 2, rect.y + rect.height / 2,
+                   52 * layout_scale(rect), self._pv5_font)
+      self.alert_renderer.footer_clearance = 0.
+      self.alert_renderer.render(rect)
+      return
     timing = self._render_diagnostics
     timing.start()
     # Draw order and uiDebug status remain; wall/CPU profiling is opt-in.

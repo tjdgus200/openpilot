@@ -57,6 +57,21 @@ SOURCE_LIMITS = {
 PRODUCED = (METRICS - ARRAYS.keys() - PASSIVE_CAN_SCALARS - {'temp_change_5min_c', 'charge_mode'}) | SOURCE_LIMITS.keys()
 
 
+def prepare_native_can_for_send(report, sent):
+  # Leave the installed HUD's receipt cache window at the original CAN age.
+  elapsed = sent - report['sampled_at']
+  fields = report['fields']
+  expired = {name for name, ttl in NATIVE_FIELD_MAX_AGE_S.items()
+             if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
+  if not expired:
+    return report
+  result = {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
+  pending = [name for name in result.pop('unverified_fields', ()) if name not in expired]
+  if pending:
+    result['unverified_fields'] = pending
+  return result
+
+
 def integer(value, low, high):
     return type(value) is int and low <= value <= high
 
@@ -549,20 +564,7 @@ class BatteryPublisher:
     def prepare_for_send(self, report, sent):
         if self.sweeps is None or self.sweeps.power_only:
             return report
-        # The installed v1 renderer can retain a received frame for 0.5s
-        # and uses a longer generic TTL for these fields. Leave that receipt
-        # window available at the original CAN age, including snapshot work.
-        elapsed = sent - report['sampled_at']
-        fields = report['fields']
-        expired = {name for name, ttl in NATIVE_FIELD_MAX_AGE_S.items()
-                   if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
-        if not expired:
-            return report
-        result = {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
-        pending = [name for name in result.pop('unverified_fields', ()) if name not in expired]
-        if pending:
-            result['unverified_fields'] = pending
-        return result
+        return prepare_native_can_for_send(report, sent)
 
     def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
         if not enabled:
@@ -661,3 +663,13 @@ class BatteryPublisher:
         now = self._drain_can(now, clock)
         packet = packet_from_metrics(self.sweeps.scalar_samples, now, 'receiving')
         return packet if 'can_estimates' in packet else None
+
+    def parked_can(self, now, *, clock):
+        """Keep the existing passive CAN sweep running with no BLE/profile work."""
+        if self.vehicle != 'KIA_PV5' or self.sweeps is None or self.sweeps.power_only:
+            self.close(keep_can=True)
+            self.vehicle = 'KIA_PV5'
+            self.sweeps = BatterySweeps(now)
+        self.decoder = None
+        now = self._drain_can(now, clock)
+        return self._with_can_battery(packet_from_metrics({}, now), now)

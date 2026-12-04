@@ -206,7 +206,7 @@ def run_dm2(params, experimental, initial_car_params=None):
               'carControl', 'longitudinalPlan']
   parked_supported = pv5_parked_dashcam.supported(replay)
   if parked_supported:
-    services.append('parkedDashcamState')
+    services.extend(('parkedDashcamState', 'managerState'))
   # Preserve driver-camera cadence on device. Replay uses modelV2 because a
   # disabled route intentionally has no driverStateV2 messages.
   sm = messaging.SubMaster(services, poll='modelV2' if replay else 'driverStateV2')
@@ -239,7 +239,8 @@ def run_dm2(params, experimental, initial_car_params=None):
     now = dm_clock(sm, replay)
     if parked_supported:
       stamp_ns = time.monotonic_ns()
-      if pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns):
+      if (pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns)
+          or pv5_parked_dashcam.telemetry_only_requested(sm, stamp_ns)):
         parked_previous = True
         # Do not interpret stopped-camera data or retain parked input as credit.
         messaging.drain_sock(input_sock, wait_for_one=False)

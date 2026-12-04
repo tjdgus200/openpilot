@@ -333,6 +333,11 @@ def test_parked_dashcam_trial_uses_default_off_toggle_in_pv5_menu(settings):
   assert items[:2] == [PARAM, screen_off]
   assert all("10" in item[field] for field in ("title", "etitle", "ctitle"))
   assert f'{{"{screen_off}", {{PERSISTENT, BOOL, "0"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  standby = "Pv5ParkTelemetryOnly10Min"
+  assert items.count(standby) == 1
+  assert (by_name[standby]["control"], by_name[standby]["default"]) == ("toggle", 0)
+  assert "녹화를 멈춥니다" in by_name[standby]["descr"]
+  assert f'{{"{standby}", {{PERSISTENT, BOOL, "0"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in ("Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"):
     value = by_name[name]
     assert (value["min"], value["max"], value["default"], value["unit"]) == (0, 100, 0, 1)

@@ -3,6 +3,8 @@ import os
 
 PARAM = 'PV5ParkedDashcamTrial'
 SCREEN_OFF_PARAM = 'Pv5DashcamScreenOff10Min'
+TELEMETRY_ONLY_PARAM = 'Pv5ParkTelemetryOnly10Min'
+MANAGER_LEASE_NS = 1_500_000_000
 FRESH_NS = 250_000_000
 PARK_ENTRY_DELAY_NS = 10_000_000_000
 PEDAL_REARM_NS = 2_000_000_000
@@ -52,6 +54,24 @@ def monitoring_pause_allowed(sm, now):
           and sm['parkedDashcamState'].inferencePaused)
 
 
+def telemetry_only_requested(sm, now_ns):
+  """Consumers independently revoke a manager request on stale or unsafe vehicle state."""
+  stamp = sm.logMonoTime.get('managerState', 0)
+  return (sm.valid.get('managerState') is True and 0 < stamp <= now_ns < stamp + MANAGER_LEASE_NS
+          and getattr(sm['managerState'], 'pv5ParkTelemetryOnly', False)
+          and recording_requested(sm, now_ns) and telemetry_stationary(sm['carState'])
+          and sm['selfdriveState'].parkedDashcamBlocking and str(sm['selfdriveState'].alertStatus) != 'critical')
+
+
+def telemetry_stationary(car):
+  return car.standstill and abs(car.vEgo) <= 0.01 and car.vEgoRaw == 0
+
+
+def quiet_park_notice(state):
+  return str(state.alertStatus) == 'normal' and (str(state.alertSize) == 'none'
+                                                or getattr(state, 'alertType', '') == 'dashcamMode/permanent')
+
+
 class ParkedScreenTimeout:
   """Track continuous, fresh parked dashcam observations on an existing display loop."""
   def __init__(self):
@@ -79,6 +99,13 @@ def monitoring_ready(sm, now, after):
     # A fresh result from the user's existing disabled setting needs no frame.
     return True
   return not dm.cameraUnavailable and after < dm.cameraFrameMonoTime <= stamp
+
+
+def pose_measurement_ready(sm, now, after):
+  # A new locationd envelope can be valid before the estimator has taken its
+  # first observation. Check the estimate's own timestamp as well.
+  stamp = sm['livePose'].timestamp
+  return after < stamp <= sm.logMonoTime['livePose'] and fresh(sm.valid['livePose'], stamp, now)
 
 
 class ParkedDashcamRequest:

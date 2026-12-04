@@ -9,6 +9,62 @@ from openpilot.selfdrive.modeld.jetlink.compat import ProtocolChoice
 from jetlink.transport.base import LinkTimeout
 
 
+def test_parked_display_sends_without_engine_or_media_and_exits_on_wake(monkeypatch):
+  calls = []
+  peer = {'carrot_host': 'jetson', daemon.HUD_USB_CAPABILITY: True}
+  client = SimpleNamespace(state=lambda: {'carrot_hud_connected': True})
+  publisher = SimpleNamespace(close=lambda: calls.append('closed'))
+  params = SimpleNamespace(put_bool_nonblocking=lambda *args: calls.append(args))
+  awake = iter((True, True, False))
+  monkeypatch.setattr(daemon, 'host_attached', lambda: True)
+  monkeypatch.setattr(daemon, 'display_publisher', lambda *args: publisher)
+  monkeypatch.setattr(daemon, 'publish', lambda state, **fields: calls.append(state))
+  monkeypatch.setattr(daemon, 'publish_hud', lambda *args, include_media: calls.append(include_media))
+  monkeypatch.setattr(daemon.time, 'sleep', lambda delay: None)
+  daemon.serve_parked_display(client, peer, lambda: next(awake), params)
+  assert calls == [('ClusterHudConnected', True), 'parked', False, False, 'closed']
+
+
+def test_warm_usb_session_keeps_hud_and_defers_local_model_connections(monkeypatch):
+  from openpilot.selfdrive.modeld.jetlink import park_update
+  from tools.jetlink import model_library
+  calls = []
+  peer = {'carrot_host': 'jetson', daemon.HUD_USB_CAPABILITY: True, daemon.NAVI_CAPABILITY: True}
+  client = SimpleNamespace(spec=link.SPEC, last_state=None, state=lambda: {'loaded': link.SPEC.sha256})
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(Params=SimpleNamespace))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', SimpleNamespace(cloudlog=SimpleNamespace(event=object())))
+  monkeypatch.setattr(park_update, 'Watcher', lambda *a: SimpleNamespace(tick=lambda _: calls.append('update')))
+  monkeypatch.setattr(model_library, 'Client', lambda *a: SimpleNamespace(idle=lambda *a: calls.append('library')))
+  monkeypatch.setattr(daemon, 'update_affinity', lambda: None)
+  monkeypatch.setattr(daemon, 'publish', lambda state, **fields: calls.append(state))
+  monkeypatch.setattr(daemon, 'check_loaded', lambda *a: calls.append('check loaded'))
+  monkeypatch.setattr(daemon, 'publish_idle_hud', lambda *a, navigation, **kw: calls.append(('hud', navigation)))
+  monkeypatch.setattr(daemon.time, 'monotonic', lambda: 20.)
+
+  class EarlyModelSocket:
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *args):
+      calls.append('refused local')
+
+  parked = iter((False, True, True, False))
+  attached = iter((True, True, True, True, False))
+  attempts = iter((None, EarlyModelSocket(), None, None))
+  def accept():
+    connection = next(attempts)
+    if connection is None:
+      raise TimeoutError
+    return connection, None
+
+  monkeypatch.setattr(daemon, 'host_attached', lambda: next(attached))
+  daemon._serve_local(SimpleNamespace(accept=accept), client, peer, SimpleNamespace(), None,
+                      parked_telemetry=lambda: next(parked))
+  assert calls == ['update', 'ready', 'library', ('hud', True),
+                   'parked', 'refused local', ('hud', False),
+                   'check loaded', 'update', 'ready', 'library', ('hud', True)]
+
+
 @pytest.mark.parametrize('state,level', [('loading', 20), ('connecting', 20), ('ready', 20), ('retrying', 40), ('blocked', 40)])
 def test_connection_event_records_deferral_identity_and_real_severity(tmp_path, monkeypatch, state, level):
   from logging.handlers import BufferingHandler

@@ -114,6 +114,24 @@ class TestNativeBatteryFields(unittest.TestCase):
         self.assertEqual(set(expired_at_send['unverified_fields']), {'pack_current_a', 'pack_voltage_v'})
         self.assertNotIn('coolant_inlet_c', self.merge(101.21)['fields'])
 
+    def test_parked_can_preserves_passive_sweep_and_drops_auxiliary_report(self):
+        publisher = self.publisher
+        publisher.vehicle = 'KIA_PV5'
+        publisher.decoder = object()
+        publisher.report = self.auxiliary
+        events = [event(100.1, frame(temp_page(1, (2700,) * 13))),
+                  event(100.6, frame(temp_page(14, (2550, 2950))))]
+        publisher.messaging = type('Messaging', (), {'recv_one_or_none': lambda *args: next(samples, None)})()
+        samples = iter(events)
+        publisher.socket = object()
+        sweep = publisher.sweeps
+        packet = publisher.parked_can(100.7, clock=lambda: 100.7)
+        self.assertIs(publisher.sweeps, sweep)
+        self.assertIsNone(publisher.decoder)
+        self.assertEqual(panel_from_wire(packet).value('max_temp_c'), 29.5)
+        self.assertNotIn('pack_voltage_v', packet['fields'])
+        self.assertNotIn('max_temp_c', publisher.parked_can(102.61, clock=lambda: 102.61)['fields'])
+
     def test_send_age_preserves_unrelated_packets_but_expires_untagged_can_detail(self):
         self.feed(event(100., frame(temp_page(1, (2500,) * 13))),
                   event(100.6, frame(temp_page(14, (2450, 2700)))),

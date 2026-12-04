@@ -2605,6 +2605,7 @@ struct UIDebug {
 struct ManagerState {
   processes @0 :List(ProcessState);
   rebootRequired @1 :Bool; # checkout changed since manager startup
+  pv5ParkTelemetryOnly @2 :Bool; # manager requests the parked low-power process set; false on older senders
 
   struct ProcessState {
     name @0 :Text;

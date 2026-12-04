@@ -1,0 +1,239 @@
+"""Offline integration checks for the deep Park gate and existing restart admission."""
+import ast
+from collections import UserDict
+from pathlib import Path
+from types import MethodType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from openpilot.common import pv5_parked_dashcam as dashcam
+from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
+from openpilot.system.manager.test.process_stop_probe import load_process
+
+
+TICK_NS = 100_000_000
+PLAN_SERVICES = ('longitudinalPlan', 'livePose', 'radarState', 'liveCalibration', 'liveParameters', 'driverAssistance')
+
+
+class Messages(UserDict):
+  def __init__(self):
+    car = SimpleNamespace(gearShifter='park', standstill=True, canValid=True, canTimeout=False,
+                          vEgo=0.0, vEgoRaw=0.0, gasPressed=False, stockAeb=False,
+                          cruiseState=SimpleNamespace(enabled=False))
+    control = SimpleNamespace(enabled=False, latActive=False, longActive=False)
+    state = SimpleNamespace(enabled=False, active=False, state='disabled', alertStatus='normal',
+                            parkedDashcamRequested=False, parkedDashcamBlocking=False)
+    super().__init__(carParams=SimpleNamespace(brand='hyundai', carFingerprint='KIA_PV5', notCar=False, passive=False),
+                     deviceState=SimpleNamespace(started=True, startedMonoTime=1),
+                     carState=car, carControl=control, selfdriveState=state,
+                     parkedDashcamState=SimpleNamespace(inferencePaused=False),
+                     managerState=SimpleNamespace(pv5ParkTelemetryOnly=False),
+                     controlsState=SimpleNamespace(pv5SteeringZeroWaiting=False),
+                     modelV2=SimpleNamespace(timestampEof=0),
+                     longitudinalPlan=SimpleNamespace(modelMonoTime=0),
+                     livePose=SimpleNamespace(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=0),
+                     driverMonitoringState=SimpleNamespace(dm2Disabled=False, cameraUnavailable=False,
+                                                           cameraFrameMonoTime=0))
+    self.valid = dict.fromkeys((*self, *PLAN_SERVICES), True)
+    self.logMonoTime = dict.fromkeys(self.valid, 0)
+    self.alive = self.valid
+
+  def all_checks(self, services):
+    return all(self.valid[service] for service in services)
+
+
+class TestParkTelemetryIntegration(unittest.TestCase):
+  def setUp(self):
+    device_support = patch.object(dashcam, 'supported', return_value=True)
+    device_support.start()
+    self.addCleanup(device_support.stop)
+    self.messages = Messages()
+    self.gate = ParkTelemetry()
+    self.settings = {dashcam.TELEMETRY_ONLY_PARAM: True, dashcam.PARAM: True}
+    self.params = SimpleNamespace(get=self.settings.get, get_bool=lambda key: self.settings.get(key, False))
+    self.now = 0
+    self.events = SimpleNamespace(names=[])
+    self.events.add = self.events.names.append
+    self.selfdrived = SimpleNamespace(sm=self.messages, events=self.events, parked_dashcam_enabled=True,
+                                      parked_dashcam=dashcam.ParkedDashcamRequest(), enabled=False, active=False,
+                                      state_machine=SimpleNamespace(state='disabled'), car_state_valid=True,
+                                      car_state_mono_time=0)
+    source = Path(__file__).resolve().parents[3] / 'selfdrive/selfdrived/selfdrived.py'
+    methods = [node for node in ast.walk(ast.parse(source.read_text(encoding='utf-8')))
+               if isinstance(node, ast.FunctionDef) and node.name in ('update_parked_dashcam', '_parked_camera_stop_expected')]
+    namespace = dict(time=SimpleNamespace(monotonic_ns=lambda: self.now), pv5_parked_dashcam=dashcam,
+                     EventName=SimpleNamespace(dashcamMode='dashcam', selfdriveInitializing='initializing',
+                                               pv5SteeringZeroChecking='steering_zero'),
+                     State=SimpleNamespace(disabled='disabled'))
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
+    self.update_request = namespace['update_parked_dashcam']
+    self.selfdrived._parked_camera_stop_expected = MethodType(namespace['_parked_camera_stop_expected'], self.selfdrived)
+
+  def tick(self, *, model_running=True, live_can=True):
+    self.now += TICK_NS
+    sm = self.messages
+    if self.now == TICK_NS or self.now % (5 * TICK_NS) == 0:
+      sm.logMonoTime['deviceState'] = self.now
+    if live_can:
+      sm.logMonoTime['carState'] = sm.logMonoTime['carControl'] = self.now
+    self.selfdrived.car_state_mono_time = sm.logMonoTime['carState']
+    self.events.names[:] = ['existing_alert']
+    self.update_request(self.selfdrived, sm['carState'])
+    request = self.selfdrived.parked_dashcam
+    sm['selfdriveState'].parkedDashcamRequested = request.requested
+    sm['selfdriveState'].parkedDashcamBlocking = request.blocking
+    sm.logMonoTime['selfdriveState'] = self.now
+    if model_running:
+      sm['parkedDashcamState'].inferencePaused = request.requested
+      sm.logMonoTime['parkedDashcamState'] = self.now
+    active = self.gate.update(sm, self.params, self.now)
+    sm['managerState'].pv5ParkTelemetryOnly = active
+    sm.logMonoTime['managerState'] = self.now
+    return active
+
+  def enter(self):
+    target = TICK_NS + dashcam.PARK_ENTRY_DELAY_NS + dashcam.SCREEN_OFF_DELAY_NS
+    while self.now < target - TICK_NS:
+      self.assertFalse(self.tick())
+    self.assertTrue(self.tick())
+    self.assertEqual(self.now, target)
+
+  def test_deep_park_remains_live_and_drive_waits_for_cold_dependencies(self):
+    self.enter()
+    for _ in range(5):
+      self.assertTrue(self.tick(model_running=False))
+      self.assertIn('initializing', self.events.names)
+      self.assertTrue(self.selfdrived._parked_camera_stop_expected(self.messages['carState']))
+      self.assertEqual(self.messages.logMonoTime['carControl'], self.now)
+      self.assertEqual(self.messages.logMonoTime['selfdriveState'], self.now)
+
+    self.messages['carState'].gearShifter = 'drive'
+    self.assertFalse(self.tick(model_running=False))
+    wake = self.now
+    self.assertEqual(self.selfdrived.parked_dashcam.last_resume, wake)
+    self.assertFalse(self.selfdrived._parked_camera_stop_expected(self.messages['carState']))
+    self.assertIn('initializing', self.events.names)
+
+    sm = self.messages
+    sm['modelV2'].timestampEof = wake + TICK_NS
+    sm.logMonoTime['modelV2'] = wake + TICK_NS
+    sm['longitudinalPlan'].modelMonoTime = wake + TICK_NS
+    sm.logMonoTime['longitudinalPlan'] = wake + TICK_NS
+    sm['driverMonitoringState'].cameraFrameMonoTime = wake + TICK_NS
+    sm.logMonoTime['driverMonitoringState'] = wake + TICK_NS
+    self.assertFalse(self.tick())
+    self.assertIn('initializing', self.events.names)  # Missing fresh pose from the restarted locationd.
+
+    sm.logMonoTime['livePose'] = wake + 2 * TICK_NS
+    sm['livePose'].posenetOK = False
+    self.assertFalse(self.tick())
+    self.assertIn('initializing', self.events.names)
+
+    sm['livePose'].posenetOK = True
+
+    for failure in ('uninitialized', 'pre-wake', 'future', 'stale', 'pre-wake-DM'):
+      with self.subTest(failure=failure):
+        target = self.now + TICK_NS
+        sm['livePose'].timestamp = {
+          'uninitialized': 0, 'pre-wake': wake, 'future': target + 1,
+          'stale': target - dashcam.FRESH_NS, 'pre-wake-DM': target,
+        }[failure]
+        self.publish_recovered_outputs(target, dm_time=wake if failure == 'pre-wake-DM' else target)
+        self.assertFalse(self.tick())
+        self.assertIn('initializing', self.events.names)
+
+    target = self.now + TICK_NS
+    self.publish_recovered_outputs(target, dm_time=target)
+    sm['livePose'].timestamp = target
+    self.assertFalse(self.tick())
+    self.assertEqual(self.events.names, ['existing_alert'])
+    self.assertFalse(self.messages['selfdriveState'].parkedDashcamBlocking)
+
+  def publish_recovered_outputs(self, time_ns, *, dm_time):
+    sm = self.messages
+    for service in ('modelV2', 'longitudinalPlan', 'livePose', 'driverMonitoringState'):
+      sm.logMonoTime[service] = time_ns
+    sm['modelV2'].timestampEof = sm['longitudinalPlan'].modelMonoTime = time_ns
+    sm['driverMonitoringState'].cameraFrameMonoTime = dm_time
+
+  def test_lost_can_freshness_wakes_and_does_not_restart_timer_from_stale_pause(self):
+    self.enter()
+    for _ in range(2):
+      self.assertTrue(self.tick(model_running=False, live_can=False))
+    self.assertFalse(self.tick(model_running=False, live_can=False))
+    self.assertFalse(self.tick(model_running=False))
+
+  def test_critical_alert_wakes_in_same_observation(self):
+    self.enter()
+    self.assertTrue(dashcam.telemetry_only_requested(self.messages, self.now))
+    self.messages['selfdriveState'].alertStatus = 'critical'
+    self.assertFalse(dashcam.telemetry_only_requested(self.messages, self.now))
+    self.assertFalse(self.tick(model_running=False))
+    self.assertFalse(self.gate.active)
+
+  def test_process_set_stops_cold_dependencies_and_keeps_park_safety_sources(self):
+    cold_processes = {'camerad', 'encoderd', 'loggerd', 'modeld', 'locationd', 'plannerd', 'dmonitoringmodeld'}
+    park_sources = {'card', 'controlsd', 'selfdrived', 'pandad', 'hardwared', 'ui', 'soundd', 'jetlinkd', 'sensord'}
+    self.assertLessEqual(cold_processes, PARK_TELEMETRY_STOP)
+    self.assertFalse(park_sources & PARK_TELEMETRY_STOP)
+
+class TestParkTelemetrySupervisor(unittest.TestCase):
+  def test_logger_starts_again_only_after_old_child_exits(self):
+    for graceful in (True, False):
+      with self.subTest(graceful=graceful):
+        self.check_logger_wake(graceful)
+
+  def check_logger_wake(self, graceful):
+    now = 0.0
+    namespace = load_process(clock=SimpleNamespace(monotonic=lambda: now))
+    namespace['signal'] = SimpleNamespace(Signals=int, SIGINT=2, SIGKILL=9)
+    old = SimpleNamespace(exitcode=None, pid=1)
+    new = SimpleNamespace(exitcode=None, pid=2)
+    starts, signals = [], []
+    new.start = lambda: starts.append(new.pid)
+    namespace['Process'] = lambda **kwargs: new
+
+    logger = namespace['NativeProcess']('loggerd', '.', ['./loggerd'], lambda *_: True)
+    logger.proc = old
+
+    def send(sig):
+      signals.append(sig)
+
+
+    logger.signal = send
+    ensure_running = namespace['ensure_running']
+    self.assertEqual(ensure_running([logger], True, not_run=PARK_TELEMETRY_STOP), [])
+    self.assertEqual(signals, [2])
+    self.assertTrue(logger.shutting_down)
+
+    now = 0.1  # A gear change requests a cold start before the prior logger exits.
+    self.assertEqual(ensure_running([logger], True), [logger])
+    self.assertIs(logger.proc, old)
+    self.assertEqual(starts, [])
+
+    if graceful:
+      old.exitcode = 0  # Native logger writes END_OF_ROUTE when SIGINT exits gracefully.
+      now = 0.2
+    else:
+      now = 4.99
+      ensure_running([logger], True)
+      self.assertEqual(signals, [2])
+      self.assertIs(logger.proc, old)
+      now = 5.0
+      ensure_running([logger], True)
+      self.assertEqual(signals, [2, 9])
+      self.assertIs(logger.proc, old)
+      self.assertEqual(starts, [])
+      old.exitcode = -9
+      now = 5.1
+    ensure_running([logger], True)
+
+    self.assertEqual(starts, [2])
+    self.assertIs(logger.proc, new)
+    self.assertFalse(logger.shutting_down)
+    self.assertEqual(signals, [2] if graceful else [2, 9])
+    self.assertEqual(namespace['reports'], [])
+
+
+if __name__ == '__main__':
+  unittest.main()

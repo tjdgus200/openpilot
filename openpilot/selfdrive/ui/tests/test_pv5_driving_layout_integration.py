@@ -219,6 +219,22 @@ def layout(monkeypatch):
                          params=params, driving=driving, hud=hud, driver=driver, missing_streams=missing_streams)
 
 
+def test_park_telemetry_view_releases_camera_and_draws_alert_on_top(layout):
+  layout.view._render(layout.rect)
+  assert 'camera' in layout.calls
+  layout.calls.clear()
+  layout.state.park_telemetry_only = True
+  layout.state.sm['selfdriveState'].alertSize = 'small'
+  layout.state.sm['selfdriveState'].alertText1 = 'Test notice'
+  layout.view._render(layout.rect)
+  assert 'release_camera' in layout.calls and 'trip_label' in layout.calls and 'alert' in layout.calls
+  assert not {'hud', 'camera', 'road', 'driver_state', 'map_poll'} & set(layout.calls)
+  layout.calls.clear()
+  layout.state.park_telemetry_only = False
+  layout.view._render(layout.rect)
+  assert 'camera' in layout.calls
+
+
 @pytest.mark.parametrize('hour,expected', [(0, '12:05 AM'), (1, '1:05 AM'), (11, '11:05 AM'),
                                            (12, '12:05 PM'), (13, '1:05 PM'), (23, '11:05 PM')])
 def test_bottom_bar_clock_12_hour_boundaries(layout, hour, expected):

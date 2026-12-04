@@ -23,7 +23,8 @@ from openpilot.system.hardware import HARDWARE
 from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
-from openpilot.system.manager.process import ensure_running
+from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
+from openpilot.system.manager.process import PythonProcess, ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.manager.update_status import UpdateStatus
 from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
@@ -197,9 +198,11 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignore += ["micd", "soundd", "loggerd"]
     params.put_bool("RecordAudio", False)
 
-  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2', 'carState'], poll='deviceState')
+  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2',
+                            'carState', 'carControl', 'parkedDashcamState'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
   xiaoge_startup = XiaogeStartupGate()
+  park_telemetry = ParkTelemetry()
 
   write_onroad_params(False, params)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
@@ -208,10 +211,19 @@ def manager_thread(update_status: UpdateStatus) -> None:
 
   started_prev = False
   ignition_prev = False
+  supervised_at = 0.0
 
   while True:
-    sm.update(1000)
-    now = time.monotonic()
+    sm.update(100 if park_telemetry.watching else 1000)
+    now_ns = time.monotonic_ns()
+    now = now_ns / 1e9
+    was_park_telemetry = park_telemetry.active
+    telemetry_only = park_telemetry.update(sm, params, now_ns)
+    # Observe the parked lease faster than deviceState, while keeping regular
+    # supervision and publication on the existing deviceState cadence.
+    if not sm.updated['deviceState'] and now - supervised_at < 1.0 and telemetry_only == was_park_telemetry:
+      continue
+    supervised_at = now
 
     started = sm['deviceState'].started
 
@@ -234,6 +246,13 @@ def manager_thread(update_status: UpdateStatus) -> None:
 
     xiaoge_ready = xiaoge_startup.update(started, sm, sm['carParams'], params.get_bool('ControlsReady'), now)
     not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
+    if telemetry_only:
+      not_run = [*not_run, *PARK_TELEMETRY_STOP]
+      if not was_park_telemetry:
+        # A cold wake happens after the manager's IPC threads are live.
+        for process in managed_processes.values():
+          if process.name in PARK_TELEMETRY_STOP and isinstance(process, PythonProcess):
+            process.spawn_on_next_start()
     desired = ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=not_run)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
@@ -249,6 +268,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     # healthy until the old child exits and its replacement starts.
     msg = messaging.new_message('managerState', valid=not any(p.shutting_down for p in desired))
     msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values()]
+    msg.managerState.pv5ParkTelemetryOnly = telemetry_only
     # Check in the normal-priority manager, never in the 100 Hz control loop.
     msg.managerState.rebootRequired = update_status.update(now)
     pm.send('managerState', msg)

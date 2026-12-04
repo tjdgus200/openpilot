@@ -88,6 +88,31 @@ def test_start_during_pending_stop_does_not_wait_or_duplicate(lifecycle, kind):
   assert signals == [signal.SIGINT]
 
 
+def test_park_recovery_spawns_once_after_old_child_exits(lifecycle):
+  ns, p, child, _, signals = lifecycle
+  started = []
+
+  def factory(method):
+    def build(**_kwargs):
+      return SimpleNamespace(start=lambda: started.append(method))
+    return build
+
+  ns['get_context'] = lambda method: SimpleNamespace(Process=factory(method))
+  p.process_factory = factory('default')
+  p.spawn_on_next_start()
+  p.stop(block=False)
+  p.start()
+  assert started == []
+  assert signals == [signal.SIGINT]
+
+  child.exitcode = 0
+  p.start()
+  assert started == ['spawn']
+  p.proc = None
+  p.start()
+  assert started == ['spawn', 'default']
+
+
 def test_repeated_supervision_keeps_process_state_truthful(lifecycle):
   ns, p, child, clock, signals = lifecycle
   for _ in range(20):
@@ -173,6 +198,7 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
   class SubMaster:
     def __init__(self, *_args, **_kwargs):
       self.step = 0
+      self.updated = {'deviceState': True}
     def update(self, _timeout):
       if self.step == 3:
         raise End
@@ -188,6 +214,7 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
   ns = {'UpdateStatus': object, 'cloudlog': Mock(), 'Params': lambda: params, 'os': os, 'time': time,
         'UNREGISTERED_DONGLE_ID': 'fake', 'messaging': messaging,
         'XiaogeStartupGate': lambda: SimpleNamespace(update=lambda *_: False),
+        'ParkTelemetry': lambda: SimpleNamespace(active=False, watching=False, update=lambda *_: False),
         'write_onroad_params': lambda *_: None, 'managed_processes': {'owned': p},
         'ensure_running': lambda *_args, **_kwargs: [p] if wanted else []}
   exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), ns)
