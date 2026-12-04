@@ -1,6 +1,7 @@
 """Read-only display snapshots over a negotiated Jetlink extension."""
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -26,6 +27,7 @@ HEADER = struct.Struct('<d')
 PUBLISHER_RATE = struct.Struct('<4sB')
 RATE_MAGIC = b'HFPS'
 PARKED_BRIGHTNESS_PARAM = 'Pv5ParkedHudBrightness'
+AUTO_BRIGHTNESS_FALLBACK = 80  # Matches the existing USB HUD fallback.
 LDW_MAX_AGE_NS = 300_000_000
 SERVICES = ('carState', 'carParams', 'modelV2', 'radarState', 'liveTracks', 'longitudinalPlan',
             'lateralPlan', 'controlsState', 'selfdriveState', 'carControl', 'carOutput', 'deviceState',
@@ -141,7 +143,7 @@ class Publisher:
       if child is not None:
         child.healthy()
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
-          or b'"pv5_ldw_critical_ns":' in body):
+          or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -165,6 +167,7 @@ class Publisher:
 class SnapshotBuilder:
   def __init__(self, nav_map=False, rate_control=False):
     from openpilot.cereal import messaging
+    from openpilot.common.obd_status import ObdBadgeStatus
     from openpilot.common.params import Params
     self.sm = messaging.SubMaster([*SERVICES, 'driverMonitoringState', 'parkedDashcamState'])
     self.params = Params()
@@ -172,6 +175,7 @@ class SnapshotBuilder:
     self.settings = {}
     self.steering_car_params = None
     self.parked_brightness_percent = 0
+    self.charge_obd = ObdBadgeStatus()
     self.next_params = self.next_send = 0.
     self.target_fps, self.requested_fps = 10, 10
     self.rate_control = rate_control
@@ -288,7 +292,52 @@ class SnapshotBuilder:
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
 
 
-  def parked_brightness(self, sent):
+  def charging_display(self, sent, source_now):
+    from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked
+    from openpilot.selfdrive.carrot.obd_battery import charge_port_observation
+
+    parked = charge_display_parked(self.sm, source_now, getattr(self, 'steering_car_params', None))
+    if not parked:
+      if getattr(self, 'charge_obd', None) is not None:
+        self.charge_obd.update(sent, enabled=False)
+      return False
+    if can_charge_active(self.sm['carState'], source_now):
+      return True
+    if self.battery is not None and self.battery.next_ble_read:
+      return charge_port_observation(self.battery.ble_record, sent, self.battery.ble_identity) is not None
+    self.charge_obd.update(sent, enabled=True, charge_parked=True)
+    return self.charge_obd.charge_port(sent) is not None
+
+  def charging_auto_brightness(self, sent, source_now):
+    from openpilot.selfdrive.carrot.cluster.cluster_config import normalize_cluster_brightness_percent
+
+    # Explicit manual brightness still goes through the renderer. When auto
+    # can see the wide camera, it already computes brightness independently.
+    setting = base64.b64decode(self.settings.get('ClusterHudBrightness', 'MA=='))
+    if normalize_cluster_brightness_percent(setting) != 0:
+      return None
+    if (self.brightness_source_fresh('wideRoadCameraState', sent, source_now, .25)
+        and math.isfinite(self.sm['wideRoadCameraState'].exposureValPercent)):
+      return None
+    if not self.brightness_source_fresh('deviceState', sent, source_now, 1.) or not self.sm['deviceState'].started:
+      return None
+    # Deployed renderers otherwise use the physical comma backlight here.
+    oldest = min(self.sm.logMonoTime[name] for name in ('carState', 'carControl', 'selfdriveState'))
+    remaining = (pv5_parked_dashcam.FRESH_NS - (source_now - oldest)) / 1e9
+    if remaining > 0:
+      return [AUTO_BRIGHTNESS_FALLBACK, remaining]
+
+  def brightness_source_fresh(self, name, sent, source_now, lifetime):
+    seen = self.sm.recv_time.get(name, 0.)
+    source = self.sm.logMonoTime.get(name, 0)
+    return (self.sm.alive.get(name) and self.sm.valid.get(name) and seen > 0 and source > 0
+            and 0 <= sent - seen < lifetime and 0 <= source_now - source < lifetime * 1e9)
+
+  def parked_brightness(self, sent, *, charging_source_now=None):
+    if charging_source_now is not None:
+      if str(self.sm['selfdriveState'].alertStatus) == 'critical':
+        return None
+      return self.charging_auto_brightness(sent, charging_source_now)
     percent = getattr(self, 'parked_brightness_percent', 0)
     if not percent:
       return None
@@ -352,6 +401,7 @@ class SnapshotBuilder:
   def packet(self):
     from openpilot.cereal import log
     from openpilot.common.jetlink_status import badge, read_status
+    from openpilot.common.pv5_charge_display import charge_source_now_ns
     now = time.monotonic()
     if now < self.next_send:
       return None
@@ -449,7 +499,9 @@ class SnapshotBuilder:
         battery = self.battery.prepare_for_send(battery, record['sent'])
       parked = battery_parked(self.sm, record['sent'])
       record['battery_hud'] = battery if parked is None else {**battery, 'parked': parked}
-    parked_brightness = self.parked_brightness(record['sent'])
+    source_now = charge_source_now_ns()
+    charging_source_now = source_now if self.charging_display(record['sent'], source_now) else None
+    parked_brightness = self.parked_brightness(record['sent'], charging_source_now=charging_source_now)
     if parked_brightness is not None:
       record['parked_brightness'] = parked_brightness
     # Only the advisory crosses the link, never the driver-monitoring event.
@@ -503,6 +555,12 @@ def age_warning_packet(body, now):
   critical_ldw = record.pop('pv5_ldw_critical_ns', None)
   if type(critical_ldw) is int and 0 <= age_ns < critical_ldw <= OEM_LDW_MAX_AGE_NS:
     record['pv5_ldw_critical_ns'] = critical_ldw - age_ns
+  parked_brightness = record.pop('parked_brightness', None)
+  if age_ns >= 0 and isinstance(parked_brightness, list) and len(parked_brightness) == 2:
+    percent, remaining = parked_brightness
+    age = age_ns / 1e9
+    if type(percent) is int and 1 <= percent <= 100 and type(remaining) in (int, float) and age < remaining <= .25:
+      record['parked_brightness'] = (percent, remaining - age)
   return json.dumps(record, separators=(',', ':')).encode()
 
 

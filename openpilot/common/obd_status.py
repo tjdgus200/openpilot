@@ -1,7 +1,7 @@
 """Bounded, read-only UI status for the local battery collector."""
 import math
 
-from openpilot.selfdrive.carrot.obd_battery import CONFIG, SNAPSHOT, config_id, configuration, read_json
+from openpilot.selfdrive.carrot.obd_battery import CONFIG, SNAPSHOT, charge_port_observation, config_id, configuration, read_json
 
 
 class ObdBadgeStatus:
@@ -10,8 +10,16 @@ class ObdBadgeStatus:
     self.snapshot_path = snapshot_path
     self.next_read = 0.0
     self.received_at = None
+    self._charge_record = None
+    self._charge_identity = None
 
-  def update(self, now, enabled, *, clock=None):
+  def charge_port(self, now):
+    return charge_port_observation(self._charge_record, now, self._charge_identity)
+
+  def update(self, now, enabled, *, clock=None, charge_parked=False):
+    if not charge_parked:
+      self._charge_record = None
+      self._charge_identity = None
     if not enabled:
       self.received_at = None
       self.next_read = 0.0
@@ -19,6 +27,8 @@ class ObdBadgeStatus:
     if now >= self.next_read:
       self.next_read = now + 1.0
       self.received_at = None
+      self._charge_record = None
+      self._charge_identity = None
       try:
         identity = config_id(configuration(read_json(self.config_path)))
         record = read_json(self.snapshot_path)
@@ -32,6 +42,9 @@ class ObdBadgeStatus:
             and type(updated) in (int, float) and math.isfinite(updated)
             and 0 <= now - updated <= 5.0):
           self.received_at = updated
+          if charge_parked:
+            self._charge_record = record
+            self._charge_identity = identity
       except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     # Check expiry on every UI update without re-reading either file.

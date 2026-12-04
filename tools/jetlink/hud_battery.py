@@ -11,6 +11,9 @@ import json
 from pathlib import Path
 import time
 
+from openpilot.common.pv5_charge_display import (
+    CURRENT_SOC_ADDRESS, MAX_POWER_PAIR_GAP_S, VOLTAGE_ADDRESS, pack_current_deciamps, pack_voltage,
+)
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
     ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, METRICS, PASSIVE_CAN_SCALARS,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
@@ -25,14 +28,9 @@ POWER_INTERVAL_S = 0.5
 # Match the existing v1 remote_panel receipt cache lifetime.
 HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
-VOLTAGE_ADDRESS = 0x120
-CURRENT_SOC_ADDRESS = 0x2FA
 SECOND_SOC_ADDRESS = 0x235
 BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS))
 POWER_BROADCASTS = frozenset((VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS))
-MAX_POWER_PAIR_GAP_S = 0.1
-CAN_VOLTAGE_RANGE_V = 280, 500
-CAN_CURRENT_LIMIT_DECIAMPS = 10000
 CAN_COOLANT_MAX_AGE_S = 1.2
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
@@ -281,8 +279,8 @@ class BatterySweeps:
         if len(data) != 32:
             return
         if address == VOLTAGE_ADDRESS:
-            voltage = int.from_bytes(data[16:18], 'little')
-            if CAN_VOLTAGE_RANGE_V[0] <= voltage <= CAN_VOLTAGE_RANGE_V[1]:
+            voltage = pack_voltage(data)
+            if voltage is not None:
                 self.voltage_sample = voltage, stamp
             else:
                 self.voltage_sample = None
@@ -291,8 +289,8 @@ class BatterySweeps:
             if not self.power_only:
                 self._feed_soc('can_soc_2fa_percent', data[15] * 5, stamp)
             self.scalar_samples.pop('can_pack_power_kw', None)
-            current_raw = int.from_bytes(data[8:10], 'little', signed=True)
-            if self.voltage_sample is None or abs(current_raw) > CAN_CURRENT_LIMIT_DECIAMPS:
+            current_raw = pack_current_deciamps(data)
+            if self.voltage_sample is None or current_raw is None:
                 return
             volts, voltage_stamp = self.voltage_sample
             if voltage_stamp <= stamp <= voltage_stamp + MAX_POWER_PAIR_GAP_S:

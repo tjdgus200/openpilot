@@ -73,10 +73,12 @@ def test_parked_brightness_preserves_bsd_and_restores_driving_setting(monkeypatc
 
 
 @pytest.mark.parametrize('condition', ['parked', 'off', 'other_car', 'not_car', 'passive', 'reverse', 'resume',
-                                       'stale', 'invalid', 'critical'])
+                                       'stale', 'invalid', 'critical', 'can_charge', 'ble_charge',
+                                       'charge_manual', 'charge_wide', 'charge_offroad', 'charge_stale_device',
+                                       'charge_stale', 'charge_critical', 'charge_no_dashcam'])
 def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatch, condition):
   from hud_protocol import SnapshotBuilder
-  from openpilot.common import pv5_parked_dashcam
+  from openpilot.common import pv5_charge_display, pv5_parked_dashcam
 
   now = 100.0
   car = NS(gearShifter='park', standstill=True, canValid=True, canTimeout=False,
@@ -86,17 +88,29 @@ def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatc
   selfdrive = NS(parkedDashcamRequested=True, enabled=False, active=False, state='disabled', alertStatus='normal')
   ack = NS(inferencePaused=True)
   cp = NS(carFingerprint='KIA_PV5', notCar=False, passive=False)
-  sm = {'carState': car, 'carControl': control, 'selfdriveState': selfdrive, 'parkedDashcamState': ack}
+  device = NS(started=True, screenBrightnessPercent=5)
+  wide = NS(exposureValPercent=15.)
+  sm = {'carState': car, 'carControl': control, 'selfdriveState': selfdrive, 'parkedDashcamState': ack,
+        'deviceState': device, 'wideRoadCameraState': wide}
 
   class SubMaster(dict):
     logMonoTime = dict.fromkeys(sm, 99_900_000_000)
     valid = dict.fromkeys(sm, True)
+    alive = {**valid, 'wideRoadCameraState': False}
+    recv_time = dict.fromkeys(sm, 99.9)
 
   builder = object.__new__(SnapshotBuilder)
   builder.sm = SubMaster(sm)
   builder.parked_brightness_percent = 20
   builder.steering_car_params = cp
+  builder.settings = {}
+  builder.battery = None
+  builder.charge_obd = NS(update=lambda *a, **k: None, charge_port=lambda _: None)
   monkeypatch.setattr(pv5_parked_dashcam, 'supported', lambda replay=False: True)
+  monkeypatch.setattr(pv5_charge_display, 'charge_hardware_supported', lambda: True)
+  charging_case = 'charge' in condition
+  if charging_case:
+    car.pv5ChargeInputMonoTime = 99_950_000_000
   if condition == 'off':
     builder.parked_brightness_percent = 0
   elif condition == 'other_car':
@@ -115,8 +129,37 @@ def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatc
     builder.sm.valid['parkedDashcamState'] = False
   elif condition == 'critical':
     selfdrive.alertStatus = 'critical'
+  elif condition == 'ble_charge':
+    car.pv5ChargeInputMonoTime = 0
+    ble_record = {'version': 1, 'updated': 99.95, 'config_id': 'example', 'state': 'receiving',
+                  'candidates': {'charge_port_candidate': 'ac'}, 'field_times': {'charge_port_candidate': 99.9}}
+    builder.battery = NS(next_ble_read=100.3, ble_record=ble_record, ble_identity='example')
+  elif condition == 'charge_manual':
+    builder.settings['ClusterHudBrightness'] = 'NjU='
+  elif condition == 'charge_wide':
+    builder.sm.alive['wideRoadCameraState'] = True
+  elif condition == 'charge_offroad':
+    device.started = False
+  elif condition == 'charge_stale_device':
+    builder.sm.logMonoTime['deviceState'] = 98_900_000_000
+  elif condition == 'charge_stale':
+    car.pv5ChargeInputMonoTime = 99_500_000_000
+  elif condition == 'charge_critical':
+    selfdrive.alertStatus = 'critical'
+  elif condition == 'charge_no_dashcam':
+    builder.parked_brightness_percent = 0
+    ack.inferencePaused = False
 
-  assert builder.parked_brightness(now) == ([20, .15] if condition == 'parked' else None)
+  source_now = round(now * 1e9)
+  charging = builder.charging_display(now, source_now)
+  assert charging == (charging_case and condition != 'charge_stale')
+  expected = None
+  if condition in ('parked', 'charge_stale'):
+    expected = [20, .15]
+  elif condition in ('can_charge', 'ble_charge', 'charge_no_dashcam'):
+    expected = [80, .15]
+  assert builder.parked_brightness(now, charging_source_now=source_now if charging else None) == expected
+  assert device.screenBrightnessPercent == 5
 
 
 def test_parked_brightness_survives_oversized_camera_metadata():
@@ -128,6 +171,16 @@ def test_parked_brightness_survives_oversized_camera_metadata():
   assert len(packet) <= 96 * 1024
   assert json.loads(packet)['parked_brightness'] == [10, .2]
   assert json.loads(packet)['cameras'] == {}
+
+
+def test_parked_brightness_lifetime_accounts_for_usb_queueing():
+  import json
+  from hud_protocol import age_warning_packet, encode_snapshot
+
+  body = encode_snapshot({'sent': 100., 'events': {}, 'parked_brightness': [80, .15]})
+  assert json.loads(age_warning_packet(body, 100.03))['parked_brightness'] == [80, .12]
+  assert 'parked_brightness' not in json.loads(age_warning_packet(body, 100.15))
+  assert 'parked_brightness' not in json.loads(age_warning_packet(body, 99.99))
 
 
 def test_main_brightness_resolver_preserves_stock_and_honors_warning_hook():

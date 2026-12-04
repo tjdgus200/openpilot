@@ -9,6 +9,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import car, log
 
 from openpilot.common.params import Params
+from openpilot.common.pv5_charge_display import ChargeInputObserver, charge_source_now_ns, stationary_park
+from openpilot.common.pv5_parked_dashcam import supported_for as parked_dashcam_supported_for
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
@@ -196,6 +198,7 @@ class Car:
     self.card_diag_slow_process = 0
     self.card_diag_can_timeouts = 0
     self.pv5_xiaoge_lane = self.CP.carFingerprint == "KIA_PV5" and not self.CP.notCar
+    self.charge_input = ChargeInputObserver() if parked_dashcam_supported_for(self.CP, REPLAY) else None
     self.xiaoge_vision_result: XiaogeVisionResult | None = None
     self.xiaoge_blindspot_sources = (False, False, False, False)
     self.xiaoge_blindspot_sources_published = None
@@ -283,6 +286,10 @@ class Car:
     if not can_rcv_valid:
       self.can_rcv_cum_timeout_counter += 1
       self.card_diag_can_timeouts += 1
+
+    if self.charge_input is not None:
+      stationary = can_rcv_valid and stationary_park(CS)
+      CS.pv5ChargeInputMonoTime = self.charge_input.update(can_list, charge_source_now_ns() if stationary else 0, stationary)
 
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime

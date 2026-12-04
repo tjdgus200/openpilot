@@ -42,11 +42,15 @@ DRIVING_HEADER_WIDTH = 1720
 DRIVING_HEADER_BASE_WIDTH = 1430
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
-CONTROL_ACTIVE_BG = rl.Color(20, 44, 36, 255)
-CONTROL_ACTIVE_BORDER = rl.Color(42, 88, 71, 255)
+CONTROL_ACTIVE_BG = rl.Color(16, 76, 58, 255)
+CONTROL_ACTIVE_BORDER = rl.Color(80, 160, 128, 255)
+CONTROL_INACTIVE_BG = rl.Color(79, 51, 39, 255)
+CONTROL_INACTIVE_BORDER = rl.Color(143, 97, 74, 255)
+CONTROL_INACTIVE_INK = rl.Color(255, 220, 194, 255)
 CONTROL_IDLE_BG = rl.Color(27, 34, 42, 255)
-CONTROL_OEM_BG = rl.Color(21, 40, 55, 255)
+CONTROL_OEM_BG = rl.Color(29, 63, 86, 255)
 CONTROL_OEM_INK = rl.Color(169, 217, 248, 255)
+SET_SPEED_PULSE_BG = rl.Color(25, 57, 52, 255)
 DEVICE_STATE_MAX_AGE = 1.5
 HEALTH_UNKNOWN = rl.Color(155, 160, 165, 255)
 HEALTH_NORMAL = rl.Color(255, 255, 255, 255)
@@ -77,11 +81,46 @@ class ControlStatus(IntEnum):
 
 CONTROL_TILE_STYLE = {
   ControlStatus.UNKNOWN: (CONTROL_IDLE_BG, DIVIDER, MUTED, '상태 미확인'),
-  ControlStatus.INACTIVE: (CONTROL_IDLE_BG, DIVIDER, INK, '콤마 꺼짐'),
+  ControlStatus.INACTIVE: (CONTROL_INACTIVE_BG, CONTROL_INACTIVE_BORDER, CONTROL_INACTIVE_INK, '콤마 꺼짐'),
   ControlStatus.COMMA: (CONTROL_ACTIVE_BG, CONTROL_ACTIVE_BORDER, ACCENT, ''),
   ControlStatus.STOCK: (CONTROL_OEM_BG, DIVIDER, CONTROL_OEM_INK, '순정 크루즈'),
-  ControlStatus.DRIVER: (CONTROL_IDLE_BG, DIVIDER, INK, '운전자'),
+  ControlStatus.DRIVER: (CONTROL_INACTIVE_BG, CONTROL_INACTIVE_BORDER, CONTROL_INACTIVE_INK, '운전자'),
 }
+CONTROL_PULSE_BG = {
+  ControlStatus.INACTIVE: rl.Color(114, 68, 49, 255),
+  ControlStatus.COMMA: rl.Color(24, 105, 79, 255),
+  ControlStatus.STOCK: rl.Color(35, 84, 116, 255),
+  ControlStatus.DRIVER: rl.Color(114, 68, 49, 255),
+}
+
+
+class CommaControlFeedback:
+  def __init__(self):
+    self._states = [None, None]
+    self._started = [-math.inf, -math.inf]
+    self._session = None
+    self._last = -math.inf
+
+  def update(self, statuses: tuple[ControlStatus, ControlStatus], session: int, now: float, visible: bool) -> tuple[bool, bool]:
+    reseed = session != self._session or not 0.0 <= now - self._last <= CAR_STATE_AGE
+    self._session, self._last = session, now
+    for i, status in enumerate(statuses):
+      previous = self._states[i]
+      # Comma and OEM are separate control sources. Driver and inactive are
+      # both unassisted, so changing between those labels does not blink.
+      current = status if status in (ControlStatus.COMMA, ControlStatus.STOCK) else ControlStatus.INACTIVE
+      if not visible or status == ControlStatus.UNKNOWN:
+        current = None
+      self._states[i] = current
+      if reseed or current is None or previous is None:
+        self._started[i] = -math.inf
+      elif current != previous:
+        self._started[i] = now
+    return self._pulsing(0, now), self._pulsing(1, now)
+
+  def _pulsing(self, index: int, now: float) -> bool:
+    elapsed = now - self._started[index]
+    return elapsed < .18 or .30 <= elapsed < .48
 
 
 def _read_selection(params) -> DrivingView:
@@ -230,8 +269,10 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
     layout_label(nav_input_labels[1], x + 18 * scale, y + 14 * scale, 24 * scale, font, MUTED, 'left_center')
 
 
-def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font):
+def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font, pulse: bool):
   background, border, color, label = CONTROL_TILE_STYLE[status]
+  if pulse and status != ControlStatus.UNKNOWN:
+    background, border = CONTROL_PULSE_BG[status], color
   rl.draw_rectangle_rounded(rect, .26, 8, background)
   rl.draw_rectangle_rounded_lines_ex(rect, .26, 8, 2 * scale, border)
   x = rect.x + rect.width / 2
@@ -240,6 +281,7 @@ def _render_control_tile(rect, title: str, status: ControlStatus, active_label: 
 
 
 def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control_status: tuple[ControlStatus, ControlStatus], *,
+                      control_pulse: tuple[bool, bool] = (False, False),
                       set_speed_scale: float = 1.0, set_speed_direction: int = 0):
   scale = layout_scale(rect)
   height = driving_bar_height(rect)
@@ -256,16 +298,21 @@ def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control
   unit_x = rect.x + .187 * rect.width
   layout_label(unit, unit_x, top + 205 * scale, 38 * scale, font, MUTED)
 
-  for fraction, title, status, label in zip((.256, .52), ('조향', '가감속'), control_status, ('콤마 보조', '콤마 크루즈'), strict=True):
+  active_labels = ('콤마 조향 중', '콤마 크루즈 중')
+  for fraction, title, status, label, pulse in zip((.256, .52), ('조향', '가감속'), control_status, active_labels, control_pulse, strict=True):
     tile = rl.Rectangle(rect.x + fraction * rect.width, top + 26 * scale, .25 * rect.width, height - 52 * scale)
-    _render_control_tile(tile, title, status, label, scale, font)
+    _render_control_tile(tile, title, status, label, scale, font, pulse)
 
   set_x = rect.x + .886 * rect.width
+  if set_speed != '--' and set_speed_scale > 1.02:
+    box = rl.Rectangle(rect.x + .802 * rect.width, top + 26 * scale, .182 * rect.width, height - 52 * scale)
+    rl.draw_rectangle_rounded(box, .26, 8, SET_SPEED_PULSE_BG)
   layout_label('설정 속도', set_x, top + 77 * scale, 43 * scale, font, MUTED)
   value_y = top + 175 * scale
   layout_label(set_speed, set_x, value_y, 98 * scale * set_speed_scale, font, MUTED if set_speed == '--' else ACCENT)
   if set_speed_direction:
-    arrow_x = set_x + 113 * scale
+    # Clear all three digits at the maximum pulse size and font scale.
+    arrow_x = set_x + 164 * scale
     tip = rl.Vector2(arrow_x, value_y - set_speed_direction * 10 * scale)
     base_y = value_y + set_speed_direction * 6 * scale
     rl.draw_line_ex(rl.Vector2(arrow_x - 13 * scale, base_y), tip, 4 * scale, ACCENT)
@@ -301,6 +348,7 @@ class Pv5DrivingLayout:
     self._pressed_clock = False
     self._selector_deadline = None
     self.parked = False
+    self.charge_parked = False
     self.stats = (None, 0, None)
     self.park_summary_priority = False
     self.model_nav_labels = None
@@ -311,7 +359,7 @@ class Pv5DrivingLayout:
 
   @property
   def info_bar_only(self) -> bool:
-    return self.selected == DrivingView.INFO_BAR
+    return self.selected == DrivingView.INFO_BAR and not self.charge_parked
 
   @property
   def selector_pinned(self) -> bool:
@@ -329,7 +377,8 @@ class Pv5DrivingLayout:
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
     self.park_summary_priority = False
-    self.parked = getattr(state, 'parked_dashcam_active', False)
+    self.charge_parked = getattr(state, 'charge_dashcam_active', False)
+    self.parked = getattr(state, 'parked_dashcam_active', False) or self.charge_parked
     if self.parked:
       if self.selector_pinned and self._selector_deadline is not None:
         self.close_selector()

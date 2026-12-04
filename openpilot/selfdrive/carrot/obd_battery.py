@@ -250,6 +250,30 @@ def soc_candidate(payload):
   return {'soc_percent': value} if value <= 100 else {}
 
 
+def charge_port_candidate(payload):
+  """Observe the independent AC/DC bit candidate, including when charge is inactive."""
+  if len(payload) != 62 or payload[:3] != b'\x62\x01\x01':
+    raise ValueError('charge payload layout')
+  return {0x20: 'ac', 0x40: 'dc'}.get(payload[12] & 0x60)
+
+
+def charge_port_observation(record, now, expected_identity):
+  """A fresh, matching local OBD observation. The PV5 plug interpretation is unconfirmed."""
+  if (not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 1
+      or expected_identity is None or record.get('config_id') != expected_identity
+      or record.get('state') not in ('receiving', 'diagnostic_receiving')):
+    return None
+  candidates, times = record.get('candidates'), record.get('field_times')
+  if not isinstance(candidates, dict) or not isinstance(times, dict):
+    return None
+  value, stamp = candidates.get('charge_port_candidate'), times.get('charge_port_candidate')
+  updated = record.get('updated')
+  if (value in ('ac', 'dc') and type(stamp) in (float, int) and type(updated) in (float, int)
+      and 0 < stamp <= updated <= now and 0 <= now - stamp <= 2.0):
+    return value
+  return None
+
+
 def charge_candidate(payload):
   """Other-model 0101 J bit7 active, bits5/6 AC/DC; needs PV5 comparison.
 
@@ -431,7 +455,10 @@ class MetricPoller:
       if reply is not None:
         if command == '220101':
           values = charge_candidate(reply) | pack_electrical_metrics(reply[3:])
-          fields = ('pack_voltage_v', 'pack_current_a', 'charge_mode')
+          port = charge_port_candidate(reply)
+          if port is not None:
+            values['charge_port_candidate'] = port
+          fields = ('pack_voltage_v', 'pack_current_a', 'charge_mode', 'charge_port_candidate')
           if collect_legacy_battery:
             values.update(candidate_metrics(reply))
             fields += ('pack_power_kw', 'max_temp_c', 'min_temp_c', 'cell_delta_mv')

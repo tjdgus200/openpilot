@@ -2,6 +2,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from openpilot.common import pv5_charge_display as charge_display
 from openpilot.common import pv5_parked_dashcam as park
 
 TICK = 100_000_000
@@ -404,7 +405,7 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
   assert manager.current_alert.alert_status == events.AlertStatus.critical
 
 
-def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_drive():
+def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_drive(monkeypatch):
   import ast
   from collections import UserDict
   from pathlib import Path
@@ -432,7 +433,10 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   ui.prime_state = NS(start=lambda: None)
   ui._update_state = lambda: None
   ui._update_status = lambda: None
-  ui._obd_status = NS(update=lambda *args, **kwargs: False)
+  port = [None]
+  ui._obd_status = NS(update=lambda *args, **kwargs: False, charge_port=lambda now: port[0])
+  ui._update_pv5_jetlink_status = lambda now: None
+  monkeypatch.setattr(charge_display, 'charge_hardware_supported', lambda: True)
   ui._param_update_time = 0.
   ui.update_params = lambda: None
   sent = []
@@ -442,6 +446,8 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   clock = [TICK]
   env = dict(ui_state=ui, time=NS(monotonic_ns=lambda: clock[0], monotonic=lambda: clock[0] * 1e-9),
              pv5_parked_dashcam=park, log=log, device=NS(update=lambda: None),
+             can_charge_active=charge_display.can_charge_active, charge_display_parked=charge_display.charge_display_parked,
+             charge_source_now_ns=lambda: clock[0],
              HARDWARE=hardware, threading=NS(Thread=thread))
   exec(compile(ast.Module(body=[update, method], type_ignores=[]), str(source), 'exec'), env)
   device = NS(_offroad_brightness=50, _awake=True, _last_brightness=50, _brightness_thread=None,
@@ -492,6 +498,35 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   assert tick(now + 4*TICK, now + 4*TICK) == DrivingView.MAP
   assert sent[-1] == 50
 
+  # Charging selects the display even without an inference request or acknowledgment.
+  sm['carState'] = state(pv5ChargeInputMonoTime=now + 5*TICK)
+  sm['parkedDashcamState'].inferencePaused = False
+  assert tick(now + 5*TICK, now + 5*TICK) == DrivingView.PARKED
+  assert not sm['selfdriveState'].parkedDashcamRequested
+  assert ui.charge_dashcam_active and not ui.parked_dashcam_active
+  assert sent[-1] == 1
+  assert tick(now + 10*TICK, now + 10*TICK) == DrivingView.SUMMARY
+  assert sent[-1] == 50
+
+  # A fresh connector candidate selects the display even at zero pack input.
+  port[0] = 'ac'
+  assert tick(now + 11*TICK, now + 11*TICK) == DrivingView.PARKED
+  assert tick(now + 12*TICK, now + 12*TICK, critical_visible=True) == DrivingView.PARKED
+  assert sent[-1] == 100
+  port[0] = None
+  assert tick(now + 13*TICK, now + 13*TICK) == DrivingView.SUMMARY
+  assert sent[-1] == 50
+
+  # A configured info-bar-only layout yields to the charge dashcam display and restores on unplug.
+  detected = now + 14*TICK
+  layout._selection.store_pending(DrivingView.INFO_BAR, detected / 1e9)
+  port[0] = 'dc'
+  assert tick(detected, detected) == DrivingView.PARKED
+  assert layout.selector_pinned and not layout.info_bar_only
+  port[0] = None
+  assert tick(detected + TICK, detected + TICK) == DrivingView.INFO_BAR
+  assert layout.info_bar_only and not layout.selector_pinned
+
 
 def test_parked_view_releases_active_trip_summary_resources():
   import ast
@@ -506,7 +541,7 @@ def test_parked_view_releases_active_trip_summary_resources():
   exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), env)
 
   released = []
-  view = NS(_pv5_road=object(), _pv5_nav=None, _map_retry_after=1.,
+  view = NS(_pv5_road=NS(close=lambda: released.append('road')), _pv5_nav=None, _map_retry_after=1.,
             model_renderer=NS(_overlay=NS(release_during_frame=lambda: released.append('model'))),
             _overlay_state=NS(key=1), _active_pv5_session=True, _camera_visible=True,
             release_camera=lambda: released.append('camera'), _dual_camera_active=True, _dual_camera_retry_after={1: 3.},
@@ -517,7 +552,7 @@ def test_parked_view_releases_active_trip_summary_resources():
   assert view.model_renderer is None
   assert not view._camera_visible
   assert view._pv5_wide_camera is None and not view._dual_camera_retry_after and not view._dual_camera_active
-  assert released == ['model', 'wide', 'camera']
+  assert released == ['road', 'model', 'wide', 'camera']
 
 
 def test_park_read_only_reports_speed_separately_from_dashcam_admission():

@@ -310,6 +310,7 @@ struct CarState {
   pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
   pv5OemLaneDepartureRight @125 :Bool;
   pv5OemCruiseMonoTime @126 :UInt64; # accepted non-openpilot SCC_CONTROL timestamp, zero if unknown
+  pv5ChargeInputMonoTime @127 :UInt64; # display-only fresh stationary pack input evidence, zero if unavailable
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock

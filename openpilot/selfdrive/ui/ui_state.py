@@ -8,6 +8,7 @@ from openpilot.cereal import messaging, car, log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
+from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked, charge_source_now_ns
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh
 from openpilot.common.obd_status import ObdBadgeStatus
 from openpilot.common.swaglog import cloudlog
@@ -104,6 +105,7 @@ class UIState:
     self.ignition: bool = False
     self.recording_audio: bool = False
     self.parked_dashcam_active: bool = False
+    self.charge_dashcam_active: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
     self.has_longitudinal_control: bool = False
@@ -161,10 +163,17 @@ class UIState:
       self.started and self.CP is not None and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
       and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, time.monotonic_ns())
     )
-    self.bleobd_receiving = self._obd_status.update(
-      time.monotonic(), self.started and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5',
-      clock=time.monotonic)
     now = time.monotonic()
+    charge_parked = self.started and charge_display_parked(self.sm, charge_source_now_ns(), self.CP)
+    self.bleobd_receiving = self._obd_status.update(
+      now, self.started and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5',
+      clock=time.monotonic, charge_parked=charge_parked)
+    now = time.monotonic()
+    source_now = charge_source_now_ns() if charge_parked else 0
+    self.charge_dashcam_active = (
+      charge_parked and charge_display_parked(self.sm, source_now, self.CP)
+      and (can_charge_active(self.sm['carState'], source_now) or self._obd_status.charge_port(now) is not None)
+    )
     if now - self._param_update_time > 5.0:
       self.update_params()
     elif self.started and self.pv5_comma_brightness:
@@ -376,7 +385,7 @@ class Device:
       self._brightness_timer = 20
 
     parked_brightness = ui_state.parked_dashcam_brightness
-    parked_active = parked_brightness > 0 and ui_state.parked_dashcam_active
+    parked_active = parked_brightness > 0 and (ui_state.parked_dashcam_active or getattr(ui_state, 'charge_dashcam_active', False))
     if parked_active:
       if pv5_critical_alert_visible is None:
         state = ui_state.sm['selfdriveState']

@@ -773,34 +773,95 @@ def test_pv5_set_speed_feedback_reseeds_across_alert_invalid_data_units_and_sess
   assert feedback.update(70, True, 1, 10., True) == (1., 0)
   assert feedback.update(71, True, 1, 11., True) == (1.2, 1)
   assert feedback.update(72, True, 1, 11.1, False) == (1., 0)
-  assert feedback.update(72, True, 1, 11.2, True) == (1., 0)
+  assert feedback.update(75, True, 1, 11.2, True) == (1., 0)
   assert feedback.update(None, True, 1, 11.3, True) == (1., 0)
   assert feedback.update(73, True, 1, 11.4, True) == (1., 0)
   assert feedback.update(45, False, 1, 11.5, True) == (1., 0)
   assert feedback.update(48, False, 2, 11.6, True) == (1., 0)
   assert feedback.update(49, False, 2, 11.7, True) == (1.2, 1)
+  assert feedback.update(50, False, 2, 11.8, True, stock=True) == (1., 0)
 
 
 @pytest.mark.parametrize('direction', (-1, 1))
 def test_pv5_set_speed_feedback_stays_at_set_anchor(hud_module, monkeypatch, direction):
   module, _ = hud_module
   drawing = sys.modules[module.render_bottom_bar.__module__]
-  labels, lines = [], []
+  labels, lines, fills = [], [], []
   monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
   monkeypatch.setattr(drawing.rl, 'draw_line_ex', lambda *args: lines.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda *args: fills.append(args))
   rect = module.rl.Rectangle(30, 20, 2100, 1020)
   status = (drawing.ControlStatus.COMMA, drawing.ControlStatus.COMMA)
 
   module.render_bottom_bar(rect, None, '97', 'km/h', '104', status)
   baseline = next(label for label in labels if label[0] == '104')
   assert lines == []
+  assert len(fills) == 2
   labels.clear()
+  fills.clear()
 
   module.render_bottom_bar(rect, None, '97', 'km/h', '103', status,
                            set_speed_scale=1.2, set_speed_direction=direction)
   pulse = next(label for label in labels if label[0] == '103')
   assert pulse[1:3] == baseline[1:3]
   assert pulse[3] == pytest.approx(baseline[3] * 1.2)
+  box, _, _, fill = fills[-1]
+  assert len(fills) == 3 and fill == drawing.SET_SPEED_PULSE_BG
+  assert box.x < pulse[1] < box.x + box.width
+  assert box.y < pulse[2] < box.y + box.height
   assert len(lines) == 2 and all(line[3] == drawing.ACCENT for line in lines)
   arrow_base, arrow_tip = lines[0][:2]
   assert direction * (arrow_base.y - arrow_tip.y) > 0
+  assert arrow_base.x - lines[0][2] / 2 - pulse[1] >= 145
+  assert lines[1][1].x + lines[1][2] / 2 < box.x + box.width
+
+
+def test_control_feedback_is_independent_and_blinks_only_for_fresh_on_off_edges(hud_module):
+  module, _ = hud_module
+  status = module.ControlStatus
+  feedback = module.CommaControlFeedback()
+  off, on, unknown = status.INACTIVE, status.COMMA, status.UNKNOWN
+
+  assert feedback.update((off, on), 1, 10.0, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.1, True) == (True, False)
+  assert feedback.update((on, on), 1, 10.34, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.45, True) == (True, False)
+  assert feedback.update((on, on), 1, 10.59, True) == (False, False)
+  assert feedback.update((on, off), 1, 10.60, True) == (False, True)
+  assert feedback.update((on, unknown), 1, 10.61, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.62, True) == (False, False)
+  assert feedback.update((off, on), 1, 10.63, False) == (False, False)
+  assert feedback.update((off, off), 1, 10.64, True) == (False, False)
+  assert feedback.update((on, on), 2, 10.65, True) == (False, False)
+  assert feedback.update((off, off), 2, 11.00, True) == (False, False)
+  assert feedback.update((off, status.STOCK), 2, 11.10, True) == (False, True)
+
+
+def test_control_feedback_blinks_on_comma_oem_handoff_and_keeps_unassisted_transitions_quiet(hud_module):
+  module, _ = hud_module
+  status = module.ControlStatus
+  feedback = module.CommaControlFeedback()
+
+  assert feedback.update((status.INACTIVE, status.COMMA), 1, 10., True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.STOCK), 1, 10.1, True) == (False, True)
+  assert feedback.update((status.INACTIVE, status.STOCK), 1, 10.3, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.COMMA), 1, 10.34, True) == (False, True)
+  assert feedback.update((status.INACTIVE, status.UNKNOWN), 1, 10.4, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.INACTIVE), 1, 10.5, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.DRIVER), 1, 10.6, True) == (False, False)
+
+
+def test_on_off_control_tiles_use_distinct_fills_and_keep_pulse_in_the_tile(hud_module, monkeypatch):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  status = module.ControlStatus
+  fills = []
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda rect, _radius, _segments, fill: fills.append((rect, fill)))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.COMMA, status.INACTIVE))
+  assert [fill for _, fill in fills] == [drawing.CONTROL_ACTIVE_BG, drawing.CONTROL_INACTIVE_BG]
+  baseline = fills[:]
+  fills.clear()
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.COMMA, status.INACTIVE), control_pulse=(True, False))
+  assert fills[0] == (baseline[0][0], drawing.CONTROL_PULSE_BG[status.COMMA])
+  assert fills[1] == baseline[1]

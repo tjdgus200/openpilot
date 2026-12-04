@@ -12,7 +12,7 @@ from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
   ACCENT, CAR_STATE_AGE, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
-  CommaHealth, ControlStatus, bottom_bar_y,
+  CommaControlFeedback, CommaHealth, ControlStatus, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -159,15 +159,16 @@ class SetSpeedFeedback:
   value: int | None = None
   metric: bool | None = None
   session: int | None = None
+  stock: bool = False
   started: float = -math.inf
   changed: float = -math.inf
   direction: int = 0
 
-  def update(self, value: int | None, metric: bool, session: int, now: float, visible: bool) -> tuple[float, int]:
+  def update(self, value: int | None, metric: bool, session: int, now: float, visible: bool, *, stock: bool = False) -> tuple[float, int]:
     previous = self.value
-    self.value = value
-    if not visible or value is None or previous is None or metric != self.metric or session != self.session:
-      self.metric, self.session = metric, session
+    self.value = value if visible else None
+    if self.value is None or previous is None or metric != self.metric or session != self.session or stock != self.stock:
+      self.metric, self.session, self.stock = metric, session, stock
       self.started = self.changed = -math.inf
       self.direction = 0
     elif value != previous:
@@ -196,6 +197,7 @@ class HudRenderer(Widget):
     self._blink_phase = 0.0
     self._cruise_speed_animation_started = 0.0
     self._set_speed_feedback = SetSpeedFeedback()
+    self._control_feedback = CommaControlFeedback()
     self.is_cruise_set = False
     self.is_cruise_available = True
     self.set_speed = SET_SPEED_NA
@@ -340,6 +342,7 @@ class HudRenderer(Widget):
     if (self._clean_layout is None) != (layout is None):
       self._overlay.release_during_frame()
       self._set_speed_feedback = SetSpeedFeedback()
+      self._control_feedback = CommaControlFeedback()
       self._cruise_speed_animation_time = -1
       if layout is None:
         self._exp_button.pv5_wheel_color = None
@@ -353,6 +356,8 @@ class HudRenderer(Widget):
     if not info_bar_only and self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
       if self._clean_layout is not None:
         self._clean_layout.close_selector()
+        self._set_speed_feedback = SetSpeedFeedback()
+        self._control_feedback = CommaControlFeedback()
       self._driving_feedback.popup_slide.reset()
       return
     now = time.monotonic()
@@ -397,16 +402,23 @@ class HudRenderer(Widget):
       stock_kph = car_state.cruiseState.speed * CV.MS_TO_KPH
       if 0 < stock_kph < SET_SPEED_NA:
         set_value = round(stock_kph * (1.0 if metric else KM_TO_MILE))
-    elif can_valid and selfdrive_state is not None and selfdrive_state.enabled and self.is_cruise_set:
-      set_value = round(self.set_speed * (1.0 if metric else KM_TO_MILE))
+    elif longitudinal != ControlStatus.UNKNOWN and selfdrive_state is not None and selfdrive_state.enabled:
+      set_kph = car_state.vCruiseCluster
+      if set_kph == 0.:
+        controls = fresh_sample(sm, 'controlsState', started_frame, now, .3)
+        set_kph = controls.deprecated.vCruise if controls is not None else 0.
+      if 0 < set_kph < SET_SPEED_NA:
+        set_value = round(set_kph * (1.0 if metric else KM_TO_MILE))
     set_speed = '--' if set_value is None else str(set_value)
     parked = self._clean_layout.selector_pinned
     self.layout_selector_visible = not self._driving_feedback.warning
     if not self.layout_selector_visible:
       self._clean_layout.close_selector()
+    feedback_visible = self.layout_selector_visible and not parked and can_valid
+    control_status = (lateral, longitudinal)
+    control_pulse = self._control_feedback.update(control_status, started_frame, now, feedback_visible)
     speed_scale, speed_direction = self._set_speed_feedback.update(
-      set_value, metric, started_frame, now,
-      self.layout_selector_visible and not parked and can_valid,
+      set_value, metric, started_frame, now, feedback_visible, stock=longitudinal == ControlStatus.STOCK,
     )
     if parked:
       steer = self._driving_feedback.sample(ui_state, now).steer
@@ -420,8 +432,8 @@ class HudRenderer(Widget):
       jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
       render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
                             getattr(self._clean_layout, 'model_nav_labels', None))
-      render_bottom_bar(rect, self._font_display, speed, unit, set_speed, (lateral, longitudinal),
-                        set_speed_scale=speed_scale, set_speed_direction=speed_direction)
+      render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
+                        control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)
     if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)
 

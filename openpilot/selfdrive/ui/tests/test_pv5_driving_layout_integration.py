@@ -467,6 +467,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   renderer = SimpleNamespace(
     _font_display=None, _comma_health=health, speed=36., set_speed=50., is_cruise_set=True,
     _show_tpms=0, _date_time_minute_key=None, _set_speed_feedback=real_hud.SetSpeedFeedback(),
+    _control_feedback=driving.CommaControlFeedback(),
     _driving_feedback=SimpleNamespace(warning=False, sample=lambda *_: SimpleNamespace(steer=.5)),
     _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=wheels.append),
     _plot_renderer=SimpleNamespace(paint=lambda *_: None),
@@ -477,6 +478,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long)
   layout.state.CP.openpilotLongitudinalControl = True
   sm['carState'].cruiseState.enabled = True
+  sm['carState'].vCruiseCluster = 50.
   sm.seen['carControl'] = sm.valid['carControl'] = sm.alive['carControl'] = True
   sm.recv_frame['carControl'] = 11
   sm.recv_time['carControl'] = 99.6 if stale else 100.0
@@ -505,8 +507,8 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     assert not {'CPU', 'MEM', '칩', '젯슨'}.intersection(texts)
     return
 
-  steering = '상태 미확인' if stale else '콤마 보조' if lat else '콤마 꺼짐'
-  cruise = '상태 미확인' if stale else '콤마 크루즈' if long else '콤마 꺼짐'
+  steering = '상태 미확인' if stale else '콤마 조향 중' if lat else '콤마 꺼짐'
+  cruise = '상태 미확인' if stale else '콤마 크루즈 중' if long else '콤마 꺼짐'
   assert {'CPU', 'MEM', '칩', '50%', '79%', '74°C', '조향', '가감속', '설정 속도', steering, cruise}.issubset(texts)
   jetson_caption = '추론 중' if lat else '연결됨'
   assert {'젯슨', jetson_caption}.issubset(texts)
