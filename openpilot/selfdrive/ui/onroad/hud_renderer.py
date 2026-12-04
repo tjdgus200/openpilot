@@ -6,6 +6,7 @@ from openpilot.common.constants import CV
 from openpilot.common.hud_driving_feedback import STATIC_CAMERA_ASSET, STATIC_NOTICE_ASSET
 from openpilot.common.jetlink_status import jetson_connection_state
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
+from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_speed_limit_kph
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
@@ -430,9 +431,15 @@ class HudRenderer(Widget):
                             and fresh_sample(sm, 'modelV2', started_frame, now, JETSON_MODEL_OUTPUT_AGE) is not None
                             and not ui_state.parked_dashcam_active)
       jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
+      posted_limit = None
+      if can_valid and car_state.gearShifter == 'drive':
+        posted_limit = current_posted_speed_limit_kph(sm, int(now * 1e9))
+        if posted_limit is not None and not metric:
+          posted_limit = round(posted_limit * KM_TO_MILE)
       render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
                             getattr(self._clean_layout, 'model_nav_labels', None))
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
+                        posted_limit=posted_limit,
                         control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)
     if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
       self._clean_layout.draw_selector(rect, self._font_display)

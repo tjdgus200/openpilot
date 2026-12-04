@@ -46,6 +46,38 @@ def update(ci, now, *frames):
   return ci.update([(now, list(frames))])
 
 
+@pytest.mark.parametrize("message", ["CRUISE_BUTTONS_ALT", "CRUISE_BUTTONS_ALT2"])
+def test_pv5_posted_limit_observes_only_fresh_accepted_button_samples(make_state, message):
+  ci, packer, now = make_state()
+  parser = ci.can_parsers[Bus.pt]
+  parser._add_message(message, ignore_counter=message == "CRUISE_BUTTONS_ALT2")
+  if message == "CRUISE_BUTTONS_ALT2":
+    ci.CS.cruise_buttons_alt2 = parser.vl[message]
+  buttons = structs.CarState.ButtonEvent.Type
+
+  def can_button(counter, position, *, lfa=0):
+    return packer.make_can_msg(message, parser.bus, {
+      "COUNTER": counter, "CRUISE_BUTTONS": position, "LFA_BTN": lfa,
+    })
+
+  assert ci.CS.pv5_cruise_button_sample() is None
+  ret = update(ci, now, can_button(1, 1))
+  assert any(event.type == buttons.accelCruise and event.pressed for event in ret.buttonEvents)
+  assert ci.CS.pv5_cruise_button_sample() == (buttons.accelCruise, now)
+  update(ci, now + 30_000_000, (0x7FF, b"", parser.bus))
+  assert ci.CS.pv5_cruise_button_sample() == (buttons.accelCruise, now)
+  ret = ci.update([(now + 40_000_000, [can_button(2, 0)]), (now + 50_000_000, [can_button(3, 1)])])
+  assert not ret.buttonEvents
+  assert ci.CS.pv5_cruise_button_sample() is None
+  update(ci, now + 150_000_001, (0x7FF, b"", parser.bus))
+  assert ci.CS.pv5_cruise_button_sample() is None
+  ret = update(ci, now + 160_000_000, can_button(4, 0))
+  assert any(event.type == buttons.accelCruise and not event.pressed for event in ret.buttonEvents)
+  assert ci.CS.pv5_cruise_button_sample() == (buttons.unknown, now + 160_000_000)
+  update(ci, now + 180_000_000, can_button(5, 0, lfa=1))
+  assert ci.CS.pv5_cruise_button_sample() is None
+
+
 def test_pv5_camera_lane_display_follows_live_rx_without_a_lane_change(make_state, monkeypatch):
   from opendbc.car.hyundai import lane_line_time
   ci, packer, now = make_state()

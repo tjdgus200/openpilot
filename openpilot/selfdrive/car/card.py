@@ -307,7 +307,8 @@ class Car:
     #self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     # A gas tap spent on a camera skip must not also raise the set speed by +10.
     self.v_cruise_helper.speedcam_gas_tok_consumed = getattr(self.CI.CS, "speedcam_gas_tok_consumed", False)
-    self.v_cruise_helper.update_v_cruise(CS, self.sm, self.is_metric)
+    button_sample = self.CI.CS.pv5_cruise_button_sample() if self.v_cruise_helper.pv5_posted_limit_enabled and can_rcv_valid else None
+    self.v_cruise_helper.update_v_cruise(CS, self.sm, self.is_metric, button_sample=button_sample, now_ns=sm_done_ns)
     #self.t3 = time.monotonic()
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on

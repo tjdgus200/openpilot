@@ -413,6 +413,7 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
 
 
 @pytest.mark.parametrize('theme', ['dark', 'light'])
+@pytest.mark.parametrize('metric', [True, False])
 @pytest.mark.parametrize('page,lat,long,stale', [
   ('camera', True, True, False),
   ('road', True, False, False),
@@ -424,13 +425,14 @@ def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
   ('summary', False, False, False),
   ('parked', False, False, False),
 ])
-def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale, theme):
+def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, page, lat, long, stale, theme, metric):
   health, sm = device_health
   driving, hud = layout.driving, layout.hud
   labels, gradients, chevron, backgrounds, wheels = [], [], [], [], []
   draw_line = driving.rl.draw_line_ex
   draw_rectangle = driving.rl.draw_rectangle_rec
   layout.params['ClusterHudTheme'] = theme
+  layout.state.is_metric = metric
 
   def record_rectangle(rect, color):
     backgrounds.append(((rect.x, rect.y, rect.width, rect.height), rgba(color)))
@@ -463,6 +465,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     {'updated': 99.9, 'active': True, 'sha256': 'a' * 64},
   )
   real_hud = load_ui_module(monkeypatch, '_pv5_strip_test_hud', 'onroad/hud_renderer.py')
+  monkeypatch.setattr(driving.rl, 'draw_circle_v', lambda *_: None)
   real_hud.time = SimpleNamespace(localtime=lambda: time.struct_time((2026, 12, 1, 12, 5, 0, 1, 335, -1)), strftime=time.strftime)
   renderer = SimpleNamespace(
     _font_display=None, _comma_health=health, speed=36., set_speed=50., is_cruise_set=True,
@@ -475,6 +478,9 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _draw_carrot_traffic_light=lambda *_: None,
   )
   renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)
+  sm['carrotMan'] = SimpleNamespace(postedSpeedLimitKph=100, postedSpeedLimitMonoTime=99_900_000_000)
+  sm.seen['carrotMan'] = sm.valid['carrotMan'] = sm.alive['carrotMan'] = True
+  sm.recv_time['carrotMan'] = 100.0
   sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long)
   layout.state.CP.openpilotLongitudinalControl = True
   sm['carState'].cruiseState.enabled = True
@@ -504,12 +510,16 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
   if page == 'parked':
-    assert not {'CPU', 'MEM', '칩', '젯슨'}.intersection(texts)
+    assert not {'CPU', 'MEM', '칩', '젯슨', '제한속도', '100', '62'}.intersection(texts)
     return
 
   steering = '상태 미확인' if stale else '콤마 조향 중' if lat else '콤마 꺼짐'
   cruise = '상태 미확인' if stale else '콤마 크루즈 중' if long else '콤마 꺼짐'
   assert {'CPU', 'MEM', '칩', '50%', '79%', '74°C', '조향', '가감속', '설정 속도', steering, cruise}.issubset(texts)
+  assert '제한속도' in texts
+  posted_speed = '100' if metric else '62'
+  assert (posted_speed in texts) == (page != 'summary')
+  assert ('km/h' if metric else 'mph') in texts
   jetson_caption = '추론 중' if lat else '연결됨'
   assert {'젯슨', jetson_caption}.issubset(texts)
   choices = {'카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'}
@@ -544,7 +554,8 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   for _, label_x, label_y, *_ in jetson_labels:
     assert clock_hit.x + 1102 * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
-  for text, fraction, delta_y in (('실제 속도', .043, 65), ('조향', .381, 78), ('가감속', .645, 78), ('설정 속도', .886, 77)):
+  for text, fraction, delta_y in (('실제 속도', .032, 65), ('제한속도', .24, 65),
+                                 ('조향', .4125, 78), ('가감속', .6595, 78), ('설정 속도', .886, 77)):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
     assert label_x == pytest.approx(content.x + fraction * content.width)
     assert label_y == pytest.approx(top + delta_y * scale)
@@ -562,6 +573,13 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   layout.view._render(layout.rect)
   assert layout.calls.index('health') < layout.calls.index('alert')
   assert choices.isdisjoint(text for text, *_ in labels)
+
+  if page == 'info_bar':
+    sm['carrotMan'].postedSpeedLimitMonoTime = 96_000_000_000
+    labels.clear()
+    layout.view._render(layout.rect)
+    assert (posted_speed, content.x + .24 * content.width) not in [(text, x) for text, x, *_ in labels]
+    assert ('--', content.x + .24 * content.width) in [(text, x) for text, x, *_ in labels]
 
 
 def sample(layout, *, time=100., speed=10., raw_speed=None, gear='drive', standstill=False):

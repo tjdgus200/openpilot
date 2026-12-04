@@ -1691,9 +1691,9 @@ class CarrotMan:
       print(f"navi image param error: {e}")
 
 
-  def handle_carrot_state(self, d: dict):
+  def handle_carrot_state(self, d: dict, received_ns: int):
     try:
-      self.carrot_serv.update(d)
+      self.carrot_serv.update(d, road_guidance_received_ns=received_ns)
     except Exception as e:
       print("carrot_state update error:", e)
 
@@ -1943,6 +1943,7 @@ class CarrotMan:
       return False, last_ts
 
   def _dispatch_obj(self, obj: Any):
+    received_ns = time.monotonic_ns()
     if obj is None:
       return
 
@@ -1978,7 +1979,8 @@ class CarrotMan:
       if stale:
         print(f"[STALE DROP] rgdata ts={event_time_ms} <= last={last_ts}")
       else:
-        self._safe_dispatch_handler("rgdata", self.handle_carrot_state, self._normalize_rgdata(obj["rgdata"]))
+        self._safe_dispatch_handler("rgdata", self.handle_carrot_state, self._normalize_rgdata(obj["rgdata"]),
+                                    received_ns if event_time_ms > 0 else 0)
       handled = True
 
     if "vrtx" in obj:

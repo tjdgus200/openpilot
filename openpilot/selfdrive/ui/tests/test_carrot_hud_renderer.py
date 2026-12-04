@@ -44,6 +44,7 @@ def hud_module(monkeypatch):
   raylib.GREEN = Color(0, 255, 0, 255)
   raylib.YELLOW = Color(255, 255, 0, 255)
   for name in (
+    "draw_circle_v",
     "draw_line_ex",
     "draw_rectangle_gradient_v",
     "draw_rectangle_rec",
@@ -865,3 +866,28 @@ def test_on_off_control_tiles_use_distinct_fills_and_keep_pulse_in_the_tile(hud_
   drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.COMMA, status.INACTIVE), control_pulse=(True, False))
   assert fills[0] == (baseline[0][0], drawing.CONTROL_PULSE_BG[status.COMMA])
   assert fills[1] == baseline[1]
+
+
+def test_posted_limit_sign_disappears_when_the_data_expires(hud_module, monkeypatch):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  labels, circles = [], []
+  monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_circle_v', lambda *args: circles.append(args))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  status = (drawing.ControlStatus.COMMA, drawing.ControlStatus.STOCK)
+
+  drawing.render_bottom_bar(rect, None, '101', 'km/h', '102', status, posted_limit=103)
+
+  actual = next(label for label in labels if label[0] == '101')
+  limit = next(label for label in labels if label[0] == '103')
+  target = next(label for label in labels if label[0] == '102')
+  assert actual[1] < limit[1] < target[1]
+  assert [circle[2] for circle in circles] == [drawing.POSTED_LIMIT_RING, drawing.INK]
+  assert all(circle[0].x == limit[1] and circle[0].y == limit[2] for circle in circles)
+
+  labels.clear()
+  circles.clear()
+  drawing.render_bottom_bar(rect, None, '101', 'km/h', '102', status)
+  assert circles == []
+  assert ('--', *limit[1:3]) == next(label[:3] for label in labels if label[0] == '--')

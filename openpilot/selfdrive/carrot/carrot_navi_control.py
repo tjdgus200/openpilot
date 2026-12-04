@@ -31,6 +31,7 @@ class NaviVehicleControl:
   speed_kph: float = 0.0
   road_name: str = ""
   received_mono_time_ns: int = 0
+  virtual_gps: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class NaviSpeedControl:
   section_active: bool = False
   section_speed_limit_kph: int = 0
   section_remaining_distance_m: int = 0
+  received_mono_time_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,7 @@ def _vehicle(data: Any) -> NaviVehicleControl:
     speed_kph=max(0.0, _float(item, "speedKph")) if present else 0.0,
     road_name=_text(item, "roadName") if present else "",
     received_mono_time_ns=max(0, _int(_get(item, "meta"), "receivedMonoTimeNanos")),
+    virtual_gps=bool(_get(item, "virtualGps", False)),
   )
 
 
@@ -296,6 +299,7 @@ def parse_carrot_navi_control(data: Any) -> CarrotNaviControl | None:
     section_active=section_active,
     section_speed_limit_kph=section_limit if section_active else 0,
     section_remaining_distance_m=section_distance if section_active else 0,
+    received_mono_time_ns=max(0, _int(_get(speed_item, "meta"), "receivedMonoTimeNanos")),
   )
 
   lane = _get(data, "laneCurrent")

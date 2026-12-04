@@ -51,6 +51,8 @@ CONTROL_IDLE_BG = rl.Color(27, 34, 42, 255)
 CONTROL_OEM_BG = rl.Color(29, 63, 86, 255)
 CONTROL_OEM_INK = rl.Color(169, 217, 248, 255)
 SET_SPEED_PULSE_BG = rl.Color(25, 57, 52, 255)
+POSTED_LIMIT_RING = rl.Color(229, 77, 78, 255)
+POSTED_LIMIT_INK = rl.Color(19, 26, 33, 255)
 DEVICE_STATE_MAX_AGE = 1.5
 HEALTH_UNKNOWN = rl.Color(155, 160, 165, 255)
 HEALTH_NORMAL = rl.Color(255, 255, 255, 255)
@@ -281,6 +283,7 @@ def _render_control_tile(rect, title: str, status: ControlStatus, active_label: 
 
 
 def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control_status: tuple[ControlStatus, ControlStatus], *,
+                      posted_limit: int | None = None,
                       control_pulse: tuple[bool, bool] = (False, False),
                       set_speed_scale: float = 1.0, set_speed_direction: int = 0):
   scale = layout_scale(rect)
@@ -288,19 +291,31 @@ def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control
   top = rect.y + rect.height - height
   rl.draw_rectangle_rec(rl.Rectangle(rect.x, top, rect.width, height), DRIVING_BAR_BG)
   rl.draw_rectangle_rec(rl.Rectangle(rect.x, top, rect.width, 2 * scale), DIVIDER)
-  for fraction in (.233, .79):
+  for fraction in (.197, .282, .79):
     rl.draw_rectangle_rec(rl.Rectangle(rect.x + fraction * rect.width, top + 53 * scale, 2 * scale, 158 * scale), DIVIDER)
 
-  speed_x = rect.x + .043 * rect.width
+  speed_x = rect.x + .032 * rect.width
   layout_label('실제 속도', speed_x, top + 65 * scale, 43 * scale, font, MUTED, 'left_center')
-  layout_label(speed, speed_x, top + 172 * scale, (126 if len(speed) > 2 else 142) * scale, font, align='left_center')
+  layout_label(speed, speed_x, top + 172 * scale, (105 if len(speed) > 2 else 142) * scale, font, align='left_center')
   # Reserve room for a three-digit actual speed and a metric or imperial unit.
-  unit_x = rect.x + .187 * rect.width
-  layout_label(unit, unit_x, top + 205 * scale, 38 * scale, font, MUTED)
+  unit_x = rect.x + .1715 * rect.width
+  layout_label(unit, unit_x, top + 205 * scale, 30 * scale, font, MUTED)
+
+  limit_x = rect.x + .24 * rect.width
+  limit_y = top + 175 * scale
+  layout_label('제한속도', limit_x, top + 65 * scale, 36 * scale, font, MUTED)
+  if posted_limit is None:
+    layout_label('--', limit_x, limit_y, 61 * scale, font, MUTED)
+  else:
+    center = rl.Vector2(limit_x, limit_y)
+    rl.draw_circle_v(center, 65 * scale, POSTED_LIMIT_RING)
+    rl.draw_circle_v(center, 57 * scale, INK)
+    limit_size = 45 if posted_limit >= 100 else 61
+    layout_label(str(posted_limit), limit_x, limit_y, limit_size * scale, font, POSTED_LIMIT_INK)
 
   active_labels = ('콤마 조향 중', '콤마 크루즈 중')
-  for fraction, title, status, label, pulse in zip((.256, .52), ('조향', '가감속'), control_status, active_labels, control_pulse, strict=True):
-    tile = rl.Rectangle(rect.x + fraction * rect.width, top + 26 * scale, .25 * rect.width, height - 52 * scale)
+  for fraction, title, status, label, pulse in zip((.295, .542), ('조향', '가감속'), control_status, active_labels, control_pulse, strict=True):
+    tile = rl.Rectangle(rect.x + fraction * rect.width, top + 26 * scale, .235 * rect.width, height - 52 * scale)
     _render_control_tile(tile, title, status, label, scale, font, pulse)
 
   set_x = rect.x + .886 * rect.width

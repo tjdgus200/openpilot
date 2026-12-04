@@ -23,6 +23,9 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.navigation_turns import nav_type_mapping
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, CarrotNaviReader
+from openpilot.selfdrive.carrot.pv5_posted_speed_limit import (
+  NO_POSTED_SPEED_LIMIT, legacy_posted_speed_limit_kph, select_posted_speed_limit,
+)
 
 import collections
 
@@ -38,6 +41,7 @@ class CarrotServ:
     self.nRoadLimitSpeed = 30
     self.nRoadLimitSpeed_last = 30
     self.nRoadLimitSpeed_counter = 0
+    self._legacy_posted_speed_limit = NO_POSTED_SPEED_LIMIT
 
     self.active_carrot = 0     ## 1: CarrotMan Active, 2: sdi active , 3: speed decel active, 4: section active, 5: bump active, 6: speed limit active
     self.active_count = 0
@@ -1480,10 +1484,15 @@ class CarrotServ:
     self._update_countdown_alert(left_sec, source, v_ego_kph)
 
     self._update_cmd()
+    posted_limit, posted_limit_ns = select_posted_speed_limit(
+      self.carrot_navi_control, self._legacy_posted_speed_limit, time.monotonic_ns(),
+    )
     msg = messaging.new_message('carrotMan')
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
     msg.carrotMan.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
+    msg.carrotMan.postedSpeedLimitKph = posted_limit
+    msg.carrotMan.postedSpeedLimitMonoTime = posted_limit_ns
     msg.carrotMan.remote = remote_ip
     msg.carrotMan.xSpdType = int(self.xSpdType)
     msg.carrotMan.xSpdLimit = int(self.xSpdLimit)
@@ -1644,7 +1653,7 @@ class CarrotServ:
     except subprocess.CalledProcessError:
       print("timed.failed_setting_time")
 
-  def update(self, json):
+  def update(self, json, *, road_guidance_received_ns=0):
     def _i(v, default=0):
       return default if v is None else int(v)
     def _f(v, default=0.0):
@@ -1653,6 +1662,13 @@ class CarrotServ:
       return default if v is None else str(v)  
     if json is None:
       return
+    if road_guidance_received_ns:
+      limit = legacy_posted_speed_limit_kph(json.get("nRoadLimitSpeed"))
+      self._legacy_posted_speed_limit = (
+        (limit, road_guidance_received_ns)
+        if limit is not None and not (json.get("virtualGps") or json.get("virtual_gps"))
+        else NO_POSTED_SPEED_LIMIT
+      )
     if "carrotIndex" in json:
       self.carrotIndex = int(json.get("carrotIndex") or self.carrotIndex + 1)
 

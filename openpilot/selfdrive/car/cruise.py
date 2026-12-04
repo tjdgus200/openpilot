@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 import numpy as np
 
 from openpilot.cereal import car
@@ -6,6 +7,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_personality, supported_gap_levels
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
+from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_speed_limit_kph
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
 
 from opendbc.car import structs
@@ -25,6 +27,8 @@ IMPERIAL_INCREMENT = round(CV.MPH_TO_KPH, 1)  # round here to avoid rounding err
 ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
 CRUISE_LONG_PRESS = 50
+POSTED_LIMIT_HOLD_NS = 1_000_000_000
+POSTED_LIMIT_MAX_SAMPLE_GAP_NS = 100_000_000
 # Keep automatic re-engagement out of parking/full-lock turns. Hyundai EPS
 # fault avoidance begins at 85 degrees, so leave margin below that boundary.
 AUTO_CRUISE_MAX_STEERING_ANGLE = 70.0
@@ -157,9 +161,24 @@ from openpilot.common.params import Params
 #from openpilot.selfdrive.selfdrived.events import Events
 #EventName = log.OnroadEvent.EventName
 
+
+@dataclass
+class _PostedLimitHold:
+  button: int
+  initial_speed: float
+  limit: int
+  start_sample_ns: int
+  sample_ns: int
+  observed_ns: int
+  consumed: bool = False
+
+
 class VCruiseCarrot:
   def __init__(self, CP):
     self.CP = CP
+    self.pv5_posted_limit_enabled = (str(getattr(CP, "carFingerprint", "")) == "KIA_PV5" and not CP.notCar and not CP.passive and
+                                     CP.openpilotLongitudinalControl and not CP.pcmCruise)
+    self._posted_limit_hold = None
     self.bluetooth_commands = CommandReader('cruise')
     self.frame = 0
     self.params_memory = Params("/dev/shm/params")
@@ -320,7 +339,7 @@ class VCruiseCarrot:
       self.carrot_cmd = ""
       self.carrot_arg = ""
 
-  def update_v_cruise(self, CS, sm, is_metric):
+  def update_v_cruise(self, CS, sm, is_metric, *, button_sample=None, now_ns=0):
     prior_cruise_kph = self.v_cruise_kph
     self._add_log("")
     self.update_params(is_metric)
@@ -370,7 +389,10 @@ class VCruiseCarrot:
     self._prepare_brake_gas(CS, CC)
     if CC.enabled:
       self._cruise_ready = False
-    v_cruise_kph = self._update_cruise_buttons(CS, CC, self.v_cruise_kph)
+    if self.pv5_posted_limit_enabled:
+      v_cruise_kph = self._update_cruise_buttons(CS, CC, self.v_cruise_kph, posted_context=(sm, button_sample, now_ns))
+    else:
+      v_cruise_kph = self._update_cruise_buttons(CS, CC, self.v_cruise_kph)
     pcm_speed = self.toyota_pcm_speed_sync.update(
       self.CP, self.speed_from_pcm, CS,
       local_changed=abs(v_cruise_kph - prior_cruise_kph) > 1e-3,
@@ -566,12 +588,80 @@ class VCruiseCarrot:
     
     return v_cruise_kph, button_type, long_pressed
 
-  def _update_cruise_buttons(self, CS, CC, v_cruise_kph):
+  def _update_posted_limit_hold(self, CS, CC, speed, button_result, context):
+    sm, sample, now_ns = context
+    hold = self._posted_limit_hold
+    if hold is None and not CS.buttonEvents:
+      return button_result, None
+
+    physical_button, sample_ns = sample if sample is not None else (None, 0)
+    safe = (CC.enabled and CC.longActive and self.enabled_last and self.cruise_state_available_last and
+            CS.canValid and CS.gearShifter == GearShifter.drive and CS.cruiseState.available and
+            not CS.accFaulted and not CS.standstill and not CS.cruiseState.standstill and CS.vEgo >= 0.1 and
+            not CS.brakePressed and not CS.regenBraking and not CS.gasPressed and
+            self._brake_pressed_count < -1 and self._gas_pressed_count < -1 and
+            not self._hold_interlock_active and not self._steering_interlock_active and
+            not self._paddle_decel_active and not self._soft_hold_active and not self._cruise_cancel_state and
+            not self.carrot_cruise_active and self._activate_cruise == 0 and
+            self.carrot_cmd_index_last == self.carrot_cmd_index and sm.all_checks(['carControl']))
+    events = CS.buttonEvents
+
+    if hold is None:
+      if (not safe or physical_button not in CRUISE_INTERVAL_SIGN or len(events) != 1 or
+          not events[0].pressed or events[0].type != physical_button):
+        return button_result, None
+      limit = current_posted_speed_limit_kph(sm, now_ns)
+      if (limit is None or not self._cruise_speed_min <= speed <= self._cruise_speed_max or
+          not self._cruise_speed_min <= limit <= min(self._cruise_speed_max, V_CRUISE_MAX) or
+          (limit - speed) * CRUISE_INTERVAL_SIGN[physical_button] <= 1e-3):
+        return button_result, None
+      self._posted_limit_hold = _PostedLimitHold(physical_button, speed, limit, sample_ns, sample_ns, now_ns)
+      return button_result, None
+
+    release = any(event.type == hold.button and not event.pressed for event in events)
+    other_input = any(event.type != hold.button or event.pressed for event in events)
+    nominal = (safe and not other_input and
+               0 <= now_ns - hold.observed_ns <= POSTED_LIMIT_MAX_SAMPLE_GAP_NS and
+               0 <= sample_ns - hold.sample_ns <= POSTED_LIMIT_MAX_SAMPLE_GAP_NS and
+               physical_button == (ButtonType.unknown if release else hold.button))
+    if not hold.consumed and (not nominal or speed != hold.initial_speed or
+                              current_posted_speed_limit_kph(sm, now_ns) != hold.limit):
+      hold.consumed = True
+
+    hold.observed_ns = now_ns
+    hold.sample_ns = sample_ns
+    _, legacy_button, _ = button_result
+    if release:
+      self._posted_limit_hold = None
+    elif physical_button == ButtonType.unknown:
+      # Recover from a filtered/lost release edge using a fresh neutral frame.
+      self._posted_limit_hold = None
+      if self.button_prev == hold.button:
+        self.button_cnt = 0
+        self.button_big_step = self.long_pressed = False
+
+    if not hold.consumed:
+      if sample_ns - hold.start_sample_ns >= POSTED_LIMIT_HOLD_NS:
+        hold.consumed = True
+        return (speed, 0, False), hold.limit
+
+    # A qualifying press owns its +/- events until release. Other buttons and
+    # command/pedal/engagement processing still take their normal paths. The
+    # legacy release recognises a tap; a cancelled hold discards its repeats.
+    if legacy_button == hold.button and (hold.consumed or not release):
+      return (speed, 0, False), None
+    return button_result, None
+
+  def _update_cruise_buttons(self, CS, CC, v_cruise_kph, *, posted_context=None):
     remote = self.bluetooth_commands.read(allowed=(CS.canValid and CS.cruiseState.available and
       CS.gearShifter == GearShifter.drive and not CS.buttonEvents and self.button_cnt == 0))
     if getattr(self.bluetooth_commands, 'is_repeat', False) and not CC.enabled:
       remote = None  # Holding a remote must never re-engage after disengagement.
-    button_kph, button_type, long_pressed = self._prepare_buttons(CS, v_cruise_kph, remote)
+    button_result = self._prepare_buttons(CS, v_cruise_kph, remote)
+    posted_target = None
+    if posted_context is not None:
+      button_result, posted_target = self._update_posted_limit_hold(CS, CC, v_cruise_kph, button_result, posted_context)
+    button_kph, button_type, long_pressed = button_result
     remote_enable = remote in ('accelCruise', 'decelCruise', 'accelCruiseLong', 'decelCruiseLong') and not CC.enabled
     # SET during soft hold retains its existing cancel behavior.
     if remote == 'decelCruise' and self._soft_hold_active > 0:
@@ -742,6 +832,11 @@ class VCruiseCarrot:
       self._cruise_control(1, -1, 'Cruise on (Bluetooth button)', manual=True)
       if self._activate_cruise > 0:
         self._lat_enabled = True
+    if posted_target is not None and self._activate_cruise == 0 and v_cruise_kph == button_kph:
+      self._pause_auto_speed_up = True
+      self._cruise_speed_initialized = True
+      self._v_cruise_kph_at_brake = 0
+      return posted_target
     return v_cruise_kph
 
   ## desiredSpeed :

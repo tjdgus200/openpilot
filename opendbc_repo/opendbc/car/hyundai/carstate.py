@@ -171,6 +171,7 @@ class CarState(CarStateBase):
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
     self.cruise_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
+    self._pv5_previous_cruise_button = Buttons.NONE
     self.main_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
 
     self.gear_msg_canfd = get_canfd_gear_msg(CP)
@@ -1392,6 +1393,38 @@ class CarState(CarStateBase):
     self.pv5_gear_valid = decoded != GearShifter.unknown
     return decoded
 
+  def pv5_cruise_button_sample(self):
+    """Return the accepted physical button used for PV5 edge generation."""
+    cp = self.cp
+    message = "CRUISE_BUTTONS_ALT2" if self.cruise_buttons_alt2 is not None else self.cruise_btns_msg_canfd
+    msg = cp.dbc.name_to_msg.get(message) if cp is not None else None
+    state = cp.message_states.get(msg.address) if msg is not None else None
+    if state is None:
+      return None
+    timestamp = cp.ts_nanos[message]["CRUISE_BUTTONS"]
+    age = cp._last_update_nanos - timestamp
+    if (timestamp <= 0 or cp.bus_timeout or state.last_invalid_nanos >= timestamp or
+        len(cp.dat.get(msg.address, b"")) != msg.size or
+        not 0 <= age <= min(state.timeout_threshold, 100_000_000)):
+      return None
+    # Do not classify main/LFA or other stalk positions as a neutral release.
+    raw = cp.vl[message]["CRUISE_BUTTONS"]
+    if (cp.vl[message]["LFA_BTN"] or any(cp.vl_all[message]["LFA_BTN"]) or
+        raw not in (Buttons.NONE, Buttons.RES_ACCEL, Buttons.SET_DECEL)):
+      return None
+    # Existing edge publication coalesces the batch. A release and re-press
+    # in the same batch must never count as one uninterrupted physical hold.
+    position = self._pv5_previous_cruise_button
+    changed = False
+    for value in cp.vl_all[message]["CRUISE_BUTTONS"]:
+      if value != position:
+        if changed:
+          return None
+        position, changed = value, True
+    if position != raw:
+      return None
+    return BUTTONS_DICT.get(raw, ButtonType.unknown), timestamp
+
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -1668,6 +1701,8 @@ class CarState(CarStateBase):
 
     prev_cruise_buttons = self.cruise_buttons[-1]
     #self.cruise_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"])
+    if self.CP.carFingerprint == CAR.KIA_PV5:
+      self._pv5_previous_cruise_button = prev_cruise_buttons
     #carrot {{
 
     if self.cruise_buttons_alt2 is not None:

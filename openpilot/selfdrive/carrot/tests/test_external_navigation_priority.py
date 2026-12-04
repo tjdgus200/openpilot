@@ -57,6 +57,23 @@ def navigation_update(monkeypatch):
   return serv, CS, update
 
 
+def test_carrot_man_posted_limit_is_carried_separately_from_camera_and_fallback(navigation_update):
+  serv, CS, update = navigation_update
+  received_ns = carrot_serv.time.monotonic_ns()
+  CS.speedLimit, CS.speedLimitDistance = 30, 50
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (0, 0)
+  serv.update({"nRoadLimitSpeed": 120}, road_guidance_received_ns=received_ns)
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (120, received_ns)
+  serv.update({"nRoadLimitSpeed": 50})
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (120, received_ns)
+  serv.update({"nRoadLimitSpeed": 80, "virtualGps": True}, road_guidance_received_ns=received_ns)
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (0, 0)
+
+
 @pytest.mark.parametrize("sdi_type", (75, 76))
 def test_rear_camera_holds_through_pass_and_releases_by_traveled_distance(navigation_update, sdi_type):
   serv, CS, update = navigation_update
