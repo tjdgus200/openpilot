@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-ldw-n16-20261203-de18da1b-649586",
-  "source_commit": "de18da1b3ee9be8f2e6eecd056b1baeb058d478c",
+  "profile": "jetson-pv5-park-screen-n16-20261204-7fc0a711-a6fe8a",
+  "source_commit": "7fc0a7118aa5fd69a7c0ae90b5f5c9f5d95e448b",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-ldw-n16-20261203-de18da1b-649586/host.tar.gz",
-    "sha256": "649586a6104b9b43468398f3a8ab05d578b4ecc2674ce22ab60652f198eea37f",
-    "size": 70235250
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-park-screen-n16-20261204-7fc0a711-a6fe8a/host.tar.gz",
+    "sha256": "a6fe8a8d38d76278ca4a9072b49be62d0381820237cbe448ee073627efcafa4b",
+    "size": 70255376
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

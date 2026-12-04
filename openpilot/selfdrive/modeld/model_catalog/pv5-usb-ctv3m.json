@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-oem-ldw-ctv3m-20261203-d502e5d5-c25f87",
-  "source_commit": "d502e5d547641d1597ab4d19d0d327650bb6bc14",
+  "profile": "jetson-pv5-park-screen-ctv3m-20261204-7cba48d4-05deb1",
+  "source_commit": "7cba48d4b8f5ca8e933e58d07507a1ede1318768",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-oem-ldw-ctv3m-20261203-d502e5d5-c25f87/host.tar.gz",
-    "sha256": "c25f8716872b070d5c5a85e981149c82b5139f8435d54f87cea7eb0060fa99c0",
-    "size": 70234836
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-park-screen-ctv3m-20261204-7cba48d4-05deb1/host.tar.gz",
+    "sha256": "05deb1a9ccbfc7905bc8e64430bb03c26d5990e0dbef2af9b280105532170142",
+    "size": 70255334
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",
