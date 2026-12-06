@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-park-screen-light-speed-2-20261204-197cdf1a-c8bdc9",
-  "source_commit": "197cdf1acba8618b00a6cc0d5fd371f95a8c8941",
+  "profile": "jetson-pv5-trip-soc-light-speed-2-20261206-d3a1d0f7-eea2d2",
+  "source_commit": "d3a1d0f744d3628d11723603e65bf1051bf43835",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-park-screen-light-speed-2-20261204-197cdf1a-c8bdc9/host.tar.gz",
-    "sha256": "c8bdc994280fb37cc4e38119811487ceed89ad7220d8003371251c616db368f4",
-    "size": 70255343
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trip-soc-light-speed-2-20261206-d3a1d0f7-eea2d2/host.tar.gz",
+    "sha256": "eea2d2fee92c2e9dd994afa8d2f3fc40d1cb5cd5dc24898f25955b44fb625938",
+    "size": 70362676
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",

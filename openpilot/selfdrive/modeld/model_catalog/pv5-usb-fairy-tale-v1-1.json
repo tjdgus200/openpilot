@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-park-screen-fairy-tale-v1-1-20261204-566eae84-8534ed",
-  "source_commit": "566eae840ed94460958b59ff7c2b4c1b93a0eeba",
+  "profile": "jetson-pv5-trip-soc-fairy-tale-v1-1-20261206-f11cc5da-bc7000",
+  "source_commit": "f11cc5da8305cf6bf362b780500ad61d1eb174bd",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-park-screen-fairy-tale-v1-1-20261204-566eae84-8534ed/host.tar.gz",
-    "sha256": "8534edbee9e11239086321c3c2675b48677abb2823f8b166615a4414e2beebc4",
-    "size": 70255336
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trip-soc-fairy-tale-v1-1-20261206-f11cc5da-bc7000/host.tar.gz",
+    "sha256": "bc70003d573277259b4b7dc1ef18571795118fa6083b28b80fe486dbf928be87",
+    "size": 70362652
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",

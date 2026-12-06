@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-park-screen-flip-flop-20261204-8472ed65-f66f81",
-  "source_commit": "8472ed658f3ed82c9dfd0a4a69809d22d3917e2d",
+  "profile": "jetson-pv5-trip-soc-flip-flop-20261206-4df14b53-944f3f",
+  "source_commit": "4df14b53448b32cda50d9f2aebff3aaf05cdf89a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-park-screen-flip-flop-20261204-8472ed65-f66f81/host.tar.gz",
-    "sha256": "f66f8195f4de7e734ae268b492061540d1289195227148368a43e26fc590776e",
-    "size": 70255322
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trip-soc-flip-flop-20261206-4df14b53-944f3f/host.tar.gz",
+    "sha256": "944f3ff1967825c0d9cfca81fd3ff1da52920bb8a53b4088d2e64b269853d95d",
+    "size": 70362666
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",
