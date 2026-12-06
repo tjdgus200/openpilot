@@ -12,10 +12,12 @@ from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
-from cluster_battery import ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, format_pack_power_kw, remote_panel, valid_value
+from cluster_battery import (ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, finite_number, format_pack_power_kw,
+                             remote_panel, valid_value)
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
+from cluster_models import TripReportState
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
                               TOP_STATUS_CENTER_Y,
                               NAVI_LIVE_PANEL_X, NAVI_LIVE_PANEL_W,
@@ -23,6 +25,7 @@ from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OP
                               SPEED_VALUE_CENTER_X, SPEED_VALUE_CENTER_Y, SPEED_VALUE_FONT_SIZE,
                               TPMS_STATUS_CAR_CENTER_Y, TPMS_STATUS_CENTER_X, TPMS_STATUS_ICON_H, TPMS_STATUS_ICON_W,
                               WHITE, rl, rl_color)
+from cluster_trip_report import TripSocHistory
 
 NORMAL = (100, 225, 170)
 WARNING = (255, 205, 70)
@@ -155,6 +158,7 @@ class HealthRenderer(ClusterUiRenderer):
   # Renderer recreation for USB/FPS changes must not establish a new baseline.
   # A process restart (including a host reboot/runtime update) starts a session.
   _trip_soc = TripSocUsage()
+  _trip_soc_history = TripSocHistory()
   _telemetry_font = None
   _pv5_hud_gear = None
   _yolo_view = None
@@ -384,6 +388,18 @@ class HealthRenderer(ClusterUiRenderer):
       self._label_reader.reset(time.monotonic_ns())
     self._trip_soc_used = self._trip_soc.update(battery, vehicle_current)
     battery_screen = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+    trip_start_ns = getattr(state, 'trip_start_ns', None)
+    if battery_screen and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
+      received, record = snapshot
+      sent = record.get('sent')
+      if finite_number(received) and 0 <= now - received < 0.5 and finite_number(sent):
+        elapsed = sent - trip_start_ns / 1e9 + (now - received)
+        driving = vehicle_current and getattr(state, 'trip_driving', False)
+        trip = self._trip_soc_history
+        trip.update(trip_start_ns, elapsed, driving, battery)
+        if trip.snapshot:
+          report = getattr(state, 'trip_report', None) or TripReportState()
+          state = replace(state, trip_report=replace(report, soc_history=trip.snapshot, soc_elapsed_s=trip.elapsed_s))
     if not hasattr(self, '_charge_session'):
       self._charge_session = ChargeSession()
     parked = charging_parked(snapshot, now) if battery_screen else False

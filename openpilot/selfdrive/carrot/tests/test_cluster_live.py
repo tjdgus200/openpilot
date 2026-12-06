@@ -28,6 +28,7 @@ from cluster_models import ClusterAlert
   ('reverse', 'R', 'not_car', None), ('reverse', 'R', 'other', None), ('reverse', 'R', 'offroad', None),
   ('reverse', 'R', 'stale', None), ('reverse', 'R', 'invalid_params', None),
   ('reverse', 'R', 'can_fault', None), ('reverse', 'R', 'timeout', None),
+  ('drive', '1', '', None), ('drive', 'D', 'stale_device', None), ('park', 'D', '', None),
 ])
 def test_pv5_hud_gear_requires_current_live_vehicle(gear, shown, condition, expected, monkeypatch):
   source = object.__new__(OpenpilotLiveSource)
@@ -37,7 +38,7 @@ def test_pv5_hud_gear_requires_current_live_vehicle(gear, shown, condition, expe
   source._live_cluster_alert = lambda *_: None
   source.sm = SimpleNamespace(steering_warning=0)
   messages = {
-    'deviceState': SimpleNamespace(started=condition != 'offroad'),
+    'deviceState': SimpleNamespace(started=condition != 'offroad', startedMonoTime=100),
     'carParams': SimpleNamespace(carFingerprint='other' if condition == 'other' else 'KIA_PV5',
                                  notCar=condition == 'not_car'),
     'carState': SimpleNamespace(gearShifter=gear, standstill=condition != 'no_standstill',
@@ -47,11 +48,17 @@ def test_pv5_hud_gear_requires_current_live_vehicle(gear, shown, condition, expe
   source._service_data = messages.get
   source._service_alive = lambda service: service in messages
   source._service_valid = lambda service: service in messages and condition != 'invalid_params'
-  source._service_is_fresh = lambda service, *_: service == 'carState' and condition != 'stale'
+  source._service_is_fresh = lambda service, *_: (
+    service == 'carState' and condition != 'stale' or service == 'deviceState' and condition != 'stale_device')
   monkeypatch.setattr(cluster_live, 'driving_notice_events', lambda *_: ())
   monkeypatch.setattr(cluster_live, 'lead_brake_sample', lambda *_: None)
   state = replace(standby_state(), gear_text=shown, pv5_hud_gear='R')
-  assert source._with_live_hud_state(state).pv5_hud_gear == expected
+  result = source._with_live_hud_state(state)
+  assert result.pv5_hud_gear == expected
+  pv5_onroad = condition not in ('not_car', 'other', 'offroad', 'invalid_params')
+  assert result.trip_start_ns == (100 if pv5_onroad and condition != 'stale_device' else None)
+  assert result.trip_driving == (pv5_onroad and gear in ('drive', 'reverse', 'neutral')
+                                 and condition not in ('stale', 'can_fault', 'timeout'))
 
 
 @pytest.mark.parametrize('onroad,fresh', ((True, True), (True, False), (False, True)))

@@ -4384,6 +4384,13 @@ class ClusterUiRenderer:
                 runs[-1].append(point(elapsed, value))
                 latest_time = elapsed
 
+        mesh = ClusterUiRenderer._graph_ribbon(runs)
+        value = getattr(current, metric)
+        latest = None if value is None else rl.Vector2(*point(sample_time(current), value))
+        return mesh, latest
+
+    @staticmethod
+    def _graph_ribbon(runs):
         ribbon = []
         for centers in runs:
             if not centers:
@@ -4406,10 +4413,68 @@ class ClusterUiRenderer:
                 # without drawing across a gap.
                 ribbon.extend((ribbon[-1], vertices[0]))
             ribbon.extend(vertices)
-        mesh = rl.ffi.new('struct Vector2[]', ribbon) if ribbon else None
-        value = getattr(current, metric)
-        latest = None if value is None else rl.Vector2(*point(sample_time(current), value))
-        return mesh, latest
+        return rl.ffi.new('struct Vector2[]', ribbon) if ribbon else None
+
+    def _draw_trip_soc_chart(self, state: ClusterUiState, data: BatteryPanelData, left: float, right: float) -> None:
+        theme = self._current_theme()
+        ko = self.language == 'ko'
+        report = getattr(state, 'trip_report', None)
+        samples = getattr(report, 'soc_history', ())
+        end_s = max(4., getattr(report, 'soc_elapsed_s', 0.))
+        plot_left, plot_right = left + 67, right - 32
+        # Leave space below both axis labels for the runtime status footer.
+        plot_top, plot_bottom = 309., 406.
+        cache = getattr(self, '_trip_soc_plot_cache', None)
+        if cache is None or cache[0] is not samples or cache[1:3] != (end_s, left):
+            values = [value for _, value in samples if value is not None]
+            if values:
+                # Keep a minimum ten-percentage-point spread so ordinary SOC
+                # quantization does not look like a steep battery drop.
+                low = min(90, max(0, 5 * math.floor((min(values) - 1) / 5)))
+                high = min(100, max(low + 10, 5 * math.ceil((max(values) + 1) / 5)))
+            else:
+                low, high = 0, 100
+            x_ticks = tuple(
+                (plot_left + (plot_right - plot_left) * i / 4, self._format_time(end_s * i / 4))
+                for i in range(5)
+            )
+            y_ticks = tuple(
+                (plot_bottom - (plot_bottom - plot_top) * i / 2, f'{low + (high - low) * i / 2:g}%')
+                for i in range(3)
+            )
+            runs = [[]]
+            for elapsed, value in samples:
+                if value is None:
+                    if runs[-1]:
+                        runs.append([])
+                    continue
+                px = plot_left + (plot_right - plot_left) * elapsed / end_s
+                py = plot_bottom - (plot_bottom - plot_top) * (value - low) / (high - low)
+                runs[-1].append((px, py))
+            mesh = self._graph_ribbon(runs)
+            cache = self._trip_soc_plot_cache = samples, end_s, left, x_ticks, y_ticks, mesh
+        _, _, _, x_ticks, y_ticks, mesh = cache
+
+        title = '주행 중 배터리 잔량 (%)' if ko else 'Trip battery SOC (%)'
+        self._draw_text(title, left, 286, 20, theme.text)
+        profile = self._cell_voltage_profile_for(data)
+        voltage_summary = self._cell_voltage_summary(profile, data.value('cell_delta_mv'))
+        self._draw_text(voltage_summary, right, 286, 17, theme.text, anchor='right')
+        for py, label in y_ticks:
+            rl.draw_line_ex(rl.Vector2(plot_left, py), rl.Vector2(plot_right, py), 1., rl_color(theme.faint))
+            self._draw_text(label, plot_left - 8, py, 15, theme.muted, anchor='right')
+        for px, label in x_ticks:
+            rl.draw_line_ex(rl.Vector2(px, plot_top), rl.Vector2(px, plot_bottom), 1., rl_color(theme.faint))
+            self._draw_text(label, px, 423, 15, theme.muted, anchor='center')
+        self._draw_text('주행 경과 (분:초)' if ko else 'Elapsed trip (min:sec)',
+                        (plot_left + plot_right) * .5, 439, 16, theme.muted, anchor='center')
+        if mesh is None:
+            message = '배터리 잔량 기록 수신 대기' if ko else 'Waiting for trip SOC'
+            self._draw_text(message, (plot_left + plot_right) * .5, (plot_top + plot_bottom) * .5,
+                            18, theme.muted, anchor='center')
+        else:
+            line = (90, 220, 245) if theme.is_dark else (0, 91, 125)
+            rl.draw_triangle_strip(rl.ffi.cast('struct Vector2 *', mesh), len(mesh), rl_color(line))
 
     def _draw_charge_overview(self, state: ClusterUiState, history: ChargeHistory) -> None:
         data = state.battery or BatteryPanelData()
@@ -4498,9 +4563,29 @@ class ClusterUiRenderer:
             self._draw_text(text, px + 5, py + 16, 18, ink)
         self._draw_cell_voltage_profile(data, left, x + width - 24, 222)
 
-    def _draw_cell_voltage_profile(
-        self, data: BatteryPanelData, left: float, right: float, title_y: float, *, show_bms_fallback: bool = False,
-    ) -> None:
+    def _cell_voltage_profile_for(self, data: BatteryPanelData):
+        volts = data.value('cell_voltages_v')
+        cache = getattr(self, '_cell_voltage_profile_cache', None)
+        if cache is None or cache[0] != volts:
+            cache = self._cell_voltage_profile_cache = volts, cell_voltage_profile(volts)
+        return cache[1]
+
+    def _cell_voltage_summary(self, profile, bms_delta=None) -> str:
+        ko = self.language == 'ko'
+        if profile is None:
+            summary = '최저 -- · 최대-최소 -- mV' if ko else 'Min -- / Max-min -- mV'
+            if bms_delta is not None:
+                summary += f' · BMS {bms_delta:.0f} mV'
+            return summary
+        ties = profile.lowest_count - 1
+        minimum = f'#{profile.lowest_slot:03d}'
+        if ties:
+            minimum += f' 외 {ties}' if ko else f' (+{ties} tied)'
+        voltage, spread = f'{profile.lowest_v:.3f} V', f'{profile.spread_mv:.0f} mV'
+        return (f'최저 {minimum} {voltage} · 최대-최소 {spread}' if ko else
+                f'Min {minimum} {voltage} / Max-min {spread}')
+
+    def _draw_cell_voltage_profile(self, data: BatteryPanelData, left: float, right: float, title_y: float) -> None:
         theme = self._current_theme()
         ko = self.language == 'ko'
         title = '108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
@@ -4513,7 +4598,7 @@ class ClusterUiRenderer:
         geometry = (plot_left, plot_right, plot_top, plot_bottom)
         same_values = chart is not None and chart[0] == volts
         if not same_values or chart[1] != geometry:
-            profile = chart[2] if same_values else cell_voltage_profile(volts)
+            profile = chart[2] if same_values else self._cell_voltage_profile_for(data)
             points = minimum_point = None
             if profile is not None:
                 scale_x = (plot_right - plot_left) / (len(profile.deviations_mv) - 1)
@@ -4542,23 +4627,7 @@ class ClusterUiRenderer:
         _, _, profile, points, minimum_point = chart
 
         title_size, summary_size = 20, 18
-        if profile is None:
-            summary = '최저 -- · 최대-최소 -- mV' if ko else 'Min -- / Max-min -- mV'
-            bms_delta = data.value('cell_delta_mv') if show_bms_fallback else None
-            if bms_delta is not None:
-                summary += f' · BMS {bms_delta:.0f} mV'
-        else:
-            ties = profile.lowest_count - 1
-            minimum = f'#{profile.lowest_slot:03d}'
-            if ties:
-                minimum += f' 외 {ties}' if ko else f' (+{ties} tied)'
-            voltage, spread = f'{profile.lowest_v:.3f} V', f'{profile.spread_mv:.0f} mV'
-            summary = (f'최저 {minimum} {voltage} · 최대-최소 {spread}' if ko else
-                       f'Min {minimum} {voltage} / Max-min {spread}')
-            if ties and not ko and right - left < 900:
-                # Keep the complete slot, tie count and voltage on the narrower
-                # driving panel at the largest representable voltage spread.
-                title_size, summary_size = 16, 17
+        summary = self._cell_voltage_summary(profile)
         self._draw_text(title, left, title_y, title_size, theme.text)
         self._draw_text(summary, right, title_y, summary_size, theme.text, anchor='right')
 
@@ -4682,7 +4751,7 @@ class ClusterUiRenderer:
                                        6, (18, 23, 29), (18, 23, 29), 0)
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
         if not stationary:
-            self._draw_cell_voltage_profile(data, left, right, 286, show_bms_fallback=True)
+            self._draw_trip_soc_chart(state, data, left, right)
         self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
 
     def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:

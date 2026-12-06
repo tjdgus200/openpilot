@@ -493,13 +493,20 @@ class OpenpilotLiveSource:
         curve_speed = None
         lane_change_direction = None
         pv5_hud_gear = None
+        trip_start_ns = None
+        trip_driving = False
         if onroad:
             cp = self._service_data("carParams")
             if (self._service_valid("carParams") and safe_get(cp, "carFingerprint") == "KIA_PV5"
                     and not safe_get(cp, "notCar", True)):
-                if (state.gear_text in ("P", "R") and self._service_is_fresh("carState", now, 0.3)
-                        and safe_get(car_state, "canValid", False) and not safe_get(car_state, "canTimeout", True)):
+                if self._service_is_fresh("deviceState", now, 1.5):
+                    started = safe_get(device_state, "startedMonoTime")
+                    if type(started) is int and 0 < started < 2**64:
+                        trip_start_ns = started
+                if (self._service_is_fresh("carState", now, 0.3) and safe_get(car_state, "canValid", False)
+                        and not safe_get(car_state, "canTimeout", True)):
                     gear = str(safe_get(car_state, "gearShifter", ""))
+                    trip_driving = gear in ("drive", "reverse", "neutral", "sport", "low", "brake", "eco", "manumatic")
                     if gear == "reverse" and state.gear_text == "R":
                         pv5_hud_gear = "R"
                     elif gear == "park" and state.gear_text == "P" and safe_get(car_state, "standstill", False):
@@ -534,6 +541,8 @@ class OpenpilotLiveSource:
         return replace(
             state,
             onroad=onroad,
+            trip_start_ns=trip_start_ns,
+            trip_driving=trip_driving,
             pv5_hud_gear=pv5_hud_gear,
             left_lane_probability=left_lane_probability,
             right_lane_probability=right_lane_probability,

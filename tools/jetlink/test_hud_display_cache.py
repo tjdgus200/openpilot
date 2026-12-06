@@ -266,6 +266,51 @@ def test_cell_voltage_trace_is_batched_cached_and_clears_on_expiry(monkeypatch):
   assert 'Min -- / Max-min -- mV · BMS 31 mV' in {t[0] for t in texts}
 
 
+@pytest.mark.parametrize('language,title,axis,missing', [
+  ('en', 'Trip battery SOC (%)', 'Elapsed trip (min:sec)', 'Waiting for trip SOC'),
+  ('ko', '주행 중 배터리 잔량 (%)', '주행 경과 (분:초)', '배터리 잔량 기록 수신 대기'),
+])
+def test_driving_soc_trace_uses_elapsed_time_reuses_mesh_and_breaks_gaps(monkeypatch, language, title, axis, missing):
+  import cluster_renderer as r
+
+  renderer = r.ClusterUiRenderer(language=language, screen_mode=8)
+  samples = ((0., 76.), (60., 75.), (120., None), (180., 74.), (240., 72.))
+  state = NS(battery=None, trip_report=NS(soc_history=samples, soc_elapsed_s=240.))
+  traces, texts = [], []
+  monkeypatch.setattr(renderer, '_rounded_rect', lambda *args: None)
+  monkeypatch.setattr(renderer, '_draw_text', lambda text, *args, **kwargs: texts.append((text, args)))
+  monkeypatch.setattr(renderer, '_ellipsize_text', lambda text, *args: text)
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
+  monkeypatch.setattr(r.rl, 'draw_triangle_strip',
+                      lambda points, count, color: traces.append(tuple((p.x, p.y) for p in points[0:count])))
+
+  renderer._draw_battery_panel(state)
+  # Two two-point strips joined by degenerate triangles that cannot fill the gap.
+  trace, = traces
+  assert len(trace) == 10 and trace[3] == trace[4] and trace[5] == trace[6]
+  left = renderer._information_panel_x(r.NAVI_LIVE_PANEL_X) + 91
+  right = renderer._information_panel_x(r.NAVI_LIVE_PANEL_X) + r.NAVI_LIVE_PANEL_W - 56
+  centers = [(sum(p[0] for p in trace[i:i + 2]) / 2, sum(p[1] for p in trace[i:i + 2]) / 2)
+             for i in (0, 2, 6, 8)]
+  assert [x for x, _ in centers] == pytest.approx([left, left + (right - left) / 4, right - (right - left) / 4, right])
+  assert [y for _, y in centers] == pytest.approx([347.8, 357.5, 367.2, 386.6])
+  assert {title, axis, '0:00', '1:00', '2:00', '3:00', '4:00', '70%', '75%', '80%'} <= {t for t, _ in texts}
+  assert not any('108-cell' in t or '108셀' in t or t == missing for t, _ in texts)
+
+  cached = renderer._trip_soc_plot_cache
+  renderer._draw_battery_panel(state)
+  assert renderer._trip_soc_plot_cache is cached and traces[-1] == trace
+  renderer.set_panel_layout(1)
+  renderer._draw_battery_panel(state)
+  assert renderer._trip_soc_plot_cache is not cached and traces[-1][0][0] < trace[0][0]
+
+  texts.clear()
+  state.trip_report = NS(soc_history=((20., None),), soc_elapsed_s=20.)
+  renderer._draw_battery_panel(state)
+  assert {title, missing, '0:20'} <= {t for t, _ in texts}
+  assert renderer._trip_soc_plot_cache[-1] is None and len(traces) == 3
+
+
 def test_module_profile_preserves_half_degrees_and_first_hottest_sensor():
   temperatures = [15.5] * 15
   temperatures[6] = temperatures[11] = 17.5

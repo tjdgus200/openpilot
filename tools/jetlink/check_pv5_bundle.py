@@ -26,7 +26,7 @@ from unittest.mock import patch
 import server,hud,hud_health,hud_protocol,boot_status
 from model_pin import read_spec
 from cluster_live import OpenpilotLiveSource,standby_state
-from cluster_models import ClusterAlert
+from cluster_models import ClusterAlert,TripReportState
 from openpilot.cereal import log
 from openpilot.common.hud_driving_feedback import (
  DRIVING_NOTICE_TEXT, DRIVING_POPUP_MOTION_SECONDS, DRIVING_POPUP_REPEAT_SECONDS, LeadBrakeSample,
@@ -190,8 +190,8 @@ try:
  assert Image.open(light_temperature_path).convert('RGB').getpixel((1420,95))==(18,23,29)
  assert Image.open(light_temperature_path).convert('RGB').getpixel((1800,220))==(18,23,29)
  ui.set_theme_mode('dark')
- # Native capture of the single trace in each screen-8 layout. Feed the
- # normal aged HUD packet and stationary selector through HealthRenderer.
+ # Native capture of the drive and Park charts through HealthRenderer. Feed
+ # the regular aged battery packet and synthetic, elapsed trip history.
  cells=[3.90]*108
  cells[40],cells[83]=3.82,3.96
  sensors=[15.5]*15
@@ -244,21 +244,22 @@ try:
   assert label_args[0]+ui._measure_text(label_text,label_args[2])[0]+8 < power_args[0]-ui._measure_text(power,power_args[2])[0]
   if source=='CAN':
    assert observed('-30.5 kW',power_y) is None
- def capture_chart(chart_state,fname,expected_y,lowest_slot,voltage_summary):
+ def capture_chart(chart_state,fname,lowest_slot,voltage_summary):
   temperature_texts.clear()
   png=Path(sys.argv[2]).with_name(fname)
   with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
    ui.render_to_file(chart_state,png)
   profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
   assert len(profile_calls)==1
-  assert_can_readouts(png,'76.1%','15.3 kW',parked=expected_y==222)
+  assert_can_readouts(png,'76.1%','15.3 kW',parked=True)
   assert not any(text in ('77%', '77.5%') and args[1]==121 for text,args,_ in temperature_texts)
   ko=ui.language=='ko'
   chart_title='108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'
   sensor_summary='15센서 중앙 15.5°C · 최고 T07 17.5°C' if ko else '15 med. 15.5°C / Max T07 17.5°C'
   chart_titles=[args for text,args,_ in temperature_texts if text==chart_title]
   header,=chart_titles
-  assert header[1]==expected_y
+  assert header[1]==222
+  assert not any(text in ('주행 중 배터리 잔량 (%)','Trip battery SOC (%)') for text,_,_ in temperature_texts)
   voltage_args,=[args for text,args,_ in temperature_texts if text==voltage_summary]
   title_end=header[0]+ui._measure_text(chart_title,header[2])[0]
   summary_start=voltage_args[0]-ui._measure_text(voltage_summary,voltage_args[2])[0]
@@ -274,38 +275,78 @@ try:
   marker=(round((points[i].x+points[i+1].x)/2*ui.width/1920),
           round((points[i].y+points[i+1].y)/2*ui.height/480))
   assert Image.open(png).convert('RGB').getpixel(marker)==(255,196,79)
- capture_chart(state,'hud-cell-profile-driving.png',286,41,'최저 #041 3.820 V · 최대-최소 140 mV')
+ trip_history=((0.,81.5),(60.,81.15),(120.,80.1),(180.,79.85),(240.,79.3),(300.,78.9),
+               (360.,None),(420.,78.5),(480.,78.64),(540.,78.),(600.,77.5),
+               (660.,76.7),(720.,76.1))
+ drive=replace(state,trip_report=TripReportState(soc_history=trip_history,soc_elapsed_s=720.))
+ def capture_trip_chart(chart_state, filename, waiting=False):
+  temperature_texts.clear()
+  png=Path(sys.argv[2]).with_name(filename)
+  with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
+   ui.render_to_file(chart_state,png)
+  assert not any(call.args[1]==216 for call in strip.call_args_list)
+  assert_can_readouts(png,'76.1%','15.3 kW')
+  chart_title='주행 중 배터리 잔량 (%)' if ui.language=='ko' else 'Trip battery SOC (%)'
+  axis_title='주행 경과 (분:초)' if ui.language=='ko' else 'Elapsed trip (min:sec)'
+  waiting_title='배터리 잔량 기록 수신 대기' if ui.language=='ko' else 'Waiting for trip SOC'
+  labels={text for text,_,_ in temperature_texts}
+  assert chart_title in labels and axis_title in labels
+  assert (waiting_title in labels)==waiting
+  assert not any('108셀 전압' in text or '108-cell voltage' in text for text in labels)
+  title,summary=[(text,args) for text,args,_ in temperature_texts if args[1]==286]
+  assert title[0]==chart_title
+  title_end=title[1][0]+ui._measure_text(title[0],title[1][2])[0]
+  summary_start=summary[1][0]-ui._measure_text(summary[0],summary[1][2])[0]
+  assert title_end+8 <= summary_start
+  panel_x=ui._information_panel_x(hud_health.NAVI_LIVE_PANEL_X)
+  blue=(90,220,245)
+  with Image.open(png) as frame:
+   rgb=frame.convert('RGB')
+  sx,sy=ui.width/1920.,ui.height/480.
+  columns={x for x in range(round((panel_x+24)*sx),round((panel_x+hud_health.NAVI_LIVE_PANEL_W-24)*sx))
+          if any(rgb.getpixel((x,y))==blue for y in range(round(308*sy),round(408*sy)))}
+  if waiting:
+   assert not columns
+   return
+  assert {'0:00','12:00','75%','80%','85%'}<=labels
+  assert columns and min(columns)<(panel_x+150)*sx
+  assert max(columns)>(panel_x+hud_health.NAVI_LIVE_PANEL_W-100)*sx
+  middle=(min(columns)+max(columns))//2
+  assert not any(x in columns for x in range(middle-5,middle+6)) # no bridge across missing SOC
+ ui._trip_soc.initial=trip_history[0][1]
+ capture_trip_chart(drive,'hud-trip-soc-driving.png')
+ capture_trip_chart(state,'hud-trip-soc-waiting.png',waiting=True)
  ui.set_display_preferences('en',True)
- capture_chart(state,'hud-cell-profile-driving-en.png',286,41,'Min #041 3.820 V / Max-min 140 mV')
- tied=[2.]*107+[4.5]
- record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(tied,record['sent'])},record['sent'])
- capture_chart(state,'hud-cell-profile-tied-en.png',286,1,'Min #001 (+106 tied) 2.000 V / Max-min 2500 mV')
- record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
+ ui.set_panel_layout(1)
+ capture_trip_chart(drive,'hud-trip-soc-driving-en.png')
  car_event.carState.gearShifter='park'
  car_event.carState.vEgo=car_event.carState.vEgoRaw=0.
  add_event('carState',car_event)
- parked=replace(state,speed_kph=0.,gear_text='P',pv5_hud_gear='P')
+ parked=replace(drive,speed_kph=0.,gear_text='P',pv5_hud_gear='P')
  ui.set_panel_layout(1)
- capture_chart(parked,'hud-cell-profile-stationary-en.png',222,41,'Min #041 3.820 V / Max-min 140 mV')
+ capture_chart(parked,'hud-cell-profile-stationary-en.png',41,'Min #041 3.820 V / Max-min 140 mV')
+ tied=[2.]*107+[4.5]
+ record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(tied,record['sent'])},record['sent'])
+ capture_chart(parked,'hud-cell-profile-tied-en.png',1,'Min #001 (+106 tied) 2.000 V / Max-min 2500 mV')
+ record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
  ui.set_display_preferences('ko',True)
- capture_chart(parked,'hud-cell-profile-stationary.png',222,41,'최저 #041 3.820 V · 최대-최소 140 mV')
+ capture_chart(parked,'hud-cell-profile-stationary.png',41,'최저 #041 3.820 V · 최대-최소 140 mV')
  assert any(text.startswith('P   타이어 좌/우') for text,_,_ in temperature_texts)
  assert any(text.startswith('온도 센서 15개') for text,_,_ in temperature_texts)
  assert {'T01  15.5°C','T07  17.5°C','T12  17.5°C'}<={text for text,_,_ in temperature_texts}
- car_event.carState.gearShifter='drive'
- car_event.carState.vEgo=car_event.carState.vEgoRaw=state.speed_kph/3.6
- add_event('carState',car_event)
  ui.set_panel_layout(0)
  for wire_values,stamp in ((cells[:-1]+[None],record['sent']), (cells,record['sent']-60.001)):
   temperature_texts.clear()
   record['battery_hud']=packet_from_metrics(chart_metrics|{'cell_voltages_v':(wire_values,stamp),
       'module_temps_c':(sensors[:-1]+[None],stamp)},record['sent'])
   with patch.object(hud_health.rl,'draw_triangle_strip',wraps=hud_health.rl.draw_triangle_strip) as strip:
-   ui.render_to_file(state,Path(sys.argv[2]).with_name('hud-cell-profile-unavailable.png'))
+   ui.render_to_file(parked,Path(sys.argv[2]).with_name('hud-cell-profile-unavailable.png'))
   assert not any(call.args[1]==216 for call in strip.call_args_list)
   assert any(text=='최저 -- · 최대-최소 -- mV' for text,_,_ in temperature_texts)
   assert any(text=='15센서 요약 --' for text,_,_ in temperature_texts)
-  assert any(text=='29°C' for text,_,_ in temperature_texts)
+ car_event.carState.gearShifter='drive'
+ car_event.carState.vEgo=car_event.carState.vEgoRaw=state.speed_kph/3.6
+ add_event('carState',car_event)
  temperature_texts.clear()
  record['battery_hud']=packet_from_metrics(chart_metrics|{'can_pack_power_kw':(-0.0001,record['sent']),
      'can_soc_235_percent':(76.53125,record['sent']), 'soc_percent':(77.125,record['sent']),
@@ -673,8 +714,7 @@ def main(argv=None):
       shutil.copyfile(root / f'hud-ms-{color}.png', args.output / f'hud-ms-{color}.png')
     shutil.copyfile(root / 'hud-battery-temperatures.png', args.output / 'hud-battery-temperatures.png')
     shutil.copyfile(root / 'hud-battery-temperatures-light.png', args.output / 'hud-battery-temperatures-light.png')
-    for scenario in ('driving', 'stationary'):
-      name = f'hud-cell-profile-{scenario}.png'
+    for name in ('hud-trip-soc-driving.png', 'hud-trip-soc-waiting.png', 'hud-cell-profile-stationary.png'):
       shutil.copyfile(root / name, args.output / name)
   report = dict(model=args.model, model_sha256=spec['sha256'], package_source=release['source_commit'],
                 bundle_sha256=digest, isolated_imports=True, native_hud_render=True,
@@ -682,7 +722,7 @@ def main(argv=None):
                 continuous_cutin_notices=False, confirmed_cutin_alert=True, legacy_notice_render_compatible=True,
                 deceleration_details=True, driver_attention_icon=True, popup_hold=True, popup_exit=True,
                 condition_driven_popups=True, steering_angle_limit=True,
-                telemetry_gap_in_place=True, cell_voltage_profile=True, module_temperature_profile=True,
+                telemetry_gap_in_place=True, trip_soc_chart=True, cell_voltage_profile=True, module_temperature_profile=True,
                 can_soc_235=True, can_live_pack_power=True,
                 diagnostics_off=True, physical_device_tested=False,
                 fixture_scope='synthetic eligible lane/control state; real schema, remote adapter and native renderer')

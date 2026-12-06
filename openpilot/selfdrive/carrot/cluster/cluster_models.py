@@ -100,6 +100,8 @@ class TripReportState:
     hard_accel_count: int = 0
     hard_brake_count: int = 0
     hard_corner_count: int = 0
+    soc_history: tuple[tuple[float, float | None], ...] = ()
+    soc_elapsed_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +424,8 @@ class ClusterUiState:
     live_debug: LiveDebugInfo | None = None
     debug_plot: DebugPlotSnapshot | None = None
     trip_report: TripReportState | None = None
+    trip_start_ns: int | None = None
+    trip_driving: bool = False
     navi_debug: NaviDebugInfo | None = None
     navi_live: NaviLiveState | None = None
     navi_dashboard: NaviDashboardState | None = None
