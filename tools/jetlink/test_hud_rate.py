@@ -86,7 +86,7 @@ def test_real_snapshot_builder_cadence_is_not_limited_to_model_twenty_hz(monkeyp
   assert json.loads(builder.packet())['params']['JetsonHudFps'] == 'NA=='
 
 
-def test_mode_and_toggle_are_forwarded_to_the_host_at_existing_settings_poll(monkeypatch):
+def test_mode_scale_and_toggle_are_forwarded_to_the_host_at_existing_settings_poll(monkeypatch):
   import hud
   import hud_protocol as protocol
   from openpilot.common import pv5_radar_label_context
@@ -96,7 +96,13 @@ def test_mode_and_toggle_are_forwarded_to_the_host_at_existing_settings_poll(mon
   tracks = []
   builder = object.__new__(protocol.SnapshotBuilder)
   flags = dict.fromkeys(protocol.SERVICES, False)
-  builder.sm = NS(updated=flags, valid=flags, alive=flags, recv_time={}, logMonoTime={}, update=lambda _: None)
+
+  class DisplaySubMaster(NS):
+    def __getitem__(self, service):
+      assert service == 'carrotNavi'
+      return NS(connected=False)
+
+  builder.sm = DisplaySubMaster(updated=flags, valid=flags, alive=flags, recv_time={}, logMonoTime={}, update=lambda _: None)
   builder.params = NS(get=values.get)
   builder.next_send = builder.next_params = 0.
   builder.cached = {}
@@ -124,9 +130,12 @@ def test_mode_and_toggle_are_forwarded_to_the_host_at_existing_settings_poll(mon
   assert host.get('ClusterHudScreenMode') == b'8'
   assert host.get('JetsonYoloEnabled') == b'1'
   assert tracks == [True]
-  values['JetsonYoloEnabled'] = False
+  values.update(ClusterHudScreenMode=10, ClusterHudNavDriveScale=4, JetsonYoloEnabled=False)
+  builder.route_traffic = NS(poll=lambda session, now: None)
   clock[0] += 1
   record = json.loads(builder.packet())
+  assert host.get_int('ClusterHudScreenMode') == 10
+  assert host.get_int('ClusterHudNavDriveScale') == 4
   assert host.get('JetsonYoloEnabled') == b'0'
   assert tracks == [True]
 

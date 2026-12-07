@@ -38,7 +38,7 @@ PARK_TELEMETRY_SERVICES = ('carState', 'carParams', 'selfdriveState', 'deviceSta
 PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 'ClusterHudBrightness', 'ClusterHudOrientation',
           'ClusterHudMirror', 'ClusterHudTheme', 'ClusterHudRadarInfo', 'ClusterHudRadarDisplay',
           'ClusterHudRadarSourceColor', 'ClusterHudCameraViewMode', 'ClusterHudPanelLayout',
-          'ClusterHudScreenMode', 'JetsonYoloEnabled', 'ShowPlotMode', 'LanguageSetting', 'IsMetric', 'ShowDateTime',
+          'ClusterHudScreenMode', 'ClusterHudNavDriveScale', 'JetsonYoloEnabled', 'ShowPlotMode', 'LanguageSetting', 'IsMetric', 'ShowDateTime',
           'IsOnroad', 'CarParams', 'CalibrationParams', 'CustomSteerRatio', 'SteerActuatorDelay',
           'LateralAccelerationFactor', 'UsbGpuActive')
 
@@ -230,6 +230,8 @@ class SnapshotBuilder:
         pass
 
   def close(self):
+    if getattr(self, 'route_traffic', None) is not None:
+      self.route_traffic.close()
     if self.battery is not None:
       self.battery.close()
     if getattr(self, 'radar_context', None) is not None:
@@ -528,17 +530,16 @@ class SnapshotBuilder:
               self.steering_car_params = cp.as_builder()
           except (KjException, ValueError):
             pass
+      from openpilot.selfdrive.carrot.cluster.cluster_config import (
+        CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI, CLUSTER_SCREEN_MODE_NAV_DRIVE,
+        CLUSTER_SCREEN_MODE_PARAM, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
+      )
+      screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
       cp = getattr(self, 'steering_car_params', None)
-      self.camera_preview_requested = True
-      if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
-        from openpilot.selfdrive.carrot.cluster.cluster_config import (
-          CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI,
-          CLUSTER_SCREEN_MODE_PARAM, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
-        )
-        # Use the same settings snapshot as the remote renderer. Layout 8
-        # still needs video when its driving pane has a camera background.
+      self.camera_preview_requested = screen != CLUSTER_SCREEN_MODE_NAV_DRIVE
+      if self.camera_preview_requested and cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+        # Layout 8 and the other camera-capable layouts retain their saved background.
         view = base64.b64decode(self.settings.get(CLUSTER_CAMERA_VIEW_MODE_PARAM, ''))
-        screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
         self.camera_preview_requested = (cluster_camera_view_is_road_camera(view) and
                                          screen not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI))
       yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
@@ -549,6 +550,10 @@ class SnapshotBuilder:
         self.requested_fps = RATES[selection(base64.b64decode(self.settings.get(FPS_PARAM, 'MA==')))]
       except (ValueError, TypeError):
         self.requested_fps = 10
+    nav_drive = not deep_park and self.settings.get('ClusterHudScreenMode') == 'MTA='  # stored value 10
+    if not nav_drive and getattr(self, 'route_traffic', None) is not None:
+      self.route_traffic.close()
+      self.route_traffic = None
     if deep_park:
       if not was_deep_park:
         self.select_radar_context(None, False)
@@ -576,6 +581,16 @@ class SnapshotBuilder:
         self.source_rate = FrameRate()
       self.source_rate.frame(now)
       record['hud_source_fps'] = self.source_rate.sample(now)
+    if nav_drive:
+      from openpilot.selfdrive.carrot.cluster.cluster_nav_traffic import RouteTrafficReceiver
+      if getattr(self, 'route_traffic', None) is None:
+        self.route_traffic = RouteTrafficReceiver()
+      nav = self.sm['carrotNavi']
+      active = (self.sm.valid.get('carrotNavi') and self.sm.alive.get('carrotNavi') and nav.connected
+                and nav.navigationStatus.meta.present and nav.navigationStatus.guidanceActive and not nav.navigationStatus.offRoute)
+      traffic = self.route_traffic.poll(nav.sessionId if active else '', now)
+      if traffic is not None:
+        record['nav_drive_traffic'] = traffic
     from hud_signal import signal_packet
     record['signal_display'] = signal_packet(now)
     from openpilot.common.indicator_display import current
@@ -681,6 +696,9 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
+  if 'nav_drive_traffic' in record:
+    record.pop('nav_drive_traffic')
+    return encode_snapshot(record)
   if 'pv5_early_bsd_ns' in record and 'pv5_ldw' not in record and 'pv5_ldw_critical_ns' not in record:
     # Keep existing early BSD admission when this path has no confirmed LDW.
     record.pop('pv5_early_bsd_ns')

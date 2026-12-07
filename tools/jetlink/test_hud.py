@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import hud_protocol as p
@@ -73,6 +74,75 @@ def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(
   monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
   remote.update()
   assert not remote.valid['modelV2'] and not remote.alive['modelV2']
+
+
+
+@pytest.mark.parametrize("jetson_time", [40.0, 260.0])
+def test_nav_drive_rebases_live_fields_without_renewing_stale_records(jetson_time, monkeypatch):
+  import hud
+  from cluster_live import OpenpilotLiveSource
+  from openpilot.cereal import log
+
+  name = 'carrotNavi'
+  raw_ns = 120_000_000_000
+
+  def meta(age_s):
+    return {'present': True, 'sequence': 1, 'receivedMonoTimeNanos': raw_ns - round(age_s * 1e9),
+            'sourceTimestampMillis': 123456}
+
+  item_fields = {'vehicle': {'meta': meta(1)}, 'guidanceCurrent': {'meta': meta(1), 'distanceM': 120},
+                 'guidanceNext': {'meta': meta(-1)}, 'laneCurrent': {'meta': meta(1)},
+                 'laneAhead': [{'meta': meta(1)}], 'speed': {'meta': meta(8), 'roadLimitValid': True, 'roadLimitKph': 60},
+                 'trafficSignal': {'meta': meta(2), 'visible': True, 'redValid': True, 'redOn': True},
+                 'crossroad': {'meta': meta(1)}, 'route': {'meta': meta(16), 'remainingTimeSec': 500},
+                 'navigationStatus': {'meta': meta(1), 'guidanceActive': True}}
+  message = {'connected': True, 'schemaVersion': 1, 'generation': 3, 'sessionId': 'session', **item_fields}
+  remote = hud.RemoteSubMaster([name])
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm, source._carrot_navi_generation, source._carrot_navi = remote, (-1, False), None
+  clock = [jetson_time]
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: clock[0])
+
+  def snapshot(mode, sent, received, mono=raw_ns):
+    payload = log.Event.new_message(logMonoTime=mono, valid=True, carrotNavi=message)
+    record = {'sent': sent, 'valid': {name: True}, 'alive': {name: True}, 'received': {name: sent},
+              'mono': {name: mono}, 'events': {name: base64.b64encode(payload.to_bytes()).decode()},
+              'params': {'ClusterHudScreenMode': base64.b64encode(str(mode).encode()).decode()}}
+    monkeypatch.setattr(hud, 'read_snapshot', lambda: (received, record))
+    clock[0] = received
+    remote.update()
+    assert remote.updated[name]
+    source._update_carrot_navi(remote[name])
+    return remote[name]
+
+  battery = snapshot(8, 120, jetson_time)
+  assert battery.guidanceCurrent.meta.receivedMonoTimeNanos == raw_ns - 1_000_000_000
+  assert battery.laneCurrent.meta.receivedMonoTimeNanos == round((jetson_time - 1) * 1e9)
+
+  # A settings change can arrive before the next original navigation event.
+  nav = snapshot(10, 120.1, jetson_time + .1)
+  local_ns = round((jetson_time - 1) * 1e9)
+  for item in (nav.vehicle, nav.guidanceCurrent, nav.laneCurrent, nav.laneAhead[0], nav.crossroad, nav.navigationStatus):
+    assert item.meta.receivedMonoTimeNanos == local_ns
+    assert item.meta.sourceTimestampMillis == 123456
+  assert not nav.guidanceNext.meta.present
+  parsed = source._carrot_navi
+  assert parsed.current.distance_m == 120 and parsed.current.meta.received_mono_s == jetson_time - 1
+  assert parsed.speed is None and parsed.next is None
+  assert parsed.traffic_light.red_on and parsed.traffic_light.meta.received_mono_s == jetson_time - 2
+  assert parsed.route.remaining_time_s == 500 and parsed.route.meta.received_mono_s == jetson_time - 16
+
+  # Repeated cereal publications carrying the very same item cannot extend
+  # its lifetime via a changed USB relay delay.
+  message['generation'] = 4
+  repeated = snapshot(10, 120.2, jetson_time + 6.1, raw_ns + 200_000_000)
+  assert repeated.guidanceCurrent.meta.receivedMonoTimeNanos == local_ns
+  assert source._carrot_navi.current is None
+
+  battery = snapshot(8, 120.3, jetson_time + 6.2, raw_ns + 200_000_000)
+  assert not remote.carrot_navi_local_clock
+  assert battery.guidanceCurrent.meta.receivedMonoTimeNanos == raw_ns - 1_000_000_000
+  assert battery.laneCurrent.meta.receivedMonoTimeNanos == local_ns
 
 
 def test_pv5_wheel_slip_over_jetlink_reaches_manual_driving_popup(tmp_path, monkeypatch):

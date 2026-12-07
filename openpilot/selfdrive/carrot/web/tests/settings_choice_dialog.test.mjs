@@ -34,6 +34,25 @@ test("semantic settings select choices use the wrapping list in every locale", (
   assert.equal(resolveSettingChoiceLayout(selects.get("SoundLanguageSetting")), "list");
 });
 
+test("screen 9 and the YOLO screen retain distinct saved choices", () => {
+  const selects = settingItems(settings);
+  const screen = selects.get("ClusterHudScreenMode");
+  assert.equal(screen.default, 8);
+  assert.equal(screen.max, 10);
+  for (const labels of Object.values(screen.options)) {
+    assert.equal(labels.length, screen.max - screen.min + 1);
+    assert.match(labels[9 - screen.min], /^YOLO /);
+    assert.match(labels[10 - screen.min], /^9[.] /);
+  }
+  assert.equal(screen.options.ko[10 - screen.min], "9. 주행 내비");
+
+  const scale = selects.get("ClusterHudNavDriveScale");
+  assert.deepEqual([scale.min, scale.max, scale.default], [0, 4, 0]);
+  for (const labels of Object.values(scale.options)) {
+    assert.deepEqual(labels, ["1×", "1.25×", "1.5×", "1.75×", "2×"]);
+  }
+});
+
 test("raw numeric setting ranges keep the compact value grid", () => {
   const selects = settingItems(settings);
   const numeric = [...selects.values()].filter((item) => !item.options && item.name !== "SoundLanguageSetting");

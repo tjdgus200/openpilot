@@ -13,9 +13,12 @@ from cluster_config import (
   CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT,
   CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
   CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
+  CLUSTER_SCREEN_MODE_NAV_DRIVE,
+  CLUSTER_SCREEN_MODE_YOLO,
   CLUSTER_SCREEN_MODE_TRIP_REPORT,
   cluster_camera_view_is_road_camera,
   cluster_camera_view_prefers_wide,
+  cluster_nav_drive_scale,
   cluster_wide_camera_zoom_factor,
   normalize_cluster_camera_view_mode,
   normalize_cluster_panel_layout,
@@ -44,6 +47,20 @@ def test_cluster_screen_mode_five_selects_trip_report():
   assert normalize_cluster_screen_mode(5) == CLUSTER_SCREEN_MODE_TRIP_REPORT
   assert normalize_cluster_screen_mode("trip-report") == CLUSTER_SCREEN_MODE_TRIP_REPORT
   assert normalize_cluster_screen_mode("navi-debug") == 8
+
+
+def test_cluster_screen_mode_nav_drive_preserves_existing_choices():
+  assert CLUSTER_SCREEN_MODE_NAV_DRIVE == 10
+  assert all(normalize_cluster_screen_mode(value) == CLUSTER_SCREEN_MODE_NAV_DRIVE
+             for value in (10, b"10", "nav-drive", "nav_drive"))
+  assert {value: normalize_cluster_screen_mode(value) for value in range(-1, 10)} == {value: value for value in range(-1, 10)}
+  assert normalize_cluster_screen_mode(b"9") == normalize_cluster_screen_mode("yolo") == CLUSTER_SCREEN_MODE_YOLO == 9
+  assert normalize_cluster_screen_mode(11) == normalize_cluster_screen_mode("unknown") == 8
+
+
+def test_nav_drive_scale_maps_setting_indices_and_ignores_unknown_values():
+  assert [cluster_nav_drive_scale(index) for index in range(5)] == [1.0, 1.25, 1.5, 1.75, 2.0]
+  assert all(cluster_nav_drive_scale(selection) == 1.0 for selection in (None, True, -1, 5, 10, 2.0, "2"))
 
 
 def test_cluster_screen_mode_two_selects_debug_system():

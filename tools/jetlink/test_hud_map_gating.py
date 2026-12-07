@@ -44,16 +44,17 @@ def receiver(monkeypatch):
     return RemoteMediaSocket(), queued
 
 
-@pytest.mark.parametrize('screen', range(-1, 10))
+@pytest.mark.parametrize('screen', range(-1, 11))
 @pytest.mark.parametrize('camera', range(5))
 def test_only_map_capable_layouts_request_map(screen, camera):
   expected = screen in (0, 6) or (screen == -1 and camera in (2, 3, 4))
   assert map_requested(screen, camera) is expected
 
 
-def test_hidden_map_preserves_guidance_and_resumes_with_configuration_and_keyframe():
+@pytest.mark.parametrize('screen', [8, 10])
+def test_hidden_map_preserves_guidance_and_resumes_with_configuration_and_keyframe(screen):
   gate = HudMapGate()
-  gate.set_requested(map_requested(8, 0))
+  gate.set_requested(map_requested(screen, 0))
   config = map_packet(1, 2)
   keyframe = map_packet(2, 3, keyframe=True)
   dependent = map_packet(3, 3)

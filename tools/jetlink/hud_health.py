@@ -15,7 +15,7 @@ from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from cluster_battery import (ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, finite_number, format_pack_power_kw,
                              remote_panel, valid_value)
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
-                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO)
+                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
 from cluster_models import TripReportState
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
@@ -388,6 +388,10 @@ class HealthRenderer(ClusterUiRenderer):
     self._battery_driving_layout = False
     battery = remote_panel(snapshot, now)
     vehicle_current = self._vehicle_data_current and vehicle_motion_fresh(snapshot, now)
+    self._nav_drive_vehicle_ready = vehicle_current
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+      from cluster_nav_traffic import traffic_for_hud
+      state = replace(state, nav_drive_traffic=traffic_for_hud(snapshot, state.navi_live, now) if vehicle_current else None)
     self._pv5_hud_gear = getattr(state, 'pv5_hud_gear', None) if vehicle_current else None
     if (hasattr(self, '_label_reader') and
         (not self._label_snapshot or not state.onroad or self._pv5_hud_gear == 'R'
@@ -471,6 +475,9 @@ class HealthRenderer(ClusterUiRenderer):
       self._draw_status_footer(state)
     finally:
       rl.rl_pop_matrix()
+
+  def _nav_drive_vehicle_current(self, state):
+    return state.onroad and getattr(self, '_nav_drive_vehicle_ready', False)
 
   def _draw_speed_block(self, state, *, tpms_offset_x=0.):
     if getattr(self, '_vehicle_data_current', False):
@@ -585,9 +592,14 @@ class HealthRenderer(ClusterUiRenderer):
               rl.draw_rectangle_gradient_h(horizontal_x, y, width - radius, edge_width,
                                            color if side == 0 else clear,
                                            clear if side == 0 else color)
+      nav_drive = (getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
+                   and self._pv5_hud_gear != 'R' and not getattr(self, '_charging_dashboard_active', False))
       if not self.host_telemetry_drawn:
-        # Layouts without side gauges still show the telemetry as text.
-        self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
+        # Keep the navigation lane row and the large clock free of host telemetry.
+        if nav_drive:
+          self._draw_host_telemetry(1505, 428)
+        else:
+          self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
       message, color = health_banner(self.host_health, self.language)
       if not getattr(self, '_vehicle_data_current', True):
         waiting = '콤마 데이터 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for comma data · Vehicle data unavailable'
@@ -595,7 +607,7 @@ class HealthRenderer(ClusterUiRenderer):
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if not message and not vehicle_alert:
+      if not message and not vehicle_alert and not nav_drive:
         from hud_runtime_stats import inference_segments
         call = getattr(self, '_model_call', None)
         comma_ms = call[0] if call and time.monotonic() < call[1] else None

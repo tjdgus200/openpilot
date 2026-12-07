@@ -41,7 +41,7 @@ def owned_paths(tmp_path, monkeypatch):
 def fake_clock(monkeypatch, now=100.):
   clock = [now]
   monkeypatch.setattr(camera, 'time', NS(monotonic=lambda: clock[0]))
-  monkeypatch.setattr(protocol, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(protocol, 'time', NS(monotonic=lambda: clock[0], monotonic_ns=lambda: round(clock[0] * 1e9)))
   return clock
 
 
@@ -199,7 +199,7 @@ def test_packet_preview_follows_camera_layout_changes(owned_paths, monkeypatch, 
   from openpilot.cereal import car
 
   clock = fake_clock(monkeypatch)
-  children = [Child(), Child()]
+  children = [Child(), Child(), Child()]
   start = Mock(side_effect=children)
   monkeypatch.setattr(camera.subprocess, 'Popen', start)
   obj, settings = builder(monkeypatch, clock)
@@ -231,6 +231,13 @@ def test_packet_preview_follows_camera_layout_changes(owned_paths, monkeypatch, 
   assert snapshot()['cameras'] == {} and start.call_count == 2
   settings['ClusterHudCameraViewMode'] = 0
   assert snapshot()['cameras'] == {} and obj.camera is None and children[1].stops == 1
+
+  settings.update(ClusterHudScreenMode=9, ClusterHudCameraViewMode=camera_mode)
+  assert snapshot()['cameras'] == {} and start.call_count == 3  # Legacy YOLO keeps the camera.
+  settings['ClusterHudScreenMode'] = 10
+  obj.route_traffic = NS(poll=lambda session, now: None)
+  assert snapshot()['cameras'] == {} and obj.camera is None and children[2].stops == 1
+  assert snapshot()['cameras'] == {} and start.call_count == 3
 
 
 @pytest.mark.parametrize('car_params', [None, NS(carFingerprint='KIA_PV5', notCar=True),

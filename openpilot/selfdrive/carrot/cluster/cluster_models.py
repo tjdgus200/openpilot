@@ -428,6 +428,7 @@ class ClusterUiState:
     trip_driving: bool = False
     navi_debug: NaviDebugInfo | None = None
     navi_live: NaviLiveState | None = None
+    nav_drive_traffic: tuple[float, tuple[tuple[float, int], ...]] | None = None
     navi_dashboard: NaviDashboardState | None = None
     debug_ui_visible: bool = False
     center_clock_text: str | None = None
