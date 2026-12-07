@@ -542,6 +542,24 @@ class HealthRenderer(ClusterUiRenderer):
     # Jetson telemetry is drawn with the side gauges.
     pass
 
+  def _draw_inference_timing(self):
+    from hud_runtime_stats import inference_segments
+    right = DESIGN_WIDTH - (208 if self._panel_swap_active() else 24)
+    if getattr(self, '_battery_driving_layout', False):
+      right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
+    host = self._host_metrics()
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
+      self._draw_runtime_line(inference_segments(host, include_best=False), right, 28, 520, 18, 'infer')
+      return
+    now = time.monotonic()
+    call = getattr(self, '_model_call', None)
+    drops = getattr(self, '_model_drops', None)
+    segments = inference_segments(host, comma_ms=call[0] if call and now < call[1] else None,
+                                  comma_drops=drops[0] if drops and now < drops[1] else None, include_comma=True)
+    divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
+    self._draw_runtime_line(segments[:divider], right, 28, 520, 18, 'infer')
+    self._draw_runtime_line(segments[divider+1:], right, 51, 520, 18, 'comma-infer')
+
   def _draw_alert_overlay(self, alert):
     left, right = getattr(self, '_bsd_warning', (False, False))
     lane_departure_alpha = getattr(self, '_lane_departure_alpha', (0, 0))
@@ -608,19 +626,7 @@ class HealthRenderer(ClusterUiRenderer):
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
       if not message and not vehicle_alert and not nav_drive:
-        from hud_runtime_stats import inference_segments
-        call = getattr(self, '_model_call', None)
-        comma_ms = call[0] if call and time.monotonic() < call[1] else None
-        drops = getattr(self, '_model_drops', None)
-        comma_drops = drops[0] if drops and time.monotonic() < drops[1] else None
-        right_margin = 208 if self._panel_swap_active() else 24
-        segments = inference_segments(self._host_metrics(), comma_ms=comma_ms, comma_drops=comma_drops, include_comma=True)
-        divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
-        timing_right = DESIGN_WIDTH - right_margin
-        if getattr(self, '_battery_driving_layout', False):
-          timing_right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
-        self._draw_runtime_line(segments[:divider], timing_right, 28, 520, 18, 'infer')
-        self._draw_runtime_line(segments[divider+1:], timing_right, 51, 520, 18, 'comma-infer')
+        self._draw_inference_timing()
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))
         self._draw_text(self._ellipsize_text(message, 22, DESIGN_WIDTH - 40),

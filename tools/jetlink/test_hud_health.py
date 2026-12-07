@@ -546,6 +546,38 @@ def test_valid_vehicle_data_restores_normal_speed_renderer(monkeypatch):
   renderer._draw_speed_block(NS(), tpms_offset_x=7.0)
   assert calls == [{'tpms_offset_x': 7.0}]
 
+@pytest.mark.parametrize('screen_mode,keys', [
+  (hud.CLUSTER_SCREEN_MODE_BATTERY, ['infer']),
+  (7, ['infer', 'comma-infer']),
+  (hud.CLUSTER_SCREEN_MODE_NAV_DRIVE, []),
+])
+def test_performance_rows_by_screen(monkeypatch, screen_mode, keys):
+  renderer = hud.HealthRenderer(screen_mode=screen_mode)
+  renderer.host_health = {'severity': 'ok'}
+  renderer.host_telemetry_drawn = True
+  renderer._pv5_hud_gear = 'D'
+  renderer._host_metrics = lambda: {'timing': {
+    'window_s': 10., 'count': 200, 'last_frame_age_s': .1,
+    'infer_ms': {'mean': 25., 'p99': 28., 'max': 31.},
+    'server_ms': {'mean': 27., 'p99': 30., 'max': 33.},
+  }}
+  monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_alert_overlay', lambda *args: None)
+  for method in ('rl_push_matrix', 'rl_scalef', 'rl_pop_matrix'):
+    monkeypatch.setattr(hud.rl, method, lambda *args: None)
+  lines = []
+  renderer._draw_runtime_line = lambda segments, _, y, width, size, key: lines.append(
+    (key, ''.join(text for text, _ in segments), y, width, size),
+  )
+
+  renderer._draw_alert_overlay(None)
+
+  assert [key for key, *_ in lines] == keys
+  if keys:
+    assert lines[0] == ('infer', 'JETSON TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms', 28, 520, 18)
+  if 'comma-infer' in keys:
+    assert lines[1] == ('comma-infer', 'YOLO -- ms | LANE -- ms | COMMA -- ms | DROP 1s:--', 51, 520, 18)
+
+
 def test_resource_footer_stays_visible_when_performance_diagnostics_are_off(monkeypatch):
   import hud_runtime_stats
 

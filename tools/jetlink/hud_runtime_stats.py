@@ -190,7 +190,7 @@ def footer_segments(vehicle, host, language='ko'):
   return tuple(result)
 
 
-def inference_segments(host, *, comma_ms=None, comma_drops=None, include_comma=False):
+def inference_segments(host, *, comma_ms=None, comma_drops=None, include_comma=False, include_best=True):
   from hud_quality import SHORT_NAMES
   quality = host.get('quality') or {}
   if quality.get('kind') == 'fps-q92':
@@ -203,7 +203,7 @@ def inference_segments(host, *, comma_ms=None, comma_drops=None, include_comma=F
     result.extend(((label, TEXT), ('--' if value is None else f'{value:.1f}', metric_color(value, 'infer'))))
   result.append((' ms', TEXT))
   best = quality.get('best')
-  if type(best) is int and 0 <= best < 8:
+  if include_best and type(best) is int and 0 <= best < 8:
     result.append((f' B:{SHORT_NAMES[best]}', NORMAL))
   if include_comma:
     # The control socket and HUD share the Jetson's monotonic performance clock.
