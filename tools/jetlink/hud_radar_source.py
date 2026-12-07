@@ -6,8 +6,13 @@ SERVICE = 'radarState'
 ALIVE_SECONDS = 10. / SERVICE_LIST[SERVICE].frequency
 
 
+def radar_socket_errors(messaging):
+  return OSError, getattr(messaging, 'IpcError', OSError)
+
+
 class HudRadarSource:
   def __init__(self, messaging):
+    self.socket_errors = radar_socket_errors(messaging)
     self.socket = messaging.sub_sock(SERVICE, conflate=False)
     self.decode = messaging.log_from_bytes
     self.initial = messaging.new_message(SERVICE).as_reader().radarState
@@ -29,7 +34,7 @@ class HudRadarSource:
     for _ in range(MAX_RECORDS):
       try:
         message = self.socket.receive(non_blocking=True)
-      except OSError:
+      except self.socket_errors:
         self.history.clear()
         sm.valid[SERVICE] = False
         raw = None

@@ -54,6 +54,24 @@ def test_publisher_does_not_replay_stale_or_duplicate_snapshots(tmp_path, monkey
   assert publisher.packet() is None
 
 
+def test_hud_radar_reader_setup_failure_keeps_normal_subscription(monkeypatch):
+  from openpilot import cereal
+
+  class IpcError(Exception):
+    pass
+
+  def unavailable(service, *, conflate):
+    assert service == 'radarState' and not conflate
+    raise IpcError
+
+  messaging = SimpleNamespace(IpcError=IpcError, sub_sock=unavailable, SubMaster=list)
+  monkeypatch.setattr(cereal, 'messaging', messaging, raising=False)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(Params=object))
+  builder = p.SnapshotBuilder()
+  assert builder.radar_input is None
+  assert builder.sm.count('radarState') == 1
+
+
 def test_hud_radar_reader_caps_nonblocking_reads_and_clears_optional_records():
   from collections import deque
   from hud_radar_source import HudRadarSource
@@ -88,13 +106,49 @@ def test_hud_radar_reader_caps_nonblocking_reads_and_clears_optional_records():
   assert source.socket is None
 
 
-def test_hud_queue_wait_is_carried_without_rebasing_the_snapshot(monkeypatch):
+def test_hud_radar_reader_recovers_from_native_receive_error():
+  from openpilot.cereal import log
+  from hud_radar_source import HudRadarSource
+
+  class IpcError(Exception):
+    pass
+
+  def radar(stamp):
+    return log.Event.new_message(valid=True, logMonoTime=stamp, radarState={}).as_reader()
+
+  outcomes = iter([radar(10_000_000_000), None, IpcError(), radar(10_100_000_000), None])
+
+  def receive(*, non_blocking):
+    assert non_blocking
+    value = next(outcomes)
+    if isinstance(value, IpcError):
+      raise value
+    return value
+
+  messaging = SimpleNamespace(IpcError=IpcError, sub_sock=lambda *_, **__: SimpleNamespace(receive=receive),
+                              log_from_bytes=lambda value: value,
+                              new_message=lambda name: log.Event.new_message(**{name: {}}))
+  reader = HudRadarSource(messaging)
+  state = SimpleNamespace(data={}, recv_time={}, logMonoTime={}, valid={}, alive={}, updated={})
+  reader.update(state, 10.01, record=True)
+  assert state.valid['radarState'] and reader.history.records
+  reader.update(state, 10.06, record=True)
+  assert not state.valid['radarState'] and not state.updated['radarState'] and not reader.history.records
+  reader.update(state, 10.11, record=True)
+  assert state.valid['radarState'] and state.updated['radarState'] and reader.history.records
+
+
+def test_hud_queue_wait_is_carried_without_rebasing_the_snapshot(tmp_path, monkeypatch):
   import hud
 
   source = {'sent': 15., 'hud_role_wait_ns': 0,
             'valid': {}, 'alive': {}, 'received': {}, 'mono': {}, 'events': {}}
-  raw = p.encode_snapshot(source)
-  delayed = json.loads(p.age_warning_packet(raw, 15.25))
+  publisher = object.__new__(p.Publisher)
+  publisher.path = tmp_path / 'publisher'
+  publisher.last_sent = 0.
+  publisher.path.write_bytes(p.HEADER.pack(15.0) + p.encode_snapshot(source))
+  monkeypatch.setattr(p.time, 'monotonic', lambda: 15.25)
+  delayed = json.loads(publisher.packet())
   assert delayed['sent'] == 15. and delayed['hud_role_wait_ns'] == 250_000_000
   monkeypatch.setattr(hud, 'read_snapshot', lambda: (25., delayed))
   remote = hud.RemoteSubMaster([])

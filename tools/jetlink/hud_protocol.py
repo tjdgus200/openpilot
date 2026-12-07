@@ -164,7 +164,7 @@ class Publisher:
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
-          or b'"parked_screen_off_ns":' in body or self.park_telemetry_only):
+          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body or self.park_telemetry_only):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -187,10 +187,10 @@ class SnapshotBuilder:
     from openpilot.cereal import messaging
     from openpilot.common.obd_status import ObdBadgeStatus
     from openpilot.common.params import Params
-    from hud_radar_source import HudRadarSource
+    from hud_radar_source import HudRadarSource, radar_socket_errors
     try:
       self.radar_input = HudRadarSource(messaging)
-    except OSError:
+    except radar_socket_errors(messaging):
       self.radar_input = None
     services = [name for name in SERVICES if name != 'radarState' or self.radar_input is None]
     self.sm = messaging.SubMaster([*services, 'driverMonitoringState', 'parkedDashcamState', 'managerState'])
