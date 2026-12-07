@@ -111,12 +111,19 @@ try:
  assert ui._telemetry_font is not None
  assert ui._telemetry_font.texture.id!=hud_health.rl.get_font_default().texture.id
  ui.render_to_file(state,Path(sys.argv[2]))
- assert 'TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms' in lines['infer']
- assert 'YOLO 3.2 ms | LANE 7.3 ms | COMMA 40.0 ms | DROP 1s:3' == lines['comma-infer']
- for row in ('infer','comma-infer'):
-  assert sum(ui._runtime_line_layouts[row][2]) < 520
-  assert ui._runtime_line_layouts[row][1]==18 # keep readable text, no title overlap
+ assert lines['infer']=='JETSON TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms'
+ assert 'comma-infer' not in lines
+ assert sum(ui._runtime_line_layouts['infer'][2]) < 520
+ assert ui._runtime_line_layouts['infer'][1]==18  # keep readable text, no title overlap
+ from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_NAV_MODEL
  from hud_runtime_stats import NORMAL,CAUTION,HIGH
+ ui.set_screen_mode(CLUSTER_SCREEN_MODE_NAV_MODEL)
+ lines.clear()
+ ui.render_to_file(state,Path(sys.argv[2]).with_name('hud-diagnostics.png'))
+ assert lines['infer']=='JETSON TRT 10s AVG:25.0 P99:28.0 MAX:31.0 ms'
+ assert lines['comma-infer']=='YOLO 3.2 ms | LANE 7.3 ms | COMMA 40.0 ms | DROP 1s:3'
+ assert sum(ui._runtime_line_layouts['comma-infer'][2]) < 520
+ assert ui._runtime_line_layouts['comma-infer'][1]==18
  for ms,color,suffix,loss in ((40.,NORMAL,'white',0),(42.,CAUTION,'orange',2),(44.,HIGH,'red',3)):
   model_event.modelV2.modelExecutionTime=ms/1000
   model_event.modelV2.frameDropStats.count=loss
@@ -130,6 +137,7 @@ try:
  model_event.modelV2.frameDropStats.count=3
  add_event('modelV2',model_event)
  ui._next_model_call=0.
+ ui.set_screen_mode(CLUSTER_SCREEN_MODE_BATTERY)
  # Real fonts and both panel positions: large max/min values remain separate
  # at signed/extreme/missing values, with the smaller delta below.
  from cluster_battery import packet_from_metrics,panel_labels,remote_panel,battery_temperature_color
@@ -433,8 +441,8 @@ try:
   draw_plain_text(text,*args,**kwargs)
  ui._draw_text=capture_plain_text
  ui.render_to_file(replace(state,driving_notices=notices),popup_path)
- assert any('차선 보정' in text or 'Edge ' in text for text in texts)
- assert not any('중앙 보정' in text for text in texts)
+ assert not any('차선 보정' in text or 'Edge ' in text or '중앙 보정' in text for text in texts)
+ assert 'D' in texts or 'km/h' in texts
  assert DRIVING_NOTICE_TEXT['laneChange'] in texts and DRIVING_NOTICE_TEXT['cutin'] not in texts
  ui._popup_slide.reset()
  ui.render_to_file(replace(state,alert=ClusterAlert('차량 끼어듦 감지됨',size=1,status=0,

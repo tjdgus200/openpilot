@@ -52,6 +52,7 @@ class LaneMarking:
     width: int = 5
     model_points: tuple[ModelPathPoint, ...] = ()
     model_lateral_shift_m: float = 0.0
+    model_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +308,9 @@ class DetectedVehicle:
     y_std_m: float | None = None
     radar_track_id: int | None = None
     front_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +330,10 @@ class RadarPoint:
     motion_consistent: bool | None = None
     promotion_held: bool = False
     front_track_id: int | None = None
+    radar_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3
@@ -408,6 +416,7 @@ class ClusterUiState:
     right_road_edge_offset: float | None = None
     left_road_edge_points: tuple[ModelPathPoint, ...] = ()
     right_road_edge_points: tuple[ModelPathPoint, ...] = ()
+    road_edges_fresh: bool = True
     left_road_edge_lateral_shift_m: float = 0.0
     right_road_edge_lateral_shift_m: float = 0.0
     throttle: float = 0.0
@@ -534,6 +543,16 @@ class ClusterUiState:
     alert: ClusterAlert | None = None
     battery: BatteryPanelData | None = None
     charging_history: ChargeHistory | None = None
+    hud_track_vehicles: tuple[DetectedVehicle, ...] | None = None
+    lead_braking: bool = False
+    lead_braking_distance_m: float | None = None
+    lead_braking_lateral_m: float | None = None
+    bsd_left: bool = False
+    bsd_right: bool = False
+    left_native_lane_kind: str = "unknown"
+    right_native_lane_kind: str = "unknown"
+    world_lane_markings: tuple[LaneMarking, ...] | None = None
+    world_lane_geometry_fresh: bool = True
 
 
 @dataclass(frozen=True, slots=True)

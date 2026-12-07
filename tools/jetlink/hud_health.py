@@ -503,16 +503,16 @@ class HealthRenderer(ClusterUiRenderer):
       return
 
     # Share the TPMS transform so the reading follows the edge of either driving panel.
-    right = TPMS_STATUS_CENTER_X + TPMS_STATUS_ICON_W / 2
-    center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
+    right = self._power_readout_right(state)
+    if self.screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
+      center_y = DESIGN_HEIGHT - 56
+    else:
+      center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
     unit_size = 24
     unit_width = self._measure_text(unit, unit_size)[0] + 9
     number = format_pack_power_kw(power)
     width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]
     number_size = SPEED_VALUE_FONT_SIZE * min(1., (258 - unit_width) / max(width, 1.))
-    # Move left of the optional lower gauges if the driving panel displays them.
-    if state.fuel_gauge is not None or state.urea_gauge is not None:
-      right = SIDE_GAUGE_LEFT_CENTER_X - 24
     color = (80, 235, 140) if number.startswith('-') else WHITE
     self._draw_text_with_stroke(number, right - unit_width, center_y, number_size,
                                 color, (0, 0, 0), 3, anchor='right')
@@ -541,6 +541,24 @@ class HealthRenderer(ClusterUiRenderer):
   def _draw_egpu_status(self, state):
     # Jetson telemetry is drawn with the side gauges.
     pass
+
+  def _draw_inference_timing(self):
+    from hud_runtime_stats import inference_segments
+    right = DESIGN_WIDTH - (208 if self._panel_swap_active() else 24)
+    if getattr(self, '_battery_driving_layout', False):
+      right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
+    host = self._host_metrics()
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
+      self._draw_runtime_line(inference_segments(host, include_best=False), right, 28, 520, 18, 'infer')
+      return
+    now = time.monotonic()
+    call = getattr(self, '_model_call', None)
+    drops = getattr(self, '_model_drops', None)
+    segments = inference_segments(host, comma_ms=call[0] if call and now < call[1] else None,
+                                  comma_drops=drops[0] if drops and now < drops[1] else None, include_comma=True)
+    divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
+    self._draw_runtime_line(segments[:divider], right, 28, 520, 18, 'infer')
+    self._draw_runtime_line(segments[divider+1:], right, 51, 520, 18, 'comma-infer')
 
   def _draw_alert_overlay(self, alert):
     left, right = getattr(self, '_bsd_warning', (False, False))
@@ -608,19 +626,7 @@ class HealthRenderer(ClusterUiRenderer):
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
       if not message and not vehicle_alert and not nav_drive:
-        from hud_runtime_stats import inference_segments
-        call = getattr(self, '_model_call', None)
-        comma_ms = call[0] if call and time.monotonic() < call[1] else None
-        drops = getattr(self, '_model_drops', None)
-        comma_drops = drops[0] if drops and time.monotonic() < drops[1] else None
-        right_margin = 208 if self._panel_swap_active() else 24
-        segments = inference_segments(self._host_metrics(), comma_ms=comma_ms, comma_drops=comma_drops, include_comma=True)
-        divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
-        timing_right = DESIGN_WIDTH - right_margin
-        if getattr(self, '_battery_driving_layout', False):
-          timing_right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
-        self._draw_runtime_line(segments[:divider], timing_right, 28, 520, 18, 'infer')
-        self._draw_runtime_line(segments[divider+1:], timing_right, 51, 520, 18, 'comma-infer')
+        self._draw_inference_timing()
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))
         self._draw_text(self._ellipsize_text(message, 22, DESIGN_WIDTH - 40),

@@ -22,6 +22,7 @@ from cluster_models import (
 )
 from cluster_navi import fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
+from cluster_radar_roles import CAR_AGE_NS, CONTROL_AGE_NS, CUT_IN_AGE_NS, MODEL_AGE_NS, PLAN_AGE_NS, RADAR_AGE_NS
 from cluster_route_replay import RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
 from cluster_utils import clamp
 
@@ -47,6 +48,7 @@ if OPENPILOT_ROOT is not None:
 from openpilot.common.hud_driving_feedback import (
     angle_steering_demand, driving_notice_events, lead_brake_sample, lane_line_probabilities, pv5_steering_warning,
 )
+from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
@@ -319,8 +321,28 @@ class OpenpilotLiveSource:
         if self._service_alive("carState"):
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t,
-                                                     use_legacy_lane_codes=oem_codes is None)
+            local_now = time.monotonic_ns()
+            now = local_now / 1e9
+            source_now = local_now + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            source_now += getattr(self.sm, "hud_role_wait_ns", 0)
+            self.parser.hud_track_roles.references = getattr(self.sm, "hud_radar_refs", ())
+            can_offset = getattr(self.sm, "source_can_offset_ns", None)
+            if hasattr(self.sm, "generations"):
+                source_can_now = source_now + can_offset if can_offset is not None else 0
+            else:
+                source_can_now = charge_source_now_ns()
+            car_stamp = (self._service_source_stamp("carState")
+                         if onroad_state is True and self._service_is_fresh("carState", now, CAR_AGE_NS / 1e9) else 0)
+            hud_alive = {
+                service: self._service_is_fresh(service, now, age / 1e9)
+                for service, age in (("radarState", RADAR_AGE_NS), ("longitudinalPlan", PLAN_AGE_NS),
+                                     ("carControl", CONTROL_AGE_NS), ("liveTracks", CUT_IN_AGE_NS),
+                                     ("modelV2", MODEL_AGE_NS))
+            }
+            frame = self.parser._frame_from_car_state(
+                self.sm["carState"], event_t, use_legacy_lane_codes=oem_codes is None,
+                hud_now_ns=source_now, hud_car_stamp=car_stamp, hud_can_now_ns=source_can_now, hud_alive=hud_alive,
+            )
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
@@ -541,6 +563,7 @@ class OpenpilotLiveSource:
         return replace(
             state,
             onroad=onroad,
+            road_edges_fresh=state.road_edges_fresh and self._service_is_fresh("modelV2", now, .25),
             trip_start_ns=trip_start_ns,
             trip_driving=trip_driving,
             pv5_hud_gear=pv5_hud_gear,
@@ -720,10 +743,13 @@ class OpenpilotLiveSource:
 
     def _apply_service_update(self, service: str, event_t: float) -> None:
         data = self.sm[service]
+        hud_stamp = self._service_source_stamp(service) if self._service_valid(service) else 0
+        if service in ("radarState", "longitudinalPlan", "carControl", "liveTracks"):
+            self.parser.hud_track_roles.observe(service, data, hud_stamp)
         if service == "drivingModelData":
             self.parser._update_driving_model(data)
         elif service == "modelV2":
-            self.parser._update_model_v2(data, event_t)
+            self.parser._update_model_v2(data, event_t, hud_stamp=hud_stamp)
         elif service == "lateralPlan":
             self.parser._update_lateral_plan(data)
         elif service in ("navInstruction", "navInstructionCarrot"):
@@ -775,7 +801,13 @@ class OpenpilotLiveSource:
     def _current_carrot_navi(self, now: float):
         if now >= self._carrot_navi_next_expiry_s:
             self._carrot_navi, self._carrot_navi_next_expiry_s = fresh_carrot_navi(self._carrot_navi, now)
-        return self._carrot_navi
+        navi = self._carrot_navi
+        if navi is not None and navi.traffic_light is not None and not (
+            self._service_alive("carrotNavi") and self._service_valid("carrotNavi")
+            and safe_get(self._service_data("carrotNavi"), "connected", False)
+        ):
+            return replace(navi, traffic_light=None)
+        return navi
 
     def _with_debug_state(self, state: ClusterUiState) -> ClusterUiState:
         force_debug_ui = self._hud_debug_mode in (2, 3)
@@ -1389,6 +1421,14 @@ class OpenpilotLiveSource:
             self.parser.current_speed_kph = clamp(float(self.sm["carState"].vEgo) * 3.6, 0.0, 260.0)
         except Exception:
             return
+
+    def _service_source_stamp(self, service: str) -> int:
+        # Jetlink rebases logMonoTime every snapshot, but the embedded plan/radar
+        # references and generations stay in the publishing comma's clock.
+        generations = getattr(self.sm, "generations", None)
+        if generations is not None:
+            return generations.get(service, 0)
+        return getattr(self.sm, "logMonoTime", {}).get(service, 0)
 
     def _service_time(self, service: str) -> float:
         try:

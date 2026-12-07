@@ -34,6 +34,7 @@ SERVICES = ('carState', 'carParams', 'modelV2', 'radarState', 'liveTracks', 'lon
             'roadCameraState', 'cameraOdometry', 'liveCalibration', 'livePose', 'drivingModelData',
             'liveDelay', 'liveParameters', 'liveTorqueParameters', 'navInstruction', 'navInstructionCarrot',
             'navRoute', 'carrotMan', 'carrotNavi', 'wideRoadCameraState')
+HUD_TRACK_ROLE_MODES = ('OA==', 'MTA=')  # Stored settings for displayed modes 8 and 9.
 PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 'ClusterHudBrightness', 'ClusterHudOrientation',
           'ClusterHudMirror', 'ClusterHudTheme', 'ClusterHudRadarInfo', 'ClusterHudRadarDisplay',
           'ClusterHudRadarSourceColor', 'ClusterHudCameraViewMode', 'ClusterHudPanelLayout',
@@ -144,7 +145,7 @@ class Publisher:
         child.healthy()
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
-          or b'"parked_screen_off_ns":' in body):
+          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -170,7 +171,13 @@ class SnapshotBuilder:
     from openpilot.cereal import messaging
     from openpilot.common.obd_status import ObdBadgeStatus
     from openpilot.common.params import Params
-    self.sm = messaging.SubMaster([*SERVICES, 'driverMonitoringState', 'parkedDashcamState'])
+    from hud_radar_source import HudRadarSource, radar_socket_errors
+    try:
+      self.radar_input = HudRadarSource(messaging)
+    except radar_socket_errors(messaging):
+      self.radar_input = None
+    services = [name for name in SERVICES if name != 'radarState' or self.radar_input is None]
+    self.sm = messaging.SubMaster([*services, 'driverMonitoringState', 'parkedDashcamState'])
     self.params = Params()
     self.cached = {}
     self.settings = {}
@@ -214,6 +221,9 @@ class SnapshotBuilder:
         pass
 
   def close(self):
+    radar_input = getattr(self, 'radar_input', None)
+    if radar_input is not None:
+      radar_input.close()
     if self.battery is not None:
       self.battery.close()
     if getattr(self, 'radar_context', None) is not None:
@@ -319,10 +329,10 @@ class SnapshotBuilder:
     setting = base64.b64decode(self.settings.get('ClusterHudBrightness', 'MA=='))
     if normalize_cluster_brightness_percent(setting) != 0:
       return None
-    if (self.brightness_source_fresh('wideRoadCameraState', sent, source_now, .25)
+    if (self.snapshot_source_fresh('wideRoadCameraState', sent, source_now, .25)
         and math.isfinite(self.sm['wideRoadCameraState'].exposureValPercent)):
       return None
-    if not self.brightness_source_fresh('deviceState', sent, source_now, 1.) or not self.sm['deviceState'].started:
+    if not self.snapshot_source_fresh('deviceState', sent, source_now, 1.) or not self.sm['deviceState'].started:
       return None
     # Deployed renderers otherwise use the physical comma backlight here.
     oldest = min(self.sm.logMonoTime[name] for name in ('carState', 'carControl', 'selfdriveState'))
@@ -330,7 +340,7 @@ class SnapshotBuilder:
     if remaining > 0:
       return [AUTO_BRIGHTNESS_FALLBACK, remaining]
 
-  def brightness_source_fresh(self, name, sent, source_now, lifetime):
+  def snapshot_source_fresh(self, name, sent, source_now, lifetime):
     seen = self.sm.recv_time.get(name, 0.)
     source = self.sm.logMonoTime.get(name, 0)
     return (self.sm.alive.get(name) and self.sm.valid.get(name) and seen > 0 and source > 0
@@ -367,7 +377,7 @@ class SnapshotBuilder:
       self.parked_screen_timeout = pv5_parked_dashcam.ParkedScreenTimeout()
     cp = self.steering_car_params
     if (self.parked_screen_off_enabled and cp is not None and pv5_parked_dashcam.supported_for(cp)
-        and self.brightness_source_fresh('deviceState', sent, source_now, 1.) and self.sm['deviceState'].started
+        and self.snapshot_source_fresh('deviceState', sent, source_now, 1.) and self.sm['deviceState'].started
         and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, source_now)
         and stationary_park(self.sm['carState'])):
       state = self.sm['selfdriveState']
@@ -431,6 +441,10 @@ class SnapshotBuilder:
     if now < self.next_send:
       return None
     self.sm.update(0)
+    radar_input = getattr(self, 'radar_input', None)
+    if radar_input is not None:
+      known_mode = self.settings.get('ClusterHudScreenMode') in HUD_TRACK_ROLE_MODES
+      radar_input.update(self.sm, time.monotonic(), record=known_mode)
     for name in SERVICES:
       if self.sm.updated[name]:
         event = log.Event.new_message(logMonoTime=self.sm.logMonoTime[name], valid=self.sm.valid[name])
@@ -530,6 +544,18 @@ class SnapshotBuilder:
       parked = battery_parked(self.sm, record['sent'])
       record['battery_hud'] = battery if parked is None else {**battery, 'parked': parked}
     source_now = charge_source_now_ns()
+    if self.settings.get('ClusterHudScreenMode') in HUD_TRACK_ROLE_MODES:
+      sent_ns = round(record['sent'] * 1e9)
+      record['hud_role_wait_ns'] = 0
+      if radar_input is not None and self.sm.valid.get('radarState') and self.sm.alive.get('radarState'):
+        refs = radar_input.history.packet(sent_ns, self.sm.logMonoTime['radarState'])
+        if refs:
+          record['hud_radar_refs'] = refs
+      if (self.snapshot_source_fresh('carState', record['sent'], sent_ns, .25)
+          and getattr(self.sm['carState'], 'pv5OemBlindspotValid', False)):
+        record['source_can_offset_ns'] = max(0, source_now - sent_ns)
+    elif radar_input is not None:
+      radar_input.history.clear()
     charging_source_now = source_now if self.charging_display(record['sent'], source_now) else None
     parked_brightness = self.parked_brightness(record['sent'], charging_source_now=charging_source_now)
     if parked_brightness is not None:
@@ -575,6 +601,8 @@ def age_warning_packet(body, now):
     age_ns = round((now - record['sent']) * 1e9)
   except (ValueError, TypeError, KeyError, OverflowError):
     return body
+  if 'hud_role_wait_ns' in record:
+    record['hud_role_wait_ns'] = max(0, age_ns)
   remaining = record.pop('pv5_early_bsd_ns', None)
   if age_ns >= 0 and isinstance(remaining, list) and len(remaining) == 2:
     left = tuple(value - age_ns if type(value) is int and age_ns < value <= EARLY_MAX_AGE_NS else 0 for value in remaining)
@@ -602,7 +630,7 @@ def age_warning_packet(body, now):
     if 0 < remaining <= pv5_parked_dashcam.FRESH_NS:
       # Only the relative lease crosses the link. The two hosts' clocks differ.
       record['parked_screen_off_ns'] = remaining
-  return json.dumps(record, separators=(',', ':')).encode()
+  return encode_snapshot(record) if 'hud_role_wait_ns' in record else json.dumps(record, separators=(',', ':')).encode()
 
 
 def encode_snapshot(record):
@@ -610,6 +638,12 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
+  if 'hud_radar_refs' in record:
+    record.pop('hud_radar_refs')
+    return encode_snapshot(record)
+  if 'source_can_offset_ns' in record:
+    record.pop('source_can_offset_ns')
+    return encode_snapshot(record)
   if 'nav_drive_traffic' in record:
     record.pop('nav_drive_traffic')
     return encode_snapshot(record)
