@@ -157,6 +157,42 @@ def test_hud_queue_wait_is_carried_without_rebasing_the_snapshot(tmp_path, monke
   assert 'hud_role_wait_ns' not in json.loads(p.age_warning_packet(p.encode_snapshot({'sent': 15.}), 15.25))
 
 
+@pytest.mark.parametrize(('valid', 'alive', 'received', 'log_stamp', 'expected'), [
+  (False, True, 99.99, 99_990_000_000, None),
+  (True, False, 99.99, 99_990_000_000, None),
+  (True, True, 99.50, 99_990_000_000, None),
+  (True, True, 99.99, 99_500_000_000, None),
+  (True, True, 99.99, 99_990_000_000, 5_000_000_000),
+])
+def test_publisher_only_sends_oem_bsd_clock_for_fresh_car_state(
+    monkeypatch, valid, alive, received, log_stamp, expected):
+  from openpilot.common import pv5_charge_display
+
+  class DisplaySubMaster(SimpleNamespace):
+    def __getitem__(self, service):
+      assert service == 'carState'
+      return SimpleNamespace(pv5OemBlindspotValid=True)
+
+  builder = object.__new__(p.SnapshotBuilder)
+  builder.sm = DisplaySubMaster(update=lambda _: None, updated=dict.fromkeys(p.SERVICES, False),
+                               valid={'carState': valid}, alive={'carState': alive},
+                               recv_time={'carState': received}, logMonoTime={'carState': log_stamp})
+  builder.settings = {'ClusterHudScreenMode': 'OA=='}
+  builder.next_send = 0.
+  builder.next_params = 200.
+  builder.cached = {}
+  builder.host_release = builder.nav_map = None
+  builder.network = SimpleNamespace(address=lambda: '')
+  builder.camera_previews = lambda _: {}
+  builder.battery_snapshot = lambda _: None
+  builder.charging_display = lambda *_: False
+  builder.early_bsd = builder.lane_departure = builder.lane_departure_critical = lambda _: None
+  monkeypatch.setattr(p.time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(pv5_charge_display, 'charge_source_now_ns', lambda: 105_000_000_000)
+  record = json.loads(builder.packet())
+  assert record.get('source_can_offset_ns') == expected
+
+
 def test_optional_source_can_clock_does_not_refresh_oem_blindspot(monkeypatch):
   import hud
   from cluster_radar_roles import oem_bsd_observation

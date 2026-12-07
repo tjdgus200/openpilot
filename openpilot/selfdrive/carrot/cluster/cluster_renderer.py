@@ -3475,6 +3475,9 @@ class ClusterUiRenderer:
         if abs(view_shift_x) > 0.001:
             driving_offset_x = self._driving_panel_offset_design_x() * self.width / DESIGN_WIDTH
         scene_offset_x = driving_offset_x - view_shift_x
+        edge_tabs, edge_vehicles = (
+            self._bsd_edge_cues(scene, camera, int(round(scene_offset_x))) if shared_world else ((), {})
+        )
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(int(round(scene_offset_x)), 0, self.width, self.height)
         profile_stage = self._profile_start()
@@ -3528,7 +3531,9 @@ class ClusterUiRenderer:
                 self._draw_scene_vehicle(vehicle, ident, models.get(ident), shared_world,
                                          traffic_lane_width_m or DEFAULT_LANE_WIDTH_M)
             if shared_world:
-                for cue in scene.bsd_vehicle_cues:
+                for index, cue in enumerate(scene.bsd_vehicle_cues):
+                    if index in edge_vehicles:
+                        continue
                     vehicle = cue.vehicle
                     if self._vehicle_model is not None:
                         self._draw_vehicle_model(vehicle, tint=rl_color(DRIVING_BSD_VEHICLE_COLOR))
@@ -3545,7 +3550,7 @@ class ClusterUiRenderer:
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(0, 0, self.width, self.height)
         if shared_world:
-            self._draw_bsd_edge_tabs(scene, camera, int(round(scene_offset_x)))
+            self._draw_bsd_edge_tabs(edge_tabs, edge_vehicles)
         if abs(scene_offset_x) > 0.001:
             rl.rl_push_matrix()
             rl.rl_translatef(scene_offset_x, 0.0, 0.0)
@@ -3573,7 +3578,7 @@ class ClusterUiRenderer:
             if abs(scene_offset_x) > 0.001:
                 rl.rl_pop_matrix()
 
-    def _draw_bsd_edge_tabs(self, scene: ClusterScene, camera, viewport_offset_x: int) -> None:
+    def _bsd_edge_cues(self, scene: ClusterScene, camera, viewport_offset_x: int):
         # Preserve the world-space warning. At close zoom, a thin tab shows
         # where its adjacent-lane strip exits the bottom of the screen.
         if self.screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
@@ -3590,7 +3595,9 @@ class ClusterUiRenderer:
             point = rl.Vector3(vertex.x + scene.scene_shift_x_m, vertex.y, vertex.z)
             return world_to_screen_label_anchor(point, camera, self.width, self.height)
 
-        for cue in scene.bsd_vehicle_cues:
+        tabs = []
+        vehicles = {}
+        for index, cue in enumerate(scene.bsd_vehicle_cues):
             strip = cue.strip
             center = project(cue.vehicle.center)
             left_near, left_far = project(strip.left[0]), project(strip.left[-1])
@@ -3603,27 +3610,34 @@ class ClusterUiRenderer:
             if nearest_y <= self.height:
                 continue
 
-            tab_top = self.height - BSD_EDGE_TAB_HEIGHT_PX * scale_y
-            tab_bottom = min(self.height, farthest_y)
-            if tab_top >= tab_bottom or nearest_y - farthest_y <= 0.01:
-                continue
-
             def edge_x(near, far, y):
                 return far.x + (near.x - far.x) * (y - far.y) / (near.y - far.y) + viewport_offset_x
 
             if abs(left_near.y - left_far.y) <= 0.01 or abs(right_near.y - right_far.y) <= 0.01:
                 continue
-            # Follow both projected edges. The rectangle fits inside the
-            # strip at both rows and cannot cover the neighboring lane.
-            tab_left = max(panel_left, edge_x(left_near, left_far, tab_top), edge_x(left_near, left_far, tab_bottom))
-            tab_right = min(panel_right, edge_x(right_near, right_far, tab_top), edge_x(right_near, right_far, tab_bottom))
-            if tab_right <= tab_left:
-                continue
-            if visible_height < BSD_MIN_VISIBLE_HEIGHT_PX * scale_y:
-                rect = rl.Rectangle(tab_left, tab_top, tab_right - tab_left, tab_bottom - tab_top)
-                rl.draw_rectangle_rec(rect, rl_color(strip.color))
+
+            def lane_bounds(top, bottom):
+                left = max(panel_left, edge_x(left_near, left_far, top), edge_x(left_near, left_far, bottom))
+                right = min(panel_right, edge_x(right_near, right_far, top), edge_x(right_near, right_far, bottom))
+                return left, right
+
+            tab_top = self.height - BSD_EDGE_TAB_HEIGHT_PX * scale_y
+            tab_bottom = min(self.height, farthest_y)
+            if tab_top < tab_bottom and visible_height < BSD_MIN_VISIBLE_HEIGHT_PX * scale_y:
+                left, right = lane_bounds(tab_top, tab_bottom)
+                if right > left:
+                    tabs.append((rl.Rectangle(left, tab_top, right - left, tab_bottom - tab_top), strip.color))
             if center is None or center.y >= self.height - 4 * scale_y:
-                self._draw_bsd_edge_vehicle(tab_left, tab_right, scale_y)
+                left, right = lane_bounds(self.height - 26 * scale_y, self.height - 3 * scale_y)
+                if right - left >= 8 * scale_y:
+                    vehicles[index] = left, right, scale_y
+        return tabs, vehicles
+
+    def _draw_bsd_edge_tabs(self, tabs, vehicles) -> None:
+        for rect, color in tabs:
+            rl.draw_rectangle_rec(rect, rl_color(color))
+        for left, right, scale in vehicles.values():
+            self._draw_bsd_edge_vehicle(left, right, scale)
 
     def _draw_bsd_edge_vehicle(self, left: float, right: float, scale: float) -> None:
         width = min(24 * scale, right - left)
@@ -3680,10 +3694,17 @@ class ClusterUiRenderer:
             view_shift_x = NAVI_WORLD_VIEW_SHIFT_X
         return -view_shift_x
 
+    @staticmethod
+    def _power_readout_right(state: ClusterUiState) -> float:
+        if state.fuel_gauge is not None or state.urea_gauge is not None:
+            return SIDE_GAUGE_LEFT_CENTER_X - 24
+        return TPMS_STATUS_CENTER_X + TPMS_STATUS_ICON_W / 2
+
     def _draw_tpms_status(self, state: ClusterUiState) -> None:
         tpms = state.tpms
         if getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY:
-            draw_tire_pressures(self, tpms, self._current_theme(), x=CAMERA_BACKGROUND_W - 162, y=404, scale=0.87)
+            draw_tire_pressures(self, tpms, self._current_theme(),
+                                x=self._power_readout_right(state) - 152, y=DESIGN_HEIGHT - 181, scale=0.87)
             return
         pressures = (tpms.fl, tpms.fr, tpms.rl, tpms.rr)
         if not any(value is not None for value in pressures):

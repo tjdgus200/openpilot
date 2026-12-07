@@ -128,19 +128,24 @@ def test_park_adds_partial_tpms_and_trip_in_unused_heatmap_row(monkeypatch, layo
   (-500., '-500', (80, 235, 140)),
 ])
 @pytest.mark.parametrize('lower_gauge', [None, .42])
-def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, color, lower_gauge):
-  renderer = hud.HealthRenderer(screen_mode=hud.CLUSTER_SCREEN_MODE_BATTERY)
+@pytest.mark.parametrize('mode', [hud.CLUSTER_SCREEN_MODE_BATTERY, hud.CLUSTER_SCREEN_MODE_FULLSCREEN_3D])
+def test_pack_power_and_tpms_order_and_fit(monkeypatch, power, label, color, lower_gauge, mode):
+  renderer = hud.HealthRenderer(screen_mode=mode)
   calls = []
-  monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_tpms_status', lambda *_: calls.append('tpms'))
+  tire_rects = []
+  if mode == hud.CLUSTER_SCREEN_MODE_BATTERY:
+    renderer._rounded_rect = lambda x, y, w, h, *_: tire_rects.append((x, y, w, h))
+    renderer._draw_text = lambda *_args, **_kwargs: None
+  else:
+    monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_tpms_status', lambda *_: None)
   renderer._draw_text_with_stroke = lambda *args, **kw: calls.append((args, kw))
   renderer._measure_text = lambda text, size: (len(text) * size * .6, size)
-  state = NS(battery=BatteryPanelData((('can_pack_power_kw', power, 0.), ('pack_power_kw', -20., 0.))),
+  state = NS(tpms=NS(fl=36, fr=36, rl=35, rr=35), battery=BatteryPanelData((('can_pack_power_kw', power, 0.), ('pack_power_kw', -20., 0.))),
              fuel_gauge=lower_gauge, urea_gauge=None)
 
   renderer._draw_tpms_status(state)
 
-  assert calls[0] == 'tpms'
-  (value, value_anchor), (unit, unit_anchor) = calls[1:]
+  (value, value_anchor), (unit, unit_anchor) = calls
   assert [value[0], unit[0]] == [label, 'kW']
   assert value[4] == unit[4] == color
   assert value_anchor == unit_anchor == {'anchor': 'right'}
@@ -150,7 +155,12 @@ def test_pack_power_value_and_unit_fit_above_tpms(monkeypatch, power, label, col
   assert value[1] - renderer._measure_text(label, value[3])[0] >= unit[1] - 258.01
   tpms_top = hud.TPMS_STATUS_CAR_CENTER_Y - hud.TPMS_STATUS_ICON_H / 2
   for _, _, y, size, _, _, stroke in (value, unit):
-    assert y + size / 2 + stroke < tpms_top
+    if mode == hud.CLUSTER_SCREEN_MODE_BATTERY:
+      assert len(tire_rects) == 8
+      assert max(ty + h for _, ty, _, h in tire_rects) + 8 < y - size / 2 - stroke
+      assert y + size / 2 + stroke < hud.DESIGN_HEIGHT
+    else:
+      assert y + size / 2 + stroke < tpms_top
   if len(label) <= 3:
     assert value[3] == hud.SPEED_VALUE_FONT_SIZE
 

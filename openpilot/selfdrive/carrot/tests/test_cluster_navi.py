@@ -16,6 +16,7 @@ sys.path.insert(0, str(CLUSTER_DIR))
 
 from cluster_config import (
   AMBER,
+  CLUSTER_SCREEN_MODE_DEFAULT,
   DARK_CLUSTER_THEME,
   LIGHT_CLUSTER_THEME,
   RADAR_TO_CAMERA_M,
@@ -1104,6 +1105,7 @@ def test_nav_status_is_centered_below_wifi_and_keeps_clock(
   navi_dashboard,
 ):
   renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
   draws = []
   renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append((args, kwargs))
   state = SimpleNamespace(

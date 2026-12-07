@@ -82,7 +82,9 @@ class TestDrivingRoadAppearance(TestCase):
         self.assertLess(left.vehicle.center.x, 0.0)
         self.assertGreater(right.vehicle.center.x, 0.0)
         for cue in (left, right):
-            self.assertLess(cue.vehicle.center.y, EGO_FORWARD_M)
+            self.assertLess(cue.vehicle.center.y, EGO_FORWARD_M - VEHICLE_LENGTH_M * .8)
+            self.assertGreaterEqual(cue.vehicle.center.y, cue.strip.left[0].y)
+            self.assertLessEqual(cue.vehicle.center.y, cue.strip.left[-1].y)
             self.assertIsNone(cue.vehicle.longitudinal_m)
             self.assertIsNone(cue.measured_index)
             self.assertNotIn(cue.vehicle, scene.vehicles)
@@ -211,7 +213,7 @@ class TestDrivingBsdProjection(TestCase):
                              fovy, rl.CameraProjection.CAMERA_PERSPECTIVE)
         with (patch.object(rl, "draw_rectangle_rec") as draw,
               patch.object(rl, "draw_rectangle_rounded") as glyph):
-            renderer._draw_bsd_edge_tabs(scene, camera, viewport_offset)
+            renderer._draw_bsd_edge_tabs(*renderer._bsd_edge_cues(scene, camera, viewport_offset))
         return renderer, scene, camera, [call.args[0] for call in draw.call_args_list], glyph.call_args_list
 
     def test_zoom_tab_tracks_the_adjacent_lane_projection_and_clears_with_bsd(self):
@@ -220,10 +222,22 @@ class TestDrivingBsdProjection(TestCase):
         from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, DESIGN_HEIGHT, DESIGN_WIDTH
 
         state = road_state(bsd_left=True, bsd_right=True)
-        _, normal_scene, _, normal_cues, normal_glyphs = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 1.0)
+        _, normal_scene, normal_camera, normal_cues, normal_glyphs = self.renderer_and_cues(
+            CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 1.0,
+        )
         self.assertFalse(normal_cues)
         self.assertFalse(normal_glyphs)
         self.assertEqual(len(normal_scene.bsd_vehicle_cues), 2)
+
+        def project(v):
+            return rl.get_world_to_screen_ex(
+                rl.Vector3(v.x + normal_scene.scene_shift_x_m, v.y, v.z), normal_camera, DESIGN_WIDTH, DESIGN_HEIGHT,
+            )
+
+        ego = normal_scene.vehicles[0]
+        for cue in normal_scene.bsd_vehicle_cues:
+            self.assertGreater(project(cue.vehicle.center).y - project(ego.center).y, 30)
+            self.assertLess(project(cue.vehicle.center).y, DESIGN_HEIGHT)
 
         for camera_mode, near_clipped_zoom in ((0, 1.5), (1, 1.25)):
             camera_state = replace(state, camera_view_mode=camera_mode)
@@ -247,8 +261,8 @@ class TestDrivingBsdProjection(TestCase):
                     for body, tab in zip(glyphs[::2], clipped_tabs, strict=True):
                         rect, _, _, color = body.args
                         self.assertGreater(color.r, color.g)
-                        self.assertGreaterEqual(rect.x, tab.x - .001)
-                        self.assertLessEqual(rect.x + rect.width, tab.x + tab.width + .001)
+                        self.assertEqual(rect.x < DESIGN_WIDTH / 2, tab.x < DESIGN_WIDTH / 2)
+                        self.assertAlmostEqual(rect.y + rect.height, DESIGN_HEIGHT - 3)
                     self.assertLess(left_cue.x + left_cue.width, DESIGN_WIDTH / 2)
                     self.assertGreater(right_cue.x, DESIGN_WIDTH / 2)
 

@@ -3629,9 +3629,9 @@ def driving_bsd_vehicle_cues(
         left, right = strip.left[-1].x, strip.right[-1].x
         near, far = strip.left[0].y, strip.left[-1].y
         center_x = (left + right) * 0.5
-        # The warning describes the rear quarter. Keep the cue's nose slightly
-        # forward of the patch so it stays recognizable near the bottom edge.
-        center_y = far + VEHICLE_LENGTH_M * 0.10
+        # Center the warning vehicle over the rear patch. Position it relative
+        # to the ego model so clipping the road strip cannot move it forward.
+        center_y = EGO_FORWARD_M - VEHICLE_LENGTH_M * .88
         candidates = (
             (i, vehicle) for i, vehicle in enumerate(vehicles)
             if vehicle.source and vehicle.source != "ego"

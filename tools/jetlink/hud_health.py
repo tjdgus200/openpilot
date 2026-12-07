@@ -503,16 +503,16 @@ class HealthRenderer(ClusterUiRenderer):
       return
 
     # Share the TPMS transform so the reading follows the edge of either driving panel.
-    right = TPMS_STATUS_CENTER_X + TPMS_STATUS_ICON_W / 2
-    center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
+    right = self._power_readout_right(state)
+    if self.screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
+      center_y = DESIGN_HEIGHT - 56
+    else:
+      center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
     unit_size = 24
     unit_width = self._measure_text(unit, unit_size)[0] + 9
     number = format_pack_power_kw(power)
     width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]
     number_size = SPEED_VALUE_FONT_SIZE * min(1., (258 - unit_width) / max(width, 1.))
-    # Move left of the optional lower gauges if the driving panel displays them.
-    if state.fuel_gauge is not None or state.urea_gauge is not None:
-      right = SIDE_GAUGE_LEFT_CENTER_X - 24
     color = (80, 235, 140) if number.startswith('-') else WHITE
     self._draw_text_with_stroke(number, right - unit_width, center_y, number_size,
                                 color, (0, 0, 0), 3, anchor='right')

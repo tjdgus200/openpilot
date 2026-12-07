@@ -381,10 +381,10 @@ class SnapshotBuilder:
     setting = base64.b64decode(self.settings.get('ClusterHudBrightness', 'MA=='))
     if normalize_cluster_brightness_percent(setting) != 0:
       return None
-    if (self.brightness_source_fresh('wideRoadCameraState', sent, source_now, .25)
+    if (self.snapshot_source_fresh('wideRoadCameraState', sent, source_now, .25)
         and math.isfinite(self.sm['wideRoadCameraState'].exposureValPercent)):
       return None
-    if not self.brightness_source_fresh('deviceState', sent, source_now, 1.) or not self.sm['deviceState'].started:
+    if not self.snapshot_source_fresh('deviceState', sent, source_now, 1.) or not self.sm['deviceState'].started:
       return None
     # Deployed renderers otherwise use the physical comma backlight here.
     oldest = min(self.sm.logMonoTime[name] for name in ('carState', 'carControl', 'selfdriveState'))
@@ -392,7 +392,7 @@ class SnapshotBuilder:
     if remaining > 0:
       return [AUTO_BRIGHTNESS_FALLBACK, remaining]
 
-  def brightness_source_fresh(self, name, sent, source_now, lifetime):
+  def snapshot_source_fresh(self, name, sent, source_now, lifetime):
     seen = self.sm.recv_time.get(name, 0.)
     source = self.sm.logMonoTime.get(name, 0)
     return (self.sm.alive.get(name) and self.sm.valid.get(name) and seen > 0 and source > 0
@@ -429,7 +429,7 @@ class SnapshotBuilder:
       self.parked_screen_timeout = pv5_parked_dashcam.ParkedScreenTimeout()
     cp = self.steering_car_params
     if (self.parked_screen_off_enabled and cp is not None and pv5_parked_dashcam.supported_for(cp)
-        and self.brightness_source_fresh('deviceState', sent, source_now, 1.) and self.sm['deviceState'].started
+        and self.snapshot_source_fresh('deviceState', sent, source_now, 1.) and self.sm['deviceState'].started
         and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, source_now)
         and stationary_park(self.sm['carState'])):
       state = self.sm['selfdriveState']
@@ -631,7 +631,8 @@ class SnapshotBuilder:
         refs = radar_input.history.packet(sent_ns, self.sm.logMonoTime['radarState'])
         if refs:
           record['hud_radar_refs'] = refs
-      if getattr(self.sm['carState'], 'pv5OemBlindspotValid', False):
+      if (self.snapshot_source_fresh('carState', record['sent'], sent_ns, .25)
+          and getattr(self.sm['carState'], 'pv5OemBlindspotValid', False)):
         record['source_can_offset_ns'] = max(0, source_now - sent_ns)
     elif radar_input is not None:
       radar_input.history.clear()
