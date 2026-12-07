@@ -11,7 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
 from hud_protocol import read_snapshot, snapshot_event_bytes, SERVICES
+from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PARAM
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
+
+NAV_DRIVE_SETTING = base64.b64encode(str(CLUSTER_SCREEN_MODE_NAV_DRIVE).encode()).decode()
 
 
 def require_usb_display(scan, expected):
@@ -101,6 +104,8 @@ class RemoteSubMaster:
     self.generations = {}
     self.last_received = 0.
     self.source_monotonic_offset_ns = 0
+    self._navi_hud_times = {}
+    self.carrot_navi_local_clock = False
     self.label_radar = None
     if 'liveTracks' in services and os.environ.get('PV5_RADAR_LABELS') == '1':
       from hud_track_classes import HUD_RADAR
@@ -129,6 +134,7 @@ class RemoteSubMaster:
     shift = received - value['sent']
     # Embedded carState timestamps still use the comma's monotonic clock.
     self.source_monotonic_offset_ns = -round(shift * 1e9)
+    nav_drive = value.get('params', {}).get(CLUSTER_SCREEN_MODE_PARAM) == NAV_DRIVE_SETTING
     for name in self.services:
       if name not in SERVICES:
         continue
@@ -140,17 +146,47 @@ class RemoteSubMaster:
         self.valid[name] = False
         continue
       self.logMonoTime[name] = int(mono + shift * 1e9)
-      if mono == self.generations.get(name) or name not in value['events']:
+      navi_mode_changed = name == 'carrotNavi' and nav_drive != self.carrot_navi_local_clock
+      if name not in value['events'] or (mono == self.generations.get(name) and not navi_mode_changed):
         continue
       raw = snapshot_event_bytes(value, name)
       with self.log.Event.from_bytes(raw) as reader:
         if reader.which() != name:
           raise ValueError('display service identity mismatch')
         self.data[name] = reader.as_builder()
+      if name == 'carrotNavi':
+        self._rebase_navi_hud_times(self.data[name].carrotNavi, round(value['sent'] * 1e9), nav_drive)
+        self.carrot_navi_local_clock = nav_drive
       if name == 'liveTracks' and self.label_radar is not None:
         self.label_radar.observe(self.data[name])
       self.generations[name] = mono
       self.updated[name] = True
+
+  def _rebase_navi_hud_times(self, navi, source_sent_ns, nav_drive):
+    previous = self._navi_hud_times
+    self._navi_hud_times = {}
+    if not navi.connected:
+      return
+    # All screens use local timestamps for the existing lane HUD. The
+    # driving navigation screen also applies freshness checks to other items.
+    items = (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus)
+    if nav_drive:
+      items += (navi.vehicle, navi.guidanceCurrent, navi.guidanceNext, navi.speed,
+                navi.trafficSignal, navi.crossroad, navi.route)
+    for item in items:
+      meta = item.meta
+      if not meta.present:
+        continue
+      source_ns = meta.receivedMonoTimeNanos
+      key = (navi.sessionId, source_ns)
+      # New cereal publications can carry the same source record. Freeze its
+      # local timestamp so relay timing changes cannot extend its lifetime.
+      local_ns = previous.get(key, source_ns - self.source_monotonic_offset_ns)
+      if not 0 < source_ns <= source_sent_ns or local_ns <= 0:
+        meta.present = False
+        continue
+      meta.receivedMonoTimeNanos = local_ns
+      self._navi_hud_times[key] = local_ns
 
 
 def main():

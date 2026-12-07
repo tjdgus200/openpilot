@@ -24,6 +24,7 @@ from cluster_config import (
     CLUSTER_HUD_DEBUG_PARAM,
     CLUSTER_HUD_PARAM,
     CLUSTER_ORIENTATION_PARAM,
+    CLUSTER_NAV_DRIVE_SCALE_PARAM,
     CLUSTER_PANEL_LAYOUT_DRIVING_LEFT,
     CLUSTER_PANEL_LAYOUT_PARAM,
     CLUSTER_RADAR_DISPLAY_PARAM,
@@ -34,12 +35,14 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
     CLUSTER_SCREEN_MODE_NAVI,
+    CLUSTER_SCREEN_MODE_NAV_DRIVE,
     CLUSTER_SCREEN_MODE_PARAM,
     CLUSTER_THEME_PARAM,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     normalize_cluster_brightness_percent,
     cluster_camera_view_is_road_camera,
+    cluster_nav_drive_scale,
     normalize_cluster_camera_view_mode,
     normalize_cluster_encoder_mode,
     normalize_cluster_panel_layout,
@@ -382,6 +385,14 @@ class ClusterScreenModeParamReader:
             return normalize_cluster_screen_mode(self._params.get(CLUSTER_SCREEN_MODE_PARAM))
         except Exception:
             return CLUSTER_SCREEN_MODE_INITIAL
+
+
+    def read_nav_drive_scale(self) -> float:
+        try:
+            selection = self._params.get_int(CLUSTER_NAV_DRIVE_SCALE_PARAM) if self._params is not None else None
+        except Exception:
+            selection = None
+        return cluster_nav_drive_scale(selection)
 
 
 class ClusterCameraViewModeParamReader:
@@ -812,19 +823,14 @@ def run_demo(
     clock_visibility_param_reader = ClusterClockVisibilityParamReader()
     active_clock_visible = clock_visibility_param_reader.read()
     screen_mode_override = normalize_cluster_screen_mode(screen_mode) if screen_mode is not None else None
-    screen_mode_param_reader = (
-        ClusterScreenModeParamReader()
-        if input_mode != "navi" and screen_mode_override is None
-        else None
-    )
-    if input_mode == "navi":
+    screen_mode_param_reader = ClusterScreenModeParamReader()
+    follow_screen_mode_param = input_mode != "navi" and screen_mode_override is None
+    if input_mode == "navi" and screen_mode_override != CLUSTER_SCREEN_MODE_NAV_DRIVE:
         active_screen_mode = CLUSTER_SCREEN_MODE_NAVI
     elif screen_mode_override is not None:
         active_screen_mode = screen_mode_override
-    elif screen_mode_param_reader is not None:
-        active_screen_mode = screen_mode_param_reader.read()
     else:
-        active_screen_mode = CLUSTER_SCREEN_MODE_INITIAL
+        active_screen_mode = screen_mode_param_reader.read()
     camera_view_override = (
         normalize_cluster_camera_view_mode(camera_view_mode)
         if camera_view_mode is not None
@@ -868,6 +874,8 @@ def run_demo(
         language=active_language,
         is_metric=active_is_metric,
     )
+    if active_screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+        renderer.nav_drive_scale = screen_mode_param_reader.read_nav_drive_scale()
     print(
         f"Display preferences initial: language={active_language} units={'metric' if active_is_metric else 'imperial'}",
         flush=True,
@@ -1219,8 +1227,8 @@ def run_demo(
                     )
                     active_clock_visible = next_clock_visible
                 next_clock_visibility_param_read = now + CLOCK_VISIBILITY_PARAM_POLL_SECONDS
-            if screen_mode_param_reader is not None and now >= next_screen_mode_param_read:
-                next_screen_mode = screen_mode_param_reader.read()
+            if now >= next_screen_mode_param_read:
+                next_screen_mode = screen_mode_param_reader.read() if follow_screen_mode_param else renderer.screen_mode
                 if next_screen_mode != renderer.screen_mode:
                     print(
                         f"{CLUSTER_SCREEN_MODE_PARAM} updated: {renderer.screen_mode} -> {next_screen_mode}",
@@ -1233,6 +1241,8 @@ def run_demo(
                             debug_plot=live_debug_plot_enabled(next_screen_mode),
                             navi_debug=False,
                         )
+                if next_screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+                    renderer.nav_drive_scale = screen_mode_param_reader.read_nav_drive_scale()
                 next_screen_mode_param_read = now + SCREEN_MODE_PARAM_POLL_SECONDS
             if now >= next_camera_view_param_read:
                 if camera_view_param_reader is not None:
@@ -2350,7 +2360,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--screen-mode",
         default=None,
-        help=("HUD screen override: 3d-fullscreen, default, debug-system, trip-report, navi, battery, or yolo; "
+        help=("HUD screen override: 3d-fullscreen, default, debug-system, trip-report, navi, battery, yolo, or nav-drive; "
               + f"reads {CLUSTER_SCREEN_MODE_PARAM} when omitted (unset: battery)."),
     )
     parser.add_argument(

@@ -15,7 +15,7 @@ from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from cluster_battery import (ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, finite_number, format_pack_power_kw,
                              remote_panel, valid_value)
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
-                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_YOLO)
+                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
 from cluster_models import TripReportState
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
@@ -282,6 +282,12 @@ class HealthRenderer(ClusterUiRenderer):
       trip = ('주행거리  ' if ko else 'Trip  ') + format_trip_distance(report.distance_m, self.is_metric)
       self._draw_text(trip, x + 640, 188, 17, self._current_theme().text)
 
+  def _draw_hud_lane_navigation(self, state):
+    self._battery_driving_layout = True
+    if getattr(self, '_vehicle_data_current', False):
+      super()._draw_hud_lane_navigation(state)
+    self._draw_host_telemetry(NAVI_LIVE_PANEL_X - 112, 86)
+
   def _draw_steering_output_block(self, state):
     x = SIDE_GAUGE_LEFT_CENTER_X + (SIDE_GAUGE_COLUMN_GAP - 4) / 2
     self._draw_host_telemetry(x, 28)
@@ -379,8 +385,13 @@ class HealthRenderer(ClusterUiRenderer):
     self._lane_departure_alpha = self._lane_departure_pulse.update(lane_departure, lane_departure, now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
+    self._battery_driving_layout = False
     battery = remote_panel(snapshot, now)
     vehicle_current = self._vehicle_data_current and vehicle_motion_fresh(snapshot, now)
+    self._nav_drive_vehicle_ready = vehicle_current
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+      from cluster_nav_traffic import traffic_for_hud
+      state = replace(state, nav_drive_traffic=traffic_for_hud(snapshot, state.navi_live, now) if vehicle_current else None)
     self._pv5_hud_gear = getattr(state, 'pv5_hud_gear', None) if vehicle_current else None
     if (hasattr(self, '_label_reader') and
         (not self._label_snapshot or not state.onroad or self._pv5_hud_gear == 'R'
@@ -465,11 +476,16 @@ class HealthRenderer(ClusterUiRenderer):
     finally:
       rl.rl_pop_matrix()
 
+  def _nav_drive_vehicle_current(self, state):
+    return state.onroad and getattr(self, '_nav_drive_vehicle_ready', False)
+
   def _draw_speed_block(self, state, *, tpms_offset_x=0.):
     if getattr(self, '_vehicle_data_current', False):
       return super()._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
     # A disconnected dashboard is visible, but a default/stale 0 is not a
     # measured stationary vehicle. Hide gear/cruise values in this block too.
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
+      return self._draw_battery_speed(state, None)
     self._draw_speed_panel_bg()
     self._draw_text_with_stroke('--', SPEED_VALUE_CENTER_X, SPEED_VALUE_CENTER_Y,
                                 SPEED_VALUE_FONT_SIZE, UNKNOWN, (0, 0, 0), 3, anchor='center')
@@ -576,9 +592,14 @@ class HealthRenderer(ClusterUiRenderer):
               rl.draw_rectangle_gradient_h(horizontal_x, y, width - radius, edge_width,
                                            color if side == 0 else clear,
                                            clear if side == 0 else color)
+      nav_drive = (getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
+                   and self._pv5_hud_gear != 'R' and not getattr(self, '_charging_dashboard_active', False))
       if not self.host_telemetry_drawn:
-        # Layouts without side gauges still show the telemetry as text.
-        self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
+        # Keep the navigation lane row and the large clock free of host telemetry.
+        if nav_drive:
+          self._draw_host_telemetry(1505, 428)
+        else:
+          self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
       message, color = health_banner(self.host_health, self.language)
       if not getattr(self, '_vehicle_data_current', True):
         waiting = '콤마 데이터 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for comma data · Vehicle data unavailable'
@@ -586,7 +607,7 @@ class HealthRenderer(ClusterUiRenderer):
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if not message and not vehicle_alert:
+      if not message and not vehicle_alert and not nav_drive:
         from hud_runtime_stats import inference_segments
         call = getattr(self, '_model_call', None)
         comma_ms = call[0] if call and time.monotonic() < call[1] else None
@@ -595,8 +616,11 @@ class HealthRenderer(ClusterUiRenderer):
         right_margin = 208 if self._panel_swap_active() else 24
         segments = inference_segments(self._host_metrics(), comma_ms=comma_ms, comma_drops=comma_drops, include_comma=True)
         divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
-        self._draw_runtime_line(segments[:divider], DESIGN_WIDTH - right_margin, 28, 520, 18, 'infer')
-        self._draw_runtime_line(segments[divider+1:], DESIGN_WIDTH - right_margin, 51, 520, 18, 'comma-infer')
+        timing_right = DESIGN_WIDTH - right_margin
+        if getattr(self, '_battery_driving_layout', False):
+          timing_right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
+        self._draw_runtime_line(segments[:divider], timing_right, 28, 520, 18, 'infer')
+        self._draw_runtime_line(segments[divider+1:], timing_right, 51, 520, 18, 'comma-infer')
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))
         self._draw_text(self._ellipsize_text(message, 22, DESIGN_WIDTH - 40),

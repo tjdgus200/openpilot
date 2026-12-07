@@ -177,7 +177,7 @@ class OpenpilotLiveSource:
         self._nav_route_model_path: tuple[ModelPathPoint, ...] = ()
         self._nav_route_anchor: tuple[float, float, float] | None = None
         self._carrot_navi = None
-        self._carrot_navi_generation = -1
+        self._carrot_navi_generation = (-1, False)
         self._carrot_navi_next_expiry_s = math.inf
         try:
             self._carrot_navi_media = NaviIpcMediaSource(messaging)
@@ -764,10 +764,11 @@ class OpenpilotLiveSource:
             generation = int(data.generation)
         except Exception:
             generation = -1
-        if generation == self._carrot_navi_generation:
+        cache_key = generation, getattr(self.sm, "carrot_navi_local_clock", False)
+        if cache_key == self._carrot_navi_generation:
             return
         now = time.monotonic()
-        self._carrot_navi_generation = generation
+        self._carrot_navi_generation = cache_key
         self._carrot_navi = parse_carrot_navi(data, now, self._carrot_navi)
         self._carrot_navi, self._carrot_navi_next_expiry_s = fresh_carrot_navi(self._carrot_navi, now)
 

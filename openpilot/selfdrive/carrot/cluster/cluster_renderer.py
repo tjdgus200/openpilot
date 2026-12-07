@@ -61,6 +61,7 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
     CLUSTER_SCREEN_MODE_NAVI,
     CLUSTER_SCREEN_MODE_NAV_MODEL,
+    CLUSTER_SCREEN_MODE_NAV_DRIVE,
     CLUSTER_SCREEN_MODE_BATTERY,
     CLUSTER_SCREEN_MODE_YOLO,
     CLUSTER_SCREEN_MODE_INITIAL,
@@ -90,6 +91,11 @@ from cluster_config import (
     normalize_cluster_panel_layout,
     normalize_cluster_theme_mode,
 )
+from cluster_lane_navigation import (
+    LANE_LEFT, LANE_RIGHT, LANE_STRAIGHT, LANE_UTURN,
+    hud_lane_navigation, lane_direction_masks,
+)
+from cluster_nav_drive import NaviPositionProgress, draw_nav_drive
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -159,6 +165,15 @@ CAMERA_BACKGROUND_X = 0.0
 CAMERA_BACKGROUND_Y = 0.0
 CAMERA_BACKGROUND_W = NAVI_LIVE_PANEL_X
 CAMERA_BACKGROUND_H = DESIGN_HEIGHT
+HUD_LANE_ARROW_PATHS = {
+    LANE_UTURN: (((0.0, 10.0), (0.0, -9.0), (-10.0, -9.0), (-10.0, -2.0)),
+                 ((-14.0, -6.0), (-10.0, -2.0), (-6.0, -6.0))),
+    LANE_LEFT: (((0.0, 10.0), (0.0, 2.0), (-11.0, 2.0)),
+                ((-6.0, -3.0), (-11.0, 2.0), (-6.0, 7.0))),
+    LANE_STRAIGHT: (((0.0, 10.0), (0.0, -10.0)), ((-5.0, -5.0), (0.0, -10.0), (5.0, -5.0))),
+    LANE_RIGHT: (((0.0, 10.0), (0.0, 2.0), (11.0, 2.0)),
+                 ((6.0, -3.0), (11.0, 2.0), (6.0, 7.0))),
+}
 CAMERA_BACKGROUND_ALPHA = 220
 CAMERA_BACKGROUND_VIGNETTE_ALPHA = 32
 CLUSTER_ALERT_SIZE_SMALL = 1
@@ -1103,7 +1118,10 @@ class ClusterUiRenderer:
         self._invalidate_trip_report_cache()
 
     def set_screen_mode(self, screen_mode: int) -> None:
-        self.screen_mode = normalize_cluster_screen_mode(screen_mode)
+        normalized = normalize_cluster_screen_mode(screen_mode)
+        if normalized != getattr(self, "screen_mode", None) and getattr(self, "_nav_drive_position", None) is not None:
+            self._nav_drive_position.reset()
+        self.screen_mode = normalized
         self._invalidate_trip_report_cache()
 
     def set_panel_layout(self, panel_layout: int) -> None:
@@ -1129,6 +1147,7 @@ class ClusterUiRenderer:
             CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
             CLUSTER_SCREEN_MODE_NAVI,
             CLUSTER_SCREEN_MODE_NAV_MODEL,
+            CLUSTER_SCREEN_MODE_NAV_DRIVE,
         )
 
     def _driving_panel_offset_design_x(self) -> float:
@@ -1579,6 +1598,8 @@ class ClusterUiRenderer:
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
+        if self.screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE and cluster_camera_view_is_road_camera(state.camera_view_mode):
+            state = replace(state, camera_view_mode=0)
         if signal_lights is None:
             signal_lights = self._turn_signal_lights(state)
         profile_stage = self._profile_start()
@@ -1702,7 +1723,8 @@ class ClusterUiRenderer:
         scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme)
         self._profile_add("render_world.build_scene", profile_stage)
         profile_stage = self._profile_start()
-        rl.clear_background(rl_color(theme.bg))
+        bg = (14, 17, 21) if getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_NAV_DRIVE and theme.is_dark else theme.bg
+        rl.clear_background(rl_color(bg))
         self._profile_add("render_world.clear_background", profile_stage)
         if cluster_camera_view_is_road_camera(state.camera_view_mode):
             self._camera_overlay_wide = self._select_camera_overlay_stream(state)
@@ -1726,7 +1748,8 @@ class ClusterUiRenderer:
         theme: ClusterTheme,
     ) -> ClusterScene:
         labeled_front_points = self.hud_labeled_radar_points
-        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points)
+        nav_drive = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
+        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points, nav_drive)
         if self._scene_cache is not None and cache_key == self._scene_cache_key:
             return self._scene_cache
         scene = build_cluster_scene(
@@ -1735,6 +1758,7 @@ class ClusterUiRenderer:
             highlight_lane_lit=highlight_lane_lit,
             theme=theme,
             labeled_front_points=labeled_front_points,
+            show_road_surface=nav_drive,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -3306,11 +3330,17 @@ class ClusterUiRenderer:
         return data
 
     def _draw_scene(self, scene: ClusterScene, state: ClusterUiState) -> None:
+        fovy = scene.camera.fovy_deg
+        nav_drive = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
+        if nav_drive:
+            zoom = getattr(self, "nav_drive_scale", 1.0)
+            if zoom > 1.0:
+                fovy = math.degrees(2.0 * math.atan(math.tan(math.radians(fovy) * 0.5) / zoom))
         camera = rl.Camera3D(
             vec3(scene.camera.position),
             vec3(scene.camera.target),
             rl.Vector3(0.0, 0.0, 1.0),
-            scene.camera.fovy_deg,
+            fovy,
             rl.CameraProjection.CAMERA_PERSPECTIVE,
         )
         view_shift_x = self._world_view_shift_x(state)
@@ -3328,6 +3358,8 @@ class ClusterUiRenderer:
             rl.rl_translatef(scene.scene_shift_x_m, 0.0, 0.0)
         try:
             profile_stage = self._profile_start()
+            if nav_drive:
+                self._draw_strip(scene.road_surface)
             for strip in scene.highlight_lanes:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.highlight_lanes", profile_stage)
@@ -4149,6 +4181,12 @@ class ClusterUiRenderer:
                     self._draw_charge_overview(state, charging)
                 self._draw_status_footer(state)
                 return
+            if screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+                if getattr(self, "_nav_drive_position", None) is None:
+                    self._nav_drive_position = NaviPositionProgress()
+                draw_nav_drive(self, state, signal_lights, self._nav_drive_vehicle_current(state))
+                self._draw_driving_popup(state, CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
+                return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_MODEL:
                 self._draw_driving_hud_content(state, screen_mode, left_signal_lit, right_signal_lit)
                 self._draw_nav_model_map()
@@ -4881,18 +4919,23 @@ class ClusterUiRenderer:
             profile_stage = self._profile_start()
             self._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
             self._profile_add("hud.speed_block", profile_stage)
-            side_gauges_translated = abs(side_gauge_offset_x) > 0.001
-            if side_gauges_translated:
-                rl.rl_push_matrix()
-                rl.rl_translatef(side_gauge_offset_x, 0.0, 0.0)
-            try:
-                profile_stage = self._profile_start()
-                self._draw_lane_confidence(state)
-                self._profile_add("hud.lane_confidence", profile_stage)
-                self._draw_steering_output_block(state)
-            finally:
+            if screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
+                self._draw_hud_lane_navigation(state)
+                if state.urea_gauge is not None:
+                    self._draw_urea_gauge(state, SIDE_GAUGE_LEFT_CENTER_X + SIDE_GAUGE_COLUMN_GAP + side_gauge_offset_x)
+            else:
+                side_gauges_translated = abs(side_gauge_offset_x) > 0.001
                 if side_gauges_translated:
-                    rl.rl_pop_matrix()
+                    rl.rl_push_matrix()
+                    rl.rl_translatef(side_gauge_offset_x, 0.0, 0.0)
+                try:
+                    profile_stage = self._profile_start()
+                    self._draw_lane_confidence(state)
+                    self._profile_add("hud.lane_confidence", profile_stage)
+                    self._draw_steering_output_block(state)
+                finally:
+                    if side_gauges_translated:
+                        rl.rl_pop_matrix()
             profile_stage = self._profile_start()
             self._draw_turn_signal(
                 "left",
@@ -6372,6 +6415,108 @@ class ClusterUiRenderer:
         finally:
             rl.end_scissor_mode()
         self._rounded_rect(box.x, box.y, box.width, box.height, 8.0, (0, 0, 0, 0), theme.faint, 2.0)
+
+    def _draw_hud_lane_navigation(self, state: ClusterUiState) -> None:
+        if not state.onroad:
+            return
+        lane = hud_lane_navigation(state.navi_live, time.monotonic())
+        if lane is None:
+            return
+
+        distance = self._format_navi_distance(lane.distance_m)
+        text_size = 30.0
+        distance_w = self._measure_text(distance, text_size)[0]
+        padding = 16.0
+        divider_gap = 12.0
+        fixed_w = 2 * padding + 2 * divider_gap + distance_w
+        max_width = CAMERA_BACKGROUND_W * 0.62
+        lane_w = min(68.0, (max_width - fixed_w) / lane.count)
+        width = fixed_w + lane.count * lane_w
+        height = 59.0
+        right = CAMERA_BACKGROUND_W - 16.0
+        x, y = right - width, 7.0
+        center_y = y + height * 0.5
+        self._rounded_rect(x, y, width, height, height, (17, 27, 47, 242), (119, 153, 204), 1.5)
+
+        tile_w = min(56.0, lane_w - 4.0)
+        arrow_scale = min(1.55, tile_w / 33.0)
+        for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
+            center_x = x + padding + lane_w * (index + 0.5)
+            show, highlight = lane_direction_masks(directions, recommended)
+            if highlight:
+                tile_h = 45.0
+                self._rounded_rect(
+                    center_x - tile_w * 0.5, center_y - tile_h * 0.5, tile_w, tile_h,
+                    19.0, (37, 108, 218), (106, 172, 254), 1.0,
+                )
+            inactive_color = (159, 184, 220) if highlight else (184, 197, 216)
+            self._draw_hud_lane_arrows(show & ~highlight, center_x, center_y, arrow_scale, inactive_color)
+            self._draw_hud_lane_arrows(highlight, center_x, center_y, arrow_scale, (250, 252, 255))
+
+        divider_x = right - padding - distance_w - divider_gap
+        rl.draw_line_ex(
+            rl.Vector2(divider_x, center_y - 15.0), rl.Vector2(divider_x, center_y + 15.0),
+            1.0, rl_color((103, 126, 161)),
+        )
+        self._draw_text(distance, right - padding, center_y, text_size, (246, 249, 255), anchor="right")
+
+    def _nav_drive_vehicle_current(self, state: ClusterUiState) -> bool:
+        return state.onroad
+
+    def _draw_nav_drive_turn(self, turn_type: int, x: float, y: float, color: tuple[int, int, int]) -> bool:
+        if turn_type in NAVI_TURN_ROUNDABOUT_TYPES or turn_type in (153, 154, 249):
+            self._draw_navi_turn_icon(turn_type, x, y, 52)
+            return True
+        if turn_type == 201:
+            self._draw_navi_round_line(rl.Vector2(x - 12, y - 21), rl.Vector2(x - 12, y + 20), 4, color)
+            rl.draw_rectangle_rec(rl.Rectangle(x - 12, y - 21, 29, 18), rl_color(color))
+            return True
+        if turn_type == 14:
+            direction = LANE_UTURN
+        elif turn_type in NAVI_TURN_LEFT_TYPES:
+            direction = LANE_LEFT
+        elif turn_type in NAVI_TURN_RIGHT_TYPES:
+            direction = LANE_RIGHT
+        elif turn_type in (11, 51):
+            direction = LANE_STRAIGHT
+        else:
+            return False
+        self._draw_hud_lane_arrows(direction, x, y, 1.9, color, rounded_uturn=True)
+        return True
+
+    def _draw_hud_lane_arrows(
+        self, mask: int, cx: float, cy: float, scale: float, color: tuple[int, int, int],
+        *, rounded_uturn: bool = False,
+    ) -> None:
+        for direction, (shaft, head) in HUD_LANE_ARROW_PATHS.items():
+            if not mask & direction:
+                continue
+            if rounded_uturn and direction == LANE_UTURN:
+                self._draw_nav_drive_uturn(cx, cy, scale, color)
+                continue
+            for path in (shaft, head):
+                for start, end in zip(path, path[1:], strict=False):
+                    self._draw_navi_round_line(
+                        rl.Vector2(cx + start[0] * scale, cy + start[1] * scale),
+                        rl.Vector2(cx + end[0] * scale, cy + end[1] * scale),
+                        2.5 * scale, color,
+                    )
+
+    def _draw_nav_drive_uturn(self, cx: float, cy: float, scale: float, color: tuple[int, int, int]) -> None:
+        # The right stem rises into the arc and its left end points downward.
+        radius = 6.0 * scale
+        width = 2.5 * scale
+        arc_y = cy - 2.0 * scale
+        rl.draw_ring(rl.Vector2(cx, arc_y), radius - width / 2, radius + width / 2, 180, 360, 24, rl_color(color))
+        start = rl.Vector2(cx + radius, arc_y)
+        end = rl.Vector2(cx + radius, cy + 10 * scale)
+        self._draw_navi_round_line(start, end, width, color)
+        start = rl.Vector2(cx - radius, arc_y)
+        tip = rl.Vector2(cx - radius, cy + 5 * scale)
+        self._draw_navi_round_line(start, tip, width, color)
+        for dx in (-4.0, 4.0):
+            arm = rl.Vector2(tip.x + dx * scale, tip.y - 4 * scale)
+            self._draw_navi_round_line(arm, tip, width, color)
 
     def _draw_navi_lane_strip(self, lane: NaviLaneInfo) -> None:
         theme = self._current_theme()
@@ -7929,11 +8074,56 @@ class ClusterUiRenderer:
             rl_color(outline, 210),
         )
 
-    def _draw_speed_block(self, state: ClusterUiState, *, tpms_offset_x: float = 0.0) -> None:
-        theme = self._current_theme()
-        display_speed_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
-        speed_value = int(round(display_speed(clamp(display_speed_kph, 0.0, MAX_SPEED_KPH), self.is_metric)))
-        speed_text = str(speed_value)
+    def _draw_battery_speed(self, state: ClusterUiState, speed_text: str | None) -> None:
+        # All three elements share one origin inside the driving pane, even when panels swap.
+        x, speed_y, detail_y = 28, 345, 394
+        size = 86 if speed_text is None or len(speed_text) < 3 else 75
+        ink = (5, 9, 12)
+        color = WHITE if speed_text is not None else self._current_theme().muted
+        self._draw_text_with_stroke(speed_text or "--", x, speed_y, size, color, ink, 3, cache=True)
+        if speed_text is None:
+            return
+        unit_x = x + self._measure_text(speed_text, size)[0] + 9
+        self._draw_text_with_stroke(speed_unit(self.is_metric), unit_x, speed_y + 18, 23, WHITE, ink, 2, cache=True)
+
+        gear = (state.gear_text or "").strip().upper()[:2]
+        gear_x = x
+        show_set = self._cruise_set_visible(state)
+        if show_set:
+            set_color = self._current_theme().muted if state.cruise_display_state == "paused" else (134, 221, 178)
+            set_speed = self._cruise_set_speed_text(state)
+            self._draw_text_with_stroke("SET", x, detail_y + 2, 22, set_color, ink, 2, cache=True)
+            value_x = x + self._measure_text("SET", 22)[0] + 6
+            self._draw_text_with_stroke(set_speed, value_x, detail_y, 32, set_color, ink, 2, cache=True)
+            gear_x = value_x + self._measure_text(set_speed, 32)[0] + 12
+            if gear:
+                rl.draw_rectangle(round(gear_x), detail_y - 9, 2, 18, rl_color((133, 147, 158)))
+                gear_x += 13
+        if gear:
+            gear_color = self._current_theme().muted if gear == "U" else WHITE
+            self._draw_text_with_stroke(gear, gear_x, detail_y, 30, gear_color, ink, 2, cache=True)
+        if show_set and state.cruise_gap is not None:
+            gap_x = round(gear_x + self._measure_text(gear, 30)[0] + 13)
+            gap = int(clamp(state.cruise_gap, 1, 4))
+            for index in range(4):
+                alpha = 220 if index < gap else 68
+                rl.draw_rectangle(gap_x + index * 5, detail_y - 3, 3, 8, rl_color((173, 190, 204), alpha))
+
+        demand = state.steering_output_normalized
+        kind = state.steering_output_kind
+        if demand is None or not math.isfinite(demand) or kind not in ("angle", "torque"):
+            return
+        # Desired curvature is positive right. Car actuator torque is positive left.
+        direction = clamp(demand if kind == "angle" else -demand, -1.0, 1.0)
+        half_width, y, height = 90, 418, 8
+        center = x + half_width
+        self._rounded_rect(x, y, 2 * half_width, height, 4, (49, 62, 72, 230))
+        extent = round(half_width * direction)
+        if extent:
+            rl.draw_rectangle(center + min(extent, 0), y, abs(extent), height, rl_color((45, 218, 232)))
+        rl.draw_rectangle(center - 1, y - 3, 3, height + 6, rl_color(WHITE))
+
+    def _draw_classic_speed(self, state: ClusterUiState, speed_text: str) -> None:
         speed_font_size = SPEED_VALUE_FONT_SIZE if len(speed_text) <= 2 else SPEED_VALUE_FONT_SIZE * 0.86
         self._draw_speed_panel_bg()
         self._draw_text_with_stroke(
@@ -7947,7 +8137,7 @@ class ClusterUiRenderer:
             anchor="center",
         )
 
-        cruise_color = self._cruise_set_color(state, theme)
+        cruise_color = self._cruise_set_color(state, self._current_theme())
         cruise_text = self._cruise_set_speed_text(state)
         self._draw_text_with_stroke(
             cruise_text,
@@ -7959,11 +8149,24 @@ class ClusterUiRenderer:
             2,
             anchor="center",
         )
+
+    def _draw_speed_block(self, state: ClusterUiState, *, tpms_offset_x: float = 0.0) -> None:
+        theme = self._current_theme()
+        display_speed_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
+        speed_text = str(int(round(display_speed(clamp(display_speed_kph, 0.0, MAX_SPEED_KPH), self.is_metric))))
+        battery_layout = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY
+        if battery_layout:
+            self._draw_battery_speed(state, speed_text)
+        else:
+            self._draw_classic_speed(state, speed_text)
+            self._draw_speed_gear_badge(state)
         self._draw_driving_mode_indicator(state)
         self._draw_model_traffic_state(state.traffic_state)
-        self._draw_cruise_gap_badge(state.cruise_gap)
-        self._draw_speed_gear_badge(state)
-        self._draw_ev_mode_indicator(state)
+        if battery_layout:
+            self._draw_ev_mode_indicator(state, center_x=245)
+        else:
+            self._draw_cruise_gap_badge(state.cruise_gap)
+            self._draw_ev_mode_indicator(state)
         tpms_translated = abs(tpms_offset_x) > 0.001
         if tpms_translated:
             rl.rl_push_matrix()
@@ -8367,17 +8570,20 @@ class ClusterUiRenderer:
                 cache=True,
             )
 
+        self._draw_urea_gauge(state, gauge_center_x)
+
+    def _draw_urea_gauge(self, state: ClusterUiState, gauge_center_x: float) -> None:
         urea_value = state.urea_gauge
         if urea_value is not None:
             self._draw_level_gauge(
                 gauge_center_x,
                 SIDE_GAUGE_LOWER_TOP,
                 SIDE_GAUGE_LOWER_BOTTOM,
-                gauge_width,
+                SIDE_GAUGE_WIDTH,
                 clamp(urea_value, 0.0, 1.0),
                 "DEF",
                 AMBER if urea_value <= 0.15 else BLUE,
-                outline,
+                self._side_gauge_outline(state),
             )
 
     def _side_gauge_outline(self, state: ClusterUiState) -> tuple[int, int, int, int]:

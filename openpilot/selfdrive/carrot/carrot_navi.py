@@ -481,6 +481,7 @@ class CarrotNaviReceiver:
     self._last_cereal_publish_mono_ns = 0
     self._cereal_error: str | None = None
     self._navigation_log_values: dict[str, str] = {}
+    self._display_peer = None
 
   def negotiate(self, requirements: dict[str, Any], app_version: str) -> dict[str, Any]:
     if requirements.get("type") != "requirements_query" \
@@ -1164,6 +1165,10 @@ async def ws_json(request: web.Request) -> web.WebSocketResponse:
       if message.type != WSMsgType.TEXT:
         raise ValueError("v2 JSON item stream accepts text only")
       receiver.record_json(session_id, name, parse_json_object(message.data), peer)
+      if name == "navigation_status" and request.remote and receiver._display_peer != (session_id, request.remote):
+        from openpilot.selfdrive.carrot.cluster.cluster_nav_traffic import remember_peer
+        if remember_peer(session_id, request.remote):
+          receiver._display_peer = (session_id, request.remote)
   except (TypeError, ValueError) as exc:
     receiver.fail(str(exc), peer)
     print(f"[carrot_navi][WS] json:{name} rejected peer={peer}: {exc}", flush=True)

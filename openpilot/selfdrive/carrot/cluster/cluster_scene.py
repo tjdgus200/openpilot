@@ -3526,6 +3526,7 @@ def build_cluster_scene(
     highlight_lane_lit: bool = True,
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
     labeled_front_points: tuple[RadarPoint, ...] = (),
+    show_road_surface: bool = False,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
@@ -3790,6 +3791,20 @@ def build_cluster_scene(
 
     profile_stage = profile_scene_start(profile_add)
     road_surface = MeshStrip((), (), rgba(theme.road))
+    if show_road_surface and state.left_road_edge_points and state.right_road_edge_points:
+        road_surface = strip_between_model_lines(
+            state.left_road_edge_points,
+            state.right_road_edge_points,
+            state.left_road_edge_lateral_shift_m,
+            state.right_road_edge_lateral_shift_m,
+            road_start_m,
+            road_end_m,
+            road_steps,
+            rgba(theme.road),
+            -0.015,
+            longitudinal_scale=longitudinal_scale,
+            extend_before_model=True,
+        ) or road_surface
     profile_scene_add(profile_add, "scene.build.road_surface", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
