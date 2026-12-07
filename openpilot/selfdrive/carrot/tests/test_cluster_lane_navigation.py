@@ -158,3 +158,45 @@ def test_jetson_lane_clock_translation_preserves_age_and_ignores_invalid_stamps(
   assert cancelled is not None and cancelled.lane_current is not None and cancelled.status is not None
   assert cancelled.status.meta.received_mono_s == 100.0
   assert hud_lane_navigation(cancelled, 100.0) is None
+
+
+def test_lane_arrow_tips_clear_recommended_card_edges_and_underline(monkeypatch):
+  import cluster_renderer as renderer
+
+  card_parts = []
+  arrow_y = []
+
+  class ChipRecorder:
+    _draw_hud_lane_chip = renderer.ClusterUiRenderer._draw_hud_lane_chip
+    _draw_hud_lane_chip_arrows = renderer.ClusterUiRenderer._draw_hud_lane_chip_arrows
+
+    def _rounded_rect(self, _x, y, _width, height, _radius, color, *_outline):
+      card_parts.append((y, height, color))
+
+  def record_shaft(start, stop, width, _color):
+    radius = width / 2
+    arrow_y.extend((min(start.y, stop.y) - radius, max(start.y, stop.y) + radius))
+
+  def record_joint(center, radius, _color):
+    arrow_y.extend((center.y - radius, center.y + radius))
+
+  def record_head(first, second, third, _color):
+    arrow_y.extend(point.y for point in (first, second, third))
+
+  monkeypatch.setattr(renderer.rl, "draw_line_ex", record_shaft)
+  monkeypatch.setattr(renderer.rl, "draw_circle_v", record_joint)
+  monkeypatch.setattr(renderer.rl, "draw_triangle", record_head)
+
+  recorder = ChipRecorder()
+  left, right, straight, uturn = renderer.LANE_LEFT, renderer.LANE_RIGHT, renderer.LANE_STRAIGHT, renderer.LANE_UTURN
+  for width, height in ((56.0, 45.0), (45.0, 58.0), (20.0, 45.0), (18.0, 58.0)):
+    for shown, selected in ((straight, straight), (left | straight, left), (straight | right, right), (uturn | left, uturn)):
+      card_parts.clear()
+      arrow_y.clear()
+      recorder._draw_hud_lane_chip(shown, selected, 60.0, 50.0, width, height)
+      card_top, _, fill = card_parts[0]
+      underline_top, _, underline = card_parts[1]
+      assert fill == renderer.HUD_LANE_RECOMMENDED_FILL
+      assert underline == renderer.HUD_LANE_RECOMMENDED_UNDERLINE
+      assert min(arrow_y) >= card_top + 2.0
+      assert max(arrow_y) <= underline_top - 2.0

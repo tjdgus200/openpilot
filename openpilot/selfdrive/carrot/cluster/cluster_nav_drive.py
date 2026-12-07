@@ -179,7 +179,7 @@ def _draw_lane_strip(renderer, lane):
     lane_width = min(50.0, (506 - distance_width - 44) / lane.count)
     width = lane.count * lane_width + distance_width + 44
     left = RIGHT - width
-    renderer._rounded_rect(left, 17, width, 88, 16, (17, 24, 35, 246), (102, 123, 151), 1.5)
+    renderer._draw_hud_lane_card(left, 17, width, 88)
 
     for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
         cx = left + 16 + (index + 0.5) * lane_width
@@ -187,6 +187,7 @@ def _draw_lane_strip(renderer, lane):
         renderer._draw_hud_lane_chip(shown, highlight, cx, 62, lane_width - 5, 58.0)
         if index + 1 < lane.count:
             renderer._draw_hud_lane_divider(cx + lane_width * 0.5, 62)
+    renderer._draw_hud_lane_divider(left + 20 + lane.count * lane_width, 62)
     renderer._draw_text(distance, RIGHT - 23, 62, 29, (246, 249, 255), anchor="right")
 
 

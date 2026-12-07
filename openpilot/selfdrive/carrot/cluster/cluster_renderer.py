@@ -179,6 +179,19 @@ HUD_LANE_ARROW_PATHS = {
     LANE_RIGHT: (((0.0, 10.0), (0.0, 2.0), (11.0, 2.0)),
                  ((6.0, -3.0), (11.0, 2.0), (6.0, 7.0))),
 }
+HUD_LANE_CARD_BG = (14, 27, 41, 246)
+HUD_LANE_CARD_BORDER = (55, 85, 109)
+HUD_LANE_CARD_DIVIDER = (69, 98, 124)
+HUD_LANE_RECOMMENDED_ARROW = (223, 249, 255)
+HUD_LANE_NEUTRAL_ARROW = (148, 160, 179)
+HUD_LANE_RECOMMENDED_FILL = (19, 62, 94)
+HUD_LANE_RECOMMENDED_BORDER = (70, 144, 184)
+HUD_LANE_RECOMMENDED_UNDERLINE = (145, 225, 247)
+# Sample the two elbows in design pixels so the display loop only scales points.
+HUD_LANE_TURN_ELBOW = ((0.0, 4.0), (0.0, -1.0), (0.8, -4.1), (2.6, -6.7),
+                       (5.2, -8.4), (8.3, -9.0), (14.0, -9.0))
+HUD_LANE_UTURN_HOOK = ((0.0, 4.0), (0.0, -2.0), (-0.9, -5.5), (-3.5, -8.1),
+                       (-7.0, -9.0), (-10.5, -8.1), (-13.1, -5.5), (-14.0, -2.0), (-14.0, 6.5))
 CAMERA_BACKGROUND_ALPHA = 220
 CAMERA_BACKGROUND_VIGNETTE_ALPHA = 32
 CLUSTER_ALERT_SIZE_SMALL = 1
@@ -6805,7 +6818,7 @@ class ClusterUiRenderer:
         right = CAMERA_BACKGROUND_W - 16.0
         x, y = right - width, 7.0
         center_y = y + height * 0.5
-        self._rounded_rect(x, y, width, height, 16.0, (17, 24, 35, 246), (102, 123, 151), 1.5)
+        self._draw_hud_lane_card(x, y, width, height)
 
         tile_w = min(56.0, lane_w - 4.0)
         for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
@@ -6816,22 +6829,23 @@ class ClusterUiRenderer:
                 self._draw_hud_lane_divider(center_x + lane_w * 0.5, center_y)
 
         divider_x = right - padding - distance_w - divider_gap
-        rl.draw_line_ex(
-            rl.Vector2(divider_x, center_y - 15.0), rl.Vector2(divider_x, center_y + 15.0),
-            1.0, rl_color((103, 126, 161)),
-        )
+        self._draw_hud_lane_divider(divider_x, center_y)
         self._draw_text(distance, right - padding, center_y, text_size, (246, 249, 255), anchor="right")
 
     def _draw_hud_lane_divider(self, x: float, y: float) -> None:
-        color = rl_color((94, 112, 136))
-        for dy in (-16.0, -4.0, 8.0):
-            rl.draw_line_ex(rl.Vector2(x, y + dy), rl.Vector2(x, y + dy + 7.0), 1.5, color)
+        rl.draw_line_ex(rl.Vector2(x, y - 17.0), rl.Vector2(x, y + 17.0), 1.0, rl_color(HUD_LANE_CARD_DIVIDER))
+
+    def _draw_hud_lane_card(self, x: float, y: float, width: float, height: float) -> None:
+        self._rounded_rect(x, y, width, height, 13.0, HUD_LANE_CARD_BG, HUD_LANE_CARD_BORDER, 1.5)
 
     def _draw_hud_lane_chip(self, show: int, highlight: int, x: float, y: float, width: float, height: float) -> None:
         if highlight:
             self._rounded_rect(x - width * 0.5, y - height * 0.5, width, height,
-                               10.0, (26, 60, 89), (91, 169, 226), 1.5)
-        self._draw_hud_lane_chip_arrows(show, highlight, x, y, width, (148, 160, 179))
+                               9.0, HUD_LANE_RECOMMENDED_FILL, HUD_LANE_RECOMMENDED_BORDER, 1.5)
+            underline_w = width * 0.59
+            self._rounded_rect(x - underline_w * 0.5, y + height * 0.5 - 5.0, underline_w,
+                               2.0, 1.0, HUD_LANE_RECOMMENDED_UNDERLINE)
+        self._draw_hud_lane_chip_arrows(show, highlight, x, y - 1.5, width, HUD_LANE_NEUTRAL_ARROW)
 
     def _draw_hud_lane_chip_arrows(
         self, show: int, highlight: int, cx: float, cy: float, tile_w: float, inactive_color: tuple[int, int, int],
@@ -6839,47 +6853,59 @@ class ClusterUiRenderer:
         if not show or tile_w <= 4.0:
             return
 
-        stem_padding = 8.0 if show & LANE_STRAIGHT else 3.0
-        left = -(17.0 if show & LANE_LEFT else stem_padding)
-        right = 17.0 if show & LANE_RIGHT else stem_padding
-        # Reserve a separate U-turn mark when the lane can also continue.
-        uturn_x = 0.0
-        if show & LANE_UTURN:
-            if show & ~LANE_UTURN:
-                uturn_x = left - 10.0
-                left = uturn_x - 12.0
-            else:
-                left, right = -12.0, 8.0
-
-        scale = min(1.4, (tile_w - 4.0) / (right - left))
+        # A leftward branch and the descending U-turn head compete for the
+        # same space. Only that combination gets a separate U-turn stem.
+        split_uturn = bool(show & LANE_UTURN and show & LANE_LEFT)
+        uturn_x = -28.0 if split_uturn else 0.0
+        shared = show & ~LANE_UTURN if split_uturn else show
+        fork = shared.bit_count() > 1
+        base_padding = 6.5 if show & LANE_STRAIGHT else 2.7
+        left = uturn_x - 20.5 if show & LANE_UTURN else -22.0 if show & LANE_LEFT else -base_padding
+        right = 22.0 if show & LANE_RIGHT else base_padding
+        # Fit the straight tip and the rounded stem above the underline even
+        # in the shorter 45-pixel card.
+        scale = min(0.95, (tile_w - 4.0) / (right - left))
         stem_x = cx - (left + right) * 0.5 * scale
 
         def vertex(x: float, y: float) -> rl.Vector2:
             return rl.Vector2(stem_x + x * scale, cy + y * scale)
 
-        # Each branch joins the same stem. Paint the recommended direction last
-        # so the shared stem takes its color, while other heads stay muted.
-        for mask, color, stroke in ((show & ~highlight, inactive_color, 3.0), (highlight, (196, 233, 255), 4.6)):
-            tint = rl_color(color)
+        stroke = 5.4 * scale
+        neutral = rl_color(inactive_color)
+        recommended = rl_color(HUD_LANE_RECOMMENDED_ARROW)
+        junction_y = 1.0 if fork else 4.0
+
+        def shaft(path: tuple[tuple[float, float], ...], tint: rl.Color, *, side=1.0, shift_x=0.0) -> None:
+            previous = None
+            for x, y in path:
+                point = vertex(x * side + shift_x, y)
+                if previous is not None:
+                    rl.draw_line_ex(previous, point, stroke, tint)
+                rl.draw_circle_v(point, stroke * 0.5, tint)
+                previous = point
+
+        shaft(((0.0, junction_y), (0.0, 15.0)), recommended if shared & highlight else neutral)
+        if split_uturn:
+            shaft(((0.0, 4.0), (0.0, 15.0)), recommended if highlight & LANE_UTURN else neutral, shift_x=uturn_x)
+
+        # Paint the recommended branch last at the shared junction. Only that
+        # branch and its common stem take the recommendation color.
+        for mask, tint in ((show & ~highlight, neutral), (highlight, recommended)):
             if mask & LANE_UTURN:
-                radius = 5.5 * scale
-                half_stroke = stroke * scale / 2.0
-                rl.draw_ring(vertex(uturn_x, -4.0), radius - half_stroke, radius + half_stroke,
-                             180, 360, 14, tint)
-                self._draw_navi_round_line(vertex(uturn_x + 5.5, -4.0), vertex(uturn_x + 5.5, 11.0), stroke * scale, color)
-                self._draw_navi_round_line(vertex(uturn_x - 5.5, -4.0), vertex(uturn_x - 5.5, 4.0), stroke * scale, color)
-                rl.draw_triangle(vertex(uturn_x - 5.5, 11.5), vertex(uturn_x + 0.5, 3.5), vertex(uturn_x - 11.5, 3.5), tint)
+                shaft(HUD_LANE_UTURN_HOOK, tint, shift_x=uturn_x)
+                rl.draw_triangle(vertex(uturn_x - 14.0, 15.0), vertex(uturn_x - 7.5, 5.0),
+                                 vertex(uturn_x - 20.5, 5.0), tint)
             if mask & LANE_STRAIGHT:
-                self._draw_navi_round_line(vertex(0.0, 12.0), vertex(0.0, -8.0), stroke * scale, color)
-                rl.draw_triangle(vertex(0.0, -15.0), vertex(-6.0, -6.0), vertex(6.0, -6.0), tint)
+                shaft(((0.0, junction_y), (0.0, -10.5)), tint)
+                rl.draw_triangle(vertex(0.0, -20.0), vertex(-6.5, -10.5), vertex(6.5, -10.5), tint)
             for direction, side in ((LANE_LEFT, -1.0), (LANE_RIGHT, 1.0)):
                 if mask & direction:
-                    shaft = ((0.0, 12.0), (0.0, 2.0), (1.5, -2.5), (5.0, -5.5), (10.0, -6.0))
-                    for start, end in zip(shaft, shaft[1:], strict=False):
-                        self._draw_navi_round_line(vertex(start[0] * side, start[1]), vertex(end[0] * side, end[1]),
-                                                   stroke * scale, color)
-                    rl.draw_triangle(vertex(17.0 * side, -6.0), vertex(8.5 * side, -6.0 - 6.0 * side),
-                                     vertex(8.5 * side, -6.0 + 6.0 * side), tint)
+                    head_y = junction_y if fork else -9.0
+                    path = ((0.0, junction_y), (14.0, junction_y)) if fork else HUD_LANE_TURN_ELBOW
+                    shaft(path, tint, side=side)
+                    # Flipping the head also flips vertex order in screen space.
+                    rl.draw_triangle(vertex(22.0 * side, head_y), vertex(13.0 * side, head_y - 7.0 * side),
+                                     vertex(13.0 * side, head_y + 7.0 * side), tint)
 
     def _nav_drive_vehicle_current(self, state: ClusterUiState) -> bool:
         return state.onroad
