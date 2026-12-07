@@ -504,6 +504,7 @@ def strip_between_model_lines(
     height_m: float,
     longitudinal_scale: float = 1.0,
     extend_before_model: bool = False,
+    require_ordered_edges: bool = False,
 ) -> MeshStrip | None:
     if len(left_points) < 2 or len(right_points) < 2:
         return None
@@ -538,6 +539,8 @@ def strip_between_model_lines(
         )
         if left_lateral is None or right_lateral is None:
             continue
+        if require_ordered_edges and not (math.isfinite(left_lateral) and math.isfinite(right_lateral) and left_lateral < right_lateral):
+            return None
         if left_lateral <= right_lateral:
             left.append(Vec3(left_lateral, forward_m, height_m))
             right.append(Vec3(right_lateral, forward_m, height_m))
@@ -3504,6 +3507,7 @@ SCENE_STATE_FIELDS = (
     "right_road_edge_offset",
     "left_road_edge_points",
     "right_road_edge_points",
+    "road_edges_fresh",
     "left_road_edge_lateral_shift_m",
     "right_road_edge_lateral_shift_m",
     "left_road_edge_distance_m",
@@ -3791,7 +3795,7 @@ def build_cluster_scene(
 
     profile_stage = profile_scene_start(profile_add)
     road_surface = MeshStrip((), (), rgba(theme.road))
-    if show_road_surface and state.left_road_edge_points and state.right_road_edge_points:
+    if show_road_surface and state.road_edges_fresh and state.left_road_edge_points and state.right_road_edge_points:
         road_surface = strip_between_model_lines(
             state.left_road_edge_points,
             state.right_road_edge_points,
@@ -3804,6 +3808,7 @@ def build_cluster_scene(
             -0.015,
             longitudinal_scale=longitudinal_scale,
             extend_before_model=True,
+            require_ordered_edges=True,
         ) or road_surface
     profile_scene_add(profile_add, "scene.build.road_surface", profile_stage)
 

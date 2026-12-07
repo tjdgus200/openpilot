@@ -408,6 +408,7 @@ class ClusterUiState:
     right_road_edge_offset: float | None = None
     left_road_edge_points: tuple[ModelPathPoint, ...] = ()
     right_road_edge_points: tuple[ModelPathPoint, ...] = ()
+    road_edges_fresh: bool = True
     left_road_edge_lateral_shift_m: float = 0.0
     right_road_edge_lateral_shift_m: float = 0.0
     throttle: float = 0.0

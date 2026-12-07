@@ -541,6 +541,7 @@ class OpenpilotLiveSource:
         return replace(
             state,
             onroad=onroad,
+            road_edges_fresh=self._service_is_fresh("modelV2", now, .25),
             trip_start_ns=trip_start_ns,
             trip_driving=trip_driving,
             pv5_hud_gear=pv5_hud_gear,
