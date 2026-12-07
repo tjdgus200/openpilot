@@ -104,6 +104,9 @@ class RemoteSubMaster:
     self.generations = {}
     self.last_received = 0.
     self.source_monotonic_offset_ns = 0
+    self.source_can_offset_ns = None
+    self.hud_radar_refs = ()
+    self.hud_role_wait_ns = 0
     self._navi_hud_times = {}
     self.carrot_navi_local_clock = False
     self.label_radar = None
@@ -121,6 +124,9 @@ class RemoteSubMaster:
     self.updated = dict.fromkeys(self.services, False)
     snapshot = read_snapshot()
     if snapshot is None:
+      self.source_can_offset_ns = None
+      self.hud_radar_refs = ()
+      self.hud_role_wait_ns = 0
       self.valid = dict.fromkeys(self.services, False)
       self.alive = dict.fromkeys(self.services, False)
       self.steering_warning = 0
@@ -134,6 +140,12 @@ class RemoteSubMaster:
     shift = received - value['sent']
     # Embedded carState timestamps still use the comma's monotonic clock.
     self.source_monotonic_offset_ns = -round(shift * 1e9)
+    can_offset = value.get('source_can_offset_ns')
+    self.source_can_offset_ns = can_offset if type(can_offset) is int and can_offset >= 0 else None
+    from openpilot.common.hud_radar_identity import parsed_history
+    self.hud_radar_refs = parsed_history(value.get('hud_radar_refs', ()))
+    role_wait = value.get('hud_role_wait_ns', 0)
+    self.hud_role_wait_ns = role_wait if type(role_wait) is int and role_wait >= 0 else 0
     nav_drive = value.get('params', {}).get(CLUSTER_SCREEN_MODE_PARAM) == NAV_DRIVE_SETTING
     for name in self.services:
       if name not in SERVICES:
@@ -142,7 +154,8 @@ class RemoteSubMaster:
       self.alive[name] = bool(value['alive'].get(name, False))
       self.recv_time[name] = received + (value['received'].get(name, 0.) - value['sent'])
       mono = value['mono'].get(name, 0)
-      if name == 'modelV2' and name not in value['events'] and mono != self.generations.get(name):
+      if name not in value['events'] and (
+          name == 'carrotNavi' or (name == 'modelV2' and mono != self.generations.get(name))):
         self.valid[name] = False
         continue
       self.logMonoTime[name] = int(mono + shift * 1e9)
@@ -167,12 +180,11 @@ class RemoteSubMaster:
     self._navi_hud_times = {}
     if not navi.connected:
       return
-    # All screens use local timestamps for the existing lane HUD. The
-    # driving navigation screen also applies freshness checks to other items.
-    items = (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus)
+    # Lane and traffic HUDs both use local freshness timestamps. Keep the
+    # traffic timestamp stable across screen changes that reuse the same item.
+    items = (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus, navi.trafficSignal)
     if nav_drive:
-      items += (navi.vehicle, navi.guidanceCurrent, navi.guidanceNext, navi.speed,
-                navi.trafficSignal, navi.crossroad, navi.route)
+      items += (navi.vehicle, navi.guidanceCurrent, navi.guidanceNext, navi.speed, navi.crossroad, navi.route)
     for item in items:
       meta = item.meta
       if not meta.present:

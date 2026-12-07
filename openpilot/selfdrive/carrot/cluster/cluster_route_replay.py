@@ -51,7 +51,10 @@ from cluster_models import (
     TripReportState,
     radar_position_is_zero,
 )
+from cluster_radar_roles import CAR_AGE_NS, MODEL_AGE_NS, HudTrackRoles, current, oem_bsd_observation, real_car
 from cluster_trip_report import TripReportTracker
+from openpilot.common.hud_driving_feedback import lane_line_probabilities
+from openpilot.common.pv5_lane_display import DISPLAY_MAX_AGE_NS, pv5_oem_lane_codes
 from cluster_utils import clamp, smoothstep
 from openpilot.selfdrive.controls.lib.cutin_helpers import (
     associate_cutin_tracks,
@@ -529,6 +532,21 @@ class RouteReplayFrame:
     brake: float
     detected_vehicles: tuple[DetectedVehicle, ...]
     radar_points: tuple[RadarPoint, ...] = ()
+    hud_track_vehicles: tuple[DetectedVehicle, ...] | None = None
+    lead_braking_distance_m: float | None = None
+    lead_braking_lateral_m: float | None = None
+    bsd_left: bool = False
+    bsd_right: bool = False
+    native_lane_codes: tuple[int, int] = (-1, -1)
+    world_model_fresh: bool = False
+    world_model_geometry_fresh: bool = False
+    hud_tracks_remaining_s: float = 0.
+    hud_bsd_remaining_s: float = 0.
+    hud_native_lane_remaining_s: float = 0.
+    hud_lanes_remaining_s: float = 0.
+    hud_road_edges_remaining_s: float = 0.
+    world_left_lane_prob: float | None = None
+    world_right_lane_prob: float | None = None
     corner_radar_supported: bool = False
     tpms: TpmsInfo = TpmsInfo()
     ev_mode_valid: bool = False
@@ -1617,6 +1635,11 @@ class RouteLogParser:
         self.live_track_radar_t = -999.0
         self.radar_detections: tuple[DetectedVehicle, ...] = ()
         self.radar_detection_t = -999.0
+        self.hud_track_roles = HudTrackRoles()
+        self.hud_model_stamp = 0
+        self.hud_model_edges_valid = False
+        self.hud_lane_probabilities = (None, None)
+        self.pv5_native = False
         self.current_speed_kph = 0.0
         self.v_ego_cluster_seen = False
 
@@ -1632,13 +1655,21 @@ class RouteLogParser:
             event_type = safe_which(event)
             if event_type is None:
                 continue
-            event_t = float(getattr(event, "logMonoTime", 0)) / 1_000_000_000.0
+            source_stamp = event.logMonoTime
+            event_t = source_stamp / 1_000_000_000.0
+            hud_stamp = source_stamp if bool(safe_get(event, "valid", True)) else 0
             if event_type == "carState":
-                frames.append(self._frame_from_car_state(event.carState, event_t))
+                frames.append(self._frame_from_car_state(event.carState, event_t,
+                                                        hud_now_ns=source_stamp, hud_car_stamp=hud_stamp,
+                                                        hud_can_now_ns=source_stamp))
+            elif event_type in ("radarState", "longitudinalPlan", "carControl", "liveTracks"):
+                self.hud_track_roles.observe(event_type, getattr(event, event_type), hud_stamp)
+            if event_type == "carState":
+                continue
             elif event_type == "drivingModelData":
                 self._update_driving_model(event.drivingModelData)
             elif event_type == "modelV2":
-                self._update_model_v2(event.modelV2, event_t)
+                self._update_model_v2(event.modelV2, event_t, hud_stamp=hud_stamp)
             elif event_type == "lateralPlan":
                 self._update_lateral_plan(event.lateralPlan)
             elif event_type in ("navInstructionCarrot", "navInstruction"):
@@ -1675,7 +1706,11 @@ class RouteLogParser:
 
         return frames
 
-    def _frame_from_car_state(self, car_state: Any, event_t: float, *, use_legacy_lane_codes: bool = True) -> RouteReplayFrame:
+    def _frame_from_car_state(
+        self, car_state: Any, event_t: float, *, use_legacy_lane_codes: bool = True,
+        hud_now_ns: int = 0, hud_car_stamp: int = 0, hud_can_now_ns: int = 0,
+        hud_alive: dict[str, bool] | None = None,
+    ) -> RouteReplayFrame:
         speed_mps = max(0.0, safe_float(car_state, "vEgo", 0.0))
         speed_kph = clamp(speed_mps * 3.6, 0.0, MAX_SPEED_KPH)
         self.current_speed_kph = speed_kph
@@ -1744,6 +1779,24 @@ class RouteLogParser:
         if self.recompute_cutins and event_t - self.cutin_detection_t < 0.15:
             detected_vehicles = tuple((*detected_vehicles, *self.cutin_detections))
         radar_points = self._radar_points_from_current_state(event_t)
+        car_fresh = current(hud_car_stamp, hud_now_ns, CAR_AGE_NS) and real_car(car_state)
+        car_remaining_ns = hud_car_stamp + CAR_AGE_NS - hud_now_ns if car_fresh else 0
+        is_native_pv5 = car_fresh and self.pv5_native
+        bsd_left, bsd_right, bsd_ns = oem_bsd_observation(car_state, hud_can_now_ns) if is_native_pv5 else (False, False, 0)
+        native_lane_codes = pv5_oem_lane_codes(car_state, hud_now_ns) if is_native_pv5 else (-1, -1)
+        lane_stamp = safe_get(safe_get(car_state, "pv5LaneMarking"), "displayMonoTime", 0) if native_lane_codes != (-1, -1) else 0
+        model_fresh = current(self.hud_model_stamp, hud_now_ns, MODEL_AGE_NS)
+        if hud_alive is not None:
+            model_fresh &= hud_alive.get("modelV2", False)
+        hud_track_vehicles, brake_target, hud_tracks_expiry = self.hud_track_roles.evaluate(
+            hud_now_ns, car_state, hud_car_stamp,
+            **({} if hud_alive is None else {
+                "radar_alive": hud_alive.get("radarState", False),
+                "plan_alive": hud_alive.get("longitudinalPlan", False),
+                "control_alive": hud_alive.get("carControl", False),
+                "tracks_alive": hud_alive.get("liveTracks", False),
+            }),
+        )
         tpms = tpms_info_from_car_state(car_state)
         ev_mode_valid = bool(safe_get(car_state, "evModeValid", False))
         ev_mode_active = ev_mode_valid and bool(safe_get(car_state, "evModeActive", False))
@@ -1811,6 +1864,22 @@ class RouteLogParser:
             brake=clamp(safe_float(car_state, "brake", 0.0), 0.0, 1.0),
             detected_vehicles=detected_vehicles,
             radar_points=radar_points,
+            hud_track_vehicles=hud_track_vehicles,
+            lead_braking_distance_m=brake_target.distance if brake_target is not None else None,
+            lead_braking_lateral_m=brake_target.lateral if brake_target is not None else None,
+            bsd_left=bsd_left,
+            bsd_right=bsd_right,
+            native_lane_codes=native_lane_codes,
+            world_model_fresh=model_fresh and self.hud_model_edges_valid,
+            world_model_geometry_fresh=model_fresh,
+            hud_tracks_remaining_s=max(0., (hud_tracks_expiry - hud_now_ns) / 1e9),
+            hud_bsd_remaining_s=min(car_remaining_ns, bsd_ns) / 1e9,
+            hud_native_lane_remaining_s=max(0, min(car_remaining_ns, lane_stamp + DISPLAY_MAX_AGE_NS - hud_now_ns)) / 1e9,
+            hud_lanes_remaining_s=(self.hud_model_stamp + MODEL_AGE_NS - hud_now_ns) / 1e9 if model_fresh else 0.,
+            hud_road_edges_remaining_s=(self.hud_model_stamp + MODEL_AGE_NS - hud_now_ns) / 1e9
+            if model_fresh and self.hud_model_edges_valid else 0.,
+            world_left_lane_prob=self.hud_lane_probabilities[0] if model_fresh else None,
+            world_right_lane_prob=self.hud_lane_probabilities[1] if model_fresh else None,
             corner_radar_supported=self.corner_radar_active_for_display(),
             tpms=tpms,
             ev_mode_valid=ev_mode_valid,
@@ -1915,7 +1984,8 @@ class RouteLogParser:
         if meta is not None and not self.model_lane_change_seen:
             self._update_lane_change_meta(meta, "drivingModelData")
 
-    def _update_model_v2(self, model: Any, event_t: float) -> None:
+    def _update_model_v2(self, model: Any, event_t: float, *, hud_stamp: int = 0) -> None:
+        self.hud_model_stamp = hud_stamp
         frame_age = safe_optional_int(model, "frameAge")
         self.frame_age = frame_age if frame_age is not None else self.frame_age
         frame_drop_perc = safe_optional_float(model, "frameDropPerc")
@@ -1929,6 +1999,7 @@ class RouteLogParser:
 
         lane_lines = safe_get(model, "laneLines")
         lane_probs = safe_get(model, "laneLineProbs")
+        self.hud_lane_probabilities = lane_line_probabilities(model)
         if lane_lines is not None:
             self.model_lane_lines = tuple(model_line_points(lane_lines[index]) for index in range(len(lane_lines)))
         if lane_lines is not None and len(lane_lines) >= 3:
@@ -1964,6 +2035,9 @@ class RouteLogParser:
             self.right_road_edge_confidence = road_edge_confidence_from_std(finite_float(road_edge_stds[1]))
 
         model_path = model_path_points_from_model_v2(model)
+        self.hud_model_edges_valid = road_edges is not None and len(road_edges) >= 2 and all(
+            len(side) >= 2 for side in self.model_road_edges
+        )
         if model_path:
             self.model_path = model_path
             self.model_path_source = "modelV2.position"
@@ -2215,6 +2289,7 @@ class RouteLogParser:
             self.camera_sensor = str(sensor).strip().lower()
 
     def _update_car_params(self, car_params: Any) -> None:
+        self.pv5_native = safe_get(car_params, "carFingerprint") == "KIA_PV5" and not safe_get(car_params, "notCar", True)
         self.car_brand = str(safe_get(car_params, "brand", "") or "").lower()
         wheelbase_m = safe_optional_float(car_params, "wheelbase")
         if wheelbase_m is not None and 1.5 <= wheelbase_m <= 5.0:
@@ -3743,6 +3818,11 @@ def frame_to_state(frame: RouteReplayFrame, *, oem_codes: tuple[int, int] | tupl
         use_animated_lane_grid,
     )
 
+    lane_marks = lanes_for_frame(frame, lane_grid_offset, use_animated_lane_grid, oem_codes=oem_codes)
+    world_lane_marks = (lanes_for_frame(frame, lane_grid_offset, use_animated_lane_grid, oem_codes=(-1, -1))
+                        if oem_codes == () else lane_marks) if frame.world_model_geometry_fresh else ()
+    native_codes = oem_codes if oem_codes and len(oem_codes) == 2 else frame.native_lane_codes
+    kinds = {0: "dashed", 1: "solid"}
     return ClusterUiState(
         speed_kph=frame.speed_kph,
         accel_mps2=frame.accel_mps2,
@@ -3772,7 +3852,14 @@ def frame_to_state(frame: RouteReplayFrame, *, oem_codes: tuple[int, int] | tupl
         surround_yaw_deg=0.0,
         surround_pitch_deg=0.0,
         surround_view_active=False,
-        lanes=lanes_for_frame(frame, lane_grid_offset, use_animated_lane_grid, oem_codes=oem_codes),
+        lanes=lane_marks,
+        world_lane_markings=world_lane_marks,
+        world_lane_geometry_fresh=frame.world_model_geometry_fresh,
+        left_lane_probability=frame.world_left_lane_prob,
+        right_lane_probability=frame.world_right_lane_prob,
+        left_native_lane_kind=kinds.get(native_codes[0], "unknown"),
+        right_native_lane_kind=kinds.get(native_codes[1], "unknown"),
+        road_edges_fresh=frame.world_model_fresh,
         extra_left_lane_visible=frame.extra_left_lane_visible,
         extra_right_lane_visible=frame.extra_right_lane_visible,
         left_road_edge_offset=left_road_edge_offset,
@@ -3786,6 +3873,12 @@ def frame_to_state(frame: RouteReplayFrame, *, oem_codes: tuple[int, int] | tupl
         model_path=frame.model_path,
         detected_vehicles=frame.detected_vehicles,
         radar_points=frame.radar_points,
+        hud_track_vehicles=frame.hud_track_vehicles,
+        lead_braking=frame.lead_braking_distance_m is not None,
+        lead_braking_distance_m=frame.lead_braking_distance_m,
+        lead_braking_lateral_m=frame.lead_braking_lateral_m,
+        bsd_left=frame.bsd_left,
+        bsd_right=frame.bsd_right,
         corner_radar_supported=frame.corner_radar_supported,
         tpms=frame.tpms,
         ev_mode_valid=frame.ev_mode_valid,
@@ -3937,6 +4030,14 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         return lerp(a, b)
 
     discrete = left if amount < 0.5 else right
+    # Replay never projects a role from a newer sample back into an interrupted input.
+    role_frame = left if amount < 1. else right
+    elapsed = amount * (right.t - left.t) if role_frame is left else 0.
+    roles_current = elapsed <= role_frame.hud_tracks_remaining_s
+    bsd_current = elapsed <= role_frame.hud_bsd_remaining_s
+    native_lane_current = elapsed <= role_frame.hud_native_lane_remaining_s
+    lanes_current = elapsed <= role_frame.hud_lanes_remaining_s
+    road_edges_current = elapsed <= role_frame.hud_road_edges_remaining_s
     if LANE_CHANGE_MODEL_DIRECT_ONLY:
         lane_change_progress = discrete.lane_change_progress
     elif (
@@ -4000,6 +4101,16 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         brake=lerp(left.brake, right.brake),
         detected_vehicles=discrete.detected_vehicles,
         radar_points=discrete.radar_points,
+        hud_track_vehicles=role_frame.hud_track_vehicles if roles_current else (),
+        lead_braking_distance_m=role_frame.lead_braking_distance_m if roles_current else None,
+        lead_braking_lateral_m=role_frame.lead_braking_lateral_m if roles_current else None,
+        bsd_left=bsd_current and role_frame.bsd_left,
+        bsd_right=bsd_current and role_frame.bsd_right,
+        native_lane_codes=role_frame.native_lane_codes if native_lane_current else (-1, -1),
+        world_model_fresh=road_edges_current and role_frame.world_model_fresh,
+        world_model_geometry_fresh=lanes_current and role_frame.world_model_geometry_fresh,
+        world_left_lane_prob=role_frame.world_left_lane_prob if lanes_current else None,
+        world_right_lane_prob=role_frame.world_right_lane_prob if lanes_current else None,
         corner_radar_supported=discrete.corner_radar_supported,
         tpms=discrete.tpms,
         ev_mode_valid=discrete.ev_mode_valid,
@@ -4188,6 +4299,7 @@ def lanes_for_frame(
                 visible=visible,
                 width=width,
                 model_points=points,
+                model_index=index,
                 model_lateral_shift_m=model_line_lateral_shift(
                     points,
                     frame,
@@ -4215,6 +4327,7 @@ def lanes_for_frame(
                 ),
                 width=5,
                 model_points=left_outer_points,
+                model_index=0,
                 model_lateral_shift_m=model_line_lateral_shift(
                     left_outer_points,
                     frame,
@@ -4237,6 +4350,7 @@ def lanes_for_frame(
             ),
             width=7,
             model_points=left_inner_points,
+            model_index=1,
             model_lateral_shift_m=model_line_lateral_shift(
                 left_inner_points,
                 frame,
@@ -4259,6 +4373,7 @@ def lanes_for_frame(
             ),
             width=7,
             model_points=right_inner_points,
+            model_index=2,
             model_lateral_shift_m=model_line_lateral_shift(
                 right_inner_points,
                 frame,
@@ -4283,6 +4398,7 @@ def lanes_for_frame(
                 ),
                 width=5,
                 model_points=right_outer_points,
+                model_index=3,
                 model_lateral_shift_m=model_line_lateral_shift(
                     right_outer_points,
                     frame,
@@ -4704,6 +4820,7 @@ def live_track_to_radar_point(
         longitudinal_m=d_rel,
         lateral_m=lateral_m,
         source=CORNER_OBJECT_SOURCE if is_corner_object else "liveTracks",
+        radar_track_id=track_id if track_id is not None and track_id >= 0 else None,
         front_track_id=track_id if (
             track_id is not None and track_id >= 0 and not is_corner_object
             and bool(safe_get(track, "measured", False))
