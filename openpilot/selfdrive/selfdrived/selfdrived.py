@@ -172,6 +172,7 @@ class SelfdriveD:
     self.enabled = False
     self.active = False
     self.mismatch_counter = 0
+    self.pv5_brake_entry_rejected = False
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.distance_traveled = 0
@@ -257,6 +258,51 @@ class SelfdriveD:
             and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
             and pv5_parked_dashcam.fresh(sm.valid['carControl'], sm.logMonoTime['carControl'], now)
             and pv5_parked_dashcam.parked(CS, sm['carControl']))
+
+  def _pandas_ready_for_brake_entry(self) -> bool:
+    configs = self.CP.safetyConfigs
+    pandas = self.sm['pandaStates']
+    if not self.sm.all_checks(['pandaStates']) or len(pandas) < len(configs):
+      return False
+
+    has_controller = False
+    for index, ps in enumerate(pandas):
+      if index >= len(configs):
+        if ps.safetyModel not in IGNORED_SAFETY_MODES:
+          return False
+        continue
+      config = configs[index]
+      if ps.safetyModel != config.safetyModel:
+        return False
+      if config.safetyModel in IGNORED_SAFETY_MODES:
+        continue
+      if (not ps.controlsAllowed or ps.safetyRxChecksInvalid or ps.safetyParam != config.safetyParam or
+          ps.alternativeExperience != self.CP.alternativeExperience):
+        return False
+      has_controller = True
+    return has_controller
+
+  def _update_pv5_brake_engagement(self, CS):
+    if self.CP.carFingerprint != 'KIA_PV5' or self.CP.notCar or self.CP.brand != 'hyundai':
+      return
+    if self.enabled or (CS.canValid and not CS.standstill):
+      self.pv5_brake_entry_rejected = False
+      return
+
+    # Carrot soft hold may produce another enable edge on the brake-release sample.
+    was_rejected = self.pv5_brake_entry_rejected
+    if CS.canValid and not CS.brakePressed:
+      self.pv5_brake_entry_rejected = False
+    held = CS.canValid and CS.brakePressed
+    if not (held or was_rejected) or not self.events.contains(ET.ENABLE) or self.events.contains(ET.NO_ENTRY):
+      return
+
+    # preEnabled already sets enabled=True. Check permission at admission only.
+    if held:
+      self.pv5_brake_entry_rejected = not self._pandas_ready_for_brake_entry()
+      if not self.pv5_brake_entry_rejected:
+        return
+    self.events.add(EventName.pedalPressed)
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -987,6 +1033,7 @@ class SelfdriveD:
     if self.impact_dashcam.committed:
       self.events.add(EventName.impactDashcamReboot)
     if not self.CP.passive and self.initialized:
+      self._update_pv5_brake_engagement(CS)
       self.enabled, self.active = self.state_machine.update(self.events)
     self.update_alerts(CS)
 

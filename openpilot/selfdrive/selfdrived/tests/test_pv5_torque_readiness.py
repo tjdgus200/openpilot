@@ -57,7 +57,7 @@ def make_sm(params=None, simulation=False, replay=False):
   end = next(i for i, n in enumerate(init.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'self.sm')
   obj = NS(CP=params if params is not None else cp(), sensor_packets=['accelerometer', 'gyroscope'],
            gps_packets=['gpsLocation'], camera_packets=['roadCameraState', 'wideRoadCameraState', 'driverCameraState'],
-           use_wide_camera=True)
+           use_wide_camera=True, parked_dashcam=None)
   ns = dict(self=obj, car=car, SIMULATION=simulation, REPLAY=replay, DT_CTRL=.01, messaging=NS(SubMaster=Messages))
   exec(compile(ast.Module(body=init.body[start:end + 1], type_ignores=[]), '<production readiness wiring>', 'exec'), ns)
   return obj.sm
