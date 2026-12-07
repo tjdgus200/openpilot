@@ -1723,7 +1723,7 @@ class ClusterUiRenderer:
         scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme)
         self._profile_add("render_world.build_scene", profile_stage)
         profile_stage = self._profile_start()
-        bg = (14, 17, 21) if theme.is_dark and self.screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE else theme.bg
+        bg = (14, 17, 21) if getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_NAV_DRIVE and theme.is_dark else theme.bg
         rl.clear_background(rl_color(bg))
         self._profile_add("render_world.clear_background", profile_stage)
         if cluster_camera_view_is_road_camera(state.camera_view_mode):
