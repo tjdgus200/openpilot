@@ -640,7 +640,9 @@ To use Mapbox, register your own Public key in **Settings → Network → Mapbox
 
 To use a road basemap without an account, use `pmtiles extract` to extract the region you need from a Protomaps v4 build. Use a PMTiles archive containing gzip-compressed MVT. While the device is offroad, finish copying the archive into `/data/navigation/` under a temporary name, then rename it to `pv5-basemap.pmtiles` in the same directory. The archive supplies the road background. Your existing navigator still handles destination search and routing. [Protomaps downloads and regional extracts](https://docs.protomaps.com/basemaps/downloads)
 
-Offline road data is © OpenStreetMap and is available under the Open Database License (ODbL). [OpenStreetMap copyright and license](https://www.openstreetmap.org/copyright)
+The South Korea extract from the December 6, 2026 Protomaps build covers the mainland, Jeju, Baengnyeong, Ulleungdo and Dokdo at zooms 0–15. Download `pv5-basemap.pmtiles` and `pv5-basemap.pmtiles.sha256` from the release into the same directory. Run `sha256sum -c pv5-basemap.pmtiles.sha256` before installing the archive as described above. The map is 758,983,732 bytes and its SHA-256 is `cc81aba69d010df738eb2162c67bb44f9f1308ab07a6ee660f55c7bcc9561c19`. [Download the South Korea basemap](https://github.com/tjdgus200/openpilot/releases/tag/pv5-korea-basemap-20261206)
+
+Road data © OpenStreetMap contributors. Protomaps distributes the basemap as a Produced Work under the Open Database License (ODbL). [OpenStreetMap copyright and license](https://www.openstreetmap.org/copyright)
 
 # Lead brake lamp observation (trial)
 

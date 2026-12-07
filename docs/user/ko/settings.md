@@ -586,7 +586,9 @@ Mapbox를 사용하려면 **설정 → 네트워크 → Mapbox**에 본인의 Pu
 
 계정 없이 도로 배경을 쓰려면 Protomaps v4 배포본에서 필요한 지역만 `pmtiles extract`로 추출하세요. gzip 압축 MVT를 담은 PMTiles 파일이 필요합니다. 차량이 주행 중이 아닐 때 장치의 `/data/navigation/`에 임시 이름으로 복사를 완료한 뒤, 같은 디렉터리에서 `pv5-basemap.pmtiles`로 이름을 바꾸세요. 이 파일은 도로 배경을 제공하며 목적지 검색과 경로 계산은 기존 내비가 담당합니다. [Protomaps 지도 다운로드·지역 추출](https://docs.protomaps.com/basemaps/downloads)
 
-오프라인 도로 지도 데이터는 © OpenStreetMap이며 Open Database License(ODbL)에 따라 제공됩니다. [OpenStreetMap 저작권 및 라이선스](https://www.openstreetmap.org/copyright)
+대한민국 전국 지도는 2026년 12월 6일 Protomaps 배포본에서 제주·백령·울릉·독도를 포함해 상세도 0~15로 추출했습니다. 릴리스에서 `pv5-basemap.pmtiles`와 `pv5-basemap.pmtiles.sha256`을 같은 폴더에 내려받고 `sha256sum -c pv5-basemap.pmtiles.sha256`으로 확인한 뒤 위 경로에 설치하세요. 지도 크기는 758,983,732바이트이고 SHA-256은 `cc81aba69d010df738eb2162c67bb44f9f1308ab07a6ee660f55c7bcc9561c19`입니다. [대한민국 전국 지도 다운로드](https://github.com/tjdgus200/openpilot/releases/tag/pv5-korea-basemap-20261206)
+
+도로 데이터 © OpenStreetMap 기여자. Protomaps는 이 지도를 Open Database License(ODbL)에 따른 제작물로 배포합니다. [OpenStreetMap 저작권 및 라이선스](https://www.openstreetmap.org/copyright)
 
 # 앞차 브레이크등 관찰 (시험)
 
