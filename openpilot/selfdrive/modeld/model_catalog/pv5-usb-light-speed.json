@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud8-layout-light-speed-20261207-de2eb719-92cd01",
-  "source_commit": "de2eb7195e3c20cf592069432501c362e0f532a7",
+  "profile": "jetson-pv5-hud89-light-speed-20261207-eaeb8bc6-5c5acb",
+  "source_commit": "eaeb8bc6ef6aad18bc1e8bfe0f89e1ce3d38a373",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud8-layout-light-speed-20261207-de2eb719-92cd01/host.tar.gz",
-    "size": 70373075,
-    "sha256": "92cd01eac76b634056f92c025bd5e163c00b2fa4c577905dc983732ac8f4cffd"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud89-light-speed-20261207-eaeb8bc6-5c5acb/host.tar.gz",
+    "size": 70397272,
+    "sha256": "5c5acb4566d4245733f1637c2f7fc4aad05eef3ff4fff321d65eb8c51f835701"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
