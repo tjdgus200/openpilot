@@ -157,6 +157,7 @@ DRIVING_LANE_COLOR = (232, 236, 239, 255)
 DRIVING_UNKNOWN_LANE_COLOR = (127, 136, 145, 255)
 DRIVING_LEAD_BRAKE_COLOR = (226, 164, 69, 76)
 DRIVING_BSD_COLOR = (222, 66, 76, 103)
+DRIVING_BSD_VEHICLE_COLOR = (240, 48, 59)
 DRIVING_ROAD_WARNING_HEIGHT_M = 0.018
 DRIVING_LEAD_CORRIDOR_HALF_WIDTH_M = VEHICLE_WIDTH_M * 0.48
 DRIVING_WARNING_EDGE_INSET_M = 0.12
@@ -345,6 +346,13 @@ _MERGED_MESH_STRIP_CACHE: OrderedDict[
 
 
 @dataclass(frozen=True, slots=True)
+class BsdVehicleCue:
+    strip: MeshStrip
+    vehicle: VehicleBox
+    measured_index: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterScene:
     camera: CameraSpec
     scene_shift_x_m: float
@@ -355,6 +363,7 @@ class ClusterScene:
     planned_path: tuple[MeshStrip, ...]
     radar_points: tuple[RadarPointMarker, ...]
     vehicles: tuple[VehicleBox, ...]
+    bsd_vehicle_cues: tuple[BsdVehicleCue, ...] = ()
 
 
 def vec3_with_x_offset(vec: Vec3, x_offset_m: float) -> Vec3:
@@ -3610,6 +3619,43 @@ def driving_road_warning_strips(
     return tuple(strips)
 
 
+def driving_bsd_vehicle_cues(
+    strips: tuple[MeshStrip, ...], vehicles: tuple[VehicleBox, ...], lane_width_m: float,
+) -> tuple[BsdVehicleCue, ...]:
+    cues = []
+    for strip in strips:
+        if strip.color != DRIVING_BSD_COLOR:
+            continue
+        left, right = strip.left[-1].x, strip.right[-1].x
+        near, far = strip.left[0].y, strip.left[-1].y
+        center_x = (left + right) * 0.5
+        # The warning describes the rear quarter. Keep the cue's nose slightly
+        # forward of the patch so it stays recognizable near the bottom edge.
+        center_y = far + VEHICLE_LENGTH_M * 0.10
+        candidates = (
+            (i, vehicle) for i, vehicle in enumerate(vehicles)
+            if vehicle.source and vehicle.source != "ego"
+            and (vehicle.radar_track_id is not None
+                 or vehicle.label not in ("LR", "RR"))
+            and left <= vehicle.center.x <= right
+            and near - vehicle.length_m * 0.5 <= vehicle.center.y <= far + vehicle.length_m * 0.5
+            and vehicle.center.y < EGO_FORWARD_M
+        )
+        measured = min(candidates, key=lambda item: math.hypot(
+            item[1].center.x - center_x, item[1].center.y - center_y,
+        ), default=None)
+        if measured is not None:
+            index, vehicle = measured
+        else:
+            index = None
+            vehicle = vehicle_box(0.0, center_y, 0.0, lane_width_m, DRIVING_BSD_VEHICLE_COLOR, False,
+                                  center_x_m_override=center_x)
+            vehicle = replace(vehicle, longitudinal_m=None, width_m=min(vehicle.width_m * .78, right - left),
+                              length_m=vehicle.length_m * .72, height_m=vehicle.height_m * .82)
+        cues.append(BsdVehicleCue(strip, vehicle, index))
+    return tuple(cues)
+
+
 def bsd_lane_marking_offsets(state: ClusterUiState) -> tuple[float, ...]:
     offsets: list[float] = []
     if state.left_blindspot:
@@ -4074,8 +4120,10 @@ def build_cluster_scene(
             extend_before_model=True,
             require_ordered_edges=True,
         ) or road_surface
+    warnings = ()
     if road_surface.left and state.world_lane_geometry_fresh and (state.lead_braking or state.bsd_left or state.bsd_right):
-        highlight_lanes.extend(driving_road_warning_strips(state, driving_markings, lane_width_m, road_start_m, road_end_m))
+        warnings = driving_road_warning_strips(state, driving_markings, lane_width_m, road_start_m, road_end_m)
+        highlight_lanes.extend(warnings)
     profile_scene_add(profile_add, "scene.build.road_surface", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
@@ -4152,6 +4200,7 @@ def build_cluster_scene(
         planned_path=tuple(planned_path),
         radar_points=tuple(radar_points),
         vehicles=tuple(vehicles),
+        bsd_vehicle_cues=driving_bsd_vehicle_cues(warnings, vehicles, lane_width_m),
     )
     profile_scene_add(profile_add, "scene.build.pack", profile_stage)
     return scene

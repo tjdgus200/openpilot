@@ -16,6 +16,8 @@ from cluster_scene import (
     build_cluster_scene,
     cluster_scene_state_key,
     render_scene_forward_m,
+    driving_bsd_vehicle_cues,
+    vehicle_box,
 )
 from cluster_simulator import ClusterSimulator
 
@@ -71,6 +73,36 @@ class TestDrivingRoadAppearance(TestCase):
             with self.subTest(change=change):
                 scene = build_cluster_scene(replace(state, **change), show_road_surface=True)
                 self.assertFalse(scene.road_surface.left)
+
+    def test_bsd_vehicle_cues_share_strip_gates_and_do_not_add_tracks(self):
+        state = road_state(bsd_left=True, bsd_right=True)
+        scene = build_cluster_scene(state, show_road_surface=True)
+        left, right = scene.bsd_vehicle_cues
+        self.assertEqual((left.strip, right.strip), warning_strips(state, DRIVING_BSD_COLOR))
+        self.assertLess(left.vehicle.center.x, 0.0)
+        self.assertGreater(right.vehicle.center.x, 0.0)
+        for cue in (left, right):
+            self.assertLess(cue.vehicle.center.y, EGO_FORWARD_M)
+            self.assertIsNone(cue.vehicle.longitudinal_m)
+            self.assertIsNone(cue.measured_index)
+            self.assertNotIn(cue.vehicle, scene.vehicles)
+        no_warnings = build_cluster_scene(replace(state, road_edges_fresh=False), show_road_surface=True)
+        self.assertFalse(no_warnings.bsd_vehicle_cues)
+        self.assertEqual(scene.planned_path, no_warnings.planned_path)
+        self.assertEqual(scene.radar_points, no_warnings.radar_points)
+
+    def test_bsd_reuses_only_a_measured_vehicle_in_the_rear_quarter(self):
+        state = road_state(bsd_left=True, bsd_right=True)
+        left, right = warning_strips(state, DRIVING_BSD_COLOR)
+        center = (left.left[0].x + left.right[0].x) * .5
+        measured = vehicle_box(0, left.left[-1].y, 0, 3.5, (255, 255, 255), False,
+                               source="radarPoint", radar_track_id=21, center_x_m_override=center)
+        ahead = replace(measured, center=replace(measured.center, y=EGO_FORWARD_M + 1))
+        summary = replace(measured, label="LR", source="carState", radar_track_id=None)
+        left_cue, right_cue = driving_bsd_vehicle_cues((left, right), (ahead, summary, measured), 3.5)
+        self.assertEqual(left_cue.measured_index, 2)
+        self.assertIs(left_cue.vehicle, measured)
+        self.assertIsNone(right_cue.measured_index)
 
     def test_amber_corridor_is_inside_the_ego_lane_and_ends_at_tracked_distance(self):
         state = road_state(
@@ -177,9 +209,10 @@ class TestDrivingBsdProjection(TestCase):
         fovy = math.degrees(2 * math.atan(math.tan(math.radians(scene.camera.fovy_deg) / 2) / zoom))
         camera = rl.Camera3D(rl.Vector3(p.x, p.y, p.z), rl.Vector3(t.x, t.y, t.z), rl.Vector3(0, 0, 1),
                              fovy, rl.CameraProjection.CAMERA_PERSPECTIVE)
-        with patch.object(rl, "draw_rectangle_rec") as draw:
+        with (patch.object(rl, "draw_rectangle_rec") as draw,
+              patch.object(rl, "draw_rectangle_rounded") as glyph):
             renderer._draw_bsd_edge_tabs(scene, camera, viewport_offset)
-        return renderer, scene, camera, [call.args[0] for call in draw.call_args_list]
+        return renderer, scene, camera, [call.args[0] for call in draw.call_args_list], glyph.call_args_list
 
     def test_zoom_tab_tracks_the_adjacent_lane_projection_and_clears_with_bsd(self):
         import pyray as rl
@@ -187,17 +220,35 @@ class TestDrivingBsdProjection(TestCase):
         from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, DESIGN_HEIGHT, DESIGN_WIDTH
 
         state = road_state(bsd_left=True, bsd_right=True)
-        _, _, _, normal_cues = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 1.0)
+        _, normal_scene, _, normal_cues, normal_glyphs = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 1.0)
         self.assertFalse(normal_cues)
+        self.assertFalse(normal_glyphs)
+        self.assertEqual(len(normal_scene.bsd_vehicle_cues), 2)
 
         for camera_mode, near_clipped_zoom in ((0, 1.5), (1, 1.25)):
             camera_state = replace(state, camera_view_mode=camera_mode)
-            _, _, _, modest_cues = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, camera_state, near_clipped_zoom)
+            _, _, _, modest_cues, _ = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, camera_state, near_clipped_zoom)
             self.assertEqual(len(modest_cues), 2 if camera_mode == 0 else 0)
             for zoom in (1.75, 2.0):
                 with self.subTest(camera=camera_mode, zoom=zoom):
-                    _, scene, camera, cues = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, camera_state, zoom)
+                    _, scene, camera, cues, glyphs = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, camera_state, zoom)
                     left_cue, right_cue = cues
+                    clipped_tabs = []
+                    for cue, tab in zip(scene.bsd_vehicle_cues, cues, strict=True):
+                        v = cue.vehicle.center
+                        center = rl.get_world_to_screen_ex(
+                            rl.Vector3(v.x + scene.scene_shift_x_m, v.y, v.z), camera, DESIGN_WIDTH, DESIGN_HEIGHT,
+                        )
+                        if center.y >= DESIGN_HEIGHT - 4:
+                            clipped_tabs.append(tab)
+                    if camera_mode == 1 and zoom == 2.0:
+                        self.assertEqual(len(clipped_tabs), 2)
+                    self.assertEqual(len(glyphs), 2 * len(clipped_tabs))
+                    for body, tab in zip(glyphs[::2], clipped_tabs, strict=True):
+                        rect, _, _, color = body.args
+                        self.assertGreater(color.r, color.g)
+                        self.assertGreaterEqual(rect.x, tab.x - .001)
+                        self.assertLessEqual(rect.x + rect.width, tab.x + tab.width + .001)
                     self.assertLess(left_cue.x + left_cue.width, DESIGN_WIDTH / 2)
                     self.assertGreater(right_cue.x, DESIGN_WIDTH / 2)
 
@@ -215,30 +266,32 @@ class TestDrivingBsdProjection(TestCase):
                             self.assertGreaterEqual(cue.x + .001, edge_x(strip.left, y))
                             self.assertLessEqual(cue.x + cue.width - .001, edge_x(strip.right, y))
 
-        _, _, _, stale_cues = self.renderer_and_cues(
+        _, _, _, stale_cues, stale_glyphs = self.renderer_and_cues(
             CLUSTER_SCREEN_MODE_NAV_DRIVE, replace(state, road_edges_fresh=False), 2.0,
         )
         self.assertFalse(stale_cues)
-        _, _, _, legacy_cues = self.renderer_and_cues(
+        self.assertFalse(stale_glyphs)
+        _, _, _, legacy_cues, legacy_glyphs = self.renderer_and_cues(
             CLUSTER_SCREEN_MODE_NAV_DRIVE,
             replace(state, bsd_left=False, bsd_right=False, left_blindspot=True, right_signal=True), 2.0,
         )
         self.assertFalse(legacy_cues)
+        self.assertFalse(legacy_glyphs)
 
     def test_edge_tab_clip_stops_at_the_battery_panel_on_either_layout(self):
         from cluster_config import CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_NAV_DRIVE
         from cluster_renderer import CAMERA_BACKGROUND_W, NAVI_LIVE_PANEL_W
 
         state = road_state(bsd_left=True, bsd_right=True)
-        _, _, _, full_cues = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 2.0)
+        _, _, _, full_cues, _ = self.renderer_and_cues(CLUSTER_SCREEN_MODE_NAV_DRIVE, state, 2.0)
         left_cue, right_cue = full_cues
         shift = int(CAMERA_BACKGROUND_W - right_cue.x - right_cue.width / 2)
-        _, _, _, left_layout = self.renderer_and_cues(CLUSTER_SCREEN_MODE_BATTERY, state, 2.0, shift)
+        _, _, _, left_layout, _ = self.renderer_and_cues(CLUSTER_SCREEN_MODE_BATTERY, state, 2.0, shift)
         self.assertEqual(len(left_layout), 2)
         self.assertAlmostEqual(left_layout[-1].x + left_layout[-1].width, CAMERA_BACKGROUND_W, delta=.001)
 
         shift = int(NAVI_LIVE_PANEL_W - left_cue.x - left_cue.width / 2)
-        _, _, _, right_layout = self.renderer_and_cues(
+        _, _, _, right_layout, _ = self.renderer_and_cues(
             CLUSTER_SCREEN_MODE_BATTERY, state, 2.0, shift, CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT,
         )
         self.assertEqual(len(right_layout), 2)

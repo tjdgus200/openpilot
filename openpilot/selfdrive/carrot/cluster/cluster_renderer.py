@@ -114,7 +114,7 @@ from cluster_models import (
     TripReportState,
 )
 from cluster_scene import (
-    DRIVING_BSD_COLOR,
+    DRIVING_BSD_VEHICLE_COLOR,
     ClusterScene,
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
@@ -3520,10 +3520,22 @@ class ClusterUiRenderer:
                     self._draw_radar_point(point)
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
-            for vehicle in scene.vehicles:
+            bsd_indices = {cue.measured_index for cue in scene.bsd_vehicle_cues} if shared_world else set()
+            for index, vehicle in enumerate(scene.vehicles):
+                if index in bsd_indices:
+                    continue
                 ident = classes.get(vehicle.front_track_id)
                 self._draw_scene_vehicle(vehicle, ident, models.get(ident), shared_world,
                                          traffic_lane_width_m or DEFAULT_LANE_WIDTH_M)
+            if shared_world:
+                for cue in scene.bsd_vehicle_cues:
+                    vehicle = cue.vehicle
+                    if self._vehicle_model is not None:
+                        self._draw_vehicle_model(vehicle, tint=rl_color(DRIVING_BSD_VEHICLE_COLOR))
+                    else:
+                        dimensions = vehicle.width_m, vehicle.length_m, vehicle.height_m
+                        self._draw_traffic_vehicle_faces(vehicle, dimensions, vehicle.forward_x, vehicle.forward_y,
+                                                         DRIVING_BSD_VEHICLE_COLOR)
             self._profile_add("draw_scene.vehicles", profile_stage)
         finally:
             rl.rl_pop_matrix()
@@ -3578,9 +3590,9 @@ class ClusterUiRenderer:
             point = rl.Vector3(vertex.x + scene.scene_shift_x_m, vertex.y, vertex.z)
             return world_to_screen_label_anchor(point, camera, self.width, self.height)
 
-        for strip in scene.highlight_lanes:
-            if strip.color != DRIVING_BSD_COLOR:
-                continue
+        for cue in scene.bsd_vehicle_cues:
+            strip = cue.strip
+            center = project(cue.vehicle.center)
             left_near, left_far = project(strip.left[0]), project(strip.left[-1])
             right_near, right_far = project(strip.right[0]), project(strip.right[-1])
             if any(point is None for point in (left_near, left_far, right_near, right_far)):
@@ -3588,7 +3600,7 @@ class ClusterUiRenderer:
             nearest_y = max(left_near.y, right_near.y)
             farthest_y = min(left_far.y, right_far.y)
             visible_height = min(nearest_y, self.height) - max(farthest_y, 0.0)
-            if nearest_y <= self.height or visible_height >= BSD_MIN_VISIBLE_HEIGHT_PX * scale_y:
+            if nearest_y <= self.height:
                 continue
 
             tab_top = self.height - BSD_EDGE_TAB_HEIGHT_PX * scale_y
@@ -3605,9 +3617,25 @@ class ClusterUiRenderer:
             # strip at both rows and cannot cover the neighboring lane.
             tab_left = max(panel_left, edge_x(left_near, left_far, tab_top), edge_x(left_near, left_far, tab_bottom))
             tab_right = min(panel_right, edge_x(right_near, right_far, tab_top), edge_x(right_near, right_far, tab_bottom))
-            if tab_right > tab_left:
+            if tab_right <= tab_left:
+                continue
+            if visible_height < BSD_MIN_VISIBLE_HEIGHT_PX * scale_y:
                 rect = rl.Rectangle(tab_left, tab_top, tab_right - tab_left, tab_bottom - tab_top)
                 rl.draw_rectangle_rec(rect, rl_color(strip.color))
+            if center is None or center.y >= self.height - 4 * scale_y:
+                self._draw_bsd_edge_vehicle(tab_left, tab_right, scale_y)
+
+    def _draw_bsd_edge_vehicle(self, left: float, right: float, scale: float) -> None:
+        width = min(24 * scale, right - left)
+        if width < 8 * scale:
+            return
+        x = (left + right - width) * .5
+        height = 23 * scale
+        y = self.height - height - 3 * scale
+        rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .35, 8,
+                                  rl_color(DRIVING_BSD_VEHICLE_COLOR))
+        rl.draw_rectangle_rounded(rl.Rectangle(x + width * .17, y + height * .25, width * .66, height * .46),
+                                  .22, 6, rl_color((83, 23, 31)))
 
     def _world_view_shift_x(self, state: ClusterUiState) -> float:
         screen_mode = self._effective_screen_mode(state)
