@@ -580,6 +580,14 @@ ON/OFF 전환은 직전 출력에서 이어가며 조향이 꺼지면 보조력�
 Carrot Web의 **도구 → Nav Map / 내비 지도**에서 지도를 보고 목적지를 검색·선택하거나 취소합니다. **설정 → 네트워크 → Mapbox**에 Public 키를 먼저 등록하세요. Secret 키는 이 기능에 필요하지 않습니다. 목적지는 재시작 후에도 유지하며, 외부 네비가 연결되어 있으면 외부 TBT와 경로를 우선합니다. 외부 경로가 없을 때 저장된 Mapbox 경로를 섞어 쓰지 않습니다.
 
 지도는 onroad에서 위치와 안내가 유효할 때 생성됩니다. USB 화면은 `ClusterHudScreenMode=7`로 주행 화면 오른쪽에 같은 이미지를 표시합니다. N16 Nav는 eGPU와 Jetson 모두에서 내비 경로 입력을 사용합니다. Flip Flop은 NOO를 지원하지 않으며 내부 CD210과 운전자 감시 모델은 별도로 유지됩니다. Mapbox 검색·경로·타일은 네트워크와 사용 가능한 계정/키가 필요하며, 저장 가능한 검색 결과를 요청하므로 Permanent Geocoding 권한이 필요합니다. [설계·검증 범위](../../nav_model_integration_20261012.md)를 참고하세요.
+#### PV5 오프라인 도로 지도
+
+Mapbox를 사용하려면 **설정 → 네트워크 → Mapbox**에 본인의 Public 키를 등록하세요. Secret 키는 필요 없습니다. 이미 외부 내비에서 경로와 회전 안내를 받고 있다면 그대로 사용할 수 있습니다.
+
+계정 없이 도로 배경을 쓰려면 Protomaps v4 배포본에서 필요한 지역만 `pmtiles extract`로 추출하세요. gzip 압축 MVT를 담은 PMTiles 파일이 필요합니다. 차량이 주행 중이 아닐 때 장치의 `/data/navigation/`에 임시 이름으로 복사를 완료한 뒤, 같은 디렉터리에서 `pv5-basemap.pmtiles`로 이름을 바꾸세요. 이 파일은 도로 배경을 제공하며 목적지 검색과 경로 계산은 기존 내비가 담당합니다. [Protomaps 지도 다운로드·지역 추출](https://docs.protomaps.com/basemaps/downloads)
+
+오프라인 도로 지도 데이터는 © OpenStreetMap이며 Open Database License(ODbL)에 따라 제공됩니다. [OpenStreetMap 저작권 및 라이선스](https://www.openstreetmap.org/copyright)
+
 # 앞차 브레이크등 관찰 (시험)
 
 신호감지 설정의 **앞차 브레이크등 관찰**(`LeadBrakeLights`)은 기본 OFF입니다.

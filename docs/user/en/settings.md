@@ -634,6 +634,14 @@ See the Wiki [Tuning introduction](https://github.com/ajouatom/openpilot/wiki/Gu
 Open **Tools ? Nav Map / ?? ??** in Carrot Web to view the map, search/select a destination, or clear it. Register a Public key under **Settings ? Network ? Mapbox** first; this feature does not need a Secret key. Destinations survive restart. A connected external navigator owns both TBT and route; a missing external route is never replaced with saved Mapbox geometry.
 
 The map is generated onroad with usable position and guidance. USB screen mode `ClusterHudScreenMode=7` displays the same image beside the driving view, on the right. N16 Nav uses navigation inputs on both eGPU and Jetson. Flip Flop does not support NOO; the internal CD210 and driver-monitoring model are independent. Mapbox search, directions and tiles require network access and a suitable account/key. Search requests use Permanent Geocoding so selected destinations can be saved. See [design and validation limits](../../nav_model_integration_20261012.md).
+#### PV5 offline road map
+
+To use Mapbox, register your own Public key in **Settings → Network → Mapbox**. A Secret key is unnecessary. If your external navigator already supplies the route and turn instructions, you can keep using it.
+
+To use a road basemap without an account, use `pmtiles extract` to extract the region you need from a Protomaps v4 build. Use a PMTiles archive containing gzip-compressed MVT. While the device is offroad, finish copying the archive into `/data/navigation/` under a temporary name, then rename it to `pv5-basemap.pmtiles` in the same directory. The archive supplies the road background. Your existing navigator still handles destination search and routing. [Protomaps downloads and regional extracts](https://docs.protomaps.com/basemaps/downloads)
+
+Offline road data is © OpenStreetMap and is available under the Open Database License (ODbL). [OpenStreetMap copyright and license](https://www.openstreetmap.org/copyright)
+
 # Lead brake lamp observation (trial)
 
 **Lead Brake Lamp Observation** (`LeadBrakeLights`) in Traffic Light settings

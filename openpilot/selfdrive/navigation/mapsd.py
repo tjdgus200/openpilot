@@ -7,6 +7,7 @@ import numpy as np
 
 from openpilot.selfdrive.navigation.helpers import ParkedPosition
 from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
+from openpilot.selfdrive.navigation.local_tiles import PV5_BASEMAP_PATH, is_pv5, local_revision, open_local_basemap
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
@@ -28,7 +29,7 @@ def map_demand(params, *, now):
 
 
 def main():
-  from openpilot.selfdrive.navigation.tiles import RemoteTiles
+  from openpilot.selfdrive.navigation.tiles import OfficialTilesAccessDenied, RemoteTiles
   from openpilot.selfdrive.navigation.mapbox_tiles import MapboxTiles
   import openpilot.cereal.messaging as messaging
   from openpilot.common.params import Params
@@ -53,6 +54,8 @@ def main():
   params = Params()
   demand_checked, demand, preview_demand = 0., False, False
   mapbox_token = ''
+  basemap_revision = None
+  tile_reason = 'tiles'
   archive_created = 0.
   diagnostics = RuntimeDiagnostics('mapsd', cloudlog.event, interval=5.)
   rk = Ratekeeper(10., print_delay_threshold=None)
@@ -78,23 +81,35 @@ def main():
         token = os.environ.get('MAPBOX_TOKEN') or params.get('MapboxPublicKey') or ''
         if isinstance(token, bytes):
           token = token.decode('utf-8')
-        if token != mapbox_token or (archive is not None and now - archive_created >= 3600):
+        revision = local_revision(PV5_BASEMAP_PATH) if demand and not token else None
+        if revision is not None and not is_pv5(params.get('CarParams')):
+          revision = None
+        if token != mapbox_token or revision != basemap_revision or (archive is not None and now - archive_created >= 3600):
           if archive is not None:
             archive.close()
           archive = renderer = None
           retry_at = next_render = 0.
           mapbox_token = token
+          basemap_revision = revision
+          tile_reason = 'tiles' if revision is None else 'local_tiles'
         demand_checked = now + 1.
       ready = demand and tracker is not None and gps is not None and fresh_tbt
       if now >= next_render or (was_ready and not ready):
         started, cpu_started = time.monotonic(), time.process_time()
         image.fill(0)
         valid = False
-        reason = 'idle' if not demand else 'route' if tracker is None else 'position' if gps is None else 'instruction' if not fresh_tbt else 'tiles'
+        reason = 'idle' if not demand else 'route' if tracker is None else 'position' if gps is None else 'instruction' if not fresh_tbt else tile_reason
         try:
           if ready and now >= retry_at:
+            tile_reason = 'tiles' if basemap_revision is None else 'local_tiles'
+            reason = tile_reason
             if renderer is None:
-              archive = MapboxTiles(mapbox_token) if mapbox_token else PMTiles(RemoteTiles())
+              if mapbox_token:
+                archive = MapboxTiles(mapbox_token)
+              elif basemap_revision is not None:
+                archive = open_local_basemap(PV5_BASEMAP_PATH, basemap_revision)
+              else:
+                archive = PMTiles(RemoteTiles())
               archive_created = now
               renderer = MapRenderer(archive)
             pose = tracker.update_pose(gps.longitude, gps.latitude, gps.speed * (now - gps.time))
@@ -103,11 +118,17 @@ def main():
               lon, lat, bearing = pose
             result = renderer.render(Position(lat, lon, bearing), route) if pose is not None else None
             valid = result is not None and result.valid
-            reason = 'ready' if valid else 'route_position' if pose is None else 'tiles'
+            reason = 'ready' if valid else 'route_position' if pose is None else tile_reason
             if valid:
               image = result.image
-        except (OSError, ValueError, RuntimeError):
-          cloudlog.warning('mapsd: map unavailable; retry in 30 seconds')
+        except (OSError, ValueError, RuntimeError) as e:
+          if isinstance(e, OfficialTilesAccessDenied):
+            reason = tile_reason = 'tiles_access_denied'
+            cloudlog.warning('mapsd: official map tiles access denied; retry in 30 seconds')
+          elif basemap_revision is not None:
+            cloudlog.warning('mapsd: local PV5 basemap unavailable; retry in 30 seconds')
+          else:
+            cloudlog.warning('mapsd: map unavailable; retry in 30 seconds')
           if archive is not None:
             archive.close()
           archive = renderer = None
@@ -126,9 +147,10 @@ def main():
           write_preview(image, reason=reason)
           next_preview = finished + .5
         if diagnostics.enabled:
+          map_source = 'mapbox' if mapbox_token else 'local' if basemap_revision is not None else 'official'
           diagnostics.record(render_ms=(finished - started) * 1000, cpu_ms=cpu * 1000,
                              context={'map_valid': valid, 'route_points': len(route), 'interval': render_interval(cpu),
-                                      'parked_position_hold': position.held})
+                                      'parked_position_hold': position.held, 'map_source': map_source})
       was_ready = ready
       rk.keep_time()
   finally:

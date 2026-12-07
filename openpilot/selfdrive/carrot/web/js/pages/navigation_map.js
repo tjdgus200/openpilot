@@ -52,6 +52,8 @@
         const reasons = {
           ready: tr("Nav 모델 지도 · 실시간 경로", "Nav model map · Live route"),
           tiles: tr("지도 데이터를 받지 못했습니다. Mapbox 키와 네트워크를 확인하세요.", "Map data unavailable. Check your Mapbox key and network."),
+          tiles_access_denied: tr("comma 지도 서비스가 접근을 거부했습니다. 설정 → 네트워크 → Mapbox에서 Public 키를 등록하세요. PV5에서는 오프라인 도로 지도 파일도 사용할 수 있습니다.", "The comma map service denied access. Add a Public key in Settings → Network → Mapbox. On a PV5, you can also use an offline road map file."),
+          local_tiles: tr("PV5 오프라인 도로 지도를 읽을 수 없습니다. 현재 지역을 포함하는 정상 PMTiles 파일인지 확인하세요.", "Unable to read the PV5 offline road map. Check that the PMTiles file is valid and covers this area."),
           route: tr("아래에서 목적지를 검색·선택하거나 외부 네비의 안내를 시작하세요. 키 등록만으로는 경로 지도가 표시되지 않습니다.", "Search for and select a destination below, or start external navigation guidance. Saving keys alone does not display a route map."),
           offroad: tr("차량의 주행 화면이 켜지면 경로 지도를 표시합니다. 먼저 아래에서 목적지를 선택하세요.", "The route map is available when the vehicle's driving screen is active. Select a destination below first."),
           waiting: tr("지도 서비스를 기다리는 중입니다. 목적지와 현재 위치를 확인하세요.", "Waiting for the map service. Check your destination and current position."),

@@ -1,6 +1,8 @@
 """PMTiles v3 reader for the gzip-compressed Protomaps MVT basemap, over any byte-range source."""
 import gzip
+import io
 import struct
+import zlib
 from bisect import bisect_right
 from functools import lru_cache
 
@@ -64,10 +66,11 @@ def decode_directory(data: bytes) -> tuple[list[int], list[tuple[int, int, int]]
 
 
 class PMTiles:
-  def __init__(self, source):
+  def __init__(self, source, *, max_decoded_bytes=None):
     """source has size, read(offset, length), prefetch(ranges) and close()."""
     self.source = source
     self.size = source.size
+    self.max_decoded_bytes = max_decoded_bytes
     try:
       header = self.read(0, 127)
       if header[:8] != b'PMTiles\x03':
@@ -95,8 +98,21 @@ class PMTiles:
       raise ValueError("Truncated PMTiles archive")
     return data
 
+  def _decompress(self, offset: int, length: int) -> bytes:
+    data = self.read(offset, length)
+    if self.max_decoded_bytes is None:
+      return gzip.decompress(data)
+    try:
+      with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+        decoded = stream.read(self.max_decoded_bytes + 1)
+    except (EOFError, zlib.error) as e:
+      raise ValueError('Invalid local basemap compression') from e
+    if len(decoded) > self.max_decoded_bytes:
+      raise ValueError('Local basemap payload exceeds limits')
+    return decoded
+
   def _read_directory(self, offset: int, length: int):
-    return decode_directory(gzip.decompress(self.read(offset, length)))
+    return decode_directory(self._decompress(offset, length))
 
   def locate(self, z: int, x: int, y: int) -> tuple[int, int] | None:
     """The byte range of a tile in the archive, or None when there is no such tile."""
@@ -123,7 +139,7 @@ class PMTiles:
 
   def get(self, z: int, x: int, y: int) -> bytes | None:
     located = self.locate(z, x, y)
-    return gzip.decompress(self.read(*located)) if located else None
+    return self._decompress(*located) if located else None
 
   def prefetch(self, tiles):
     """Cache the (z, x, y) tiles ahead of reads."""

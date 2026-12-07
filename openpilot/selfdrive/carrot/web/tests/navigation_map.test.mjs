@@ -49,6 +49,20 @@ test("offroad explains when the route map becomes available", async () => {
   assert.equal(p.element("map").hidden, true);
 });
 
+test("official tile access denial explains both available map sources", async () => {
+  const p = await page([{ status: 200, reason: "tiles_access_denied" }]);
+  assert.equal(p.element("map").hidden, true);
+  assert.match(p.element("mapStatus").textContent, /denied access.*Public key.*PV5.*offline road map/);
+  assert.equal(p.blobs(), 0);
+});
+
+test("offline tile failure prompts a coverage and archive check in Korean", async () => {
+  const p = await page([{ status: 200, reason: "local_tiles" }], "ko");
+  assert.equal(p.element("map").hidden, true);
+  assert.match(p.element("mapStatus").textContent, /오프라인 도로 지도.*현재 지역.*PMTiles/);
+  assert.equal(p.blobs(), 0);
+});
+
 test("ready map replaces instructions and GPS loss removes the stale image", async () => {
   const p = await page([{ status: 200, reason: "ready" }, { status: 200, reason: "position" }]);
   assert.equal(p.element("map").hidden, false);
