@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud89-flip-flop-20261207-176a87c4-f469a0",
-  "source_commit": "176a87c4a385a26ce457a1ae952d6acb1d3c67cd",
+  "profile": "jetson-pv5-hud89-drive-flip-flop-20261207-729eb7aa-0100c6",
+  "source_commit": "729eb7aab9704e4493846b4fb7f11169e45ba8e3",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud89-flip-flop-20261207-176a87c4-f469a0/host.tar.gz",
-    "size": 70397277,
-    "sha256": "f469a0c12b116ee13fec129ebee43309cd302e409e37020e2cbd70a79d628711"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud89-drive-flip-flop-20261207-729eb7aa-0100c6/host.tar.gz",
+    "size": 70397522,
+    "sha256": "0100c66f02b1f9d56e5f85f9781ccf78654e524738a70886f4445fa39579d63c"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",

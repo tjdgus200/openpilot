@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud89-light-speed-2-20261207-af3f882c-d30cf4",
-  "source_commit": "af3f882c5cffd8fc51d864ae0531e34a9d4b4f8c",
+  "profile": "jetson-pv5-hud89-drive-light-speed-2-20261207-447a465f-8e7de4",
+  "source_commit": "447a465f14859b51e57efe0d10a7487cdeaf1b58",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud89-light-speed-2-20261207-af3f882c-d30cf4/host.tar.gz",
-    "size": 70397300,
-    "sha256": "d30cf41a73502bd4a1dd2cbe3c22683276070b0b41c1001d01be895846bc6b1b"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud89-drive-light-speed-2-20261207-447a465f-8e7de4/host.tar.gz",
+    "size": 70397488,
+    "sha256": "8e7de42faab322db6568f5cac60306cbd92dc514c1cb2ce8975c9016d6189660"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",
