@@ -538,6 +538,8 @@ class ClusterUiState:
     curve_approach_speed_kph: float | None = None
     cruise_override_label: str | None = None
     cruise_override_color_mode: int = 0
+    camera_target_kph: float | None = None
+    posted_speed_limit_kph: int | None = None
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None

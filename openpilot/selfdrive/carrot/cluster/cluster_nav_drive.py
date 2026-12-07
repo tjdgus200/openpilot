@@ -173,22 +173,21 @@ def draw_tire_pressures(renderer, tpms, theme, *, x, y, scale=1.0):
     renderer._draw_text("psi", x + 143 * scale, y + 51 * scale, 18 * scale, theme.muted)
 
 
-def _draw_lane_strip(renderer, lane, theme):
+def _draw_lane_strip(renderer, lane):
     distance = renderer._format_navi_distance(lane.distance_m)
     distance_width = renderer._measure_text(distance, 29)[0]
     lane_width = min(50.0, (506 - distance_width - 44) / lane.count)
     width = lane.count * lane_width + distance_width + 44
     left = RIGHT - width
-    renderer._rounded_rect(left, 17, width, 88, 88, (*theme.panel_bg, 248), theme.faint, 2)
+    renderer._rounded_rect(left, 17, width, 88, 16, (17, 24, 35, 246), (102, 123, 151), 1.5)
 
     for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
         cx = left + 16 + (index + 0.5) * lane_width
         shown, highlight = lane_direction_masks(directions, recommended)
-        tile_width = lane_width - 5
-        renderer._rounded_rect(cx - tile_width / 2, 29, tile_width, 64, tile_width,
-                               (39, 102, 231) if highlight else theme.faint)
-        renderer._draw_hud_lane_chip_arrows(shown, highlight, cx, 62, tile_width, theme.muted)
-    renderer._draw_text(distance, RIGHT - 23, 62, 29, theme.text, anchor="right")
+        renderer._draw_hud_lane_chip(shown, highlight, cx, 62, lane_width - 5, 58.0)
+        if index + 1 < lane.count:
+            renderer._draw_hud_lane_divider(cx + lane_width * 0.5, 62)
+    renderer._draw_text(distance, RIGHT - 23, 62, 29, (246, 249, 255), anchor="right")
 
 
 def _draw_warning_chip(renderer, warning, ego_kph, theme):
@@ -363,7 +362,7 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
         return
     lane = hud_lane_navigation(navi, now)
     if lane is not None:
-        _draw_lane_strip(renderer, lane, theme)
+        _draw_lane_strip(renderer, lane)
     warning = road_warning(navi.speed)
     if warning is not None:
         _draw_warning_chip(renderer, warning, state.speed_kph if vehicle_current else None, theme)
