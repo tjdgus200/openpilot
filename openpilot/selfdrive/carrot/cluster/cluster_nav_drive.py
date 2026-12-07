@@ -9,7 +9,7 @@ import pyray as rl
 from cluster_display import display_speed
 from cluster_lane_navigation import hud_lane_navigation, lane_direction_masks
 from cluster_models import ClusterUiState, NaviLiveState, NaviSpeedInfo
-from cluster_navi import fresh_carrot_navi
+from cluster_navi import fresh_carrot_navi, fresh_hud_traffic_light
 
 
 RIGHT = 1868
@@ -145,20 +145,27 @@ def _draw_vehicle_info(renderer, state, current, theme):
     if renderer._cruise_set_visible(state):
         renderer._draw_text(f"SET {renderer._cruise_set_speed_text(state)}", 202, 302, 26,
                             white if state.cruise_display_state != "paused" else muted)
-    pressures = (state.tpms.fl, state.tpms.fr, state.tpms.rl, state.tpms.rr)
-    if any(pressure is not None for pressure in pressures):
-        for tire, pressure in enumerate(pressures):
-            x = 117 + 34 * (tire % 2)
-            center_y = 382 + 51 * (tire // 2)
-            known = pressure is not None and math.isfinite(pressure) and pressure > 0
-            low = known and pressure < 31.0
-            color = (255, 91, 91) if low else white if known else muted
-            renderer._rounded_rect(x, center_y - 18, 18, 36, 10, theme.faint)
-            if known:
-                renderer._rounded_rect(x, center_y + 11, 18, 7, 5, (255, 91, 91) if low else (45, 201, 91))
-            renderer._draw_text(str(round(pressure)) if known else "--", 87 + 113 * (tire % 2),
-                                center_y, 28, color, anchor="center")
-        renderer._draw_text("psi", 230, 433, 18, muted)
+    draw_tire_pressures(renderer, state.tpms, theme, x=87, y=382)
+
+
+def draw_tire_pressures(renderer, tpms, theme, *, x, y, scale=1.0):
+    pressures = (tpms.fl, tpms.fr, tpms.rl, tpms.rr)
+    if not any(pressure is not None and math.isfinite(pressure) and pressure > 0 for pressure in pressures):
+        return
+    for tire, pressure in enumerate(pressures):
+        column = tire % 2
+        bar_x = x + (30 + 34 * column) * scale
+        center_y = y + 51 * (tire // 2) * scale
+        known = pressure is not None and math.isfinite(pressure) and pressure > 0
+        low = known and pressure < 31.0
+        color = (255, 91, 91) if low else theme.text if known else theme.muted
+        renderer._rounded_rect(bar_x, center_y - 18 * scale, 18 * scale, 36 * scale, 10 * scale, theme.faint)
+        if known:
+            indicator = (255, 91, 91) if low else (45, 201, 91)
+            renderer._rounded_rect(bar_x, center_y + 11 * scale, 18 * scale, 7 * scale, 5 * scale, indicator)
+        renderer._draw_text(str(round(pressure)) if known else "--", x + 113 * column * scale,
+                            center_y, 28 * scale, color, anchor="center")
+    renderer._draw_text("psi", x + 143 * scale, y + 51 * scale, 18 * scale, theme.muted)
 
 
 def _draw_lane_strip(renderer, lane, theme):
@@ -216,52 +223,85 @@ def _draw_signal_arrow(renderer, x, y, color, *, right):
         renderer._draw_navi_round_line(rl.Vector2(x + direction * 2, y + dy), tip, 2.5, color)
 
 
-def _draw_traffic_lights(renderer, traffic, signal_lights, model_traffic, now, theme):
-    left_signal, right_signal = signal_lights
-    if traffic is None and not (left_signal or right_signal or model_traffic):
-        return
-    renderer._rounded_rect(466, 16, 478, 51, 51, (*theme.panel_bg, 243), theme.faint, 2)
-    model_rgb = {1: (255, 68, 70), 2: (72, 222, 123)}.get(model_traffic)
-    if model_rgb:
-        rl.draw_circle_v(rl.Vector2(494, 42), 10, _color(model_rgb))
-    elif model_traffic == 3:
-        _draw_signal_arrow(renderer, 494, 42, (72, 222, 123), right=False)
-    _draw_signal_arrow(renderer, 530, 42, (69, 221, 132) if left_signal else theme.faint, right=False)
-    _draw_signal_arrow(renderer, 912, 42, (69, 221, 132) if right_signal else theme.faint, right=True)
-    if traffic is None:
-        return
+def traffic_signal_cells(traffic, now):
+    if traffic is None or traffic.meta is None:
+        return ()
     elapsed = max(0, int(now - traffic.meta.received_mono_s))
     cells = []
     for name in ("red", "left", "straight", "right", "uturn"):
         flag = getattr(traffic, f"{name}_on")
         seconds = getattr(traffic, f"{name}_s")
         if flag is not None or seconds is not None:
-            remaining = max(0, seconds - elapsed) if seconds else None
-            active = remaining != 0 and renderer._navi_signal_active(traffic, name, remaining)
+            remaining = max(0, seconds - elapsed) if seconds and seconds > 0 else None
+            active = remaining != 0 and (flag if flag is not None else remaining is not None)
             cells.append((name, active, remaining))
+    return tuple(cells)
 
+
+def _draw_traffic_lamp(renderer, name, active, x, y, theme):
     red, green = (255, 68, 70), (72, 222, 123)
-    for index, (name, active, _) in enumerate(cells):
-        x = 565 + 31 * index
-        if name in ("red", "straight"):
-            color = (red if name == "red" else green) if active else theme.faint
-            rl.draw_circle_v(rl.Vector2(x, 42), 10, _color(color))
-        elif name == "uturn":
-            renderer._draw_nav_drive_uturn(x, 42, 0.85, green if active else theme.faint)
-        else:
-            _draw_signal_arrow(renderer, x, 42, green if active else theme.faint, right=name == "right")
+    color = (red if name == "red" else green) if active else theme.faint
+    if name in ("red", "straight"):
+        rl.draw_circle_v(rl.Vector2(x, y), 10, _color(color))
+    elif name == "uturn":
+        renderer._draw_nav_drive_uturn(x, y, 0.85, color)
+    else:
+        _draw_signal_arrow(renderer, x, y, color, right=name == "right")
+
+
+def _draw_traffic_details(renderer, traffic, cells, x, y, right, text_size, theme):
     active_countdown = next(((remaining, name) for name, active, remaining in cells
                              if active and remaining is not None), None)
-    x = 566 + 31 * len(cells)
     if active_countdown is not None:
         remaining, name = active_countdown
         countdown = f'{remaining}{"초" if renderer.language == "ko" else "s"}'
-        renderer._draw_text(countdown, x, 42, 24, red if name == "red" else green)
-        x += renderer._measure_text(countdown, 24)[0] + 12
+        renderer._draw_text(countdown, x, y, text_size, (255, 68, 70) if name == "red" else (72, 222, 123))
+        x += renderer._measure_text(countdown, text_size)[0] + 12
     if traffic.distance_m is not None and traffic.distance_m > 0:
         distance = renderer._format_navi_distance(traffic.distance_m)
         caption = ("신호등 " if renderer.language == "ko" else "Signal ") + distance
-        renderer._draw_text(renderer._ellipsize_text(caption, 19, 887 - x), x, 42, 19, theme.muted)
+        caption_size = min(19, text_size)
+        renderer._draw_text(renderer._ellipsize_text(caption, caption_size, right - x),
+                            x, y, caption_size, theme.muted)
+
+
+def _draw_traffic_lights(renderer, traffic, signal_lights, model_traffic, now, theme):
+    left_signal, right_signal = signal_lights
+    if traffic is None and not (left_signal or right_signal or model_traffic):
+        return
+    renderer._rounded_rect(466, 16, 478, 51, 51, (*theme.panel_bg, 243), theme.faint, 2)
+    if model_traffic in (1, 2, 3):
+        _draw_traffic_lamp(renderer, ("red", "straight", "left")[model_traffic - 1], True, 494, 42, theme)
+    _draw_signal_arrow(renderer, 530, 42, (69, 221, 132) if left_signal else theme.faint, right=False)
+    _draw_signal_arrow(renderer, 912, 42, (69, 221, 132) if right_signal else theme.faint, right=True)
+    if traffic is None:
+        return
+    cells = traffic_signal_cells(traffic, now)
+    for index, (name, active, _) in enumerate(cells):
+        _draw_traffic_lamp(renderer, name, active, 565 + 31 * index, 42, theme)
+    _draw_traffic_details(renderer, traffic, cells, 566 + 31 * len(cells), 42, 887, 24, theme)
+
+
+def draw_battery_traffic_lights(renderer, navi, now):
+    traffic = fresh_hud_traffic_light(navi, now)
+    cells = traffic_signal_cells(traffic, now)
+    theme = renderer._current_theme()
+    left, top, center_y = 92, 120, 145
+    if any(active for _, active, _ in cells):
+        renderer._rounded_rect(left, top, 332, 51, 51, (*theme.panel_bg, 243), theme.faint, 2)
+        for index, (name, active, _) in enumerate(cells):
+            _draw_traffic_lamp(renderer, name, active, left + 26 + 28 * index, center_y, theme)
+        _draw_traffic_details(renderer, traffic, cells, left + 28 + 28 * len(cells), center_y, left + 316, 22, theme)
+        return
+
+    from openpilot.selfdrive.carrot.signal_display import display_requested, signal_display_status
+
+    if display_requested():
+        color, held, online = signal_display_status()
+        if online and not held and color in (1, 2):
+            renderer._rounded_rect(left, top, 132, 51, 51, (*theme.panel_bg, 243), theme.faint, 2)
+            _draw_traffic_lamp(renderer, "red" if color == 1 else "straight", True, left + 26, center_y, theme)
+            renderer._draw_text("카메라" if renderer.language == "ko" else "Camera", left + 47, center_y, 19, theme.muted)
 
 
 def _draw_route_progress(renderer, progress, theme, segments=()):

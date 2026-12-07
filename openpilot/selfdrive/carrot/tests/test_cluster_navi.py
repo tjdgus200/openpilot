@@ -198,6 +198,22 @@ def test_parse_and_expire_live_navi_groups_independently():
   assert next_expiry == float("inf")
 
 
+@pytest.mark.parametrize("timestamp_ns", [0, 100_000_000_001])
+def test_live_traffic_rejects_unknown_or_future_capture_time(timestamp_ns):
+  payload = {
+    "schemaVersion": 1,
+    "connected": True,
+    "sessionId": "live",
+    "trafficSignal": {
+      "meta": {"present": True, "sequence": 1, "receivedMonoTimeNanos": timestamp_ns},
+      "visible": True,
+      "redValid": True,
+      "redOn": True,
+    },
+  }
+  assert parse_carrot_navi(_namespace(payload), now=100.0) is None
+
+
 def test_navi_speed_limit_overrides_legacy_navigation_default_but_not_vehicle_limit():
   navi_50 = _parse_speed_only_navi({"current_kph": 42, "road_limit_kph": 50})
 

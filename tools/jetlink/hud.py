@@ -142,7 +142,8 @@ class RemoteSubMaster:
       self.alive[name] = bool(value['alive'].get(name, False))
       self.recv_time[name] = received + (value['received'].get(name, 0.) - value['sent'])
       mono = value['mono'].get(name, 0)
-      if name == 'modelV2' and name not in value['events'] and mono != self.generations.get(name):
+      if name not in value['events'] and (
+          name == 'carrotNavi' or (name == 'modelV2' and mono != self.generations.get(name))):
         self.valid[name] = False
         continue
       self.logMonoTime[name] = int(mono + shift * 1e9)
@@ -167,12 +168,11 @@ class RemoteSubMaster:
     self._navi_hud_times = {}
     if not navi.connected:
       return
-    # All screens use local timestamps for the existing lane HUD. The
-    # driving navigation screen also applies freshness checks to other items.
-    items = (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus)
+    # Lane and traffic HUDs both use local freshness timestamps. Keep the
+    # traffic timestamp stable across screen changes that reuse the same item.
+    items = (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus, navi.trafficSignal)
     if nav_drive:
-      items += (navi.vehicle, navi.guidanceCurrent, navi.guidanceNext, navi.speed,
-                navi.trafficSignal, navi.crossroad, navi.route)
+      items += (navi.vehicle, navi.guidanceCurrent, navi.guidanceNext, navi.speed, navi.crossroad, navi.route)
     for item in items:
       meta = item.meta
       if not meta.present:

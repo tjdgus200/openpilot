@@ -95,7 +95,7 @@ from cluster_lane_navigation import (
     LANE_LEFT, LANE_RIGHT, LANE_STRAIGHT, LANE_UTURN,
     hud_lane_navigation, lane_direction_masks,
 )
-from cluster_nav_drive import NaviPositionProgress, draw_nav_drive
+from cluster_nav_drive import NaviPositionProgress, draw_battery_traffic_lights, draw_nav_drive, draw_tire_pressures
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -3469,6 +3469,9 @@ class ClusterUiRenderer:
 
     def _draw_tpms_status(self, state: ClusterUiState) -> None:
         tpms = state.tpms
+        if getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY:
+            draw_tire_pressures(self, tpms, self._current_theme(), x=CAMERA_BACKGROUND_W - 162, y=404, scale=0.87)
+            return
         pressures = (tpms.fl, tpms.fr, tpms.rl, tpms.rr)
         if not any(value is not None for value in pressures):
             return
@@ -4921,6 +4924,9 @@ class ClusterUiRenderer:
             self._profile_add("hud.speed_block", profile_stage)
             if screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
                 self._draw_hud_lane_navigation(state)
+                if (self._nav_drive_vehicle_current(state) and state.gear_text != "R"
+                    and state.pv5_hud_gear != "R" and getattr(state.alert, "status", None) != 2):
+                    draw_battery_traffic_lights(self, state.navi_live, time.monotonic())
                 if state.urea_gauge is not None:
                     self._draw_urea_gauge(state, SIDE_GAUGE_LEFT_CENTER_X + SIDE_GAUGE_COLUMN_GAP + side_gauge_offset_x)
             else:
@@ -4966,7 +4972,7 @@ class ClusterUiRenderer:
             if (
                 traffic_frame is not None
                 and not traffic_drawn_in_map
-                and screen_mode != CLUSTER_SCREEN_MODE_TRIP_REPORT
+                and screen_mode not in (CLUSTER_SCREEN_MODE_TRIP_REPORT, CLUSTER_SCREEN_MODE_BATTERY)
             ):
                 profile_stage = self._profile_start()
                 traffic_panel_right = self._traffic_panel_right(screen_mode)
@@ -8161,10 +8167,10 @@ class ClusterUiRenderer:
             self._draw_classic_speed(state, speed_text)
             self._draw_speed_gear_badge(state)
         self._draw_driving_mode_indicator(state)
-        self._draw_model_traffic_state(state.traffic_state)
         if battery_layout:
             self._draw_ev_mode_indicator(state, center_x=245)
         else:
+            self._draw_model_traffic_state(state.traffic_state)
             self._draw_cruise_gap_badge(state.cruise_gap)
             self._draw_ev_mode_indicator(state)
         tpms_translated = abs(tpms_offset_x) > 0.001

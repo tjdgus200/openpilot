@@ -775,7 +775,13 @@ class OpenpilotLiveSource:
     def _current_carrot_navi(self, now: float):
         if now >= self._carrot_navi_next_expiry_s:
             self._carrot_navi, self._carrot_navi_next_expiry_s = fresh_carrot_navi(self._carrot_navi, now)
-        return self._carrot_navi
+        navi = self._carrot_navi
+        if navi is not None and navi.traffic_light is not None and not (
+            self._service_alive("carrotNavi") and self._service_valid("carrotNavi")
+            and safe_get(self._service_data("carrotNavi"), "connected", False)
+        ):
+            return replace(navi, traffic_light=None)
+        return navi
 
     def _with_debug_state(self, state: ClusterUiState) -> ClusterUiState:
         force_debug_ui = self._hud_debug_mode in (2, 3)

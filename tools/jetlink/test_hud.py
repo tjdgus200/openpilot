@@ -118,6 +118,7 @@ def test_nav_drive_rebases_live_fields_without_renewing_stale_records(jetson_tim
   battery = snapshot(8, 120, jetson_time)
   assert battery.guidanceCurrent.meta.receivedMonoTimeNanos == raw_ns - 1_000_000_000
   assert battery.laneCurrent.meta.receivedMonoTimeNanos == round((jetson_time - 1) * 1e9)
+  assert battery.trafficSignal.meta.receivedMonoTimeNanos == round((jetson_time - 2) * 1e9)
 
   # A settings change can arrive before the next original navigation event.
   nav = snapshot(10, 120.1, jetson_time + .1)
@@ -143,6 +144,76 @@ def test_nav_drive_rebases_live_fields_without_renewing_stale_records(jetson_tim
   assert not remote.carrot_navi_local_clock
   assert battery.guidanceCurrent.meta.receivedMonoTimeNanos == raw_ns - 1_000_000_000
   assert battery.laneCurrent.meta.receivedMonoTimeNanos == local_ns
+  assert battery.trafficSignal.meta.receivedMonoTimeNanos == round((jetson_time - 2) * 1e9)
+
+
+@pytest.mark.parametrize("jetson_time", [40.0, 260.0])
+def test_battery_hud_traffic_uses_fresh_nav_data_and_never_a_missing_service(jetson_time, monkeypatch):
+  import hud
+  from cluster_live import OpenpilotLiveSource
+  from cluster_navi import fresh_hud_traffic_light
+  from openpilot.cereal import log
+
+  name = "carrotNavi"
+  remote = hud.RemoteSubMaster([name])
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm, source._carrot_navi_generation, source._carrot_navi = remote, (-1, False), None
+  source._carrot_navi_next_expiry_s = float("inf")
+  clock = [jetson_time]
+  monkeypatch.setattr(hud.time, "monotonic", lambda: clock[0])
+  traffic = {"meta": {"present": True, "sequence": 4, "receivedMonoTimeNanos": 119_000_000_000},
+             "visible": True, "redValid": True, "redOn": True, "redRemainSec": 14, "distanceM": 160}
+  message = {"connected": True, "schemaVersion": 1, "generation": 4, "sessionId": "session-a",
+             "trafficSignal": traffic}
+
+  def receive(elapsed, *, mode=8, sent=120.0, valid=True, alive=True, include=True):
+    mono = round(sent * 1e9)
+    event = log.Event.new_message(logMonoTime=mono, valid=valid, carrotNavi=message)
+    params = {} if mode is None else {"ClusterHudScreenMode": base64.b64encode(str(mode).encode()).decode()}
+    record = {"sent": sent, "valid": {name: valid}, "alive": {name: alive}, "received": {name: sent},
+              "mono": {name: mono}, "events": {name: base64.b64encode(event.to_bytes()).decode()} if include else {},
+              "params": params}
+    clock[0] = jetson_time + elapsed
+    monkeypatch.setattr(hud, "read_snapshot", lambda: (clock[0], record))
+    remote.update()
+    if remote.updated[name]:
+      source._update_carrot_navi(remote[name])
+    return fresh_hud_traffic_light(source._current_carrot_navi(clock[0]), clock[0])
+
+  fresh = receive(0, mode=None)
+  assert fresh.red_on is True and fresh.straight_on is None
+  assert fresh.red_s == 14 and fresh.distance_m == 160
+  assert fresh.meta.received_mono_s == jetson_time - 1
+
+  assert receive(.1, valid=False) is None
+  assert receive(.2, alive=False) is None
+  assert receive(.3, include=False) is None  # Even if valid/alive flags still arrive.
+  assert receive(.4, mode=10) == fresh
+  assert receive(.9, mode=8, sent=120.1) == fresh
+  assert receive(1.0, sent=120.2) is None  # Reusing the same source reading cannot renew it.
+
+  message["generation"] += 1
+  traffic["meta"].update(sequence=5, receivedMonoTimeNanos=121_300_000_000)
+  assert receive(1.4, sent=121.4).meta.sequence == 5
+  monkeypatch.setattr(hud, "read_snapshot", lambda: None)
+  remote.update()
+  assert fresh_hud_traffic_light(source._current_carrot_navi(clock[0]), clock[0]) is None
+
+  message.update(connected=False, generation=6)
+  assert receive(1.5, sent=121.5) is None
+  message.update(connected=True, generation=7, sessionId="session-b")
+  traffic["meta"].update(sequence=1, receivedMonoTimeNanos=119_000_000_000)
+  assert receive(1.6, sent=121.6) is None  # Expired on the sender before this session packet.
+  message["generation"] += 1
+  traffic["meta"].update(sequence=2, receivedMonoTimeNanos=121_800_000_000)
+  assert receive(1.7, sent=121.7) is None  # Future source timestamp.
+  message["generation"] += 1
+  traffic["meta"].update(sequence=3, receivedMonoTimeNanos=121_750_000_000)
+  traffic["visible"] = False
+  assert receive(1.8, sent=121.8) is None
+  message["generation"] += 1
+  message.pop("trafficSignal")
+  assert receive(1.9, sent=121.9) is None
 
 
 def test_pv5_wheel_slip_over_jetlink_reaches_manual_driving_popup(tmp_path, monkeypatch):
