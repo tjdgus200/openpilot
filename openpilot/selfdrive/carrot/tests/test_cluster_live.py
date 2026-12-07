@@ -132,6 +132,35 @@ def test_live_deceleration_override_presents_navigation_origin(desired_source, e
   assert decorated.cruise_override_color_mode == expected_mode
 
 
+@pytest.mark.parametrize("source_stamp, carrot_fresh, expected_road, expected_camera", [
+  (14_900_000_000, True, 80, 50),
+  (12_000_000_000, True, None, 50),
+  (15_000_000_001, True, None, 50),
+  (14_900_000_000, False, None, None),
+])
+def test_posted_and_camera_targets_use_fresh_source_fields(monkeypatch, source_stamp, carrot_fresh, expected_road, expected_camera):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "fuel"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  source.sm = SimpleNamespace(source_monotonic_offset_ns=5_000_000_000)
+  carrot_man = SimpleNamespace(activeCarrot=3, desiredSpeed=62.0, desiredSource="cam", decelCameraTargetKph=50,
+                               postedSpeedLimitKph=80, postedSpeedLimitMonoTime=source_stamp)
+  source._service_data = lambda service: carrot_man if service == "carrotMan" else None
+  source._service_is_fresh = lambda service, *_: carrot_fresh and service == "carrotMan"
+  source._service_alive = lambda _service: False
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  state = replace(standby_state(), cruise_kph=100, cruise_display_state="engaged", speed_limit_kph=40, speed_limit_source="v")
+
+  decorated = source._with_live_hud_state(state)
+
+  assert decorated.posted_speed_limit_kph == expected_road
+  assert decorated.camera_target_kph == expected_camera
+  assert decorated.cruise_override_kph == 62.0
+  assert decorated.speed_limit_kph == 40
+
+
 def test_live_hud_reads_active_egpu_param(monkeypatch) -> None:
   source = object.__new__(OpenpilotLiveSource)
   source._max_lateral_accel = 3.0

@@ -307,6 +307,21 @@ CRUISE_OVERRIDE_SPEED_CENTER_Y = SPEED_PANEL_Y + 30 * SPEED_HUD_SCALE
 CRUISE_OVERRIDE_LABEL_CENTER_Y = SPEED_PANEL_Y - 4 * SPEED_HUD_SCALE
 CRUISE_OVERRIDE_LABEL_FONT_SIZE = 25 * SPEED_HUD_SCALE
 CRUISE_OVERRIDE_SPEED_FONT_SIZE = 52 * SPEED_HUD_SCALE
+BATTERY_CRUISE_REASONS = {
+    "cam": ("과속 단속", "Speed camera"),
+    "section": ("구간 단속", "Average-speed zone"),
+    "bump": ("과속방지턱", "Speed bump"),
+    "police": ("경찰 단속", "Police alert"),
+    "waze": ("외부 내비", "External navigation"),
+    "road": ("도로 제한", "Road limit"),
+    "turn": ("회전", "Turn"),
+    "route": ("내비 경로", "Route"),
+    "school": ("어린이 보호구역", "School zone"),
+    "gas": ("가속 페달", "Accelerator"),
+    "vturn": ("커브", "Curve"),
+    "model": ("모델 경로", "Model path"),
+    "eco": ("절전", "Eco"),
+}
 # Center the gap number in the hollow of speed_bg.png's right curl.
 SPEED_GAP_CENTER_X = SPEED_PANEL_X + SPEED_PANEL_W * 0.92
 SPEED_GAP_CENTER_Y = SPEED_PANEL_Y + SPEED_PANEL_H * 0.835
@@ -8463,16 +8478,16 @@ class ClusterUiRenderer:
         )
 
     def _draw_battery_speed(self, state: ClusterUiState, speed_text: str | None) -> None:
-        # All three elements share one origin inside the driving pane, even when panels swap.
-        x, speed_y, detail_y = 28, 345, 394
-        size = 86 if speed_text is None or len(speed_text) < 3 else 75
+        # Reserve the last two rows for network and build status, even when panels swap.
+        x, speed_y, detail_y = 28, 302, 375
+        size = 100 if speed_text is None or len(speed_text) < 3 else 88
         ink = (5, 9, 12)
         color = WHITE if speed_text is not None else self._current_theme().muted
         self._draw_text_with_stroke(speed_text or "--", x, speed_y, size, color, ink, 3, cache=True)
         if speed_text is None:
             return
         unit_x = x + self._measure_text(speed_text, size)[0] + 9
-        self._draw_text_with_stroke(speed_unit(self.is_metric), unit_x, speed_y + 18, 23, WHITE, ink, 2, cache=True)
+        self._draw_text_with_stroke(speed_unit(self.is_metric), unit_x, speed_y + 18, 27, WHITE, ink, 2, cache=True)
 
         gear = (state.gear_text or "").strip().upper()[:2]
         gear_x = x
@@ -8480,18 +8495,18 @@ class ClusterUiRenderer:
         if show_set:
             set_color = self._current_theme().muted if state.cruise_display_state == "paused" else (134, 221, 178)
             set_speed = self._cruise_set_speed_text(state)
-            self._draw_text_with_stroke("SET", x, detail_y + 2, 22, set_color, ink, 2, cache=True)
-            value_x = x + self._measure_text("SET", 22)[0] + 6
-            self._draw_text_with_stroke(set_speed, value_x, detail_y, 32, set_color, ink, 2, cache=True)
-            gear_x = value_x + self._measure_text(set_speed, 32)[0] + 12
+            self._draw_text_with_stroke("SET", x, detail_y + 2, 26, set_color, ink, 2, cache=True)
+            value_x = x + self._measure_text("SET", 26)[0] + 6
+            self._draw_text_with_stroke(set_speed, value_x, detail_y, 38, set_color, ink, 2, cache=True)
+            gear_x = value_x + self._measure_text(set_speed, 38)[0] + 12
             if gear:
                 rl.draw_rectangle(round(gear_x), detail_y - 9, 2, 18, rl_color((133, 147, 158)))
                 gear_x += 13
         if gear:
             gear_color = self._current_theme().muted if gear == "U" else WHITE
-            self._draw_text_with_stroke(gear, gear_x, detail_y, 30, gear_color, ink, 2, cache=True)
+            self._draw_text_with_stroke(gear, gear_x, detail_y, 36, gear_color, ink, 2, cache=True)
         if show_set and state.cruise_gap is not None:
-            gap_x = round(gear_x + self._measure_text(gear, 30)[0] + 13)
+            gap_x = round(gear_x + self._measure_text(gear, 36)[0] + 13)
             gap = int(clamp(state.cruise_gap, 1, 4))
             for index in range(4):
                 alpha = 220 if index < gap else 68
@@ -8503,13 +8518,40 @@ class ClusterUiRenderer:
             return
         # Desired curvature is positive right. Car actuator torque is positive left.
         direction = clamp(demand if kind == "angle" else -demand, -1.0, 1.0)
-        half_width, y, height = 90, 418, 8
+        half_width, y, height = 104, 399, 11
         center = x + half_width
         self._rounded_rect(x, y, 2 * half_width, height, 4, (49, 62, 72, 230))
         extent = round(half_width * direction)
         if extent:
             rl.draw_rectangle(center + min(extent, 0), y, abs(extent), height, rl_color((45, 218, 232)))
         rl.draw_rectangle(center - 1, y - 3, 3, height + 6, rl_color(WHITE))
+        ko = self.language == CLUSTER_LANGUAGE_KO
+        if kind == "angle":
+            label = "조향 요청" if ko else "Steer request"
+        else:
+            label = "토크 요청" if ko else "Torque request"
+        self._draw_text_with_stroke(f"{label} {abs(direction):.0%}", x + 2 * half_width + 12, y + height / 2,
+                                    21, WHITE, ink, 2, cache=True)
+
+    def _draw_battery_cruise_target(self, state: ClusterUiState, target_text: str, color: tuple[int, int, int]) -> None:
+        ko = self.language == CLUSTER_LANGUAGE_KO
+        camera_target = state.camera_target_kph
+        reason_key = "cam" if camera_target is not None and state.cruise_override_label == "waze" else state.cruise_override_label
+        reason = BATTERY_CRUISE_REASONS.get(reason_key)
+        ink = (5, 9, 12)
+        x, y, max_width = 315, 282, 177
+        unit = speed_unit(self.is_metric)
+        if reason:
+            label, size = self._fit_alert_text(reason[0 if ko else 1], 23, max_width, 15)
+            self._draw_text_with_stroke(label, x, y, size, color, ink, 2, cache=True)
+        active_label = "적용" if ko else "Target"
+        label, size = self._fit_alert_text(f"{active_label} {target_text} {unit}", 29, max_width, 21)
+        self._draw_text_with_stroke(label, x, y + 29, size, color, ink, 2, cache=True)
+        if camera_target is not None:
+            endpoint_label = "단속 목표" if ko else "Camera target"
+            endpoint = display_speed(camera_target, self.is_metric)
+            label, size = self._fit_alert_text(f"{endpoint_label} {endpoint:.0f} {unit}", 20, max_width, 14)
+            self._draw_text_with_stroke(label, x, y + 55, size, WHITE, ink, 2, cache=True)
 
     def _draw_classic_speed(self, state: ClusterUiState, speed_text: str) -> None:
         speed_font_size = SPEED_VALUE_FONT_SIZE if len(speed_text) <= 2 else SPEED_VALUE_FONT_SIZE * 0.86
@@ -8548,10 +8590,11 @@ class ClusterUiRenderer:
         else:
             self._draw_classic_speed(state, speed_text)
             self._draw_speed_gear_badge(state)
-        self._draw_driving_mode_indicator(state)
         if battery_layout:
-            self._draw_ev_mode_indicator(state, center_x=245)
+            self._draw_driving_mode_indicator(state, center_x=80, center_y=232)
+            self._draw_ev_mode_indicator(state, center_x=288)
         else:
+            self._draw_driving_mode_indicator(state)
             self._draw_model_traffic_state(state.traffic_state)
             self._draw_cruise_gap_badge(state.cruise_gap)
             self._draw_ev_mode_indicator(state)
@@ -8578,40 +8621,50 @@ class ClusterUiRenderer:
                 else theme.text
             )
             override_text = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            override_label = state.cruise_override_label or ""
-            override_label_font_size = CRUISE_OVERRIDE_LABEL_FONT_SIZE * min(
-                1.0,
-                8.0 / max(8, len(override_label)),
-            )
-            self._draw_text_with_stroke(
-                override_label,
-                CRUISE_OVERRIDE_SPEED_CENTER_X,
-                CRUISE_OVERRIDE_LABEL_CENTER_Y,
-                override_label_font_size,
-                override_color,
-                (0, 0, 0),
-                2,
-                anchor="center",
-            )
-            self._draw_text_with_stroke(
-                override_text,
-                CRUISE_OVERRIDE_SPEED_CENTER_X,
-                CRUISE_OVERRIDE_SPEED_CENTER_Y,
-                CRUISE_OVERRIDE_SPEED_FONT_SIZE,
-                override_color,
-                (0, 0, 0),
-                2,
-                anchor="center",
-            )
+            if battery_layout:
+                self._draw_battery_cruise_target(state, override_text, override_color)
+            else:
+                override_label = state.cruise_override_label or ""
+                override_label_font_size = CRUISE_OVERRIDE_LABEL_FONT_SIZE * min(1.0, 8.0 / max(8, len(override_label)))
+                self._draw_text_with_stroke(
+                    override_label, CRUISE_OVERRIDE_SPEED_CENTER_X, CRUISE_OVERRIDE_LABEL_CENTER_Y,
+                    override_label_font_size, override_color, (0, 0, 0), 2, anchor="center",
+                )
+                self._draw_text_with_stroke(
+                    override_text, CRUISE_OVERRIDE_SPEED_CENTER_X, CRUISE_OVERRIDE_SPEED_CENTER_Y,
+                    CRUISE_OVERRIDE_SPEED_FONT_SIZE, override_color, (0, 0, 0), 2, anchor="center",
+                )
 
-        if state.speed_limit_kph is not None or state.navi_debug is not None:
+        road_limit = state.speed_limit_kph
+        if battery_layout:
+            # A vehicle speed limit may represent a camera. Preserve road and vehicle
+            # navigation values as separate items even when the cruise target is hidden.
+            road_limit = state.posted_speed_limit_kph
+            if road_limit is None:
+                navi_speed = state.navi_live.speed if state.navi_live is not None else None
+                if navi_speed is not None:
+                    road_limit = navi_speed.road_limit_kph
+                elif state.speed_limit_source == "n":
+                    road_limit = state.speed_limit_kph
+            vehicle_limit = state.speed_limit_kph if state.speed_limit_source == "v" else None
+            if vehicle_limit is not None and 0 < vehicle_limit <= 200:
+                ko = self.language == CLUSTER_LANGUAGE_KO
+                known_camera = state.camera_target_kph == vehicle_limit
+                if known_camera:
+                    label = "단속 안내" if ko else "Camera guidance"
+                else:
+                    label = "차량 안내" if ko else "Vehicle guidance"
+                limit = display_speed(vehicle_limit, self.is_metric)
+                self._draw_text_with_stroke(f"{label} {limit:.0f} {speed_unit(self.is_metric)}",
+                                            143, SPEED_LIMIT_SIGN_CENTER_Y, 22, VEHICLE_NAVI, (5, 9, 12), 2, cache=True)
+        if road_limit is not None or state.navi_debug is not None:
             center = rl.Vector2(SPEED_LIMIT_SIGN_CENTER_X, SPEED_LIMIT_SIGN_CENTER_Y)
             rl.draw_circle_v(center, SPEED_LIMIT_SIGN_RADIUS, rl_color(RED))
             rl.draw_circle_v(center, SPEED_LIMIT_SIGN_RADIUS - SPEED_LIMIT_SIGN_RING_WIDTH, rl_color(WHITE))
             limit_text = (
                 "--"
-                if state.speed_limit_kph is None
-                else str(int(round(display_speed(state.speed_limit_kph, self.is_metric))))
+                if road_limit is None
+                else str(int(round(display_speed(road_limit, self.is_metric))))
             )
             limit_font_size = 42 if len(limit_text) <= 2 else 36
             self._draw_text(
@@ -8623,7 +8676,8 @@ class ClusterUiRenderer:
                 anchor="center",
             )
 
-    def _draw_driving_mode_indicator(self, state: ClusterUiState) -> None:
+    def _draw_driving_mode_indicator(self, state: ClusterUiState, *, center_x: float = SPEED_DRIVING_MODE_CENTER_X,
+                                     center_y: float = SPEED_DRIVING_MODE_CENTER_Y) -> None:
         style = SPEED_DRIVING_MODE_STYLES.get(state.driving_mode)
         if style is None:
             return
@@ -8632,8 +8686,8 @@ class ClusterUiRenderer:
         font_size = SPEED_DRIVING_MODE_FONT_SIZE if self.language == CLUSTER_LANGUAGE_KO else 22.0
         self._draw_text_with_stroke(
             text,
-            SPEED_DRIVING_MODE_CENTER_X,
-            SPEED_DRIVING_MODE_CENTER_Y,
+            center_x,
+            center_y,
             font_size,
             color,
             (5, 9, 12),

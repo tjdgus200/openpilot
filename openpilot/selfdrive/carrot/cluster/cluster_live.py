@@ -20,7 +20,7 @@ from cluster_models import (
     NaviGuidanceImage,
     NaviTrafficLightInfo,
 )
-from cluster_navi import fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
+from cluster_navi import MAX_ROAD_LIMIT_KPH, fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
 from cluster_radar_roles import CAR_AGE_NS, CONTROL_AGE_NS, CUT_IN_AGE_NS, MODEL_AGE_NS, PLAN_AGE_NS, RADAR_AGE_NS
 from cluster_route_replay import RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
@@ -507,6 +507,20 @@ class OpenpilotLiveSource:
                     cruise_override_label, cruise_override_color_mode = deceleration_source_presentation(desired_source)
 
         now = time.monotonic()
+        posted_speed_limit_kph = None
+        camera_target_kph = None
+        if self._service_is_fresh("carrotMan", now, 1.0):
+            # Navigation timestamps travel on the comma's clock, including over Jetlink.
+            comma_now_ns = round(now * 1e9) + getattr(getattr(self, "sm", None), "source_monotonic_offset_ns", 0)
+            posted_stamp = safe_get(carrot_man, "postedSpeedLimitMonoTime", 0)
+            posted_limit = safe_get(carrot_man, "postedSpeedLimitKph", 0)
+            if (type(posted_limit) is int and 10 <= posted_limit <= MAX_ROAD_LIMIT_KPH
+                    and type(posted_stamp) is int and posted_stamp > 0 and 0 <= comma_now_ns - posted_stamp < 3_000_000_000):
+                posted_speed_limit_kph = posted_limit
+            if cruise_override_label in ("cam", "waze"):
+                target = safe_optional_float(carrot_man, "decelCameraTargetKph")
+                if target is not None and 0 < target < 200:
+                    camera_target_kph = target
         left_lane_probability = right_lane_probability = None
         deceleration_banner = None
         steering_warning = 0
@@ -596,6 +610,8 @@ class OpenpilotLiveSource:
             cruise_override_kph=cruise_override_kph,
             cruise_override_label=cruise_override_label,
             cruise_override_color_mode=cruise_override_color_mode,
+            camera_target_kph=camera_target_kph,
+            posted_speed_limit_kph=posted_speed_limit_kph,
         )
 
     def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool) -> ClusterAlert | None:

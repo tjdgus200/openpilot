@@ -1177,8 +1177,8 @@ def test_corner_radar_detail_mode_still_obeys_display_budget() -> None:
 def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, demand, side):
   renderer = object.__new__(ClusterUiRenderer)
   renderer._measure_text = lambda *_: (40, 20)
-  renderer._draw_text_with_stroke = lambda *_a, **_kw: None
-  tracks, fills = [], []
+  labels, tracks, fills = [], [], []
+  renderer._draw_text_with_stroke = lambda text, *_a, **_kw: labels.append(text)
   renderer._rounded_rect = lambda *args: tracks.append(args)
   monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *args: fills.append(args))
   state = _cluster_state(gear_text="D", cruise_display_state="off",
@@ -1186,6 +1186,7 @@ def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, dema
   renderer._draw_battery_speed(state, "72")
   if side is None:
     assert not tracks and not fills
+    assert not any(text.endswith("%") for text in labels)
     return
   x, y, width, height = tracks[0][:4]
   center = x + width // 2
@@ -1197,6 +1198,73 @@ def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, dema
     left, top, span, h = fills[0][:4]
     assert span == round(width / 2 * .35) and (top, h) == (y, height)
     assert (left + span if side < 0 else left) == center
+  label = "조향 요청" if kind == "angle" else "토크 요청"
+  assert labels[-1] == f"{label} {abs(demand):.0%}"
+
+
+@pytest.mark.parametrize("language, source, target, expected", [
+  ("ko", "cam", 100, ["과속 단속", "적용 105 km/h", "단속 목표 100 km/h"]),
+  ("en", "waze", None, ["External navigation", "Target 105 km/h"]),
+  ("en", "waze", 100, ["Speed camera", "Target 105 km/h", "Camera target 100 km/h"]),
+  ("en", "model", None, ["Model path", "Target 105 km/h"]),
+])
+def test_screen8_distinguishes_active_and_enforcement_targets(language, source, target, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.language = language
+  renderer._measure_text = lambda text, size, *_: (len(text) * size * .55, size)
+  labels = []
+  renderer._draw_text_with_stroke = lambda text, x, _y, size, *_a, **_kw: labels.append((text, x, size))
+  state = _cluster_state(cruise_override_label=source, camera_target_kph=target)
+  renderer._draw_battery_cruise_target(state, "105", (255, 255, 255))
+  assert [text for text, _, _ in labels] == expected
+  assert all(315 <= x and x + renderer._measure_text(text, size)[0] + 2 <= 495 for text, x, size in labels)
+
+
+@pytest.mark.parametrize("posted, navi_limit, legacy_source, camera, expected", [
+  (80, 70, "v", 60, ["단속 안내 60 km/h", "80"]),
+  (None, 70, "v", None, ["차량 안내 60 km/h", "70"]),
+  (None, None, "n", None, ["60"]),
+  (None, None, "v", None, ["차량 안내 60 km/h"]),
+])
+def test_screen8_preserves_separate_road_and_vehicle_guidance(monkeypatch, posted, navi_limit, legacy_source, camera, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = cluster_renderer.CLUSTER_SCREEN_MODE_BATTERY
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._draw_battery_speed = lambda *_: None
+  renderer._draw_driving_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_ev_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_tpms_status = lambda *_: None
+  labels = []
+  renderer._draw_text = lambda text, *_a, **_kw: labels.append(text)
+  renderer._draw_text_with_stroke = renderer._draw_text
+  monkeypatch.setattr(cluster_renderer.rl, "draw_circle_v", lambda *_: None)
+  navi_live = None if navi_limit is None else SimpleNamespace(speed=SimpleNamespace(road_limit_kph=navi_limit))
+  state = _cluster_state(speed_limit_kph=60, speed_limit_source=legacy_source,
+                         posted_speed_limit_kph=posted, navi_live=navi_live, camera_target_kph=camera)
+  renderer._draw_speed_block(state)
+
+  assert labels == expected
+
+
+def test_screen8_enlarged_readouts_clear_ip_footer(monkeypatch):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._measure_text = lambda text, size, *_: (len(text) * size * .5, size)
+  renderer._ellipsize_text = lambda text, *_: text
+  renderer._draw_actual_fps = lambda *_: None
+  labels, tracks = {}, []
+  renderer._draw_text_with_stroke = lambda text, x, y, size, _color, _ink, stroke, **_: labels.update({text: (y, size, stroke)})
+  renderer._rounded_rect = lambda *args: tracks.append(args)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *_: None)
+  state = _cluster_state(gear_text="D", cruise_kph=110.0, cruise_display_state="engaged", cruise_gap=4,
+                         steering_output_kind="angle", steering_output_normalized=1.)
+  renderer._draw_battery_speed(state, "105")
+  renderer._draw_git_status(None, "192.0.2.10")
+
+  assert [labels[text][1] for text in ("105", "km/h", "SET", "110", "D")] == [88, 27, 26, 38, 36]
+  assert tracks[0][2:4] == (208, 11)
+  ip_y, ip_size, ip_stroke = labels.pop("192.0.2.10")
+  assert max(y + size / 2 + stroke for y, size, stroke in labels.values()) + 4 <= ip_y - ip_size / 2 - ip_stroke
 
 
 def test_battery_speed_stale_cruise_off_and_imperial(monkeypatch):
