@@ -1168,3 +1168,52 @@ def test_corner_radar_detail_mode_still_obeys_display_budget() -> None:
 
   assert len(displayed) == cluster_scene.CORNER_RADAR_DISPLAY_POINT_LIMIT
   assert len({point.label for point in displayed}) == len(displayed)
+
+
+@pytest.mark.parametrize("kind,demand,side", [
+  ("angle", -.35, -1), ("angle", .35, 1), ("torque", .35, -1), ("torque", -.35, 1),
+  ("angle", 0., 0), ("torque", None, None), ("angle", float("nan"), None), (None, .5, None),
+])
+def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, demand, side):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer._measure_text = lambda *_: (40, 20)
+  renderer._draw_text_with_stroke = lambda *_a, **_kw: None
+  tracks, fills = [], []
+  renderer._rounded_rect = lambda *args: tracks.append(args)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *args: fills.append(args))
+  state = _cluster_state(gear_text="D", cruise_display_state="off",
+                         steering_output_kind=kind, steering_output_normalized=demand)
+  renderer._draw_battery_speed(state, "72")
+  if side is None:
+    assert not tracks and not fills
+    return
+  x, y, width, height = tracks[0][:4]
+  center = x + width // 2
+  assert fills[-1][0] <= center < fills[-1][0] + fills[-1][2]
+  if side == 0:
+    assert len(fills) == 1
+  else:
+    assert len(fills) == 2
+    left, top, span, h = fills[0][:4]
+    assert span == round(width / 2 * .35) and (top, h) == (y, height)
+    assert (left + span if side < 0 else left) == center
+
+
+def test_battery_speed_stale_cruise_off_and_imperial(monkeypatch):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.is_metric = False
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._measure_text = lambda *_: (40, 20)
+  labels = []
+  renderer._draw_text_with_stroke = lambda text, *_a, **_kw: labels.append(text)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *_: None)
+  state = _cluster_state(gear_text="D", cruise_kph=80., cruise_display_state="engaged",
+                         steering_output_kind=None, steering_output_normalized=None)
+  renderer._draw_battery_speed(state, None)
+  assert labels == ["--"]
+  labels.clear()
+  renderer._draw_battery_speed(replace(state, cruise_display_state="off"), "45")
+  assert labels == ["45", "mph", "D"]
+  labels.clear()
+  renderer._draw_battery_speed(state, "45")
+  assert labels == ["45", "mph", "SET", "50", "D"]

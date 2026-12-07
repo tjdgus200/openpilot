@@ -101,6 +101,7 @@ class RemoteSubMaster:
     self.generations = {}
     self.last_received = 0.
     self.source_monotonic_offset_ns = 0
+    self._navi_lane_hud_times = {}
     self.label_radar = None
     if 'liveTracks' in services and os.environ.get('PV5_RADAR_LABELS') == '1':
       from hud_track_classes import HUD_RADAR
@@ -147,10 +148,34 @@ class RemoteSubMaster:
         if reader.which() != name:
           raise ValueError('display service identity mismatch')
         self.data[name] = reader.as_builder()
+      if name == 'carrotNavi':
+        self._rebase_navi_lane_hud_times(self.data[name].carrotNavi, round(value['sent'] * 1e9))
       if name == 'liveTracks' and self.label_radar is not None:
         self.label_radar.observe(self.data[name])
       self.generations[name] = mono
       self.updated[name] = True
+
+  def _rebase_navi_lane_hud_times(self, navi, source_sent_ns):
+    previous = self._navi_lane_hud_times
+    self._navi_lane_hud_times = {}
+    if not navi.connected:
+      return
+    # Navigation status can cancel the lane guidance, so place it on the
+    # same clock before comparing the freshness of these records.
+    for item in (navi.laneCurrent, *navi.laneAhead, navi.navigationStatus):
+      meta = item.meta
+      if not meta.present:
+        continue
+      source_ns = meta.receivedMonoTimeNanos
+      key = (navi.sessionId, source_ns)
+      # New cereal publications can carry the same source record. Freeze its
+      # local timestamp so relay timing changes cannot extend its lifetime.
+      local_ns = previous.get(key, source_ns - self.source_monotonic_offset_ns)
+      if not 0 < source_ns <= source_sent_ns or local_ns <= 0:
+        meta.present = False
+        continue
+      meta.receivedMonoTimeNanos = local_ns
+      self._navi_lane_hud_times[key] = local_ns
 
 
 def main():

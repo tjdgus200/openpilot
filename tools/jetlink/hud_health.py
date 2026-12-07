@@ -282,6 +282,12 @@ class HealthRenderer(ClusterUiRenderer):
       trip = ('주행거리  ' if ko else 'Trip  ') + format_trip_distance(report.distance_m, self.is_metric)
       self._draw_text(trip, x + 640, 188, 17, self._current_theme().text)
 
+  def _draw_hud_lane_navigation(self, state):
+    self._battery_driving_layout = True
+    if getattr(self, '_vehicle_data_current', False):
+      super()._draw_hud_lane_navigation(state)
+    self._draw_host_telemetry(NAVI_LIVE_PANEL_X - 112, 86)
+
   def _draw_steering_output_block(self, state):
     x = SIDE_GAUGE_LEFT_CENTER_X + (SIDE_GAUGE_COLUMN_GAP - 4) / 2
     self._draw_host_telemetry(x, 28)
@@ -379,6 +385,7 @@ class HealthRenderer(ClusterUiRenderer):
     self._lane_departure_alpha = self._lane_departure_pulse.update(lane_departure, lane_departure, now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
+    self._battery_driving_layout = False
     battery = remote_panel(snapshot, now)
     vehicle_current = self._vehicle_data_current and vehicle_motion_fresh(snapshot, now)
     self._pv5_hud_gear = getattr(state, 'pv5_hud_gear', None) if vehicle_current else None
@@ -470,6 +477,8 @@ class HealthRenderer(ClusterUiRenderer):
       return super()._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
     # A disconnected dashboard is visible, but a default/stale 0 is not a
     # measured stationary vehicle. Hide gear/cruise values in this block too.
+    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
+      return self._draw_battery_speed(state, None)
     self._draw_speed_panel_bg()
     self._draw_text_with_stroke('--', SPEED_VALUE_CENTER_X, SPEED_VALUE_CENTER_Y,
                                 SPEED_VALUE_FONT_SIZE, UNKNOWN, (0, 0, 0), 3, anchor='center')
@@ -595,8 +604,11 @@ class HealthRenderer(ClusterUiRenderer):
         right_margin = 208 if self._panel_swap_active() else 24
         segments = inference_segments(self._host_metrics(), comma_ms=comma_ms, comma_drops=comma_drops, include_comma=True)
         divider = next(i for i, (text, _) in enumerate(segments) if text == ' | ')
-        self._draw_runtime_line(segments[:divider], DESIGN_WIDTH - right_margin, 28, 520, 18, 'infer')
-        self._draw_runtime_line(segments[divider+1:], DESIGN_WIDTH - right_margin, 51, 520, 18, 'comma-infer')
+        timing_right = DESIGN_WIDTH - right_margin
+        if getattr(self, '_battery_driving_layout', False):
+          timing_right = self._information_panel_x(NAVI_LIVE_PANEL_X) + NAVI_LIVE_PANEL_W - 16
+        self._draw_runtime_line(segments[:divider], timing_right, 28, 520, 18, 'infer')
+        self._draw_runtime_line(segments[divider+1:], timing_right, 51, 520, 18, 'comma-infer')
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))
         self._draw_text(self._ellipsize_text(message, 22, DESIGN_WIDTH - 40),
