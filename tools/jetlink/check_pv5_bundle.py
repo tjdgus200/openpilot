@@ -433,7 +433,12 @@ try:
   draw_plain_text(text,*args,**kwargs)
  ui._draw_text=capture_plain_text
  ui.render_to_file(replace(state,driving_notices=notices),popup_path)
- assert any('차선 보정' in text or 'Edge ' in text for text in texts)
+ edge_label = any('차선 보정' in text or 'Edge ' in text for text in texts)
+ if hasattr(ui, '_draw_battery_speed'):
+  assert not edge_label
+  assert 'D' in texts or 'km/h' in texts
+ else:
+  assert edge_label
  assert not any('중앙 보정' in text for text in texts)
  assert DRIVING_NOTICE_TEXT['laneChange'] in texts and DRIVING_NOTICE_TEXT['cutin'] not in texts
  ui._popup_slide.reset()

@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-trip-soc-flip-flop-20261206-4df14b53-944f3f",
-  "source_commit": "4df14b53448b32cda50d9f2aebff3aaf05cdf89a",
+  "profile": "jetson-pv5-hud8-layout-flip-flop-20261207-a32b3128-804218",
+  "source_commit": "a32b3128a84beb8c80d1dcc90a59a31b237e0619",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trip-soc-flip-flop-20261206-4df14b53-944f3f/host.tar.gz",
-    "sha256": "944f3ff1967825c0d9cfca81fd3ff1da52920bb8a53b4088d2e64b269853d95d",
-    "size": 70362666
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud8-layout-flip-flop-20261207-a32b3128-804218/host.tar.gz",
+    "size": 70373087,
+    "sha256": "80421804d2316943a927e45d18d15178f5618b1431d2b88217227b2578c4b9f7"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",

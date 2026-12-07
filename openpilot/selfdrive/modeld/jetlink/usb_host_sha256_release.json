@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-trip-soc-n16-20261206-b529a2f3-307ee4",
-  "source_commit": "b529a2f381cebc389b06750606e0230678019cf7",
+  "profile": "jetson-pv5-hud8-layout-n16-20261207-370617a7-3ebd92",
+  "source_commit": "370617a7929c3271dfd99fffadec1a8f7d8c25b0",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trip-soc-n16-20261206-b529a2f3-307ee4/host.tar.gz",
-    "sha256": "307ee47a4015f80acf71bedc85e9485cdb384d2889b7871c8c5c714d40334a8c",
-    "size": 70362660
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud8-layout-n16-20261207-370617a7-3ebd92/host.tar.gz",
+    "size": 70373225,
+    "sha256": "3ebd927d20d558f64ba4f928719f2cf3f1fc71ce2f69ea04bb0329c4e3489b65"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",
