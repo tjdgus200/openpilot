@@ -7,8 +7,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cluster"))
 
 from cluster_live import standby_state
-from cluster_models import NaviGuidanceInfo, NaviItemMeta, NaviLiveState, NaviRouteInfo, NaviSpeedInfo, NaviStatusInfo, NaviVehicleInfo
-from cluster_nav_drive import NaviPositionProgress, navigation_for_display, road_warning, route_progress
+from cluster_models import DetectedVehicle, NaviGuidanceInfo, NaviItemMeta, NaviLiveState, NaviRouteInfo, NaviSpeedInfo, NaviStatusInfo, NaviVehicleInfo
+from cluster_nav_drive import NaviPositionProgress, _display_lead, navigation_for_display, road_warning, route_progress
 
 
 def _state(now, speed_kph=72.0, *, active=True, off_route=False, latitude=37.51, session_id="trip", virtual=False):
@@ -94,3 +94,13 @@ def test_neutral_route_progress_requires_consistent_remaining_distance():
     assert route_progress(route) == pytest.approx(0.6)
     assert route_progress(replace(route, remaining_distance_m=0)) is None
     assert route_progress(replace(route, remaining_distance_m=route.total_distance_m + 1)) is None
+
+
+def test_lead_text_matches_the_highlighted_car_when_another_car_is_closer():
+    lead = DetectedVehicle('L1', 14.0, 0.0, 'radarState', primary=True, followed=True)
+    cutin = DetectedVehicle('L2', 9.0, 2.1, 'radarState', primary=True, cut_in_stage='confirmed')
+    state = replace(standby_state(), detected_vehicles=(cutin, lead))
+    assert _display_lead(state) is lead
+    selected = replace(cutin, followed=True)
+    assert _display_lead(replace(state, hud_track_vehicles=(replace(lead, followed=False), selected))) is selected
+    assert _display_lead(replace(state, hud_track_vehicles=())) is None

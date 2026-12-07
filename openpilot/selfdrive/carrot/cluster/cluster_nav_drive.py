@@ -112,6 +112,12 @@ def _speed_text(kph, metric):
     return str(round(display_speed(kph, metric)))
 
 
+def _display_lead(state):
+    vehicles = state.hud_track_vehicles if state.hud_track_vehicles is not None else state.detected_vehicles
+    return min((obj for obj in vehicles if (obj.followed or obj.primary) and 0 < obj.longitudinal_m < math.inf),
+               key=lambda obj: (not obj.followed, obj.label != "L1", obj.longitudinal_m), default=None)
+
+
 def _draw_vehicle_info(renderer, state, current, theme):
     white, muted = theme.text, theme.muted
     ko = renderer.language == "ko"
@@ -129,8 +135,7 @@ def _draw_vehicle_info(renderer, state, current, theme):
             renderer._draw_text(candidate, 63 + 45 * index, 230, 33, white if candidate == gear else muted, anchor="center")
     elif gear:
         renderer._draw_text(gear, 53, 230, 30, white)
-    lead = min((obj for obj in state.detected_vehicles if obj.primary and 0 < obj.longitudinal_m < math.inf),
-               key=lambda obj: obj.longitudinal_m, default=None) if current else None
+    lead = _display_lead(state) if current else None
     if lead is not None:
         lead_text = ("앞차 " if ko else "Lead ") + renderer._format_navi_distance(lead.longitudinal_m)
         if lead.absolute_speed_kph is not None and 0 <= lead.absolute_speed_kph < math.inf:
@@ -182,9 +187,7 @@ def _draw_lane_strip(renderer, lane, theme):
         tile_width = lane_width - 5
         renderer._rounded_rect(cx - tile_width / 2, 29, tile_width, 64, tile_width,
                                (39, 102, 231) if highlight else theme.faint)
-        scale = min(1.18, tile_width / 32)
-        renderer._draw_hud_lane_arrows(shown & ~highlight, cx, 62, scale, theme.muted, rounded_uturn=True)
-        renderer._draw_hud_lane_arrows(highlight, cx, 62, scale, (250, 252, 255), rounded_uturn=True)
+        renderer._draw_hud_lane_chip_arrows(shown, highlight, cx, 62, tile_width, theme.muted)
     renderer._draw_text(distance, RIGHT - 23, 62, 29, theme.text, anchor="right")
 
 

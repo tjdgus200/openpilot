@@ -304,13 +304,14 @@ def test_live_longitudinal_plan_passes_service_validity():
   source = object.__new__(OpenpilotLiveSource)
   source.sm = {"longitudinalPlan": SimpleNamespace(myDrivingMode=2)}
   source.parser = SimpleNamespace(
+    hud_track_roles=SimpleNamespace(observe=lambda *args: calls.append(args)),
     _update_longitudinal_plan=lambda data, valid: calls.append((data, valid)),
   )
   source._service_valid = lambda service: service != "longitudinalPlan"
 
   source._apply_service_update("longitudinalPlan", 12.5)
 
-  assert calls == [(source.sm["longitudinalPlan"], False)]
+  assert calls == [("longitudinalPlan", source.sm["longitudinalPlan"], 0), (source.sm["longitudinalPlan"], False)]
 
 
 def test_controls_active_lane_line_reaches_cluster_state():

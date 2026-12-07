@@ -54,6 +54,89 @@ def test_publisher_does_not_replay_stale_or_duplicate_snapshots(tmp_path, monkey
   assert publisher.packet() is None
 
 
+def test_hud_radar_reader_caps_nonblocking_reads_and_clears_optional_records():
+  from collections import deque
+  from hud_radar_source import HudRadarSource
+  from openpilot.cereal import log
+
+  queue = deque(log.Event.new_message(valid=True, logMonoTime=10_000_000_000 + i * 50_000_000,
+      radarState={'mdMonoTime': 9_990_000_000 + i * 50_000_000}).as_reader() for i in range(10))
+  calls = []
+
+  def receive(**opts):
+    assert opts == {'non_blocking': True}
+    calls.append(True)
+    return queue.popleft() if queue else None
+
+  messaging = SimpleNamespace(
+    sub_sock=lambda name, **opts: SimpleNamespace(receive=receive),
+    log_from_bytes=lambda value: value,
+    new_message=lambda name: log.Event.new_message(**{name: {}}),
+  )
+  source = HudRadarSource(messaging)
+  sm = SimpleNamespace(data={}, recv_time={}, logMonoTime={}, valid={}, alive={}, updated={})
+  source.update(sm, 10.36, record=True)
+  assert len(calls) == 8 and len(queue) == 2 and len(source.history.records) == 8
+  assert sm.logMonoTime['radarState'] == 10_350_000_000 and sm.recv_time['radarState'] == 10.35
+  source.update(sm, 10.46, record=False)
+  assert not source.history.records and sm.logMonoTime['radarState'] == 10_450_000_000
+  queue.append(log.Event.new_message(valid=True, logMonoTime=10_500_000_000, radarState={}).as_reader())
+  source.update(sm, 15., record=True)
+  assert not sm.alive['radarState'] and not sm.valid['radarState'] and not sm.updated['radarState']
+  assert sm.recv_time['radarState'] == 10.45
+  source.close()
+  assert source.socket is None
+
+
+def test_hud_queue_wait_is_carried_without_rebasing_the_snapshot(monkeypatch):
+  import hud
+
+  source = {'sent': 15., 'hud_role_wait_ns': 0,
+            'valid': {}, 'alive': {}, 'received': {}, 'mono': {}, 'events': {}}
+  raw = p.encode_snapshot(source)
+  delayed = json.loads(p.age_warning_packet(raw, 15.25))
+  assert delayed['sent'] == 15. and delayed['hud_role_wait_ns'] == 250_000_000
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: (25., delayed))
+  remote = hud.RemoteSubMaster([])
+  remote.update()
+  assert 25_000_000_000 + remote.source_monotonic_offset_ns + remote.hud_role_wait_ns == 15_250_000_000
+  assert 'hud_role_wait_ns' not in json.loads(p.age_warning_packet(p.encode_snapshot({'sent': 15.}), 15.25))
+
+
+def test_optional_source_can_clock_does_not_refresh_oem_blindspot(monkeypatch):
+  import hud
+  from cluster_radar_roles import oem_bsd_observation
+  from openpilot.cereal import log
+
+  name = 'carState'
+  event = log.Event.new_message(valid=True, logMonoTime=100_000_000_000, carState={
+    'canValid': True, 'canTimeout': False, 'leftBlindspot': True, 'leftBlindspotOnnx': True,
+    'pv5OemBlindspotValid': True, 'pv5OemBlindspotRight': True, 'pv5OemBlindspotMonoTime': 104_990_000_000,
+  })
+  record = {'sent': 100., 'source_can_offset_ns': 5_000_000_000, 'valid': {name: True}, 'alive': {name: True},
+            'received': {name: 100.}, 'mono': {name: event.logMonoTime},
+            'events': {name: base64.b64encode(event.to_bytes()).decode()}}
+  remote = hud.RemoteSubMaster([name])
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: (20., record))
+  remote.update()
+  assert remote.generations[name] == event.logMonoTime
+  can_now = 20_000_000_000 + remote.source_monotonic_offset_ns + remote.source_can_offset_ns
+  assert oem_bsd_observation(remote[name], can_now) == (False, True, 140_000_000)
+  assert oem_bsd_observation(remote[name], can_now + 140_000_000) == (False, False, 0)
+
+  record.pop('source_can_offset_ns')
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: (20.1, record))
+  remote.update()
+  assert remote.source_can_offset_ns is None
+
+  record['source_can_offset_ns'] = 5_000_000_000
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: (20.2, record))
+  remote.update()
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
+  remote.update()
+  assert remote.source_can_offset_ns is None and not remote.alive[name]
+
+
 def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(monkeypatch):
   import hud
   from openpilot.cereal import log

@@ -70,6 +70,7 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
     ClusterTheme,
     DESIGN_HEIGHT,
+    DEFAULT_LANE_WIDTH_M,
     DESIGN_WIDTH,
     EGO_FORWARD_M,
     GREEN,
@@ -113,6 +114,7 @@ from cluster_models import (
     TripReportState,
 )
 from cluster_scene import (
+    DRIVING_BSD_COLOR,
     ClusterScene,
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
@@ -166,6 +168,8 @@ CAMERA_BACKGROUND_X = 0.0
 CAMERA_BACKGROUND_Y = 0.0
 CAMERA_BACKGROUND_W = NAVI_LIVE_PANEL_X
 CAMERA_BACKGROUND_H = DESIGN_HEIGHT
+BSD_MIN_VISIBLE_HEIGHT_PX = 8.0
+BSD_EDGE_TAB_HEIGHT_PX = 10.0
 HUD_LANE_ARROW_PATHS = {
     LANE_UTURN: (((0.0, 10.0), (0.0, -9.0), (-10.0, -9.0), (-10.0, -2.0)),
                  ((-14.0, -6.0), (-10.0, -2.0), (-6.0, -6.0))),
@@ -763,10 +767,46 @@ def vehicle_distance_label(vehicle: VehicleBox, is_metric: bool = True) -> str:
 
 COMPACT_WIDTH_SCALE = .68
 COMPACT_LENGTH_SCALE = .64
+CAMERA_TRAFFIC_BODY_MAX_WIDTH_PX = 52.0
+CAMERA_TRAFFIC_BODY_MAX_HEIGHT_PX = 32.0
 ROAD_VEHICLE_CLASS_IDS = frozenset((2, 5, 7))  # COCO car, bus, truck.
 ROAD_VEHICLE_BOX_SOURCES = frozenset((
     "radarState", "modelV2", "modelV2.leadsV3", "carState", "cornerRadar", "CAN 0x162", "CAN 0x1ea",
+    "radarPoint", "liveTracks",
 ))
+
+
+TRAFFIC_BODY_NEUTRAL = (123, 139, 156)
+TRAFFIC_BODY_FOLLOWED = (62, 170, 255)
+TRAFFIC_BODY_RISK = (176, 132, 77)
+TRAFFIC_BODY_CAUTION = (255, 145, 58)
+TRAFFIC_BODY_CRITICAL = (255, 68, 66)
+
+
+def road_vehicle_box(vehicle: VehicleBox, ident: int | None) -> bool:
+    if ident is not None:
+        return ident in ROAD_VEHICLE_CLASS_IDS
+    distance = vehicle.longitudinal_m
+    return (vehicle_source_base(vehicle.source) in ROAD_VEHICLE_BOX_SOURCES
+            and distance is not None and math.isfinite(distance) and distance != 0.0)
+
+
+def traffic_vehicle_body_color(obj: VehicleBox | RadarPointMarker) -> tuple[int, int, int]:
+    if obj.traffic_caution == "critical":
+        return TRAFFIC_BODY_CRITICAL
+    if obj.traffic_caution == "caution" or obj.cut_in_stage == "confirmed":
+        return TRAFFIC_BODY_CAUTION
+    if obj.followed:
+        return TRAFFIC_BODY_FOLLOWED
+    if obj.cut_in_stage == "risk":
+        return TRAFFIC_BODY_RISK
+    return TRAFFIC_BODY_NEUTRAL
+
+
+def traffic_vehicle_label_color(body: tuple[int, int, int], dark: bool) -> tuple[int, int, int]:
+    if dark:
+        return tuple(round(channel * .56 + 255 * .44) for channel in body)
+    return tuple(round(channel * .52) for channel in body)
 
 
 def compact_vehicle_marker(vehicle: VehicleBox) -> bool:
@@ -1762,7 +1802,9 @@ class ClusterUiRenderer:
     ) -> ClusterScene:
         labeled_front_points = self.hud_labeled_radar_points
         shared_world = self._uses_driving_world_meshes(state)
-        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points, shared_world)
+        show_track_roles = self._uses_traffic_vehicle_bodies()
+        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points,
+                     shared_world, show_track_roles)
         if self._scene_cache is not None and cache_key == self._scene_cache_key:
             return self._scene_cache
         scene = build_cluster_scene(
@@ -1772,6 +1814,7 @@ class ClusterUiRenderer:
             theme=theme,
             labeled_front_points=labeled_front_points,
             show_road_surface=shared_world,
+            show_track_roles=show_track_roles,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -2190,12 +2233,17 @@ class ClusterUiRenderer:
         radar_info_mode: int,
         metric_labels: list[VehicleMetricLabel] | None = None,
     ) -> None:
-        self._draw_camera_overlay_vehicle_frame(vehicle, projection, scene_shift_x_m, radar_info_mode, metric_labels)
+        ident = (self.hud_track_classes or {}).get(vehicle.front_track_id)
+        body_only = self._uses_traffic_vehicle_bodies() and road_vehicle_box(vehicle, ident)
+        self._draw_camera_overlay_vehicle_frame(vehicle, projection, scene_shift_x_m, radar_info_mode, metric_labels,
+                                                body_only=body_only)
 
     @staticmethod
     def _camera_overlay_vehicle_draw_key(vehicle: VehicleBox) -> tuple[int, float]:
         label = vehicle.label.upper()
-        if vehicle.primary or label.startswith("L1"):
+        if vehicle.followed:
+            priority = 6
+        elif vehicle.primary or label.startswith("L1"):
             priority = 5
         elif vehicle.cut_in or label.startswith("L2") or "CUT-IN" in label:
             priority = 4
@@ -2279,6 +2327,8 @@ class ClusterUiRenderer:
         scene_shift_x_m: float,
         radar_info_mode: int,
         metric_labels: list[VehicleMetricLabel] | None = None,
+        *,
+        body_only: bool = False,
     ) -> None:
         base = Vec3(vehicle.center.x, vehicle.center.y + RADAR_TO_CAMERA_M + VEHICLE_LENGTH_M,
                     CAMERA_OVERLAY_VEHICLE_ROAD_HEIGHT_M)
@@ -2287,7 +2337,7 @@ class ClusterUiRenderer:
             return
         half_width_m = max(0.6, vehicle.width_m * 0.58)
         height_m = max(0.8, vehicle.height_m * 1.12)
-        tile = self._track_icon_tile(vehicle, base.x + scene_shift_x_m, base.y - EGO_FORWARD_M)
+        tile = None if body_only else self._track_icon_tile(vehicle, base.x + scene_shift_x_m, base.y - EGO_FORWARD_M)
         frame = self._camera_overlay_track_frame(base, half_width_m, height_m, projection, scene_shift_x_m,
                                                  perspective=tile is not None)
         if frame is None:
@@ -2301,10 +2351,13 @@ class ClusterUiRenderer:
         _fill_base, _side_base, ring_base = camera_overlay_vehicle_coin_colors(vehicle, lead_one, lead_two)
         ring_alpha = int(180 + 65 * confidence)
         icon_span = None
-        if tile is not None:
+        if body_only:
+            body = traffic_vehicle_body_color(vehicle)
+            icon_span = self._draw_camera_vehicle_body(vehicle, center, frame, body)
+        elif tile is not None:
             icon_span = self._draw_camera_track_icon(tile, center, frame, projection.dest,
                                                     rl_color(ring_base) if emphasized else rl.WHITE)
-        if icon_span is None:
+        if not body_only and icon_span is None:
             if tile is not None:
                 frame = self._camera_overlay_track_frame(base, half_width_m, height_m, projection, scene_shift_x_m)
                 if frame is None:
@@ -2317,7 +2370,10 @@ class ClusterUiRenderer:
         label = self._vehicle_overlay_label(vehicle, radar_info_mode, stacked=icon_span is not None)
         if label:
             label_size = LEAD_ONE_DISTANCE_FONT_SIZE if vehicle_has_lead_one_metrics(vehicle) else 17 if emphasized else 15
-            label_color = (*ring_base[:3], 255 if vehicle.primary or vehicle.cut_in else 230)
+            if body_only:
+                label_color = (*traffic_vehicle_label_color(body, dark=True), 255)
+            else:
+                label_color = (*ring_base[:3], 255 if vehicle.primary or vehicle.cut_in else 230)
             if icon_span is not None:
                 top, bottom = icon_span
                 parts = label.splitlines()
@@ -2338,6 +2394,30 @@ class ClusterUiRenderer:
                 ))
             else:
                 metric_labels.append(metric)
+
+    @staticmethod
+    def _draw_camera_vehicle_body(obj: VehicleBox | RadarPointMarker, ground, frame, body):
+        # Keep vehicles legible while limiting their coverage of the live image.
+        width = min(frame.width, frame.height * 1.58, CAMERA_TRAFFIC_BODY_MAX_WIDTH_PX)
+        height = min(width * .65, frame.height, CAMERA_TRAFFIC_BODY_MAX_HEIGHT_PX)
+        x = clamp(ground[0], frame.x + width * .5, frame.x + frame.width - width * .5)
+        bottom = clamp(ground[1], frame.y + height, frame.y + frame.height)
+        top = bottom - height
+        shoulder = bottom - height * .43
+        left, right = x - width * .5, x + width * .5
+        roof_left, roof_right = x - width * .32, x + width * .32
+        alpha = 220 if obj.followed or obj.cut_in_stage or obj.traffic_caution else 160
+
+        def quad(a, b, c, d, color):
+            p0, p1, p2, p3 = (rl.Vector2(*point) for point in (a, b, c, d))
+            tint = rl_color(color, alpha)
+            rl.draw_triangle(p0, p1, p2, tint)
+            rl.draw_triangle(p0, p2, p3, tint)
+
+        quad((roof_left, top), (left, shoulder), (right, shoulder), (roof_right, top),
+             tuple(round(.74 * channel) for channel in body))
+        quad((left, shoulder), (left, bottom), (right, bottom), (right, shoulder), body)
+        return top, bottom
 
     hud_track_classes: dict[int, int] | None = None
     hud_labeled_radar_points: tuple[RadarPoint, ...] = ()
@@ -2376,15 +2456,20 @@ class ClusterUiRenderer:
         rl.draw_texture_pro(self._track_texture, tile.source, dest, rl.Vector2(0, 0), 0., tint)
         return y + top * scale, y + bottom * scale
 
-    def _draw_world_track_model(self, model, obj, tint):
+    def _draw_world_track_model(self, model, obj, tint, *, scale=None):
         fx, fy = track_forward(obj)
         yaw = math.degrees(math.atan2(-fx, fy))
+        scale = track_world_scale(obj) if scale is None else scale
         rl.draw_model_ex(model, rl.Vector3(obj.center.x, obj.center.y, .035), rl.Vector3(0, 0, 1),
-                         yaw, rl.Vector3(*track_world_scale(obj)), tint)
+                         yaw, rl.Vector3(*scale), tint)
 
-    def _track_label_height(self, obj, fallback):
+    def _track_label_height(self, obj, fallback, traffic_lane_width_m=None):
+        ident = (self.hud_track_classes or {}).get(obj.front_track_id)
+        if traffic_lane_width_m is not None:
+            is_vehicle = road_vehicle_box(obj, ident) if isinstance(obj, VehicleBox) else ident in ROAD_VEHICLE_CLASS_IDS
+            if is_vehicle:
+                return .035 + self._traffic_vehicle_dimensions(obj, ident, traffic_lane_width_m)[2]
         if self._track_models and self.hud_track_classes:
-            ident = self.hud_track_classes.get(obj.front_track_id)
             if ident in self._track_models:
                 from cluster_track_models import TRACK_SIZE_M
                 return .035 + TRACK_SIZE_M[ident][2] * track_world_scale(obj)[2]
@@ -2414,14 +2499,28 @@ class ClusterUiRenderer:
         screen = self._camera_overlay_screen_xy(camera_point, projection, scene_shift_x_m)
         if screen is None:
             return
-        tile = self._track_icon_tile(point, camera_point.x + scene_shift_x_m, camera_point.y - EGO_FORWARD_M)
         icon_span = None
-        if tile is not None:
+        ident = (self.hud_track_classes or {}).get(point.front_track_id)
+        body_only = self._uses_traffic_vehicle_bodies() and ident in ROAD_VEHICLE_CLASS_IDS
+        tile = None if body_only else self._track_icon_tile(
+            point, camera_point.x + scene_shift_x_m, camera_point.y - EGO_FORWARD_M,
+        )
+        label_color = WHITE
+        if body_only:
+            from cluster_track_models import TRACK_SIZE_M
+
+            body = traffic_vehicle_body_color(point)
+            label_color = traffic_vehicle_label_color(body, dark=True)
+            width, _, height = TRACK_SIZE_M[ident]
+            frame = self._camera_overlay_track_frame(camera_point, width * .5, height, projection, scene_shift_x_m)
+            if frame is not None:
+                icon_span = self._draw_camera_vehicle_body(point, screen, frame, body)
+        elif tile is not None:
             frame = self._camera_overlay_track_frame(camera_point, tile.half_width_m, tile.height_m,
                                                      projection, scene_shift_x_m, perspective=True)
             if frame is not None:
                 icon_span = self._draw_camera_track_icon(tile, screen, frame, projection.dest, rl.WHITE)
-        if icon_span is None:
+        if not body_only and icon_span is None:
             radius = max(2.5, min(5.0, 40.0 / max(6.0, abs(point.longitudinal_m))))
             marker = rl.Rectangle(screen[0] - radius, screen[1] - radius, radius * 2.0, radius * 2.0)
             rl.draw_rectangle_rec(marker, rl_color(point.color, 225))
@@ -2440,7 +2539,7 @@ class ClusterUiRenderer:
                 screen[0],
                 icon_span[0] - 10.0 if icon_span is not None else screen[1] - 16.0,
                 15,
-                (*WHITE[:3], 220),
+                (*label_color[:3], 220),
                 anchor="center",
             )
 
@@ -3342,9 +3441,12 @@ class ClusterUiRenderer:
             data[index] = int(value)
         return data
 
+    def _uses_traffic_vehicle_bodies(self) -> bool:
+        return getattr(self, "screen_mode", None) in (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_NAV_DRIVE)
+
     def _uses_driving_world_meshes(self, state: ClusterUiState) -> bool:
         return (
-            getattr(self, "screen_mode", None) in (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_NAV_DRIVE)
+            self._uses_traffic_vehicle_bodies()
             and state.onroad
             and not state.surround_view_active
             and state.pv5_hud_gear not in ("P", "R")
@@ -3355,6 +3457,7 @@ class ClusterUiRenderer:
     def _draw_scene(self, scene: ClusterScene, state: ClusterUiState) -> None:
         fovy = scene.camera.fovy_deg
         shared_world = self._uses_driving_world_meshes(state)
+        traffic_lane_width_m = (state.lane_width_m or DEFAULT_LANE_WIDTH_M) if shared_world else None
         nav_drive = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
         if nav_drive:
             zoom = getattr(self, "nav_drive_scale", 1.0)
@@ -3405,19 +3508,22 @@ class ClusterUiRenderer:
             for point in scene.radar_points:
                 ident = classes.get(point.front_track_id)
                 style = models.get(ident)
-                if style is None:
-                    self._draw_radar_point(point)
-                elif shared_world and self._vehicle_model is not None and ident in ROAD_VEHICLE_CLASS_IDS:
-                    scale = self._classified_vehicle_dimensions(point, ident)
+                if shared_world and ident in ROAD_VEHICLE_CLASS_IDS:
+                    dimensions = self._traffic_vehicle_dimensions(point, ident, traffic_lane_width_m)
                     fx, fy = track_forward(point)
-                    self._draw_shared_vehicle_mesh(point.center, fx, fy, scale, rl.WHITE)
-                else:
+                    confidence = point.probability if point.probability is not None else .7
+                    self._draw_footprint_shadow(point.center, fx, fy, dimensions, confidence)
+                    self._draw_traffic_vehicle(point, dimensions, style, ident)
+                elif style is not None:
                     self._draw_world_track_model(style, point, rl.WHITE)
+                else:
+                    self._draw_radar_point(point)
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
             for vehicle in scene.vehicles:
                 ident = classes.get(vehicle.front_track_id)
-                self._draw_scene_vehicle(vehicle, ident, models.get(ident), shared_world)
+                self._draw_scene_vehicle(vehicle, ident, models.get(ident), shared_world,
+                                         traffic_lane_width_m or DEFAULT_LANE_WIDTH_M)
             self._profile_add("draw_scene.vehicles", profile_stage)
         finally:
             rl.rl_pop_matrix()
@@ -3426,6 +3532,9 @@ class ClusterUiRenderer:
         self._profile_add("draw_scene.end_mode_3d", profile_stage)
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(0, 0, self.width, self.height)
+        if shared_world:
+            self._draw_bsd_edge_tabs(scene, camera, int(round(scene_offset_x)))
+        if abs(scene_offset_x) > 0.001:
             rl.rl_push_matrix()
             rl.rl_translatef(scene_offset_x, 0.0, 0.0)
         try:
@@ -3435,6 +3544,7 @@ class ClusterUiRenderer:
                 camera,
                 scene.scene_shift_x_m,
                 state.radar_info_mode,
+                traffic_lane_width_m=traffic_lane_width_m,
             )
             self._profile_add("draw_scene.radar_labels", profile_stage)
             profile_stage = self._profile_start()
@@ -3444,11 +3554,60 @@ class ClusterUiRenderer:
                 scene.scene_shift_x_m,
                 state.radar_info_mode,
                 state.radar_source_color_mode,
+                traffic_lane_width_m=traffic_lane_width_m,
             )
             self._profile_add("draw_scene.vehicle_badges", profile_stage)
         finally:
             if abs(scene_offset_x) > 0.001:
                 rl.rl_pop_matrix()
+
+    def _draw_bsd_edge_tabs(self, scene: ClusterScene, camera, viewport_offset_x: int) -> None:
+        # Preserve the world-space warning. At close zoom, a thin tab shows
+        # where its adjacent-lane strip exits the bottom of the screen.
+        if self.screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
+            scale_x = self.width / DESIGN_WIDTH
+            panel_left = self._driving_panel_offset_design_x() * scale_x
+            panel_right = panel_left + CAMERA_BACKGROUND_W * scale_x
+        else:
+            panel_left, panel_right = 0.0, float(self.width)
+        panel_left = max(0.0, panel_left)
+        panel_right = min(float(self.width), panel_right)
+        scale_y = self.height / DESIGN_HEIGHT
+
+        def project(vertex: Vec3):
+            point = rl.Vector3(vertex.x + scene.scene_shift_x_m, vertex.y, vertex.z)
+            return world_to_screen_label_anchor(point, camera, self.width, self.height)
+
+        for strip in scene.highlight_lanes:
+            if strip.color != DRIVING_BSD_COLOR:
+                continue
+            left_near, left_far = project(strip.left[0]), project(strip.left[-1])
+            right_near, right_far = project(strip.right[0]), project(strip.right[-1])
+            if any(point is None for point in (left_near, left_far, right_near, right_far)):
+                continue
+            nearest_y = max(left_near.y, right_near.y)
+            farthest_y = min(left_far.y, right_far.y)
+            visible_height = min(nearest_y, self.height) - max(farthest_y, 0.0)
+            if nearest_y <= self.height or visible_height >= BSD_MIN_VISIBLE_HEIGHT_PX * scale_y:
+                continue
+
+            tab_top = self.height - BSD_EDGE_TAB_HEIGHT_PX * scale_y
+            tab_bottom = min(self.height, farthest_y)
+            if tab_top >= tab_bottom or nearest_y - farthest_y <= 0.01:
+                continue
+
+            def edge_x(near, far, y):
+                return far.x + (near.x - far.x) * (y - far.y) / (near.y - far.y) + viewport_offset_x
+
+            if abs(left_near.y - left_far.y) <= 0.01 or abs(right_near.y - right_far.y) <= 0.01:
+                continue
+            # Follow both projected edges. The rectangle fits inside the
+            # strip at both rows and cannot cover the neighboring lane.
+            tab_left = max(panel_left, edge_x(left_near, left_far, tab_top), edge_x(left_near, left_far, tab_bottom))
+            tab_right = min(panel_right, edge_x(right_near, right_far, tab_top), edge_x(right_near, right_far, tab_bottom))
+            if tab_right > tab_left:
+                rect = rl.Rectangle(tab_left, tab_top, tab_right - tab_left, tab_bottom - tab_top)
+                rl.draw_rectangle_rec(rect, rl_color(strip.color))
 
     def _world_view_shift_x(self, state: ClusterUiState) -> float:
         screen_mode = self._effective_screen_mode(state)
@@ -3708,37 +3867,94 @@ class ClusterUiRenderer:
         return points, point_count
 
     @staticmethod
-    def _classified_vehicle_dimensions(obj: VehicleBox | RadarPointMarker, ident: int) -> tuple[float, float, float]:
+    def _traffic_vehicle_dimensions(
+        obj: VehicleBox | RadarPointMarker,
+        ident: int | None,
+        lane_width_m: float = DEFAULT_LANE_WIDTH_M,
+    ) -> tuple[float, float, float]:
         from cluster_track_models import TRACK_SIZE_M
 
-        return tuple(size * scale for size, scale in zip(TRACK_SIZE_M[ident], track_world_scale(obj), strict=True))
+        if ident in ROAD_VEHICLE_CLASS_IDS:
+            width, length, height = TRACK_SIZE_M[ident]
+        elif isinstance(obj, VehicleBox):
+            width, length, height = obj.width_m, obj.length_m, obj.height_m
+        else:
+            width, length, height = TRACK_SIZE_M[2]
 
-    def _draw_scene_vehicle(self, vehicle: VehicleBox, ident: int | None, style, shared_world: bool) -> None:
-        eligible = (
-            ident in ROAD_VEHICLE_CLASS_IDS if ident is not None
-            else vehicle_source_base(vehicle.source) in ROAD_VEHICLE_BOX_SOURCES and vehicle.longitudinal_m is not None
-            and math.isfinite(vehicle.longitudinal_m) and vehicle.longitudinal_m != 0.0
-        )
-        if shared_world and eligible and self._vehicle_model is not None:
-            if style is not None:
-                width, length, height = self._classified_vehicle_dimensions(vehicle, ident)
-                display_vehicle = replace(vehicle, width_m=width, length_m=length, height_m=height)
-                tint = rl_color(vehicle.body_color) if vehicle.primary or vehicle.cut_in else rl.WHITE
-            else:
-                display_vehicle = self._compact_vehicle_display(vehicle) if compact_vehicle_marker(vehicle) else vehicle
-                r, g, b, alpha = display_vehicle.body_color
-                # Keep the source tint on the metal while leaving enough contrast for the dark glass.
-                tint = rl_color((round(r * .7 + 76), round(g * .7 + 76), round(b * .7 + 76), alpha))
-            self._draw_vehicle_shadow(display_vehicle)
-            self._draw_vehicle_model(display_vehicle, tint=tint)
-            if vehicle.primary or vehicle.cut_in:
-                self._draw_selected_vehicle_outline(display_vehicle, display_vehicle.width_m * .5,
-                                                    display_vehicle.length_m * .5, .035, display_vehicle.height_m + .035)
+        distance = abs(obj.longitudinal_m or 0.)
+        growth = clamp((distance - 6.) / 32., 0., 1.)
+        # Scene depth already compresses tracked range by half. Bring back the
+        # width and height without restoring the full physical bumper length.
+        width *= .90 + .19 * growth
+        length *= .66 + .17 * growth
+        height *= .88 + .22 * growth
+
+        # Limit projected footprint in X for narrow lanes and rotated vehicles.
+        # A target already straddling a lane keeps its true tracked position.
+        fx, fy = track_forward(obj)
+        lane_envelope = clamp(lane_width_m, 2.4, 4.6) * .82
+        lateral_span = abs(fy) * width + abs(fx) * length
+        if lateral_span > lane_envelope:
+            fit = lane_envelope / lateral_span
+            width *= fit
+            length *= fit
+        return width, length, height
+
+    def _draw_scene_vehicle(
+        self, vehicle: VehicleBox, ident: int | None, style, shared_world: bool,
+        lane_width_m: float = DEFAULT_LANE_WIDTH_M,
+    ) -> None:
+        if shared_world and road_vehicle_box(vehicle, ident):
+            dimensions = self._traffic_vehicle_dimensions(vehicle, ident, lane_width_m)
+            width, length, height = dimensions
+            self._draw_vehicle_shadow(replace(vehicle, width_m=width, length_m=length, height_m=height))
+            self._draw_traffic_vehicle(vehicle, dimensions, style, ident)
         elif style is not None:
             tint = rl_color(vehicle.body_color) if vehicle.primary or vehicle.cut_in else rl.WHITE
             self._draw_world_track_model(style, vehicle, tint)
         else:
             self._draw_vehicle(vehicle)
+
+    def _draw_traffic_vehicle(self, obj: VehicleBox | RadarPointMarker, dimensions, style, ident=None) -> None:
+        body = traffic_vehicle_body_color(obj)
+        fx, fy = track_forward(obj)
+        if self._vehicle_model is not None:
+            self._draw_shared_vehicle_mesh(obj.center, fx, fy, dimensions, rl_color(body))
+        elif style is not None:
+            from cluster_track_models import TRACK_SIZE_M
+
+            nominal = TRACK_SIZE_M[ident]
+            scale = tuple(size / original for size, original in zip(dimensions, nominal, strict=True))
+            self._draw_world_track_model(style, obj, rl_color(body), scale=scale)
+        else:
+            self._draw_traffic_vehicle_faces(obj, dimensions, fx, fy, body)
+
+    def _draw_traffic_vehicle_faces(self, obj, dimensions, fx, fy, body) -> None:
+        width, length, height = dimensions
+
+        def point(x, y, z):
+            return Vec3(obj.center.x + fy * x * width + fx * y * length,
+                        obj.center.y - fx * x * width + fy * y * length,
+                        .035 + z * height)
+
+        def ring(half_width, rear_y, front_y, z):
+            return (point(-half_width, rear_y, z), point(half_width, rear_y, z),
+                    point(half_width, front_y, z), point(-half_width, front_y, z))
+
+        def draw_ring(lower, upper, colors):
+            for side_index, color in enumerate(colors):
+                next_index = (side_index + 1) % 4
+                self._draw_quad(lower[side_index], lower[next_index], upper[next_index], upper[side_index], (*color, 255))
+
+        def shade(factor):
+            return tuple(round(channel * factor) for channel in body)
+
+        skirt = ring(.42, -.45, .45, .11)
+        shoulder = ring(.50, -.50, .50, .53)
+        roof = ring(.34, -.29, .17, 1.)
+        draw_ring(skirt, shoulder, (shade(.78), shade(.68), shade(.73), shade(.76)))
+        draw_ring(shoulder, roof, (shade(.47), shade(.62), shade(.52), shade(.70)))
+        self._draw_quad(*roof, (*shade(1.), 255))
 
     def _draw_vehicle(self, vehicle: VehicleBox) -> None:
         if compact_vehicle_marker(vehicle):
@@ -3789,6 +4005,8 @@ class ClusterUiRenderer:
         camera,
         scene_shift_x_m: float = 0.0,
         radar_info_mode: int = CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE,
+        *,
+        traffic_lane_width_m: float | None = None,
     ) -> None:
         show_radar_info = radar_info_shows_radar_points(radar_info_mode)
         if not show_radar_info:
@@ -3822,7 +4040,7 @@ class ClusterUiRenderer:
             anchor = rl.Vector3(
                 point.center.x + scene_shift_x_m,
                 point.center.y,
-                self._track_label_height(point, point.center.z) + RADAR_LABEL_ANCHOR_Z_OFFSET_M,
+                self._track_label_height(point, point.center.z, traffic_lane_width_m) + RADAR_LABEL_ANCHOR_Z_OFFSET_M,
             )
             if profile_enabled:
                 project_stage = time.perf_counter()
@@ -3862,7 +4080,11 @@ class ClusterUiRenderer:
                 distance_y = screen.y - distance_size * 0.5
             center_x = screen.x
             shadow = theme.world_label_shadow
-            text = theme.world_label_text
+            ident = (self.hud_track_classes or {}).get(point.front_track_id)
+            if traffic_lane_width_m is not None and ident in ROAD_VEHICLE_CLASS_IDS:
+                text = traffic_vehicle_label_color(traffic_vehicle_body_color(point), theme.is_dark)
+            else:
+                text = theme.world_label_text
             if profile_enabled:
                 layout_ms += (time.perf_counter() - layout_stage) * 1000.0
             if distance:
@@ -3900,24 +4122,23 @@ class ClusterUiRenderer:
         self._profile_add_elapsed("draw_scene.radar_labels.text", text_ms)
 
     def _draw_vehicle_shadow(self, vehicle: VehicleBox) -> None:
-        half_width = vehicle.width_m * 0.5
-        half_length = vehicle.length_m * 0.5
+        dimensions = vehicle.width_m, vehicle.length_m, vehicle.height_m
+        self._draw_footprint_shadow(vehicle.center, vehicle.forward_x, vehicle.forward_y, dimensions, vehicle.confidence)
 
-        def corner(local_x: float, local_y: float, z: float) -> Vec3:
-            return vehicle_world_point(vehicle, local_x, local_y, z)
+    def _draw_footprint_shadow(self, center: Vec3, fx: float, fy: float, dimensions, confidence: float) -> None:
+        width, length, _ = dimensions
+        half_width = width * .56
+        half_length = length * .54
 
-        shadow = (
-            corner(-half_width * 1.12, -half_length * 1.08, 0.018),
-            corner(half_width * 1.12, -half_length * 1.08, 0.018),
-            corner(half_width * 1.12, half_length * 1.08, 0.018),
-            corner(-half_width * 1.12, half_length * 1.08, 0.018),
-        )
+        def corner(x: float, y: float) -> Vec3:
+            return Vec3(center.x + fy * x + fx * y, center.y - fx * x + fy * y, .018)
+
         self._draw_quad(
-            shadow[0],
-            shadow[1],
-            shadow[2],
-            shadow[3],
-            (0, 0, 0, int(18 + 34 * clamp(vehicle.confidence, 0.0, 1.0))),
+            corner(-half_width, -half_length),
+            corner(half_width, -half_length),
+            corner(half_width, half_length),
+            corner(-half_width, half_length),
+            (0, 0, 0, int(18 + 34 * clamp(confidence, 0., 1.))),
         )
 
     def _draw_vehicle_model(self, vehicle: VehicleBox, *, tint=None) -> None:
@@ -3946,6 +4167,8 @@ class ClusterUiRenderer:
         scene_shift_x_m: float = 0.0,
         radar_info_mode: int = CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE,
         radar_source_color_mode: int = 0,
+        *,
+        traffic_lane_width_m: float | None = None,
     ) -> None:
         show_vehicle_info = radar_info_shows_vehicle(radar_info_mode)
         if not show_vehicle_info and not any(vehicle.primary or vehicle.cut_in for vehicle in vehicles):
@@ -3975,7 +4198,7 @@ class ClusterUiRenderer:
             anchor = rl.Vector3(
                 vehicle.center.x + scene_shift_x_m,
                 vehicle.center.y,
-                self._track_label_height(vehicle, vehicle.height_m) + VEHICLE_BADGE_ANCHOR_Z_OFFSET_M,
+                self._track_label_height(vehicle, vehicle.height_m, traffic_lane_width_m) + VEHICLE_BADGE_ANCHOR_Z_OFFSET_M,
             )
             if profile_enabled:
                 project_stage = time.perf_counter()
@@ -4018,7 +4241,11 @@ class ClusterUiRenderer:
             else:
                 distance_y = screen.y - distance_size * 0.5
             center_x = screen.x
-            text_color = vehicle_metric_color(vehicle, theme, radar_source_color_mode)
+            ident = (self.hud_track_classes or {}).get(vehicle.front_track_id)
+            if traffic_lane_width_m is not None and road_vehicle_box(vehicle, ident):
+                text_color = traffic_vehicle_label_color(traffic_vehicle_body_color(vehicle), theme.is_dark)
+            else:
+                text_color = vehicle_metric_color(vehicle, theme, radar_source_color_mode)
             lines = []
             if distance:
                 lines.append(VehicleMetricLine(distance, center_x, distance_y, distance_size))
@@ -5198,7 +5425,7 @@ class ClusterUiRenderer:
         return f"{minutes:d}:{secs:02d}"
 
     def _draw_center_clock(self, state: ClusterUiState, *, center_x: float = TOP_CLOCK_CENTER_X) -> None:
-        if state.center_clock_text:
+        if state.center_clock_text and self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY:
             self._draw_text_with_stroke(
                 state.center_clock_text,
                 center_x,
@@ -6506,7 +6733,6 @@ class ClusterUiRenderer:
         self._rounded_rect(x, y, width, height, height, (17, 27, 47, 242), (119, 153, 204), 1.5)
 
         tile_w = min(56.0, lane_w - 4.0)
-        arrow_scale = min(1.55, tile_w / 33.0)
         for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
             center_x = x + padding + lane_w * (index + 0.5)
             show, highlight = lane_direction_masks(directions, recommended)
@@ -6517,8 +6743,7 @@ class ClusterUiRenderer:
                     19.0, (37, 108, 218), (106, 172, 254), 1.0,
                 )
             inactive_color = (159, 184, 220) if highlight else (184, 197, 216)
-            self._draw_hud_lane_arrows(show & ~highlight, center_x, center_y, arrow_scale, inactive_color)
-            self._draw_hud_lane_arrows(highlight, center_x, center_y, arrow_scale, (250, 252, 255))
+            self._draw_hud_lane_chip_arrows(show, highlight, center_x, center_y, tile_w, inactive_color)
 
         divider_x = right - padding - distance_w - divider_gap
         rl.draw_line_ex(
@@ -6526,6 +6751,52 @@ class ClusterUiRenderer:
             1.0, rl_color((103, 126, 161)),
         )
         self._draw_text(distance, right - padding, center_y, text_size, (246, 249, 255), anchor="right")
+
+    def _draw_hud_lane_chip_arrows(
+        self, show: int, highlight: int, cx: float, cy: float, tile_w: float, inactive_color: tuple[int, int, int],
+    ) -> None:
+        if not show:
+            return
+
+        stroke = 2.5
+        turn_tip = 14.5
+        straight_half_head = 5.0 if show & LANE_STRAIGHT else 0.0
+        left = -(turn_tip if show & LANE_LEFT else straight_half_head) - stroke * 0.5
+        right = (turn_tip if show & LANE_RIGHT else straight_half_head) + stroke * 0.5
+
+        # The U-turn has its own stem so its downward head cannot cross another arrow.
+        uturn_x = 0.0
+        if show & LANE_UTURN:
+            uturn_inner = 6.0 + stroke * 0.5
+            if show & ~LANE_UTURN:
+                uturn_x = left - 4.0 - uturn_inner
+            else:
+                right = uturn_inner
+            left = uturn_x - uturn_inner - 4.0
+
+        scale = min(1.55, (tile_w - 4.0) / (right - left))
+        stem_x = cx - (left + right) * 0.5 * scale
+        # A quarter-circle joins the upright stem to the horizontal arrowhead.
+        turn_shaft = ((0.0, 12.0), (0.0, 3.0), (0.44, 0.22), (1.72, -2.29),
+                      (3.71, -4.28), (6.22, -5.56), (9.0, -6.0), (turn_tip, -6.0))
+        turn_head = ((9.0, -11.5), (turn_tip, -6.0), (9.0, -0.5))
+        straight_shaft = ((0.0, 12.0), (0.0, -12.0))
+        straight_head = ((-5.0, -7.0), (0.0, -12.0), (5.0, -7.0))
+        # Paint the recommendation last so it keeps the shared stem.
+        for mask, color in ((show & ~highlight, inactive_color), (highlight, (250, 252, 255))):
+            if mask & LANE_UTURN:
+                self._draw_nav_drive_uturn(stem_x + uturn_x * scale, cy, scale, color)
+            for direction, side in ((LANE_LEFT, -1.0), (LANE_STRAIGHT, 1.0), (LANE_RIGHT, 1.0)):
+                if not mask & direction:
+                    continue
+                paths = (straight_shaft, straight_head) if direction == LANE_STRAIGHT else (turn_shaft, turn_head)
+                for path in paths:
+                    for start, end in zip(path, path[1:], strict=False):
+                        self._draw_navi_round_line(
+                            rl.Vector2(stem_x + side * start[0] * scale, cy + start[1] * scale),
+                            rl.Vector2(stem_x + side * end[0] * scale, cy + end[1] * scale),
+                            stroke * scale, color,
+                        )
 
     def _nav_drive_vehicle_current(self, state: ClusterUiState) -> bool:
         return state.onroad
@@ -7929,7 +8200,8 @@ class ClusterUiRenderer:
 
         self._draw_network_status(state, TOP_STATUS_CENTER_Y + WIFI_STATUS_ICON_SIZE * 0.5)
         self._draw_egpu_status(state)
-        self._draw_lfa_status_icon(state, TOP_STATUS_CENTER_Y + LFA_STATUS_ICON_SIZE * 0.5)
+        if self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY:
+            self._draw_lfa_status_icon(state, TOP_STATUS_CENTER_Y + LFA_STATUS_ICON_SIZE * 0.5)
 
     def _draw_egpu_status(self, state: ClusterUiState) -> None:
         label = 'eGPU' if state.egpu_active else state.external_compute_label
