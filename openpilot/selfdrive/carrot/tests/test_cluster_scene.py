@@ -479,6 +479,51 @@ def test_road_camera_world_reuses_one_projection_for_background_and_overlay(monk
   assert overlay_calls == [(scene, state, projection)]
 
 
+@pytest.mark.parametrize("screen_mode", [8, 10, 9, 0])
+@pytest.mark.parametrize("camera_mode", [0, CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA, CLUSTER_CAMERA_VIEW_MODE_WIDE_CAMERA])
+def test_screen89_vehicles_only_filters_unclassified_radar_points_live(monkeypatch, screen_mode, camera_mode):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = screen_mode
+  renderer.profile_enabled = False
+  renderer.hud_track_classes = {42: 2, 43: 0}
+  state = _cluster_state(camera_view_mode=camera_mode, onroad=True, gear_text="D", bsd_left=True)
+  point = RadarPointMarker(Vec3(0., 25., .2), .15, (255, 140, 40), "raw", 50., 0.)
+  points = (point, replace(point, label="car", front_track_id=42), replace(point, label="person", front_track_id=43),
+            replace(point, label="followed", followed=True), replace(point, label="cut-in", cut_in_stage="confirmed"),
+            replace(point, label="caution", traffic_caution="critical"))
+  scene = replace(build_cluster_scene(state), radar_points=points)
+  overlay_scenes, world_scenes = [], []
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._highlight_lane_lit = lambda *_: False
+  renderer._scene_for_state = lambda *_: scene
+  renderer._close_live_road_camera = lambda: None
+  renderer._select_camera_overlay_stream = lambda _: False
+  renderer._camera_overlay_projection = lambda _: object()
+  renderer._draw_camera_background = lambda *_: None
+  renderer._draw_camera_projected_overlay = lambda drawn, *_: overlay_scenes.append(drawn)
+  renderer._draw_scene = lambda drawn, *_: world_scenes.append(drawn)
+  monkeypatch.setattr(cluster_renderer.rl, "clear_background", lambda _: None)
+
+  for radar_info in (4, 1, 2, 0, 3, 4, 2):
+    renderer._render_world(replace(state, radar_info_mode=radar_info), (False, False))
+  if camera_mode:
+    assert not world_scenes
+    rendered = overlay_scenes
+  else:
+    assert not overlay_scenes
+    rendered = world_scenes
+  assert len(rendered) == 7
+  assert all(frame.vehicles == scene.vehicles and frame.bsd_vehicle_cues == scene.bsd_vehicle_cues for frame in rendered)
+  if screen_mode in (8, 10):
+    assert [frame.radar_points for frame in rendered] == [points, points[1:], points[1:], points, points, points, points[1:]]
+    renderer.hud_track_classes = None
+    renderer._render_world(replace(state, radar_info_mode=1), (False, False))
+    assert rendered[-1].radar_points == points[3:]
+  else:
+    assert all(frame is scene for frame in rendered)
+  assert scene.radar_points == points
+
+
 def _cluster_state(**changes) -> ClusterUiState:
   state = ClusterUiState(
     speed_kph=60.0,
@@ -1203,21 +1248,28 @@ def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, dema
 
 
 @pytest.mark.parametrize("language, source, target, expected", [
-  ("ko", "cam", 100, ["과속 단속", "적용 105 km/h", "단속 목표 100 km/h"]),
-  ("en", "waze", None, ["External navigation", "Target 105 km/h"]),
-  ("en", "waze", 100, ["Speed camera", "Target 105 km/h", "Camera target 100 km/h"]),
-  ("en", "model", None, ["Model path", "Target 105 km/h"]),
+  ("ko", "cam", 100, ["과속 단속", "적용", "105 km/h", "단속 목표", "100 km/h"]),
+  ("en", "waze", None, ["External navigation", "Target", "105 km/h"]),
+  ("en", "waze", 60, ["Speed camera", "Target", "105 km/h", "Camera", "60 km/h"]),
+  ("en", "waze", 100, ["Speed camera", "Target", "105 km/h", "Camera", "100 km/h"]),
+  ("en", "model", None, ["Model path", "Target", "105 km/h"]),
 ])
 def test_screen8_distinguishes_active_and_enforcement_targets(language, source, target, expected):
   renderer = object.__new__(ClusterUiRenderer)
   renderer.language = language
-  renderer._measure_text = lambda text, size, *_: (len(text) * size * .55, size)
+  renderer._measure_text = lambda text, size, *_: (sum(.62 if char.isascii() else 1 for char in text) * size, size)
   labels = []
-  renderer._draw_text_with_stroke = lambda text, x, _y, size, *_a, **_kw: labels.append((text, x, size))
+  renderer._draw_text_with_stroke = lambda text, x, y, size, *_a, anchor="left", **_kw: labels.append((text, x, y, size, anchor))
   state = _cluster_state(cruise_override_label=source, camera_target_kph=target)
   renderer._draw_battery_cruise_target(state, "105", (255, 255, 255))
-  assert [text for text, _, _ in labels] == expected
-  assert all(315 <= x and x + renderer._measure_text(text, size)[0] + 2 <= 495 for text, x, size in labels)
+  assert [text for text, *_ in labels] == expected
+  row_right = {}
+  for text, x, y, size, anchor in labels:
+    width, _ = renderer._measure_text(text, size)
+    left, right = (x - width, x) if anchor == "right" else (x, x + width)
+    assert 315 <= left <= right and right + 2 <= 495
+    assert y not in row_right or row_right[y] + 8 <= left + 1e-9
+    row_right[y] = right
 
 
 @pytest.mark.parametrize("posted, navi_limit, legacy_source, camera, expected", [

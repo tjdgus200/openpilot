@@ -1790,6 +1790,17 @@ class ClusterUiRenderer:
         profile_stage = self._profile_start()
         scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme)
         self._profile_add("render_world.build_scene", profile_stage)
+        if self._uses_traffic_vehicle_bodies() and state.radar_info_mode in (
+            CLUSTER_RADAR_INFO_VEHICLE_SPEED, CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE,
+        ):
+            # Apply the live preference after the shared scene cache. Keep classified
+            # targets and warning roles while hiding only unclassified point markers.
+            classes = self.hud_track_classes or {}
+            visible_points = tuple(point for point in scene.radar_points if (
+                point.front_track_id in classes or point.followed or point.cut_in_stage or point.traffic_caution
+            ))
+            if len(visible_points) != len(scene.radar_points):
+                scene = replace(scene, radar_points=visible_points)
         profile_stage = self._profile_start()
         bg = (14, 17, 21) if self._uses_driving_world_meshes(state) and theme.is_dark else theme.bg
         rl.clear_background(rl_color(bg))
@@ -6794,20 +6805,15 @@ class ClusterUiRenderer:
         right = CAMERA_BACKGROUND_W - 16.0
         x, y = right - width, 7.0
         center_y = y + height * 0.5
-        self._rounded_rect(x, y, width, height, height, (17, 27, 47, 242), (119, 153, 204), 1.5)
+        self._rounded_rect(x, y, width, height, 16.0, (17, 24, 35, 246), (102, 123, 151), 1.5)
 
         tile_w = min(56.0, lane_w - 4.0)
         for index, (directions, recommended) in enumerate(zip(lane.turn_info, lane.available, strict=True)):
             center_x = x + padding + lane_w * (index + 0.5)
             show, highlight = lane_direction_masks(directions, recommended)
-            if highlight:
-                tile_h = 45.0
-                self._rounded_rect(
-                    center_x - tile_w * 0.5, center_y - tile_h * 0.5, tile_w, tile_h,
-                    19.0, (37, 108, 218), (106, 172, 254), 1.0,
-                )
-            inactive_color = (159, 184, 220) if highlight else (184, 197, 216)
-            self._draw_hud_lane_chip_arrows(show, highlight, center_x, center_y, tile_w, inactive_color)
+            self._draw_hud_lane_chip(show, highlight, center_x, center_y, tile_w, 45.0)
+            if index + 1 < lane.count:
+                self._draw_hud_lane_divider(center_x + lane_w * 0.5, center_y)
 
         divider_x = right - padding - distance_w - divider_gap
         rl.draw_line_ex(
@@ -6816,51 +6822,64 @@ class ClusterUiRenderer:
         )
         self._draw_text(distance, right - padding, center_y, text_size, (246, 249, 255), anchor="right")
 
+    def _draw_hud_lane_divider(self, x: float, y: float) -> None:
+        color = rl_color((94, 112, 136))
+        for dy in (-16.0, -4.0, 8.0):
+            rl.draw_line_ex(rl.Vector2(x, y + dy), rl.Vector2(x, y + dy + 7.0), 1.5, color)
+
+    def _draw_hud_lane_chip(self, show: int, highlight: int, x: float, y: float, width: float, height: float) -> None:
+        if highlight:
+            self._rounded_rect(x - width * 0.5, y - height * 0.5, width, height,
+                               10.0, (26, 60, 89), (91, 169, 226), 1.5)
+        self._draw_hud_lane_chip_arrows(show, highlight, x, y, width, (148, 160, 179))
+
     def _draw_hud_lane_chip_arrows(
         self, show: int, highlight: int, cx: float, cy: float, tile_w: float, inactive_color: tuple[int, int, int],
     ) -> None:
-        if not show:
+        if not show or tile_w <= 4.0:
             return
 
-        stroke = 2.5
-        turn_tip = 14.5
-        straight_half_head = 5.0 if show & LANE_STRAIGHT else 0.0
-        left = -(turn_tip if show & LANE_LEFT else straight_half_head) - stroke * 0.5
-        right = (turn_tip if show & LANE_RIGHT else straight_half_head) + stroke * 0.5
-
-        # The U-turn has its own stem so its downward head cannot cross another arrow.
+        stem_padding = 8.0 if show & LANE_STRAIGHT else 3.0
+        left = -(17.0 if show & LANE_LEFT else stem_padding)
+        right = 17.0 if show & LANE_RIGHT else stem_padding
+        # Reserve a separate U-turn mark when the lane can also continue.
         uturn_x = 0.0
         if show & LANE_UTURN:
-            uturn_inner = 6.0 + stroke * 0.5
             if show & ~LANE_UTURN:
-                uturn_x = left - 4.0 - uturn_inner
+                uturn_x = left - 10.0
+                left = uturn_x - 12.0
             else:
-                right = uturn_inner
-            left = uturn_x - uturn_inner - 4.0
+                left, right = -12.0, 8.0
 
-        scale = min(1.55, (tile_w - 4.0) / (right - left))
+        scale = min(1.4, (tile_w - 4.0) / (right - left))
         stem_x = cx - (left + right) * 0.5 * scale
-        # A quarter-circle joins the upright stem to the horizontal arrowhead.
-        turn_shaft = ((0.0, 12.0), (0.0, 3.0), (0.44, 0.22), (1.72, -2.29),
-                      (3.71, -4.28), (6.22, -5.56), (9.0, -6.0), (turn_tip, -6.0))
-        turn_head = ((9.0, -11.5), (turn_tip, -6.0), (9.0, -0.5))
-        straight_shaft = ((0.0, 12.0), (0.0, -12.0))
-        straight_head = ((-5.0, -7.0), (0.0, -12.0), (5.0, -7.0))
-        # Paint the recommendation last so it keeps the shared stem.
-        for mask, color in ((show & ~highlight, inactive_color), (highlight, (250, 252, 255))):
+
+        def vertex(x: float, y: float) -> rl.Vector2:
+            return rl.Vector2(stem_x + x * scale, cy + y * scale)
+
+        # Each branch joins the same stem. Paint the recommended direction last
+        # so the shared stem takes its color, while other heads stay muted.
+        for mask, color, stroke in ((show & ~highlight, inactive_color, 3.0), (highlight, (196, 233, 255), 4.6)):
+            tint = rl_color(color)
             if mask & LANE_UTURN:
-                self._draw_nav_drive_uturn(stem_x + uturn_x * scale, cy, scale, color)
-            for direction, side in ((LANE_LEFT, -1.0), (LANE_STRAIGHT, 1.0), (LANE_RIGHT, 1.0)):
-                if not mask & direction:
-                    continue
-                paths = (straight_shaft, straight_head) if direction == LANE_STRAIGHT else (turn_shaft, turn_head)
-                for path in paths:
-                    for start, end in zip(path, path[1:], strict=False):
-                        self._draw_navi_round_line(
-                            rl.Vector2(stem_x + side * start[0] * scale, cy + start[1] * scale),
-                            rl.Vector2(stem_x + side * end[0] * scale, cy + end[1] * scale),
-                            stroke * scale, color,
-                        )
+                radius = 5.5 * scale
+                half_stroke = stroke * scale / 2.0
+                rl.draw_ring(vertex(uturn_x, -4.0), radius - half_stroke, radius + half_stroke,
+                             180, 360, 14, tint)
+                self._draw_navi_round_line(vertex(uturn_x + 5.5, -4.0), vertex(uturn_x + 5.5, 11.0), stroke * scale, color)
+                self._draw_navi_round_line(vertex(uturn_x - 5.5, -4.0), vertex(uturn_x - 5.5, 4.0), stroke * scale, color)
+                rl.draw_triangle(vertex(uturn_x - 5.5, 11.5), vertex(uturn_x + 0.5, 3.5), vertex(uturn_x - 11.5, 3.5), tint)
+            if mask & LANE_STRAIGHT:
+                self._draw_navi_round_line(vertex(0.0, 12.0), vertex(0.0, -8.0), stroke * scale, color)
+                rl.draw_triangle(vertex(0.0, -15.0), vertex(-6.0, -6.0), vertex(6.0, -6.0), tint)
+            for direction, side in ((LANE_LEFT, -1.0), (LANE_RIGHT, 1.0)):
+                if mask & direction:
+                    shaft = ((0.0, 12.0), (0.0, 2.0), (1.5, -2.5), (5.0, -5.5), (10.0, -6.0))
+                    for start, end in zip(shaft, shaft[1:], strict=False):
+                        self._draw_navi_round_line(vertex(start[0] * side, start[1]), vertex(end[0] * side, end[1]),
+                                                   stroke * scale, color)
+                    rl.draw_triangle(vertex(17.0 * side, -6.0), vertex(8.5 * side, -6.0 - 6.0 * side),
+                                     vertex(8.5 * side, -6.0 + 6.0 * side), tint)
 
     def _nav_drive_vehicle_current(self, state: ClusterUiState) -> bool:
         return state.onroad
@@ -8544,14 +8563,22 @@ class ClusterUiRenderer:
         if reason:
             label, size = self._fit_alert_text(reason[0 if ko else 1], 23, max_width, 15)
             self._draw_text_with_stroke(label, x, y, size, color, ink, 2, cache=True)
-        active_label = "적용" if ko else "Target"
-        label, size = self._fit_alert_text(f"{active_label} {target_text} {unit}", 29, max_width, 21)
-        self._draw_text_with_stroke(label, x, y + 29, size, color, ink, 2, cache=True)
+        self._draw_battery_target_row("적용" if ko else "Target", f"{target_text} {unit}",
+                                      x, y + 29, max_width, 28, color)
         if camera_target is not None:
-            endpoint_label = "단속 목표" if ko else "Camera target"
             endpoint = display_speed(camera_target, self.is_metric)
-            label, size = self._fit_alert_text(f"{endpoint_label} {endpoint:.0f} {unit}", 20, max_width, 14)
-            self._draw_text_with_stroke(label, x, y + 55, size, WHITE, ink, 2, cache=True)
+            self._draw_battery_target_row("단속 목표" if ko else "Camera", f"{endpoint:.0f} {unit}",
+                                          x, y + 55, max_width, 21, WHITE)
+
+    def _draw_battery_target_row(self, label: str, value: str, x: float, y: float, width: float,
+                                 value_size: float, color: tuple[int, int, int]) -> None:
+        ink = (5, 9, 12)
+        label_size = 18
+        available = width - self._measure_text(label, label_size)[0] - 8
+        while self._measure_text(value, value_size)[0] > available and value_size > 1:
+            value_size -= 1
+        self._draw_text_with_stroke(label, x, y, label_size, color, ink, 2, cache=True)
+        self._draw_text_with_stroke(value, x + width, y, value_size, color, ink, 2, anchor="right", cache=True)
 
     def _draw_classic_speed(self, state: ClusterUiState, speed_text: str) -> None:
         speed_font_size = SPEED_VALUE_FONT_SIZE if len(speed_text) <= 2 else SPEED_VALUE_FONT_SIZE * 0.86
