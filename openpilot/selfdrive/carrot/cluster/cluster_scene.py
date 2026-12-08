@@ -113,6 +113,11 @@ CORNER_RADAR_INPUT_POINT_LIMIT = 64
 CORNER_RADAR_DISPLAY_POINT_LIMIT = 34
 RADAR_VEHICLE_DISPLAY_LIMIT = 10
 RADAR_MARKER_DISPLAY_LIMIT = 24
+HUD_RADAR_OVERLAP_LONGITUDINAL_M = 1.25
+HUD_RADAR_OVERLAP_LATERAL_M = 0.55
+HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M = 0.4
+HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M = 0.25
+HUD_RADAR_OVERLAP_SPEED_MPS = 1.0
 DRIVE_CAMERA_FORWARD_SHIFT_M = 5.0
 DRIVE_CAMERA_EGO_BOTTOM_POSITION_M = (0.0, -6.0, 5.00)
 DRIVE_CAMERA_EGO_BOTTOM_TARGET_M = (0.0, 14.0, -1.00)
@@ -257,6 +262,8 @@ class VehicleBox:
     followed: bool = False
     cut_in_stage: str = ""
     traffic_caution: str = ""
+    lateral_m: float | None = None
+    lateral_speed_mps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2406,6 +2413,8 @@ def radar_vehicle_box(
         cut_in_stage=point.cut_in_stage,
         traffic_caution=point.traffic_caution,
         longitudinal_m=point.longitudinal_m,
+        lateral_m=point.lateral_m,
+        lateral_speed_mps=point.lateral_speed_mps,
         relative_speed_mps=point.relative_speed_mps,
         absolute_speed_kph=radar_point_absolute_speed_kph(point, state),
         acceleration_mps2=point.relative_accel_mps2,
@@ -2919,6 +2928,7 @@ def vehicle_box(
     followed: bool = False,
     cut_in_stage: str = "",
     traffic_caution: str = "",
+    lateral_m: float | None = None,
 ) -> VehicleBox:
     confidence = clamp(confidence, 0.0, 1.0)
     alpha = int(92 + 163 * confidence)
@@ -2967,6 +2977,8 @@ def vehicle_box(
         label=label,
         source=source,
         longitudinal_m=actual_longitudinal_m,
+        lateral_m=lateral_m,
+        lateral_speed_mps=lateral_speed_mps,
         front_track_id=front_track_id,
         radar_track_id=radar_track_id,
         followed=followed,
@@ -3811,6 +3823,81 @@ def hud_tracks_for_scene(state: ClusterUiState) -> tuple[tuple[DetectedVehicle, 
     return (*unassociated, *by_id.values()), (*unassociated_points, *points_by_id.values())
 
 
+HudRadarDraw = RadarPointMarker | VehicleBox
+
+
+def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw) -> bool:
+    coordinates = (left.longitudinal_m, left.lateral_m, right.longitudinal_m, right.lateral_m)
+    if any(value is None or not math.isfinite(value) for value in coordinates):
+        return False
+    longitudinal_gap_m = abs(left.longitudinal_m - right.longitudinal_m)
+    lateral_gap_m = abs(left.lateral_m - right.lateral_m)
+    if longitudinal_gap_m > HUD_RADAR_OVERLAP_LONGITUDINAL_M or lateral_gap_m > HUD_RADAR_OVERLAP_LATERAL_M:
+        return False
+    if left.longitudinal_m * right.longitudinal_m < 0:
+        return False
+
+    # Use measured motion where both draws have it. With no comparable
+    # longitudinal speed, suppress only nearly coincident measurements.
+    left_speed, right_speed = left.relative_speed_mps, right.relative_speed_mps
+    if left_speed is None or right_speed is None:
+        left_speed = None if left.absolute_speed_kph is None else left.absolute_speed_kph / 3.6
+        right_speed = None if right.absolute_speed_kph is None else right.absolute_speed_kph / 3.6
+    if left_speed is None or right_speed is None:
+        if (longitudinal_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M
+                or lateral_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M):
+            return False
+    elif not (abs(left_speed - right_speed) <= HUD_RADAR_OVERLAP_SPEED_MPS):
+        return False
+    # A missing lateral estimate cannot corroborate a cross-traffic return.
+    return abs((left.lateral_speed_mps or 0.0) - (right.lateral_speed_mps or 0.0)) <= HUD_RADAR_OVERLAP_SPEED_MPS
+
+
+def hud_radar_draw_has_role(item: HudRadarDraw) -> bool:
+    return bool(item.followed or item.cut_in_stage or item.traffic_caution
+                or (isinstance(item, VehicleBox) and (item.primary or item.cut_in)))
+
+
+def deduplicate_hud_radar_draws(
+    vehicles: tuple[VehicleBox, ...],
+    points: tuple[RadarPointMarker, ...],
+    classified_ids: set[int],
+) -> tuple[tuple[VehicleBox, ...], tuple[RadarPointMarker, ...]]:
+    def priority(item: HudRadarDraw) -> tuple[bool, bool, bool]:
+        return (
+            hud_radar_draw_has_role(item),
+            item.front_track_id in classified_ids,
+            isinstance(item, VehicleBox),
+        )
+
+    def suppressible(item: HudRadarDraw, anchor: HudRadarDraw) -> bool:
+        if hud_radar_draw_has_role(item) and hud_radar_draw_has_role(anchor):
+            return False
+        if (item.front_track_id in classified_ids and anchor.front_track_id in classified_ids
+                and item.front_track_id != anchor.front_track_id):
+            return False
+        return hud_radar_overlap(item, anchor)
+
+    # Match against actual retained draws, so a suppressed reflection cannot
+    # bridge the gap between two separate objects. Keep the winner's own ID.
+    draws = (*vehicles, *points)
+    radar_sources = ("radarState", "liveTracks", "radarPoint", "cornerRadar")
+    radar_indices = [index for index, item in enumerate(draws) if (
+        isinstance(item, RadarPointMarker) or item.radar_track_id is not None or item.front_track_id is not None
+        or item.source in radar_sources or RADAR_MERGED_SOURCE_TAG in item.source or item.source.startswith("CAN 0x")
+    )]
+    kept: list[int] = []
+    for index in sorted(radar_indices, key=lambda index: priority(draws[index]), reverse=True):
+        item = draws[index]
+        if not any(suppressible(item, draws[anchor]) for anchor in kept):
+            kept.append(index)
+    keep_indices = set(range(len(draws))).difference(radar_indices).union(kept)
+    return (
+        tuple(item for index, item in enumerate(vehicles) if index in keep_indices),
+        tuple(item for index, item in enumerate(points, len(vehicles)) if index in keep_indices)[:RADAR_MARKER_DISPLAY_LIMIT],
+    )
+
+
 def build_cluster_scene(
     state: ClusterUiState,
     profile_add: ProfileAdd | None = None,
@@ -3819,6 +3906,7 @@ def build_cluster_scene(
     labeled_front_points: tuple[RadarPoint, ...] = (),
     show_road_surface: bool = False,
     show_track_roles: bool = False,
+    deduplicate_radar_markers: bool = False,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
@@ -4045,6 +4133,7 @@ def build_cluster_scene(
                 cut_in_stage=detected.cut_in_stage,
                 traffic_caution=detected.traffic_caution,
                 longitudinal_m=detected.longitudinal_m,
+                lateral_m=detected.lateral_m,
                 relative_speed_mps=detected.relative_speed_mps,
                 absolute_speed_kph=detected.absolute_speed_kph
                 if detected.absolute_speed_kph is not None
@@ -4186,7 +4275,12 @@ def build_cluster_scene(
                 x_offset_m=relative_scene_x_offset_m,
                 points=missing_points,
             )
-            radar_points = (*front_markers, *radar_points)[:RADAR_MARKER_DISPLAY_LIMIT]
+            radar_points = (*front_markers, *radar_points)
+    if deduplicate_radar_markers:
+        classified_ids = {point.front_track_id for point in labeled_front_points if point.front_track_id is not None}
+        vehicles, radar_points = deduplicate_hud_radar_draws(vehicles, radar_points, classified_ids)
+    else:
+        radar_points = radar_points[:RADAR_MARKER_DISPLAY_LIMIT]
     profile_scene_add(profile_add, "scene.build.radar_points", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)

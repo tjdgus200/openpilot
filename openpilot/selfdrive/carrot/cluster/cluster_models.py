@@ -546,6 +546,7 @@ class ClusterUiState:
     battery: BatteryPanelData | None = None
     charging_history: ChargeHistory | None = None
     hud_track_vehicles: tuple[DetectedVehicle, ...] | None = None
+    is_real_pv5: bool = False
     lead_braking: bool = False
     lead_braking_distance_m: float | None = None
     lead_braking_lateral_m: float | None = None
