@@ -7,7 +7,7 @@ PARK_TELEMETRY_STOP = frozenset({
   'camerad', 'webcamerad', 'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'carrot_webrtcd',
   'loggerd', 'proclogd', 'journald', 'micd', 'modeld', 'dmonitoringmodeld', 'signalcolord',
   'locationd', 'plannerd', 'radard', 'radarcan', 'xiaoge_data', 'carrot_obd_battery', 'carrot_cluster',
-  'navd', 'mapsd', 'pv5_basemap_install', 'carrot_man', 'carrot_navi', 'carrot_bluetooth', 'feedbackd', 'cweb_push',
+  'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'carrot_bluetooth', 'feedbackd', 'cweb_push',
 })
 PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
 _DEVICE_FRESH_NS = 1_500_000_000
