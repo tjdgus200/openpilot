@@ -298,16 +298,16 @@ def test_model_nav_map_upload_once_and_release_at_source_expiry(layout, monkeypa
     'navigation_state': 'zero', 'command': None, 'distance_m': None,
   }
   pixels = bytes([0, 255] * 32768)
-  image_reads, uploads, unloaded, draws = [], [], [], []
+  status_reads, image_reads, uploads, unloaded, draws, labels = [], [], [], [], [], []
   texture = SimpleNamespace(id=1)
-  monkeypatch.setattr(display, 'read_status', lambda *, now_ns: sample)
+  monkeypatch.setattr(display, 'read_status', lambda *, now_ns: status_reads.append(now_ns) or sample)
   monkeypatch.setattr(display, 'read_preview', lambda status, *, now_ns: image_reads.append(now_ns) or pixels)
   monkeypatch.setattr(display.rl, 'load_texture_from_image', lambda image: uploads.append(
     bytes(display.rl.ffi.buffer(image.data, len(pixels)))) or texture)
   monkeypatch.setattr(display.rl, 'set_texture_filter', lambda *a: None)
   monkeypatch.setattr(display.rl, 'unload_texture', unloaded.append)
   monkeypatch.setattr(display.rl, 'draw_texture_pro', lambda *args: draws.append(args))
-  monkeypatch.setattr(display, 'layout_label', lambda *a: None)
+  monkeypatch.setattr(display, 'layout_label', lambda title, *a: labels.append(title))
   preview = layout.view._pv5_model_nav
   assert preview.update(100., 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 있음')
   preview.render(layout.rect, 264., None)
@@ -319,8 +319,50 @@ def test_model_nav_map_upload_once_and_release_at_source_expiry(layout, monkeypa
   preview.update(100.25, 1, 99., visible=True, preview_allowed=True)
   assert len(image_reads) == len(uploads) == 1 and not unloaded
   assert preview.update(100.31, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 없음')
+  assert len(status_reads) == 3
+  for now in (100.32, 100.36, 100.49):
+    assert preview.update(now, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 없음')
   preview.render(layout.rect, 264., None)
+  assert len(status_reads) == 3 and len(image_reads) == 1
   assert unloaded == [texture] and len(draws) == 1
+  assert labels[-2:] == ['모델 지도 입력', '표시할 지도 없음']
+  sample = dict(sample, updated_ns=100_500_000_000, expires_ns=101_250_000_000,
+                map_image_ns=100_500_000_000, map_expires_ns=101_000_000_000)
+  assert preview.update(100.51, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 있음')
+  preview.render(layout.rect, 264., None)
+  assert len(status_reads) == 4
+  assert len(image_reads) == len(uploads) == len(draws) == 2
+
+
+def test_model_nav_refreshes_expiring_snapshot_before_regular_poll(layout, monkeypatch):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  layout.params[display.PREVIEW_PARAM] = True
+  first = {
+    'updated_ns': 100_000_000_000, 'expires_ns': 100_750_000_000, 'map_expires_ns': 100_300_000_000,
+    'map_state': 'ready', 'preview': True, 'map_image_ns': 99_990_000_000,
+    'navigation_state': 'zero', 'command': None, 'distance_m': None,
+  }
+  second = dict(first, updated_ns=100_270_000_000, expires_ns=101_020_000_000,
+                map_image_ns=100_200_000_000, map_expires_ns=100_700_000_000)
+  status_reads, image_reads, unloaded = [], [], []
+
+  def read_status(*, now_ns):
+    status_reads.append(now_ns)
+    return second if now_ns >= second['updated_ns'] else first
+
+  monkeypatch.setattr(display, 'read_status', read_status)
+  monkeypatch.setattr(display, 'read_preview', lambda status, *, now_ns: image_reads.append(status['map_image_ns'])
+                      or bytes([255] * 65536))
+  monkeypatch.setattr(display.rl, 'load_texture_from_image', lambda image: SimpleNamespace(id=1))
+  monkeypatch.setattr(display.rl, 'set_texture_filter', lambda *a: None)
+  monkeypatch.setattr(display.rl, 'update_texture', lambda *a: None)
+  monkeypatch.setattr(display.rl, 'unload_texture', unloaded.append)
+  preview = layout.view._pv5_model_nav
+  for now in (100., 100.25, 100.28, 100.31, 100.32):
+    assert preview.update(now, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 있음')
+  assert len(status_reads) == 3
+  assert image_reads == [first['map_image_ns'], second['map_image_ns']]
+  assert not unloaded
 
 
 def test_model_nav_status_distinguishes_unknown_and_zero_input(layout, monkeypatch):
@@ -333,8 +375,12 @@ def test_model_nav_status_distinguishes_unknown_and_zero_input(layout, monkeypat
   }
   monkeypatch.setattr(display, 'read_status', lambda *, now_ns: sample)
   monkeypatch.setattr(display, 'read_preview', lambda *a, **k: pytest.fail('blank or expired image must not be read'))
+  labels = []
+  monkeypatch.setattr(display, 'layout_label', lambda title, *a: labels.append(title))
   preview = layout.view._pv5_model_nav
   assert preview.update(100., 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 빈 입력')
+  preview.render(layout.rect, 264., None)
+  assert labels == ['모델 지도 입력', '표시할 지도 없음']
   assert preview.update(100.75, 1, 99., visible=True, preview_allowed=True) == ('안내 확인 불가', '지도 확인 불가')
   layout.params[display.PREVIEW_PARAM] = False
   preview.update(101., 1, 99., visible=True, preview_allowed=True)

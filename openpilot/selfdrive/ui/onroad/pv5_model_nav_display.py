@@ -14,7 +14,7 @@ MANEUVERS = {
   22: '직진 분기', 23: '우측 분기', 24: '좌측 분기', 26: '회전교차로', 27: '회전로 출구',
 }
 MAP_LABELS = {'ready': '지도 입력 있음', 'blank': '지도 빈 입력', 'missing': '지도 입력 없음', 'unknown': '지도 확인 불가'}
-MAP_PLACEHOLDERS = {'ready': '미리보기 대기', 'blank': '빈 지도 입력', 'missing': '최근 지도 입력 없음',
+MAP_PLACEHOLDERS = {'ready': '미리보기 대기', 'blank': '표시할 지도 없음', 'missing': '표시할 지도 없음',
                     'unknown': 'N16 입력 확인 불가'}
 
 
@@ -37,6 +37,7 @@ class Pv5ModelNavDisplay:
     self._next_status = self._next_setting = self._next_image = 0.
     self._session = None
     self._status = None
+    self._status_deadline_ns = None
     self._enabled = False
     self._texture = None
     self._image_ns = None
@@ -54,6 +55,7 @@ class Pv5ModelNavDisplay:
     self._release_texture()
     self._next_status = self._next_setting = 0.
     self._session = self._status = None
+    self._status_deadline_ns = None
     self._enabled = self.preview_visible = False
     self.map_state = 'unknown'
 
@@ -66,12 +68,22 @@ class Pv5ModelNavDisplay:
       self.close()
       self._session = session
     now_ns = int(now * 1e9)
-    if now >= self._next_status:
+    deadline_reached = self._status_deadline_ns is not None and now_ns >= self._status_deadline_ns
+    regular_poll = now >= self._next_status
+    poll_status = regular_poll or deadline_reached
+    if regular_poll:
       self._next_status = now + POLL_SECONDS
+    if poll_status:
       self._status = read_status(now_ns=now_ns)
     status = self._status
     if status is not None and not int(session_start * 1e9) <= status['updated_ns'] <= now_ns < status['expires_ns']:
       status = None
+    if poll_status:
+      self._status_deadline_ns = None
+      if status is not None:
+        # Arm only a future deadline so an unchanged snapshot cannot retrigger the refresh.
+        map_deadline = status['map_expires_ns']
+        self._status_deadline_ns = map_deadline if now_ns < map_deadline else status['expires_ns']
     self.map_state = 'unknown' if status is None else (
       status['map_state'] if now_ns < status['map_expires_ns'] else 'missing')
     if preview_allowed and now >= self._next_setting:
@@ -83,7 +95,7 @@ class Pv5ModelNavDisplay:
     self.preview_visible = preview_allowed and self._enabled
     if not self.preview_visible or self.map_state != 'ready' or not status['preview']:
       self._release_texture()
-    elif status['map_image_ns'] != self._image_ns and now >= self._next_image:
+    elif status['map_image_ns'] != self._image_ns and (now >= self._next_image or deadline_reached):
       self._next_image = now + POLL_SECONDS
       self._update_texture(status, now_ns)
     return model_nav_labels(status, self.map_state)
