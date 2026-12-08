@@ -1842,8 +1842,9 @@ class ClusterUiRenderer:
         labeled_front_points = self.hud_labeled_radar_points
         shared_world = self._uses_driving_world_meshes(state)
         show_track_roles = self._uses_traffic_vehicle_bodies()
+        deduplicate_radar = self.deduplicate_radar_markers and state.is_real_pv5
         cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points,
-                     shared_world, show_track_roles)
+                     shared_world, show_track_roles, deduplicate_radar)
         if self._scene_cache is not None and cache_key == self._scene_cache_key:
             return self._scene_cache
         scene = build_cluster_scene(
@@ -1854,6 +1855,7 @@ class ClusterUiRenderer:
             labeled_front_points=labeled_front_points,
             show_road_surface=shared_world,
             show_track_roles=show_track_roles,
+            deduplicate_radar_markers=deduplicate_radar,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -2460,6 +2462,7 @@ class ClusterUiRenderer:
 
     hud_track_classes: dict[int, int] | None = None
     hud_labeled_radar_points: tuple[RadarPoint, ...] = ()
+    deduplicate_radar_markers = False
     _track_texture = None
     _track_tiles = None
     _track_models = None

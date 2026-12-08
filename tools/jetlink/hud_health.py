@@ -155,6 +155,7 @@ def health_banner(health, language):
 
 
 class HealthRenderer(ClusterUiRenderer):
+  deduplicate_radar_markers = True
   # Renderer recreation for USB/FPS changes must not establish a new baseline.
   # A process restart (including a host reboot/runtime update) starts a session.
   _trip_soc = TripSocUsage()

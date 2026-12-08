@@ -529,12 +529,14 @@ class OpenpilotLiveSource:
         curve_speed = None
         lane_change_direction = None
         pv5_hud_gear = None
+        is_real_pv5 = False
         trip_start_ns = None
         trip_driving = False
         if onroad:
             cp = self._service_data("carParams")
             if (self._service_valid("carParams") and safe_get(cp, "carFingerprint") == "KIA_PV5"
                     and not safe_get(cp, "notCar", True)):
+                is_real_pv5 = True
                 if self._service_is_fresh("deviceState", now, 1.5):
                     started = safe_get(device_state, "startedMonoTime")
                     if type(started) is int and 0 < started < 2**64:
@@ -581,6 +583,7 @@ class OpenpilotLiveSource:
             trip_start_ns=trip_start_ns,
             trip_driving=trip_driving,
             pv5_hud_gear=pv5_hud_gear,
+            is_real_pv5=is_real_pv5,
             left_lane_probability=left_lane_probability,
             right_lane_probability=right_lane_probability,
             deceleration_banner=deceleration_banner,
