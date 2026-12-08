@@ -23,7 +23,7 @@ from cluster_models import (
 from cluster_navi import MAX_ROAD_LIMIT_KPH, fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
 from cluster_radar_roles import CAR_AGE_NS, CONTROL_AGE_NS, CUT_IN_AGE_NS, MODEL_AGE_NS, PLAN_AGE_NS, RADAR_AGE_NS
-from cluster_route_replay import RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
+from cluster_route_replay import RADAR_POINT_STALE_S, RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
 from cluster_utils import clamp
 
 
@@ -323,7 +323,8 @@ class OpenpilotLiveSource:
             event_t = self._service_time("carState")
             local_now = time.monotonic_ns()
             now = local_now / 1e9
-            source_now = local_now + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            hud_live_tracks_now_ns = local_now + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            source_now = hud_live_tracks_now_ns
             source_now += getattr(self.sm, "hud_role_wait_ns", 0)
             self.parser.hud_track_roles.references = getattr(self.sm, "hud_radar_refs", ())
             can_offset = getattr(self.sm, "source_can_offset_ns", None)
@@ -339,9 +340,11 @@ class OpenpilotLiveSource:
                                      ("carControl", CONTROL_AGE_NS), ("liveTracks", CUT_IN_AGE_NS),
                                      ("modelV2", MODEL_AGE_NS))
             }
+            hud_alive["displayLiveTracks"] = self._service_is_fresh("liveTracks", now, RADAR_POINT_STALE_S)
             frame = self.parser._frame_from_car_state(
                 self.sm["carState"], event_t, use_legacy_lane_codes=oem_codes is None,
                 hud_now_ns=source_now, hud_car_stamp=car_stamp, hud_can_now_ns=source_can_now, hud_alive=hud_alive,
+                hud_live_tracks_now_ns=hud_live_tracks_now_ns,
             )
             self._profile_add("source.live.car_frame", profile_stage)
 
@@ -800,7 +803,7 @@ class OpenpilotLiveSource:
         elif service == "radarState":
             self.parser._update_radar_state(data, event_t)
         elif service == "liveTracks":
-            self.parser._update_live_tracks(data, event_t)
+            self.parser._update_live_tracks(data, event_t, valid=bool(hud_stamp), source_t=hud_stamp / 1e9)
         elif service in ("can", "sendcan"):
             self.parser._update_can_detections(data, event_t, service)
 

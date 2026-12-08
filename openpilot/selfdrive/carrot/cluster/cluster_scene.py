@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from statistics import median
@@ -118,6 +118,12 @@ HUD_RADAR_OVERLAP_LATERAL_M = 0.55
 HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M = 0.4
 HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M = 0.25
 HUD_RADAR_OVERLAP_SPEED_MPS = 1.0
+# Release-only margins for an existing match with comparable motion.
+HUD_RADAR_OVERLAP_RELEASE_LONGITUDINAL_M = 1.45
+HUD_RADAR_OVERLAP_RELEASE_LATERAL_M = 0.75
+HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS = 1.2
+HUD_RADAR_OVERLAP_RELEASE_S = 0.25
+HUD_RADAR_ASSOCIATION_GAP_S = 0.30
 DRIVE_CAMERA_FORWARD_SHIFT_M = 5.0
 DRIVE_CAMERA_EGO_BOTTOM_POSITION_M = (0.0, -6.0, 5.00)
 DRIVE_CAMERA_EGO_BOTTOM_TARGET_M = (0.0, 14.0, -1.00)
@@ -286,6 +292,7 @@ class RadarPointMarker:
     followed: bool = False
     cut_in_stage: str = ""
     traffic_caution: str = ""
+    source: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1843,7 +1850,9 @@ def radar_point_display_priority(point: RadarPoint, state: ClusterUiState) -> tu
     in_my_lane = point.in_my_lane is not None and point.in_my_lane > 0
     valid = point.valid is None or point.valid > 0
     return (
+        0 if state.is_real_pv5 and (point.followed or point.cut_in_stage or point.traffic_caution) else 1,
         0 if detected_match else 1,
+        0 if state.is_real_pv5 and point.front_track_id is not None else 1,
         0 if hazardous_motion else 1,
         0 if point.promotion_held else 1,
         0 if in_my_lane else 1,
@@ -1911,6 +1920,19 @@ def detected_vehicle_is_rear_car_state_summary(vehicle: DetectedVehicle) -> bool
 
 def detected_vehicle_is_corner_summary(vehicle: DetectedVehicle) -> bool:
     return vehicle.label in CORNER_RADAR_LABELS and vehicle_source_is_adas(vehicle.source)
+
+
+def pv5_front_corner_summary_marker(vehicle: DetectedVehicle) -> RadarPoint | None:
+    if (
+        vehicle.label not in ("LF", "RF") or not detected_vehicle_is_corner_summary(vehicle)
+        or vehicle.followed or vehicle.cut_in or vehicle.cut_in_stage or vehicle.traffic_caution or vehicle.primary
+    ):
+        return None
+    return RadarPoint(
+        vehicle.label, vehicle.longitudinal_m, vehicle.lateral_m, "cornerRadar",
+        relative_speed_mps=vehicle.relative_speed_mps, absolute_speed_kph=vehicle.absolute_speed_kph,
+        lateral_speed_mps=vehicle.lateral_speed_mps, probability=vehicle.probability,
+    )
 
 
 def detected_vehicle_is_zero_radar_sample(vehicle: DetectedVehicle) -> bool:
@@ -2052,7 +2074,9 @@ def radar_point_markers(
         forward_m = render_scene_forward_m(point.longitudinal_m, state)
         if forward_m < min_forward_m or forward_m > max_forward_m:
             continue
-        color = radar_point_color(point)
+        is_tentative_corner = (state.is_real_pv5 and radar_point_is_raw_corner(point) and not point.promotion_held
+                               and not (point.followed or point.cut_in_stage or point.traffic_caution))
+        color = (116, 126, 136, 180) if is_tentative_corner else radar_point_color(point)
         absolute_speed_kph = radar_point_absolute_speed_kph(point, state)
         markers.append(
             RadarPointMarker(
@@ -2067,6 +2091,7 @@ def radar_point_markers(
                 followed=point.followed,
                 cut_in_stage=point.cut_in_stage,
                 traffic_caution=point.traffic_caution,
+                source=point.source,
                 color=color,
                 label=point.label,
                 longitudinal_m=point.longitudinal_m,
@@ -2092,6 +2117,8 @@ def radar_point_hidden_by_vehicle_box(
     *,
     exact_ids: bool = False,
 ) -> bool:
+    if state.is_real_pv5:
+        return any(pv5_radar_points_share_identity(point, vehicle_point) for vehicle_point in vehicle_points)
     if state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
         return any(point.label == vehicle_point.label for vehicle_point in vehicle_points)
     return any(same_radar_vehicle(point, vehicle_point, exact_ids=exact_ids) for vehicle_point in vehicle_points)
@@ -2108,7 +2135,8 @@ def radar_vehicle_points(state: ClusterUiState, lane_width_m: float, *, exact_id
         key=lambda point: radar_point_display_priority(point, state),
     )
     for point in candidates:
-        if any(same_radar_vehicle(point, existing, exact_ids=exact_ids) for existing in selected):
+        if any(pv5_radar_points_share_identity(point, existing) if state.is_real_pv5
+               else same_radar_vehicle(point, existing, exact_ids=exact_ids) for existing in selected):
             continue
         selected.append(point)
         if len(selected) >= RADAR_VEHICLE_DISPLAY_LIMIT:
@@ -2369,6 +2397,13 @@ def radar_points_same_vehicle(left: RadarPoint, right: RadarPoint) -> bool:
     )
 
 
+def pv5_radar_points_share_identity(left: RadarPoint, right: RadarPoint) -> bool:
+    left_id, right_id = hud_track_id(left), hud_track_id(right)
+    return left.source == right.source and (
+        left_id == right_id if left_id is not None and right_id is not None else left.label == right.label
+    )
+
+
 def radar_vehicle_box(
     point: RadarPoint,
     state: ClusterUiState,
@@ -2427,6 +2462,15 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
         return False
     if abs(point.lateral_m) > lane_width_m * RADAR_VEHICLE_MAX_LATERAL_LANES:
         return False
+    pv5_corner = state.is_real_pv5 and radar_point_is_raw_corner(point)
+    if pv5_corner and (point.followed or point.cut_in_stage or point.traffic_caution):
+        return True
+    if pv5_corner and not point.promotion_held:
+        return False
+    if state.is_real_pv5 and point.source == "liveTracks" and point.valid == 0 and not (
+        point.followed or point.cut_in_stage or point.traffic_caution
+    ):
+        return False
     outside_road_edge_m = radar_point_road_edge_outside_distance_m(point, state, lane_width_m)
     if (
         point.longitudinal_m <= RADAR_NEAR_ROAD_EDGE_VEHICLE_BLOCK_DISTANCE_M
@@ -2434,7 +2478,7 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
         and outside_road_edge_m > RADAR_ROAD_EDGE_OUTSIDE_MARGIN_M
     ):
         return False
-    if radar_point_is_confirmed_vehicle_source(point):
+    if not pv5_corner and radar_point_is_confirmed_vehicle_source(point):
         return True
     meaningful_motion = radar_point_has_meaningful_motion(point, state)
     if radar_point_is_outside_outer_lane(point, state, lane_width_m) and not meaningful_motion:
@@ -3744,6 +3788,8 @@ SCENE_STATE_FIELDS = (
     "route_overlay",
     "detected_vehicles",
     "hud_track_vehicles",
+    "is_real_pv5",
+    "hud_model_leads",
     "radar_points",
     "radar_display_mode",
     "radar_source_color_mode",
@@ -3783,6 +3829,44 @@ def merge_hud_track_roles(base, other):
                    traffic_caution=caution.traffic_caution)
 
 
+def hud_model_lead_matches_anchor(model: DetectedVehicle, anchor: DetectedVehicle | RadarPoint) -> bool:
+    if not math.isfinite(anchor.longitudinal_m) or anchor.longitudinal_m <= 0.0:
+        return False
+    tolerance = max(3.0, min(7.0, anchor.longitudinal_m * 0.08))
+    if not (abs(model.longitudinal_m - anchor.longitudinal_m) <= tolerance
+            and abs(model.lateral_m - anchor.lateral_m) <= 1.0):
+        return False
+    if model.relative_speed_mps is not None and anchor.relative_speed_mps is not None:
+        return abs(model.relative_speed_mps - anchor.relative_speed_mps) <= 2.0
+    if model.absolute_speed_kph is not None and anchor.absolute_speed_kph is not None:
+        return abs(model.absolute_speed_kph - anchor.absolute_speed_kph) <= 7.2
+    return False
+
+
+def hud_model_lead_at_measured_front(
+    lead: DetectedVehicle, points: tuple[RadarPoint, ...], taken_ids: set[int | None],
+) -> DetectedVehicle:
+    point = min(
+        (point for point in points
+         if point.front_track_id is not None and hud_track_id(point) not in taken_ids
+         and not (point.followed or point.cut_in_stage or point.traffic_caution)
+         and hud_model_lead_matches_anchor(lead, point)),
+        key=lambda point: (abs(point.longitudinal_m - lead.longitudinal_m), abs(point.lateral_m - lead.lateral_m)),
+        default=None,
+    )
+    if point is None:
+        return lead
+    # The model corroborates a body even when the measured point is stationary
+    # and would only qualify as a marker. Keep the radar's position and identity.
+    return DetectedVehicle(
+        point.label, point.longitudinal_m, point.lateral_m, source=point.source,
+        probability=lead.probability, relative_speed_mps=point.relative_speed_mps,
+        absolute_speed_kph=point.absolute_speed_kph, lateral_speed_mps=point.lateral_speed_mps,
+        ttc_s=ttc_from_relative_speed(point.longitudinal_m, point.relative_speed_mps),
+        front_track_id=point.front_track_id, radar_track_id=point.radar_track_id,
+    )
+
+
 def hud_tracks_for_scene(state: ClusterUiState) -> tuple[tuple[DetectedVehicle, ...], tuple[RadarPoint, ...]]:
     detections = state.detected_vehicles
     if state.hud_track_vehicles is not None:
@@ -3796,6 +3880,15 @@ def hud_tracks_for_scene(state: ClusterUiState) -> tuple[tuple[DetectedVehicle, 
                 vehicle.front_track_id is None and not vehicle.cut_in and vehicle.label not in labels
             ))
         ))
+    if state.hud_model_leads is not None:
+        detections = tuple(vehicle for vehicle in detections if vehicle.source != "modelV2.leadsV3")
+        if state.hud_model_leads:
+            lead = state.hud_model_leads[0]
+            if not any(hud_model_lead_matches_anchor(lead, vehicle)
+                       for vehicle in state.hud_track_vehicles or ()
+                       if vehicle.followed or vehicle.label in ("L1", "L2")):
+                taken_ids = {hud_track_id(vehicle) for vehicle in detections}
+                detections = (*detections, hud_model_lead_at_measured_front(lead, state.radar_points, taken_ids))
 
     by_id = {}
     unassociated = []
@@ -3826,13 +3919,15 @@ def hud_tracks_for_scene(state: ClusterUiState) -> tuple[tuple[DetectedVehicle, 
 HudRadarDraw = RadarPointMarker | VehicleBox
 
 
-def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw) -> bool:
+def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw, *, release: bool = False) -> bool:
     coordinates = (left.longitudinal_m, left.lateral_m, right.longitudinal_m, right.lateral_m)
     if any(value is None or not math.isfinite(value) for value in coordinates):
         return False
     longitudinal_gap_m = abs(left.longitudinal_m - right.longitudinal_m)
     lateral_gap_m = abs(left.lateral_m - right.lateral_m)
-    if longitudinal_gap_m > HUD_RADAR_OVERLAP_LONGITUDINAL_M or lateral_gap_m > HUD_RADAR_OVERLAP_LATERAL_M:
+    longitudinal_limit = HUD_RADAR_OVERLAP_RELEASE_LONGITUDINAL_M if release else HUD_RADAR_OVERLAP_LONGITUDINAL_M
+    lateral_limit = HUD_RADAR_OVERLAP_RELEASE_LATERAL_M if release else HUD_RADAR_OVERLAP_LATERAL_M
+    if longitudinal_gap_m > longitudinal_limit or lateral_gap_m > lateral_limit:
         return False
     if left.longitudinal_m * right.longitudinal_m < 0:
         return False
@@ -3840,6 +3935,7 @@ def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw) -> bool:
     # Use measured motion where both draws have it. With no comparable
     # longitudinal speed, suppress only nearly coincident measurements.
     left_speed, right_speed = left.relative_speed_mps, right.relative_speed_mps
+    speed_limit = HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS if release else HUD_RADAR_OVERLAP_SPEED_MPS
     if left_speed is None or right_speed is None:
         left_speed = None if left.absolute_speed_kph is None else left.absolute_speed_kph / 3.6
         right_speed = None if right.absolute_speed_kph is None else right.absolute_speed_kph / 3.6
@@ -3847,10 +3943,13 @@ def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw) -> bool:
         if (longitudinal_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M
                 or lateral_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M):
             return False
-    elif not (abs(left_speed - right_speed) <= HUD_RADAR_OVERLAP_SPEED_MPS):
+    elif not (abs(left_speed - right_speed) <= speed_limit):
         return False
     # A missing lateral estimate cannot corroborate a cross-traffic return.
-    return abs((left.lateral_speed_mps or 0.0) - (right.lateral_speed_mps or 0.0)) <= HUD_RADAR_OVERLAP_SPEED_MPS
+    left_lateral, right_lateral = left.lateral_speed_mps, right.lateral_speed_mps
+    have_both_velocities = all(speed is not None for speed in (left_speed, right_speed, left_lateral, right_lateral))
+    lateral_speed_limit = HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS if release and have_both_velocities else HUD_RADAR_OVERLAP_SPEED_MPS
+    return abs((left_lateral or 0.0) - (right_lateral or 0.0)) <= lateral_speed_limit
 
 
 def hud_radar_draw_has_role(item: HudRadarDraw) -> bool:
@@ -3858,25 +3957,99 @@ def hud_radar_draw_has_role(item: HudRadarDraw) -> bool:
                 or (isinstance(item, VehicleBox) and (item.primary or item.cut_in)))
 
 
+HudRadarTrackKey = tuple[str, int]
+HudRadarPair = tuple[HudRadarTrackKey, HudRadarTrackKey]
+
+
+def hud_radar_track_key(item: HudRadarDraw) -> HudRadarTrackKey | None:
+    for source, track_id in (("front", item.front_track_id), ("radar", item.radar_track_id)):
+        if type(track_id) is int and track_id >= 0:
+            return source, track_id
+    return None
+
+
+class HudRadarAssociations:
+    """Keep only direct matches between IDs present in the current HUD scene."""
+
+    def __init__(self) -> None:
+        self.matches: dict[HudRadarPair, float] = {}
+        self.strict_pairs: set[HudRadarPair] = set()
+        self.release_at = math.inf
+        self.now: float | None = None
+        self.source_times: tuple[int | None, ...] = ()
+        self.fresh_source = False
+
+    def advance(self, now: float, source_times: tuple[int | None, ...]) -> bool:
+        """Return whether cached draw selections need to be recomputed."""
+        previous = self.now
+        broken_source = len(source_times) != len(self.source_times) or any(
+            (current is None) != (prior is None)
+            or (current is not None and prior is not None
+                and not 0 <= current - prior <= HUD_RADAR_ASSOCIATION_GAP_S * 1e9)
+            for prior, current in zip(self.source_times, source_times)
+        )
+        reset = previous is None or not 0 <= now - previous <= HUD_RADAR_ASSOCIATION_GAP_S or broken_source
+        self.now = now
+        # The last timestamp is the raw track generation. A new lead message
+        # alone cannot renew evidence from held raw tracks.
+        self.fresh_source = bool(source_times) and (
+            not self.source_times or source_times[-1] != self.source_times[-1]
+        )
+        self.source_times = source_times
+        if reset:
+            self.matches.clear()
+            self.strict_pairs.clear()
+            self.release_at = math.inf
+        return reset or now >= self.release_at
+
+    def reuse_scene(self) -> None:
+        # Stationary returns can arrive in new packets without changing the
+        # cached geometry. Drawing the same packet does not renew its evidence.
+        if self.fresh_source and self.now is not None:
+            for pair in self.strict_pairs:
+                self.matches[pair] = self.now + HUD_RADAR_OVERLAP_RELEASE_S
+
+
 def deduplicate_hud_radar_draws(
     vehicles: tuple[VehicleBox, ...],
     points: tuple[RadarPointMarker, ...],
     classified_ids: set[int],
+    associations: HudRadarAssociations | None = None,
 ) -> tuple[tuple[VehicleBox, ...], tuple[RadarPointMarker, ...]]:
-    def priority(item: HudRadarDraw) -> tuple[bool, bool, bool]:
+    def priority(index: int) -> tuple[bool, bool, bool, bool]:
+        item = draws[index]
         return (
             hud_radar_draw_has_role(item),
             item.front_track_id in classified_ids,
             isinstance(item, VehicleBox),
+            keys.get(index) in preferred,
         )
 
-    def suppressible(item: HudRadarDraw, anchor: HudRadarDraw) -> bool:
+    def suppressible(index: int, anchor_index: int) -> bool:
+        item, anchor = draws[index], draws[anchor_index]
         if hud_radar_draw_has_role(item) and hud_radar_draw_has_role(anchor):
             return False
         if (item.front_track_id in classified_ids and anchor.front_track_id in classified_ids
                 and item.front_track_id != anchor.front_track_id):
             return False
-        return hud_radar_overlap(item, anchor)
+        strict = hud_radar_overlap(item, anchor)
+        item_key, anchor_key = keys.get(index), keys.get(anchor_index)
+        if associations is None or associations.now is None or item_key is None or anchor_key is None or item_key == anchor_key:
+            return strict
+        pair = (item_key, anchor_key)
+        if strict:
+            strict_pairs.add(pair)
+            matches[pair] = (
+                associations.matches[pair] if not associations.fresh_source and pair in associations.matches
+                else associations.now + HUD_RADAR_OVERLAP_RELEASE_S
+            )
+            return True
+        end = associations.matches.get(pair, -math.inf)
+        if associations.now < end and hud_radar_overlap(item, anchor, release=True):
+            matches[pair] = end
+            release_times.append(end)
+            return True
+        return False
 
     # Match against actual retained draws, so a suppressed reflection cannot
     # bridge the gap between two separate objects. Keep the winner's own ID.
@@ -3886,11 +4059,25 @@ def deduplicate_hud_radar_draws(
         isinstance(item, RadarPointMarker) or item.radar_track_id is not None or item.front_track_id is not None
         or item.source in radar_sources or RADAR_MERGED_SOURCE_TAG in item.source or item.source.startswith("CAN 0x")
     )]
+    keys: dict[int, HudRadarTrackKey] = {}
+    preferred: set[HudRadarTrackKey] = set()
+    matches: dict[HudRadarPair, float] = {}
+    strict_pairs: set[HudRadarPair] = set()
+    release_times: list[float] = []
+    if associations is not None:
+        identified = {index: key for index in radar_indices if (key := hud_radar_track_key(draws[index])) is not None}
+        occurrences = Counter(identified.values())
+        keys = {index: key for index, key in identified.items() if occurrences[key] == 1}
+        present = set(keys.values())
+        preferred = {winner for duplicate, winner in associations.matches if duplicate in present and winner in present}
     kept: list[int] = []
-    for index in sorted(radar_indices, key=lambda index: priority(draws[index]), reverse=True):
-        item = draws[index]
-        if not any(suppressible(item, draws[anchor]) for anchor in kept):
+    for index in sorted(radar_indices, key=priority, reverse=True):
+        if not any(suppressible(index, anchor) for anchor in kept):
             kept.append(index)
+    if associations is not None:
+        associations.matches = matches
+        associations.strict_pairs = strict_pairs
+        associations.release_at = min(release_times, default=math.inf)
     keep_indices = set(range(len(draws))).difference(radar_indices).union(kept)
     return (
         tuple(item for index, item in enumerate(vehicles) if index in keep_indices),
@@ -3907,6 +4094,7 @@ def build_cluster_scene(
     show_road_surface: bool = False,
     show_track_roles: bool = False,
     deduplicate_radar_markers: bool = False,
+    radar_associations: HudRadarAssociations | None = None,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
@@ -3915,10 +4103,22 @@ def build_cluster_scene(
     if show_track_roles:
         detections, points = hud_tracks_for_scene(state)
         state = replace(state, detected_vehicles=detections, radar_points=points)
+    if state.is_real_pv5:
+        bodies: list[DetectedVehicle] = []
+        summary_markers: list[RadarPoint] = []
+        for vehicle in state.detected_vehicles:
+            marker = pv5_front_corner_summary_marker(vehicle)
+            if marker is None:
+                bodies.append(vehicle)
+            elif not radar_position_is_zero(marker.longitudinal_m, marker.lateral_m):
+                summary_markers.append(marker)
+        if summary_markers:
+            state = replace(state, detected_vehicles=tuple(bodies), radar_points=(*state.radar_points, *summary_markers))
     all_raw_corner_points = raw_corner_radar_points(state.radar_points)
     raw_corner_active = bool(all_raw_corner_points)
     if (
         raw_corner_active
+        and not state.is_real_pv5
         and cluster_camera_view_is_road_camera(state.camera_view_mode)
         and any(detected_vehicle_is_lead_one_or_two(vehicle) for vehicle in state.detected_vehicles)
     ):
@@ -3928,11 +4128,16 @@ def build_cluster_scene(
             if not corner_radar_point_is_in_ego_lane(point, state, lane_width_m)
         )
     raw_corner_points = corner_radar_points_for_cluster_display(
-        all_raw_corner_points, state, lane_width_m, exact_ids=show_track_roles,
+        all_raw_corner_points, state, lane_width_m, exact_ids=show_track_roles or state.is_real_pv5,
     )
-    display_radar_points = raw_corner_points if raw_corner_active else radar_points_for_display(state, exact_ids=show_track_roles)
+    if state.is_real_pv5:
+        display_radar_points = (*raw_corner_points, *(
+            point for point in radar_points_for_display(state, exact_ids=True) if not radar_point_is_raw_corner(point)
+        ))
+    else:
+        display_radar_points = raw_corner_points if raw_corner_active else radar_points_for_display(state, exact_ids=show_track_roles)
     display_detected_vehicles = detected_vehicles_without_zero_radar_samples(state.detected_vehicles)
-    if raw_corner_active:
+    if raw_corner_active and not state.is_real_pv5:
         display_detected_vehicles = tuple(
             vehicle for vehicle in display_detected_vehicles
             if vehicle.cut_in or vehicle.cut_in_stage or vehicle.followed
@@ -3962,7 +4167,7 @@ def build_cluster_scene(
     radar_vehicle_x_offset_m = relative_scene_x_offset_m
     camera = scene_camera(state, lane_width_m, anchor_x_m)
     camera_active = state.surround_view_active
-    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m, exact_ids=show_track_roles)
+    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m, exact_ids=show_track_roles or state.is_real_pv5)
     selected_radar_vehicle_boxes = tuple(
         radar_vehicle_box(point, state, lane_width_m, theme, corner_lateral_speed_offset_mps)
         for point in selected_radar_vehicle_points
@@ -4098,7 +4303,7 @@ def build_cluster_scene(
     show_ego_vehicle = not cluster_camera_view_is_road_camera(state.camera_view_mode)
     merged_radar_labels = frozenset[str]()
     if route_mode:
-        if show_track_roles or raw_corner_active:
+        if show_track_roles or raw_corner_active or state.is_real_pv5:
             merged_detected_vehicles = state.detected_vehicles
         elif state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
             merged_detected_vehicles = state.detected_vehicles
@@ -4168,7 +4373,8 @@ def build_cluster_scene(
             (point, box)
             for point, box in zip(selected_radar_vehicle_points, selected_radar_vehicle_boxes)
             if point.label not in merged_radar_labels
-            and (show_track_roles or not radar_point_hidden_by_detected_vehicle(point, render_detected_vehicles, state))
+            and (show_track_roles or state.is_real_pv5
+                 or not radar_point_hidden_by_detected_vehicle(point, render_detected_vehicles, state))
         )
         visible_radar_vehicle_points = tuple(point for point, _ in visible_radar_vehicle_pairs)
         visible_radar_vehicle_boxes_raw = tuple(box for _, box in visible_radar_vehicle_pairs)
@@ -4238,7 +4444,7 @@ def build_cluster_scene(
             max_forward_m=road_end_m if camera_active else ROAD_FAR_M + 30.0,
             x_offset_m=relative_scene_x_offset_m,
             lateral_speed_offset_mps=corner_lateral_speed_offset_mps,
-            exact_ids=show_track_roles,
+            exact_ids=show_track_roles or state.is_real_pv5,
         )
     else:
         hidden_merged_radar_points = tuple(point for point in state.radar_points if point.label in merged_radar_labels)
@@ -4250,7 +4456,7 @@ def build_cluster_scene(
             max_forward_m=road_end_m if camera_active else ROAD_FAR_M + 30.0,
             x_offset_m=relative_scene_x_offset_m,
             lateral_speed_offset_mps=corner_lateral_speed_offset_mps,
-            exact_ids=show_track_roles,
+            exact_ids=show_track_roles or state.is_real_pv5,
         )
     if labeled_front_points:
         # A nearby corner reflection or vision box may hide a front track in the
@@ -4278,7 +4484,7 @@ def build_cluster_scene(
             radar_points = (*front_markers, *radar_points)
     if deduplicate_radar_markers:
         classified_ids = {point.front_track_id for point in labeled_front_points if point.front_track_id is not None}
-        vehicles, radar_points = deduplicate_hud_radar_draws(vehicles, radar_points, classified_ids)
+        vehicles, radar_points = deduplicate_hud_radar_draws(vehicles, radar_points, classified_ids, radar_associations)
     else:
         radar_points = radar_points[:RADAR_MARKER_DISPLAY_LIMIT]
     profile_scene_add(profile_add, "scene.build.radar_points", profile_stage)
