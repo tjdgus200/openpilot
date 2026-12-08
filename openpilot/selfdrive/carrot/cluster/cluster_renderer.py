@@ -116,6 +116,7 @@ from cluster_models import (
 from cluster_scene import (
     DRIVING_BSD_VEHICLE_COLOR,
     ClusterScene,
+    HudRadarAssociations,
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
     RadarPointMarker,
@@ -1200,8 +1201,10 @@ class ClusterUiRenderer:
 
     def set_screen_mode(self, screen_mode: int) -> None:
         normalized = normalize_cluster_screen_mode(screen_mode)
-        if normalized != getattr(self, "screen_mode", None) and getattr(self, "_nav_drive_position", None) is not None:
-            self._nav_drive_position.reset()
+        if normalized != getattr(self, "screen_mode", None):
+            self._reset_hud_radar_associations()
+            if getattr(self, "_nav_drive_position", None) is not None:
+                self._nav_drive_position.reset()
         self.screen_mode = normalized
         self._invalidate_trip_report_cache()
 
@@ -1412,6 +1415,7 @@ class ClusterUiRenderer:
                     self._window_open = False
 
     def _close_resources(self) -> None:
+        self._reset_hud_radar_associations()
         if self._nav_model_texture is not None:
             rl.unload_texture(self._nav_model_texture)
             self._nav_model_texture = None
@@ -1789,6 +1793,7 @@ class ClusterUiRenderer:
             rl.end_texture_mode()
 
     def _clear_world(self) -> None:
+        self._reset_hud_radar_associations()
         theme = self._current_theme()
         profile_stage = self._profile_start()
         rl.clear_background(rl_color(theme.bg))
@@ -1809,8 +1814,10 @@ class ClusterUiRenderer:
             # Apply the live preference after the shared scene cache. Keep classified
             # targets and warning roles while hiding only unclassified point markers.
             classes = self.hud_track_classes or {}
+            show_corner_markers = state.is_real_pv5 and getattr(self, "_yolo_enabled", None) is False
             visible_points = tuple(point for point in scene.radar_points if (
                 point.front_track_id in classes or point.followed or point.cut_in_stage or point.traffic_caution
+                or (show_corner_markers and point.source == "cornerRadar")
             ))
             if len(visible_points) != len(scene.radar_points):
                 scene = replace(scene, radar_points=visible_points)
@@ -1833,6 +1840,11 @@ class ClusterUiRenderer:
             self._draw_scene(scene, state)
             self._profile_add("render_world.draw_scene", profile_stage)
 
+    def _reset_hud_radar_associations(self) -> None:
+        if self._hud_radar_associations is not None:
+            self._hud_radar_associations = None
+            self._scene_cache_key = None
+
     def _scene_for_state(
         self,
         state: ClusterUiState,
@@ -1843,9 +1855,27 @@ class ClusterUiRenderer:
         shared_world = self._uses_driving_world_meshes(state)
         show_track_roles = self._uses_traffic_vehicle_bodies()
         deduplicate_radar = self.deduplicate_radar_markers and state.is_real_pv5
+        source_times = self._hud_radar_source_times
+        associations = None
+        radar_cache_expired = False
+        if (deduplicate_radar and state.onroad and state.route_overlay is None and source_times and source_times[-1] is not None
+                and getattr(state.alert, "status", None) != 2):
+            now = time.monotonic()
+            page = (getattr(self, "screen_mode", None), state.camera_view_mode, state.surround_view_active,
+                    state.radar_display_mode, state.radar_info_mode)
+            if math.isfinite(now):
+                if self._hud_radar_associations is None or page != self._hud_radar_scene_page:
+                    self._hud_radar_associations = HudRadarAssociations()
+                    self._hud_radar_scene_page = page
+                associations = self._hud_radar_associations
+                radar_cache_expired = associations.advance(now, source_times)
+        if associations is None:
+            self._reset_hud_radar_associations()
         cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, labeled_front_points,
                      shared_world, show_track_roles, deduplicate_radar)
-        if self._scene_cache is not None and cache_key == self._scene_cache_key:
+        if not radar_cache_expired and self._scene_cache is not None and cache_key == self._scene_cache_key:
+            if associations is not None:
+                associations.reuse_scene()
             return self._scene_cache
         scene = build_cluster_scene(
             state,
@@ -1856,6 +1886,7 @@ class ClusterUiRenderer:
             show_road_surface=shared_world,
             show_track_roles=show_track_roles,
             deduplicate_radar_markers=deduplicate_radar,
+            radar_associations=associations,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -2463,6 +2494,9 @@ class ClusterUiRenderer:
     hud_track_classes: dict[int, int] | None = None
     hud_labeled_radar_points: tuple[RadarPoint, ...] = ()
     deduplicate_radar_markers = False
+    _hud_radar_source_times: tuple[int | None, ...] = ()
+    _hud_radar_associations: HudRadarAssociations | None = None
+    _hud_radar_scene_page: tuple[object, ...] = ()
     _track_texture = None
     _track_tiles = None
     _track_models = None

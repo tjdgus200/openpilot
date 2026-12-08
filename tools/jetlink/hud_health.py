@@ -18,6 +18,7 @@ from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEB
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
 from cluster_models import TripReportState
+from cluster_radar_roles import CUT_IN_AGE_NS, RADAR_AGE_NS
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
                               TOP_STATUS_CENTER_Y,
                               NAVI_LIVE_PANEL_X, NAVI_LIVE_PANEL_W,
@@ -99,6 +100,25 @@ def vehicle_motion_fresh(snapshot, now):
             and all(0 <= age <= .3 for age in ages) and sum(ages) <= .3)
   except (KeyError, TypeError, ValueError, OverflowError):
     return False
+
+
+def hud_radar_source_times(snapshot, now):
+  """Lead chronology resets associations; only fresh raw track packets renew them."""
+  received, record = snapshot
+  sent = record.get('sent')
+  if not finite_number(sent) or not 0 <= now - received <= .3:
+    return ()
+  mono, alive, valid, events = (record.get(name) for name in ('mono', 'alive', 'valid', 'events'))
+  if not all(isinstance(table, dict) for table in (mono, alive, valid, events)):
+    return ()
+  times = []
+  for service, ttl_ns in (('radarState', RADAR_AGE_NS), ('liveTracks', CUT_IN_AGE_NS)):
+    stamp = mono.get(service)
+    source_age_ns = sent * 1e9 - stamp if type(stamp) is int and 0 < stamp < 2**64 else -1
+    live = alive.get(service) and valid.get(service) and events.get(service)
+    remaining_ns = ttl_ns - (now - received) * 1e9
+    times.append(stamp if live and 0 <= source_age_ns <= remaining_ns else None)
+  return tuple(times)
 
 
 def charging_parked(snapshot, now):
@@ -389,6 +409,8 @@ class HealthRenderer(ClusterUiRenderer):
     self._battery_driving_layout = False
     battery = remote_panel(snapshot, now)
     vehicle_current = self._vehicle_data_current and vehicle_motion_fresh(snapshot, now)
+    self._hud_radar_source_times = (hud_radar_source_times(snapshot, now)
+                                    if vehicle_current and getattr(state, 'is_real_pv5', False) else ())
     self._nav_drive_vehicle_ready = vehicle_current
     if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
       from cluster_nav_traffic import traffic_for_hud
