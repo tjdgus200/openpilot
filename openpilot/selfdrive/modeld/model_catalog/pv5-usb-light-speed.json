@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-point-light-speed-20261208-88b13421-da6d69",
-  "source_commit": "88b134212589247a39dfe8b55ac0384540ecefe8",
+  "profile": "jetson-pv5-hud-track-light-speed-20261208-0c634f48-7b90a4",
+  "source_commit": "0c634f4873820b6760cb8bd9cc13489ec31a0ccb",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-point-light-speed-20261208-88b13421-da6d69/host.tar.gz",
-    "size": 70397452,
-    "sha256": "da6d69ca1ab13d36f8c9e4322973b4fbed938580aeb314b54f713238e9baac34"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-track-light-speed-20261208-0c634f48-7b90a4/host.tar.gz",
+    "size": 70401056,
+    "sha256": "7b90a44c940f4e615d3b7dbaca9e8a0d16778245a0d226ef7187e95cd7c54a6c"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",

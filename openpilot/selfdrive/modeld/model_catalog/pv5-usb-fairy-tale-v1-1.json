@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-point-fairy-tale-v1-1-20261208-0fb01671-beac03",
-  "source_commit": "0fb01671bbeedc7cf65b358a98bf9151931557ce",
+  "profile": "jetson-pv5-hud-track-fairy-tale-v1-1-20261208-be4cb157-e5a801",
+  "source_commit": "be4cb15746883216fbf4a715e919bea91a7513ca",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-point-fairy-tale-v1-1-20261208-0fb01671-beac03/host.tar.gz",
-    "size": 70397439,
-    "sha256": "beac03f0cf241ad2308a790740e13f7c758f52c77e92cd7f4bc9802f70bd01b3"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-track-fairy-tale-v1-1-20261208-be4cb157-e5a801/host.tar.gz",
+    "size": 70401083,
+    "sha256": "e5a801ab66f7b2b5ccef8381ae5cb8d713ba06faa24a8a30f3b5fd68daed5df9"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",
