@@ -584,9 +584,11 @@ Carrot Web의 **도구 → Nav Map / 내비 지도**에서 지도를 보고 목�
 
 Mapbox를 사용하려면 **설정 → 네트워크 → Mapbox**에 본인의 Public 키를 등록하세요. Secret 키는 필요 없습니다. 이미 외부 내비에서 경로와 회전 안내를 받고 있다면 그대로 사용할 수 있습니다.
 
-계정 없이 도로 배경을 쓰려면 Protomaps v4 배포본에서 필요한 지역만 `pmtiles extract`로 추출하세요. gzip 압축 MVT를 담은 PMTiles 파일이 필요합니다. 차량이 주행 중이 아닐 때 장치의 `/data/navigation/`에 임시 이름으로 복사를 완료한 뒤, 같은 디렉터리에서 `pv5-basemap.pmtiles`로 이름을 바꾸세요. 이 파일은 도로 배경을 제공하며 목적지 검색과 경로 계산은 기존 내비가 담당합니다. [Protomaps 지도 다운로드·지역 추출](https://docs.protomaps.com/basemaps/downloads)
+업데이트한 소프트웨어가 실행되면 실제 PV5의 오프로드 상태에서, 콤마가 종량제로 분류하지 않는 네트워크를 통해 전국 도로 배경을 자동 설치합니다. Git pull로 파일을 갱신한 뒤 콤마에서 새 소프트웨어가 실행되면 설치가 시작됩니다. 연결이 끊기거나 주행을 시작하면 다음 오프로드 상태에서 이어받을 수 있습니다. 남은 다운로드 크기 외에 저장 공간을 512 MiB 이상 확보해 주세요. 목적지 검색과 경로 계산은 기존 내비가 담당합니다.
 
-대한민국 전국 지도는 2026년 12월 6일 Protomaps 배포본에서 제주·백령·울릉·독도를 포함해 상세도 0~15로 추출했습니다. 릴리스에서 `pv5-basemap.pmtiles`와 `pv5-basemap.pmtiles.sha256`을 같은 폴더에 내려받고 `sha256sum -c pv5-basemap.pmtiles.sha256`으로 확인한 뒤 위 경로에 설치하세요. 지도 크기는 758,983,732바이트이고 SHA-256은 `cc81aba69d010df738eb2162c67bb44f9f1308ab07a6ee660f55c7bcc9561c19`입니다. [대한민국 전국 지도 다운로드](https://github.com/tjdgus200/openpilot/releases/tag/pv5-korea-basemap-20261206)
+대한민국 전국 지도는 2026년 12월 6일 Protomaps 배포본에서 제주·백령·울릉·독도를 포함해 상세도 0~15로 추출했습니다. 자동 설치는 크기 758,983,732바이트와 SHA-256 `cc81aba69d010df738eb2162c67bb44f9f1308ab07a6ee660f55c7bcc9561c19`를 검증합니다. 수동으로 설치할 때는 릴리스의 지도 파일과 체크섬을 같은 폴더에 내려받고 `sha256sum -c pv5-basemap.pmtiles.sha256`으로 확인하세요. [대한민국 전국 지도 다운로드](https://github.com/tjdgus200/openpilot/releases/tag/pv5-korea-basemap-20261206)
+
+다른 지역 지도를 쓰려면 Protomaps v4 배포본에서 gzip 압축 MVT를 담은 PMTiles 파일을 `pmtiles extract`로 추출하세요. 차량이 오프로드일 때 장치의 `/data/navigation/`에 임시 이름으로 복사를 완료한 뒤, 같은 디렉터리에서 `pv5-basemap.pmtiles`로 이름을 바꾸세요. 해당 위치에 기존 파일이 있으면 자동 설치보다 우선합니다. 수동으로 설치한 파일이 손상된 경우 그 파일을 다른 이름으로 옮기면 자동 설치가 가능합니다. [Protomaps 지도 다운로드·지역 추출](https://docs.protomaps.com/basemaps/downloads)
 
 도로 데이터 © OpenStreetMap 기여자. Protomaps는 이 지도를 Open Database License(ODbL)에 따른 제작물로 배포합니다. [OpenStreetMap 저작권 및 라이선스](https://www.openstreetmap.org/copyright)
 
