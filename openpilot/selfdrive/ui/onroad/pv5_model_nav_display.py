@@ -34,13 +34,14 @@ def model_nav_labels(status, map_state: str) -> tuple[str, str]:
 class Pv5ModelNavDisplay:
   def __init__(self, params):
     self._params = params
-    self._next_status = self._next_setting = self._next_image = 0.
+    self._next_status = self._next_setting = self._next_image_retry = 0.
     self._session = None
     self._status = None
     self._status_deadline_ns = None
     self._enabled = False
     self._texture = None
     self._image_ns = None
+    self._attempted_image_ns = None
     self.preview_visible = False
     self.map_state = 'unknown'
 
@@ -49,10 +50,10 @@ class Pv5ModelNavDisplay:
       rl.unload_texture(self._texture)
       self._texture = None
     self._image_ns = None
-    self._next_image = 0.
 
   def close(self):
     self._release_texture()
+    self._attempted_image_ns = None
     self._next_status = self._next_setting = 0.
     self._session = self._status = None
     self._status_deadline_ns = None
@@ -95,16 +96,19 @@ class Pv5ModelNavDisplay:
     self.preview_visible = preview_allowed and self._enabled
     if not self.preview_visible or self.map_state != 'ready' or not status['preview']:
       self._release_texture()
-    elif status['map_image_ns'] != self._image_ns and (now >= self._next_image or deadline_reached):
-      self._next_image = now + POLL_SECONDS
-      self._update_texture(status, now_ns)
+      self._attempted_image_ns = None
+    else:
+      image_ns = status['map_image_ns']
+      if image_ns != self._image_ns and (image_ns != self._attempted_image_ns or now >= self._next_image_retry):
+        self._attempted_image_ns = image_ns
+        self._next_image_retry = now + POLL_SECONDS
+        self._update_texture(status, now_ns)
     return model_nav_labels(status, self.map_state)
 
   def _update_texture(self, status, now_ns: int):
     pixels = read_preview(status, now_ns=now_ns)
     if pixels is None or len(pixels) != MAP_SIZE * MAP_SIZE:
       self._release_texture()
-      self._next_image = now_ns * 1e-9 + POLL_SECONDS
       return
     buffer = rl.ffi.from_buffer(pixels)
     pointer = rl.ffi.cast('void *', buffer)

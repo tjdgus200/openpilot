@@ -365,6 +365,84 @@ def test_model_nav_refreshes_expiring_snapshot_before_regular_poll(layout, monke
   assert not unloaded
 
 
+@pytest.mark.parametrize('second_pixels', ['valid', 'missing', 'mismatched'])
+def test_model_nav_draws_new_image_on_first_status_observation_after_early_refresh(layout, monkeypatch, second_pixels):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  layout.params[display.PREVIEW_PARAM] = True
+  first = {
+    'updated_ns': 99_750_000_000, 'expires_ns': 100_500_000_000, 'map_expires_ns': 100_200_000_000,
+    'map_state': 'ready', 'preview': True, 'map_image_ns': 99_700_000_000,
+    'navigation_state': 'zero', 'command': None, 'distance_m': None,
+  }
+  second = dict(first, updated_ns=100_005_000_000, expires_ns=100_755_000_000,
+                map_image_ns=99_990_000_000, map_expires_ns=100_490_000_000)
+  third = dict(first, updated_ns=100_260_000_000, expires_ns=101_010_000_000,
+               map_image_ns=100_250_000_000, map_expires_ns=100_750_000_000)
+  first_id, second_id, third_id = (sample['map_image_ns'] for sample in (first, second, third))
+  pixel_count = 256 * 256
+  payloads = {first_id: bytes([11]) * pixel_count, second_id: bytes([22]) * pixel_count,
+              third_id: bytes([33]) * pixel_count}
+  if second_pixels == 'missing':
+    payloads[second_id] = None
+  elif second_pixels == 'mismatched':
+    payloads[second_id] = bytes([22]) * (pixel_count - 1)
+  status_reads, image_reads, uploads, draws, labels = [], [], [], [], []
+
+  def read_status(*, now_ns):
+    status_reads.append(now_ns)
+    return next(sample for sample in (third, second, first) if sample['updated_ns'] <= now_ns)
+
+  def read_preview(status, *, now_ns):
+    image_id = status['map_image_ns']
+    image_reads.append(image_id)
+    return payloads[image_id]
+
+  def load_texture(image):
+    texture = SimpleNamespace(id=1)
+    update_texture(texture, image.data)
+    return texture
+
+  def update_texture(texture, pointer):
+    texture.pixels = bytes(display.rl.ffi.buffer(pointer, pixel_count))
+    uploads.append(texture.pixels)
+
+  monkeypatch.setattr(display, 'read_status', read_status)
+  monkeypatch.setattr(display, 'read_preview', read_preview)
+  monkeypatch.setattr(display.rl, 'load_texture_from_image', load_texture)
+  monkeypatch.setattr(display.rl, 'set_texture_filter', lambda *a: None)
+  monkeypatch.setattr(display.rl, 'update_texture', update_texture)
+  monkeypatch.setattr(display.rl, 'unload_texture', lambda *a: None)
+  monkeypatch.setattr(display.rl, 'draw_texture_pro', lambda texture, *args: draws.append(texture.pixels))
+  monkeypatch.setattr(display, 'layout_label', lambda title, *a: labels.append(title))
+  preview = layout.view._pv5_model_nav
+
+  for now in (100., 100.20, 100.21, 100.22, 100.24):
+    assert preview.update(now, 1, 99., visible=True, preview_allowed=True) == ('안내 없음', '지도 입력 있음')
+  assert len(status_reads) == 2
+  assert image_reads == [first_id, second_id]
+  preview.render(layout.rect, 264., None)
+  if second_pixels == 'valid':
+    assert draws == [payloads[second_id]]
+  else:
+    assert not draws
+    assert labels[-1] == '미리보기 대기'
+
+  labels.clear()
+  preview.update(100.27, 1, 99., visible=True, preview_allowed=True)
+  preview.render(layout.rect, 264., None)
+  assert draws[-1:] == [payloads[third_id]]
+  assert labels == ['모델 지도 입력']
+
+  for now in (100.28, 100.29, 100.53):
+    preview.update(now, 1, 99., visible=True, preview_allowed=True)
+  assert len(status_reads) == 4
+  assert image_reads == [first_id, second_id, third_id]
+  expected_uploads = [payloads[first_id]]
+  if second_pixels == 'valid':
+    expected_uploads.append(payloads[second_id])
+  assert uploads == expected_uploads + [payloads[third_id]]
+
+
 def test_model_nav_status_distinguishes_unknown_and_zero_input(layout, monkeypatch):
   display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
   layout.params[display.PREVIEW_PARAM] = True
