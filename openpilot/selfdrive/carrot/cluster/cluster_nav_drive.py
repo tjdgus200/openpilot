@@ -337,11 +337,21 @@ def _clock(epoch, korean):
     return time.strftime("%H:%M", clock)
 
 
+def _draw_turn_guidance(renderer, distance_m, turn_type, detail, theme):
+    distance = renderer._format_navi_distance(distance_m)
+    has_icon = renderer._draw_nav_drive_turn(turn_type, RIGHT - 22, 232, theme.text)
+    renderer._draw_text(distance, RIGHT - 68 if has_icon else RIGHT, 232, 58, theme.text, anchor="right")
+    renderer._draw_text(renderer._ellipsize_text(detail, 26, 488), RIGHT, 284, 26, theme.muted, anchor="right")
+
+
 def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
     theme = renderer._current_theme()
     now = time.monotonic()
     epoch = time.time()
+    turn = state.vehicle_navi_turn if vehicle_current and not state.external_nav_active else None
     navi = navigation_for_display(state, renderer._nav_drive_position, now, vehicle_current)
+    if turn is not None:
+        navi = None
     _draw_vehicle_info(renderer, state, vehicle_current, theme)
     traffic = navi.traffic_light if navi is not None else None
     model_traffic = state.traffic_state if vehicle_current else 0
@@ -360,6 +370,8 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
     ko = renderer.language == "ko"
     renderer._draw_text(_clock(epoch, ko), RIGHT, 428, 49, theme.muted, anchor="right")
     if navi is None:
+        if turn is not None:
+            _draw_turn_guidance(renderer, turn.distance_m, turn.turn_type, turn.main_text, theme)
         return
     lane = hud_lane_navigation(navi, now)
     if lane is not None:
@@ -369,11 +381,8 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
         _draw_warning_chip(renderer, warning, state.speed_kph if vehicle_current else None, theme)
     guidance = navi.current
     if guidance is not None and guidance.distance_m >= 0:
-        distance = renderer._format_navi_distance(guidance.distance_m)
-        has_icon = renderer._draw_nav_drive_turn(guidance.turn_type, RIGHT - 22, 232, theme.text)
-        renderer._draw_text(distance, RIGHT - 68 if has_icon else RIGHT, 232, 58, theme.text, anchor="right")
         detail = " · ".join(dict.fromkeys(value for value in (guidance.main_text, guidance.road_name) if value))
-        renderer._draw_text(renderer._ellipsize_text(detail, 26, 488), RIGHT, 284, 26, theme.muted, anchor="right")
+        _draw_turn_guidance(renderer, guidance.distance_m, guidance.turn_type, detail, theme)
     route = navi.route
     status = navi.status
     route_visible = status is None or status.route_present

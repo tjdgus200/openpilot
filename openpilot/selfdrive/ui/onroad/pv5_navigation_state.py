@@ -7,7 +7,7 @@ import numpy as np
 from openpilot.selfdrive.carrot.navigation_turns import nav_type_mapping
 from openpilot.selfdrive.navigation.helpers import navigation_position
 from openpilot.selfdrive.navigation.renderer import EARTH_CIRCUMFERENCE, mercator, nearest_distance
-from openpilot.selfdrive.navigation.source import coordinates
+from openpilot.selfdrive.navigation.source import coordinates, vehicle_instruction_deadline, vehicle_route_status
 
 ROUTE_DISTANCE_LIMIT = 50.0  # matches the existing navigation map pose gate
 VIEW_HEIGHT_METERS = 380.0
@@ -98,13 +98,18 @@ class NavigationDisplayState:
           points = nav.route.polyline
       source = "네이버 내비"
     else:
-      guidance = _legacy_guidance(instruction)
-      if instruction is not None and _fresh(sm, "navRoute", now, 5.):
-        legacy = sm["navRoute"]
-        if legacy.carrotRouteId:
-          route_key = ("carrot", legacy.carrotRouteId)
-          points = legacy.coordinates
-      source = "Carrot 내비"
+      route = sm["navRoute"] if sm.seen["navRoute"] else None
+      vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
+      if vehicle_claimed:
+        guidance = (_legacy_guidance(instruction) if vehicle_paired and sm.valid["navRoute"]
+                    and vehicle_instruction_deadline(instruction, now) else None)
+        source = "순정 내비"
+      else:
+        guidance = _legacy_guidance(instruction)
+        if instruction is not None and _fresh(sm, "navRoute", now, 5.) and route.carrotRouteId:
+          route_key = ("carrot", route.carrotRouteId)
+          points = route.coordinates
+        source = "Carrot 내비"
 
     if route_key != self.route_key:
       self.route_key = route_key

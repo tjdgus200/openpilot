@@ -7,6 +7,7 @@ import numpy as np
 
 from openpilot.common.big_model_catalog import model_spec
 from openpilot.selfdrive.navigation.helpers import navigation_input
+from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, vehicle_route_status
 
 
 class MapInput:
@@ -59,13 +60,27 @@ class MapInput:
       filter_n16_maneuvers = self.n16_onnx_sha is not None and (
         getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
         or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
-      result['navigation'] = navigation_input(sm['navInstructionCarrot'].allManeuvers,
+      instruction = sm['navInstructionCarrot']
+      try:
+        route = sm['navRoute']
+      except KeyError:
+        route = None
+      vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
+      fresh_image = (self.image is not None and 0 <= now - self.image_time < .5
+                     and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
+      instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
+      if vehicle_claimed:
+        if not (filter_n16_maneuvers and vehicle_paired and sm.valid['navRoute']):
+          return result
+        instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now))
+        if not instruction_deadline:
+          return result
+      result['navigation'] = navigation_input(instruction.allManeuvers,
                                              max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
                                              filter_n16_maneuvers=filter_n16_maneuvers)
-      if (self.image is not None and 0 <= now - self.image_time < .5
-          and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']):
+      if fresh_image:
         result['nav_map'] = self.image
         if note_map is not None:
           note_map((int(self.route_time), self.image_time_ns,
-                    min(self.image_time_ns + 500_000_000, int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9))))
+                    min(self.image_time_ns + 500_000_000, instruction_deadline)))
     return result

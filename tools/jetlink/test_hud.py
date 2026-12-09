@@ -227,6 +227,46 @@ def test_optional_source_can_clock_does_not_refresh_oem_blindspot(monkeypatch):
   assert remote.source_can_offset_ns is None and not remote.alive[name]
 
 
+@pytest.mark.parametrize('missing_service', ('navRoute', 'navInstructionCarrot'))
+def test_vehicle_nav_rejects_omitted_generation_then_recovers(missing_service, monkeypatch):
+  import hud
+  from cluster_live import OpenpilotLiveSource
+  from openpilot.cereal import log
+
+  services = ['navInstructionCarrot', 'navRoute']
+  remote = hud.RemoteSubMaster(services)
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = remote
+
+  def receive(local_time, source_time, route_id, omitted=None):
+    events = {
+      'navRoute': {'carrotRouteId': route_id, 'pv5VehicleGuidance': True},
+      'navInstructionCarrot': {'pv5VehicleRouteId': route_id, 'pv5VehicleMonoTime': round((source_time - .1) * 1e9),
+                               'maneuverType': 'turn', 'maneuverModifier': 'right', 'maneuverPrimaryText': '우회전',
+                               'maneuverDistance': 180.},
+    }
+    source_ns = round(source_time * 1e9)
+    record = {'sent': source_time, 'params': {hud.CLUSTER_SCREEN_MODE_PARAM: hud.NAV_DRIVE_SETTING},
+              'valid': dict.fromkeys(services, True), 'alive': dict.fromkeys(services, True),
+              'received': dict.fromkeys(services, source_time), 'mono': dict.fromkeys(services, source_ns),
+              'events': {name: base64.b64encode(log.Event.new_message(valid=True, logMonoTime=source_ns,
+                                                                     **{name: fields}).to_bytes()).decode()
+                         for name, fields in events.items() if name != omitted}}
+    monkeypatch.setattr(hud, 'read_snapshot', lambda: (local_time, record))
+    remote.update()
+    return source._vehicle_navi_turn(local_time)
+
+  first = receive(20., 100., 17)
+  assert (first.main_text, first.distance_m, first.turn_type) == ('우회전', 180., 13)
+  assert receive(20.1, 100.1, 18, missing_service) is None
+  assert not remote.valid[missing_service]
+  assert receive(20.2, 100.2, 18) == first
+  assert source._vehicle_navi_turn(22.2) is None
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
+  remote.update()
+  assert source._vehicle_navi_turn(20.3) is None
+
+
 def test_lane_probabilities_use_existing_model_snapshot_without_new_wire_fields(monkeypatch):
   import hud
   from openpilot.cereal import log

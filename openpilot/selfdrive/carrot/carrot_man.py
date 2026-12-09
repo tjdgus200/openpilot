@@ -28,6 +28,9 @@ import ipaddress
 import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.params import Params, ParamKeyType
+from openpilot.common.params_watch import ParamsWatch
+from opendbc.car.hyundai.lane_line_time import boot_time_ns
+from openpilot.selfdrive.carrot.pv5_stock_guidance import StockTurn
 from openpilot.system.hardware import PC, TICI
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.selfdrive.navigation.source import RouteSource, coordinates as route_coordinates
@@ -337,6 +340,9 @@ class CarrotMan:
     self.route_source = RouteSource()
     self.nav_route_id = 0
     self.nav_route_next = 0.
+    self.last_vehicle_turn = None
+    self.destination_watches = None
+    self.mapbox_destination = None
 
     self.active_carrot_last = False
 
@@ -405,7 +411,10 @@ class CarrotMan:
         if self.sm.updated['navRouteNavd']:
           self.route_source.mapbox = route_coordinates(self.sm['navRouteNavd'].coordinates) if self.sm.valid['navRouteNavd'] else ()
         carrot_navi = self.carrot_serv.carrot_navi_snapshot(self.sm)
-        self._select_navigation_route(carrot_navi)
+        turn = None
+        if self.carrot_serv.stock_route_guidance and self.sm.alive['carState'] and self.sm.valid['carState']:
+          turn = StockTurn.read(self.sm['carState'], boot_time_ns(), time.monotonic_ns())
+        self._select_navigation_route(carrot_navi, turn)
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""
         vturn_speed = self.carrot_curve_speed(self.sm)
@@ -413,7 +422,8 @@ class CarrotMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service)
+        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service,
+                                     stock_turn=self.last_vehicle_turn, route_id=self.nav_route_id)
 
         now = time.monotonic()
         if now >= next_broadcast_time:
@@ -484,8 +494,31 @@ class CarrotMan:
         time.sleep(1)
 
 
-  def _select_navigation_route(self, carrot_navi):
-    selected = self.route_source.select(self.carrot_serv._external_navigation_connected(), carrot_navi)
+  def _mapbox_guidance_pending(self):
+    if self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']:
+      return True
+    if self.destination_watches is None:
+      self.destination_watches = (ParamsWatch(self.params, ['NavDestination']),
+                                  ParamsWatch(self.params_memory, ['NavDestinationTemporary']))
+    refresh = self.mapbox_destination is None
+    for watch in self.destination_watches:
+      refresh |= watch.changed()
+    if refresh:
+      try:
+        self.mapbox_destination = bool(self.params.get('NavDestination') or self.params_memory.get('NavDestinationTemporary'))
+      except OSError:
+        self.mapbox_destination = None
+        return True
+    return self.mapbox_destination
+
+  def _select_navigation_route(self, carrot_navi, turn=None):
+    external = self.carrot_serv._external_navigation_connected()
+    vehicle_key = None
+    if turn is not None and carrot_navi is None and not external and not self.route_source.mapbox and not self._mapbox_guidance_pending():
+      previous = self.route_source.selected
+      vehicle_key = previous[2] if previous and previous[0] == 'vehicle' and turn.continues(self.last_vehicle_turn) else turn.source_stamp
+    selected = self.route_source.select(external, carrot_navi, vehicle_key=vehicle_key)
+    self.last_vehicle_turn = turn if self.route_source.selected[0] == 'vehicle' else None
     if selected is not None:
       self.navi_points = [(c['longitude'], c['latitude']) for c in selected]
       self.navi_points_start_index = 0
@@ -1283,6 +1316,7 @@ class CarrotMan:
     msg = messaging.new_message('navRoute', valid=True)
     msg.navRoute.coordinates = coords
     msg.navRoute.carrotRouteId = self.nav_route_id
+    msg.navRoute.pv5VehicleGuidance = self.route_source.selected[0] == 'vehicle'
     self.pm.send('navRoute', msg)
 
   def carrot_route(self):

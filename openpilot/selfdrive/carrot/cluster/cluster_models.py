@@ -137,6 +137,13 @@ class NaviGuidanceInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class VehicleNaviTurn:
+    distance_m: float
+    turn_type: int
+    main_text: str
+
+
+@dataclass(frozen=True, slots=True)
 class NaviLaneInfo:
     meta: NaviItemMeta
     count: int
@@ -518,6 +525,7 @@ class ClusterUiState:
     external_compute_label: str = ''
     external_nav_active: bool = False
     vehicle_navi_available: bool = False
+    vehicle_navi_turn: VehicleNaviTurn | None = None
     steering_output: float | None = None
     steering_output_normalized: float | None = None
     steering_output_kind: Literal["angle", "torque"] | None = None

@@ -666,7 +666,7 @@
           "ko": "주행 보조",
           "en": "Driving Assist",
           "zh": "驾驶辅助",
-          "params": ["Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5StockRouteGuidance", "Pv5LaneBoundaryAssist", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -753,6 +753,23 @@
         "en": ["Camera", "HUD Road", "Naver Map", "Camera + Radar", "Narrow + Wide", "Info Bar Only"],
         "zh": ["摄像头", "HUD 道路", "Naver 地图", "摄像头+雷达", "标准视角+广角", "仅信息栏"]
       }
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5StockRouteGuidance",
+      "title": "순정 내비 경로 안내",
+      "descr": "PV5 순정 내비에서 수신한 회전 방향과 거리를 HUD와 N16 내비 입력에 사용합니다. 휴대폰 안내와 Mapbox 목적지가 우선합니다. 순정 추천 차로는 아직 확인되지 않았습니다.",
+      "egroup": "PV5",
+      "etitle": "Built-in route guidance",
+      "edescr": "Use PV5 stock turns and distances on the HUD and for N16 navigation. Phone guidance and Mapbox destinations take priority. Stock recommended lanes are unverified.",
+      "cgroup": "PV5",
+      "ctitle": "原车导航路线引导",
+      "cdescr": "在 HUD 和 N16 导航中使用 PV5 原车转向及距离。手机导航和 Mapbox 目的地优先。原车推荐车道尚未确认。",
+      "control": "toggle",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
     },
     {
       "group": "PV5",

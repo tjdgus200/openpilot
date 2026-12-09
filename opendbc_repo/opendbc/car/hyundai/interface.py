@@ -33,6 +33,8 @@ class CarInterface(CarInterfaceBase):
 
   def update(self, can_packets) -> structs.CarState:
     ret = super().update(can_packets)
+    if (oem_navi := self.CS.pv5_oem_navi) is not None:
+      oem_navi.update(can_packets, self.can_parsers[Bus.pt], ret)
     if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CS.pv5_gear_valid:
       # Unknown is not itself a common wrongGear event. Preserve all existing
       # CAN checks and use their NO_ENTRY/IMMEDIATE_DISABLE path as well.

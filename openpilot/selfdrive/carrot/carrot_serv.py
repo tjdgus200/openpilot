@@ -179,7 +179,7 @@ class CarrotServ:
       'AutoNaviSpeedSafetyFactor', 'AutoNaviSpeedDecelRate', 'AutoNaviCountDownMode',
       'TurnSpeedControlMode', 'MapTurnSpeedFactor', 'AutoTurnControlSpeedTurn', 'AutoTurnMapChange',
       'AutoTurnControl', 'AutoTurnControlTurnEnd', 'AutoCurveSpeedLowerLimit', 'IsMetric',
-      'AutoRoadSpeedLimitOffset', 'LanguageSetting', 'lang',
+      'AutoRoadSpeedLimitOffset', 'Pv5StockRouteGuidance', 'LanguageSetting', 'lang',
     ))
     self._params_loaded = False
     self.update_params()
@@ -199,6 +199,7 @@ class CarrotServ:
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
     self.vehicleNaviCanControl = min(3, max(0, self.params.get_int("VehicleNaviCanControl")))
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
+    self.stock_route_guidance = self.params.get_bool("Pv5StockRouteGuidance")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
     self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
@@ -1286,7 +1287,8 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType = xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
+                  stock_turn=None, route_id=0):
 
     self.debugText = ""
     self.update_params()
@@ -1597,6 +1599,11 @@ class CarrotServ:
     elif not self._external_navigation_connected() and sm.alive['navInstruction'] and sm.valid['navInstruction']:
       inst.valid = True
       inst.navInstructionCarrot = sm['navInstruction']
+
+    elif (stock_turn is not None and route_id and self.stock_route_guidance and not self._external_navigation_connected()
+          and 0 <= time.monotonic_ns() - stock_turn.stamp < 2_000_000_000):
+      inst.valid = True
+      stock_turn.populate(inst.navInstructionCarrot, route_id, self.lang)
 
     pm.send('navInstructionCarrot', inst)
 

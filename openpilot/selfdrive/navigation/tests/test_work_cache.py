@@ -123,7 +123,7 @@ def test_model_transitions_publish_loaded_layout_before_activation():
   (False, False, 'remote'), (True, False, 'remote'), (False, True, 'remote'),
   (True, True, 'local'), (True, True, 'corrupt'), (True, True, 'replaced'),
   (True, True, 'mapbox'), (True, True, 'other_car'), (True, True, 'unprovisioned'),
-  (True, True, 'access_denied'),
+  (True, True, 'access_denied'), (True, False, 'vehicle'), (True, False, 'vehicle_other_car'),
 ])
 def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path, nav, preview, provider):
   from openpilot.cereal import car
@@ -136,7 +136,8 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
   clock, sent, rendered, encoded, reasons = [10.], [], [], [], []
   opened, warnings, param_reads = [], [], []
   basemap = tmp_path / 'pv5-basemap.pmtiles'
-  if provider not in ('remote', 'unprovisioned', 'access_denied'):
+  vehicle = provider.startswith('vehicle')
+  if not vehicle and provider not in ('remote', 'unprovisioned', 'access_denied'):
     basemap.write_bytes(b'corrupt' if provider == 'corrupt' else make_archive())
 
   class Finished(Exception):
@@ -155,7 +156,14 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
       # Loss of instruction must invalidate even between render deadlines.
       self.valid['navInstructionCarrot'] = clock[0] < 11.8
 
-  sm = SM(navRoute=NS(carrotRouteId=1, coordinates=[NS(longitude=0., latitude=0.), NS(longitude=0., latitude=.01)]))
+  sm = SM(navInstructionCarrot=NS(),
+          navRoute=NS(carrotRouteId=1, coordinates=[NS(longitude=0., latitude=0.), NS(longitude=0., latitude=.01)]))
+
+  if vehicle:
+    sm['navRoute'].pv5VehicleGuidance = True
+    sm['navRoute'].coordinates = ()
+    sm['navInstructionCarrot'].pv5VehicleRouteId = 1
+    sm['navInstructionCarrot'].pv5VehicleMonoTime = 9_000_000_000
 
   class RK:
     frame = 0
@@ -199,7 +207,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     return mapsd.open_local_basemap(path, revision)
 
   token = 'fixture public token' if provider == 'mapbox' else ''
-  fingerprint = 'KIA_EV6' if provider == 'other_car' else 'KIA_PV5'
+  fingerprint = 'KIA_EV6' if provider in ('other_car', 'vehicle_other_car') else 'KIA_PV5'
   car_params = car.CarParams.new_message(brand='hyundai', carFingerprint=fingerprint).to_bytes()
 
   def get_param(key):
@@ -222,12 +230,25 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     PMTiles=lambda _: NS(close=lambda: None), RemoteTiles=open_remote, MapboxTiles=open_mapbox,
     OfficialTilesAccessDenied=OfficialTilesAccessDenied,
     MapRenderer=renderer.MapRenderer if provider in ('local', 'corrupt', 'replaced') else Renderer,
+    VehicleNaviRouteSynthesizer=lambda: NS(reset=lambda: None, synthesize=lambda *args: (np.zeros((2, 2)), (0., 0., 0.))),
     PV5_BASEMAP_PATH=basemap, open_local_basemap=open_local,
     write_preview=write_preview,
   )
   exec(compile(ast.Module(body=[main], type_ignores=[]), str(mapsd.__file__), 'exec'), namespace)
   with pytest.raises(Finished):
     namespace['main']()
+  if vehicle:
+    assert ('CarParams' in param_reads)
+    if provider == 'vehicle':
+      assert opened == ['remote'] and rendered
+      assert all(stamp < 11 for stamp in rendered)
+      assert any(args[-2] == 1 and args[1] == bytes([128]) * 65536 for args in sent)
+      assert any(args[-2] == 0 and args[1] == bytes(65536) and args[-1] >= 11_000_000_000 for args in sent)
+    else:
+      assert not opened and not rendered
+      assert all(args[-2] == 0 and args[1] == bytes(65536) for args in sent)
+    return
+
   if provider in ('local', 'corrupt', 'replaced'):
     assert opened == ['local'] * (2 if provider == 'replaced' else 1)
   elif provider == 'access_denied':

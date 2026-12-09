@@ -1,12 +1,16 @@
 from dataclasses import replace
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cluster"))
 
-from cluster_live import standby_state
+import cluster_live
+import cluster_nav_drive
+from cluster_live import OpenpilotLiveSource, standby_state
 from cluster_models import DetectedVehicle, NaviGuidanceInfo, NaviItemMeta, NaviLiveState, NaviRouteInfo, NaviSpeedInfo, NaviStatusInfo, NaviVehicleInfo
 from cluster_nav_drive import NaviPositionProgress, _display_lead, navigation_for_display, road_warning, route_progress
 
@@ -78,6 +82,68 @@ def test_native_navigation_ttls_and_no_offroad_route_cues():
     aged = navigation_for_display(state, NaviPositionProgress(), 8.0, True)
     assert aged is not None and aged.speed is None and aged.current is None and aged.route is not None
     assert navigation_for_display(state, NaviPositionProgress(), 32.0, True) is None
+
+
+@pytest.mark.parametrize("condition", (
+    "vehicle", "both", "phone_only", "legacy_phone", "phone_cache", "none", "expired", "future",
+    "wrong_generation", "invalid_route", "queue_delay", "other_car", "not_car", "offroad", "disconnected",
+))
+def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
+    now = 20.
+    monkeypatch.setattr(cluster_nav_drive.time, "monotonic", lambda: now)
+    monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_: ())
+    monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_: None)
+    source = object.__new__(OpenpilotLiveSource)
+    source._max_lateral_accel, source._energy_gauge_label = 3., "battery"
+    source._carrot_navi_media = None
+    phone = _state(now).navi_live if condition in ("both", "phone_only", "phone_cache") else None
+    source._current_carrot_navi = lambda _: phone
+    source._live_cluster_alert = lambda *_: None
+    source.sm = SimpleNamespace(steering_warning=0, source_monotonic_offset_ns=80_000_000_000,
+                                hud_role_wait_ns=100_000_000 if condition == "queue_delay" else 0)
+    stamp = {"expired": 98_000_000_000, "future": 100_000_000_001, "queue_delay": 98_099_999_999}
+    messages = {
+        "deviceState": SimpleNamespace(started=condition != "offroad"),
+        "carParams": SimpleNamespace(carFingerprint="other" if condition == "other_car" else "KIA_PV5",
+                                     notCar=condition == "not_car"),
+        "carrotMan": SimpleNamespace(remote="192.168.1.2" if condition == "legacy_phone" else ""),
+        "carrotNavi": SimpleNamespace(connected=condition in ("both", "phone_only")),
+        "navInstructionCarrot": SimpleNamespace(pv5VehicleRouteId=17, pv5VehicleMonoTime=stamp.get(condition, 99_999_999_999),
+                                                maneuverType="turn", maneuverModifier="left",
+                                                maneuverPrimaryText="좌회전", maneuverDistance=150.),
+        "navRoute": SimpleNamespace(carrotRouteId=18 if condition == "wrong_generation" else 17,
+                                    pv5VehicleGuidance=True),
+    }
+    if condition in ("none", "phone_only"):
+        messages.pop("navInstructionCarrot")
+        messages.pop("navRoute")
+    source._service_data = messages.get
+    source._service_alive = lambda service: service in messages and (service, condition) != ("navInstructionCarrot", "disconnected")
+    source._service_valid = lambda service: service in messages and (service, condition) != ("navRoute", "invalid_route")
+    source._service_receive_time = lambda service: now - .2 if service in messages else None
+    state = source._with_live_hud_state(standby_state())
+    assert state.external_nav_active == (condition in ("both", "phone_only", "legacy_phone"))
+
+    renderer = Mock(language="ko", _nav_drive_position=NaviPositionProgress(), is_metric=True)
+    renderer._format_navi_distance.side_effect = lambda distance: f"{distance:g} m"
+    renderer._ellipsize_text.side_effect = lambda text, *_: text
+    monkeypatch.setattr(cluster_nav_drive, "_draw_vehicle_info", Mock())
+    monkeypatch.setattr(cluster_nav_drive, "_draw_traffic_lights", Mock())
+    monkeypatch.setattr(cluster_nav_drive, "_draw_warning_chip", Mock())
+    route_progress_draw = Mock()
+    monkeypatch.setattr(cluster_nav_drive, "_draw_route_progress", route_progress_draw)
+
+    cluster_nav_drive.draw_nav_drive(renderer, state, (False, False), state.onroad)
+    copy = [call.args[0] for call in renderer._draw_text.call_args_list]
+    if condition in ("vehicle", "phone_cache"):
+        assert "150 m" in copy and "좌회전" in copy
+        assert state.vehicle_navi_turn is not None
+        assert renderer._draw_nav_drive_turn.call_args.args[0] == 12
+        assert not route_progress_draw.called and not any("도착" in value for value in copy)
+    else:
+        assert "150 m" not in copy and "좌회전" not in copy
+        assert state.vehicle_navi_turn is None
+    assert ("480 m" in copy) == (condition in ("both", "phone_only"))
 
 
 def test_warning_uses_nearest_supported_sign_and_800m_window():

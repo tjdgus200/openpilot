@@ -14,6 +14,7 @@ class Road:
   detail: str = ''
   tunnel: bool = False
   bridge: bool = False
+  oneway: int = 0  # 0 bidirectional, 1 in geometry order, -1 against geometry order
 
 
 def fields(data: bytes):
@@ -90,6 +91,13 @@ def decode_lines(commands: list[int]) -> list[np.ndarray]:
   return lines
 
 
+def _oneway(properties) -> int:
+  direction = properties.get('oneway')
+  if direction in ('-1', -1):
+    return -1
+  return int(direction in ('yes', 'true', '+1', '1', True) or properties.get('is_oneway') is True)
+
+
 def decode_roads(data: bytes) -> list[Road]:
   roads = []
   for number, wire, layer in fields(data):
@@ -139,11 +147,13 @@ def decode_roads(data: bytes) -> list[Road]:
           kind = 'minor_road'
         else:
           continue  # rail, pedestrian, path, ferry and construction are not driveable roads
+        oneway = _oneway(properties)
         roads.extend(Road(points, kind, extent, detail, properties.get('structure') == 'tunnel',
-                          properties.get('structure') == 'bridge') for points in decode_lines(geometry))
+                          properties.get('structure') == 'bridge', oneway) for points in decode_lines(geometry))
         continue
       kind = properties.get('kind', '')
       if kind in ('highway', 'major_road', 'minor_road', 'other'):
+        oneway = _oneway(properties)
         roads.extend(Road(points, kind, extent, properties.get('kind_detail', ''), properties.get('is_tunnel') is True,
-                          properties.get('is_bridge') is True) for points in decode_lines(geometry))
+                          properties.get('is_bridge') is True, oneway) for points in decode_lines(geometry))
   return roads

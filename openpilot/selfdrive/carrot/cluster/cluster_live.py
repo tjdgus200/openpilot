@@ -19,6 +19,7 @@ from cluster_models import (
     NaviDebugInfo,
     NaviGuidanceImage,
     NaviTrafficLightInfo,
+    VehicleNaviTurn,
 )
 from cluster_navi import MAX_ROAD_LIMIT_KPH, fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
@@ -53,6 +54,10 @@ from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
 )
+
+VEHICLE_NAV_TURN_AGE_NS = 2_000_000_000
+VEHICLE_NAV_TURN_ICONS = {"left": 12, "sharp left": 12, "slight left": 12, "right": 13,
+                          "sharp right": 13, "slight right": 13, "straight": 11, "uturn": 14}
 
 LIVE_NAV_ROUTE_MAX_POINTS = 4096
 LIVE_NAVI_IMAGE_BASE64_MAX_CHARS = 2 * 1024 * 1024
@@ -606,6 +611,7 @@ class OpenpilotLiveSource:
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
             vehicle_navi_available=vehicle_navi_available,
+            vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 and not external_nav_active else None),
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
             navi_live=navi_live,
@@ -1207,6 +1213,35 @@ class OpenpilotLiveSource:
             return bool(int(value))
         except Exception:
             return None
+
+    def _vehicle_navi_turn(self, now: float) -> VehicleNaviTurn | None:
+        service = "navInstructionCarrot"
+        if not self._service_is_fresh(service, now, VEHICLE_NAV_TURN_AGE_NS / 1e9):
+            return None
+        if not self._service_alive("navRoute") or not self._service_valid("navRoute"):
+            return None
+        instruction = self._service_data(service)
+        route = self._service_data("navRoute")
+        route_id = safe_get(instruction, "pv5VehicleRouteId", 0)
+        if not (route_id and safe_get(route, "pv5VehicleGuidance", False)
+                and route_id == safe_get(route, "carrotRouteId", 0)):
+            return None
+
+        # The publisher puts the CAN sample time in the comma's monotonic domain.
+        comma_now_ns = (round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+                        + getattr(self.sm, "hud_role_wait_ns", 0))
+        stamp = safe_get(instruction, "pv5VehicleMonoTime", 0)
+        if not (stamp > 0 and 0 <= comma_now_ns - stamp < VEHICLE_NAV_TURN_AGE_NS):
+            return None
+        distance = safe_optional_float(instruction, "maneuverDistance")
+        text = str(safe_get(instruction, "maneuverPrimaryText", "")).strip()[:96]
+        if distance is None or distance < 0 or not text:
+            return None
+        modifier = safe_get(instruction, "maneuverModifier", "")
+        turn_type = safe_get(instruction, "maneuverType", "")
+        icon = (0 if turn_type in ("", "invalid", "arrive", "notification")
+                else VEHICLE_NAV_TURN_ICONS.get(modifier, 0))
+        return VehicleNaviTurn(distance, icon, text)
 
     def _update_nav_route(self, data: Any) -> None:
         coords = safe_get(data, "coordinates")

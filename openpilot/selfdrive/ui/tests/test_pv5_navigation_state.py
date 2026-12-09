@@ -131,6 +131,35 @@ class TestNavigationDisplay(unittest.TestCase):
     assert update().status == "경로 안내 없음"
 
 
+  def test_oem_guidance_requires_matched_route_and_original_can_freshness(self):
+    sm = self.signals
+    sm.put("navInstructionCarrot", NS(maneuverType="turn", maneuverModifier="left",
+                                    maneuverPrimaryText="좌회전", maneuverDistance=90.,
+                                    pv5VehicleRouteId=17, pv5VehicleMonoTime=98_000_000_001))
+    route = NS(pv5VehicleGuidance=True, carrotRouteId=17, coordinates=geometry(SEOUL_ROUTE))
+    # The route marker identifies a generation and remains valid until replaced.
+    sm.put("navRoute", route, age=60.)
+    display = self.update()
+    assert display.source == "순정 내비"
+    assert display.guidance == view.Guidance("좌회전", "90 m", "↰")
+    assert not display.lines and display.marker is not None
+    assert self.update(time=NOW + .01).guidance is None
+
+    sm.put("navRoute", NS(pv5VehicleGuidance=True, carrotRouteId=18, coordinates=()))
+    assert self.update().guidance is None
+    sm.put("navRoute", NS(carrotRouteId=17, coordinates=geometry(SEOUL_ROUTE)))
+    display = self.update()
+    assert display.guidance is None and not display.lines
+    sm.put("navRoute", route)
+    sm.valid["navRoute"] = False
+    assert self.update().guidance is None
+
+    sm.put("carrotNavi", naver())
+    display = self.update()
+    assert display.source == "네이버 내비" and display.guidance.arrow == "↱"
+    assert display.lines
+
+
   def test_end_and_old_items_do_not_show_route_or_turn(self):
     sm, update = self.signals, self.update
     sm.put("carrotNavi", naver())

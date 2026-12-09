@@ -12,6 +12,8 @@ from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
 from openpilot.selfdrive.navigation.route import RouteTracker, route_coordinates
+from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, vehicle_route_status
+from openpilot.selfdrive.navigation.vehicle_navi_route import VehicleNaviRouteSynthesizer
 
 
 def render_interval(cpu_seconds):
@@ -63,18 +65,23 @@ def main():
   retry_at = next_render = next_preview = 0.
   was_ready = False
   route_id = 0
+  pv5 = False
+  vehicle_route = VehicleNaviRouteSynthesizer()
   image = np.zeros((SIZE, SIZE), np.uint8)
   try:
     while True:
       sm.update(0)
       now = time.monotonic()
       if sm.updated['navRoute'] and sm['navRoute'].carrotRouteId != route_id:
+        vehicle_route.reset()
         route_id = sm['navRoute'].carrotRouteId
         route = route_coordinates(sm['navRoute']) if sm.valid['navRoute'] else np.empty((0, 2))
         tracker = RouteTracker(route) if route_id and 2 <= len(route) <= 4096 and np.isfinite(route).all() else None
         next_render = 0.
       gps = position.update(sm)
       fresh_tbt = sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2.
+      instruction = sm['navInstructionCarrot']
+      vehicle_claimed, vehicle_paired = vehicle_route_status(sm['navRoute'], instruction)
       # Navigation without usable position/instruction immediately publishes black.
       if now >= demand_checked:
         demand, preview_demand = map_demand(params, now=now)
@@ -82,23 +89,33 @@ def main():
         if isinstance(token, bytes):
           token = token.decode('utf-8')
         revision = local_revision(PV5_BASEMAP_PATH) if demand and not token else None
-        if revision is not None and not is_pv5(params.get('CarParams')):
+        pv5 = (revision is not None or vehicle_claimed) and is_pv5(params.get('CarParams'))
+        if revision is not None and not pv5:
           revision = None
         if token != mapbox_token or revision != basemap_revision or (archive is not None and now - archive_created >= 3600):
           if archive is not None:
             archive.close()
           archive = renderer = None
+          vehicle_route.reset()
           retry_at = next_render = 0.
           mapbox_token = token
           basemap_revision = revision
           tile_reason = 'tiles' if revision is None else 'local_tiles'
         demand_checked = now + 1.
-      ready = demand and tracker is not None and gps is not None and fresh_tbt
+      use_vehicle_route = vehicle_paired and pv5 and not position.held and sm.valid['navRoute']
+      if vehicle_claimed:
+        fresh_tbt = fresh_tbt and bool(vehicle_instruction_deadline(instruction, now))
+      has_route = use_vehicle_route if vehicle_claimed else tracker is not None
+      ready = demand and has_route and gps is not None and fresh_tbt
+      if not (ready and use_vehicle_route):
+        vehicle_route.reset()
+      elif not was_ready:
+        next_render = 0.
       if now >= next_render or (was_ready and not ready):
         started, cpu_started = time.monotonic(), time.process_time()
         image.fill(0)
         valid = False
-        reason = 'idle' if not demand else 'route' if tracker is None else 'position' if gps is None else 'instruction' if not fresh_tbt else tile_reason
+        reason = 'idle' if not demand else 'route' if not has_route else 'position' if gps is None else 'instruction' if not fresh_tbt else tile_reason
         try:
           if ready and now >= retry_at:
             tile_reason = 'tiles' if basemap_revision is None else 'local_tiles'
@@ -112,11 +129,17 @@ def main():
                 archive = PMTiles(RemoteTiles())
               archive_created = now
               renderer = MapRenderer(archive)
-            pose = tracker.update_pose(gps.longitude, gps.latitude, gps.speed * (now - gps.time))
+            render_route, pose = route, None
+            if use_vehicle_route:
+              matched = vehicle_route.synthesize(gps, instruction, renderer, now)
+              if matched is not None:
+                render_route, pose = matched
+            else:
+              pose = tracker.update_pose(gps.longitude, gps.latitude, gps.speed * (now - gps.time))
             # Fetch only the current view; do not prefetch a whole country/route.
             if pose is not None:
               lon, lat, bearing = pose
-            result = renderer.render(Position(lat, lon, bearing), route) if pose is not None else None
+            result = renderer.render(Position(lat, lon, bearing), render_route) if pose is not None else None
             valid = result is not None and result.valid
             reason = 'ready' if valid else 'route_position' if pose is None else tile_reason
             if valid:
@@ -132,8 +155,13 @@ def main():
           if archive is not None:
             archive.close()
           archive = renderer = None
+          vehicle_route.reset()
           retry_at = time.monotonic() + 30.
         finished = time.monotonic()
+        if use_vehicle_route and not vehicle_instruction_deadline(instruction, finished):
+          image.fill(0)
+          valid = False
+          reason = 'instruction'
         if finished - started >= .5:
           image.fill(0)
           valid = False
@@ -142,7 +170,7 @@ def main():
         next_render = finished + (render_interval(cpu) if valid else max(1., render_interval(cpu)))
         # Timestamp at render START prevents a slow tile request looking fresh.
         server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame,
-                    route_id, int(started * 1e9))
+                    0 if vehicle_claimed and not valid else route_id, int(started * 1e9))
         if preview_demand and finished >= next_preview:
           write_preview(image, reason=reason)
           next_preview = finished + .5
