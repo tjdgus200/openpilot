@@ -135,6 +135,8 @@ def _read_param_value(params: "Params", name: str, default: Any) -> Any:
     t = params.get_type(name)
 
     if ParamKeyType is not None and t == ParamKeyType.BOOL:
+      if name == "Pv5N16Noo":
+        return params.get(name, return_default=True) is not False
       return bool(params.get_bool(name))
 
     if ParamKeyType is not None and t == ParamKeyType.INT:

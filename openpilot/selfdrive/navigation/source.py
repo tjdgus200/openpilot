@@ -1,12 +1,13 @@
-"""Bounded route ownership shared by the external navigation bridges.
-
-An external TBT session owns navigation even when it has no geometry. Mixing
-its instruction with a saved Mapbox route would give the model contradictory
-inputs. Mapbox geometry is retained separately for resumption after disconnect.
-"""
+"""Bounded route ownership shared by the navigation bridges."""
 import math
 
 VEHICLE_INSTRUCTION_TTL_NS = 2_000_000_000
+PHONE_GUIDANCE_TTL_NS = 6_000_000_000
+PHONE_ROUTE_TTL_NS = 30_000_000_000
+
+
+def fresh_navigation_stamp(stamp, now_ns, ttl_ns):
+  return 0 < stamp <= now_ns and now_ns - stamp < ttl_ns
 
 
 def vehicle_instruction_deadline(instruction, now):
@@ -40,8 +41,61 @@ class RouteSource:
   def __init__(self):
     self.mapbox = ()
     self.legacy = ()
+    self.legacy_observation = ((), 0)
+    self.legacy_guidance_stamp = 0
+    self.legacy_guidance_seen_at = None
     self.selected = None
     self.external_was_active = False
+
+  def set_legacy(self, route, stamp):
+    self.legacy = route
+    self.legacy_observation = (route, stamp)
+
+  def select_automatic(self, external_active, v2, phone_turn, vehicle_key, mapbox_active, now_ns, legacy_destination_changed_ns):
+    # Disconnect invalidates the old legacy route. A route-only sender can
+    # still supply geometry without a separate GPS or guidance heartbeat.
+    if self.external_was_active and not external_active:
+      self.set_legacy((), 0)
+    self.external_was_active = external_active
+
+    phone_route = ()
+    if v2 is not None:
+      if self.legacy_guidance_seen_at:
+        self.legacy_guidance_seen_at = 0
+      route = v2.route
+      if (not v2.off_route and not v2.vehicle.virtual_gps and route.present and len(route.polyline) >= 2
+          and route.received_mono_time_ns > v2.route_cancelled_ns
+          and fresh_navigation_stamp(route.received_mono_time_ns, now_ns, PHONE_ROUTE_TTL_NS)):
+        phone_route = route.polyline
+    else:
+      route, stamp = self.legacy_observation
+      if stamp != self.legacy_guidance_stamp:
+        self.legacy_guidance_stamp = stamp
+        self.legacy_guidance_seen_at = None
+      if len(route) >= 2 and stamp >= legacy_destination_changed_ns:
+        fresh_geometry = fresh_navigation_stamp(stamp, now_ns, PHONE_ROUTE_TTL_NS)
+        seen_at = self.legacy_guidance_seen_at
+        # Older apps may send the geometry only once. Real, uninterrupted
+        # TBT can keep an already-matched route. Zero records an interruption
+        # so a new turn cannot revive geometry from the previous guidance.
+        if seen_at and (not phone_turn or now_ns - seen_at >= PHONE_GUIDANCE_TTL_NS):
+          seen_at = 0
+        if phone_turn and (seen_at or (seen_at is None and fresh_geometry)):
+          seen_at = now_ns
+        self.legacy_guidance_seen_at = seen_at
+        if fresh_geometry or seen_at:
+          phone_route = route
+
+    if phone_turn or phone_route:
+      session = ('v2', v2.session_id) if v2 is not None else ('legacy', legacy_destination_changed_ns)
+      choice = ('external', phone_route, session)
+    elif mapbox_active:
+      choice = ('mapbox', self.mapbox)
+    elif vehicle_key is not None:
+      choice = ('vehicle', (), vehicle_key)
+    else:
+      choice = ('mapbox', ())
+    return self._update_choice(choice)
 
   def select(self, external_active, v2=None, *, vehicle_key=None, mapbox_active=False):
     if v2 is not None:
@@ -52,12 +106,15 @@ class RouteSource:
     else:
       # A disconnected sender must provide its route again on reconnect.
       if self.external_was_active:
-        self.legacy = ()
+        self.set_legacy((), 0)
       if vehicle_key is not None and not mapbox_active and not self.mapbox:
         choice = ('vehicle', (), vehicle_key)
       else:
         choice = ('mapbox', self.mapbox)
     self.external_was_active = external_active or v2 is not None
+    return self._update_choice(choice)
+
+  def _update_choice(self, choice):
     if choice == self.selected:
       return None
     self.selected = choice

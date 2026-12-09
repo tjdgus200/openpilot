@@ -85,6 +85,9 @@ def _serv():
   serv.carrotIndex = 0
   serv.nRoadLimitSpeed_counter = 0
   serv.active_kisa_count = 0
+  serv.totalDistance = 0.
+  serv._pv5_nav_auto = False
+  serv._phone_speed_observations = [(0, -1, 0., 0., 0.)] * 2
   serv.autoNaviSpeedCtrlMode = 3
   serv.vehicleNaviCanControl = True
   serv.autoNaviSpeedSafetyFactor = 1.0

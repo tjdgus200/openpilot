@@ -66,9 +66,11 @@ The event type, limit, and distance must all be valid. An average-speed zone ret
 
 ### Stock-navigation CAN control
 
-When external navigation is connected, deceleration and countdowns use external navigation only. Stock cameras, bumps, sections, 30 km/h zone caps, and stock-navigation speed displays are excluded even if external navigation has no current guidance or enforcement item. After disconnection or receive timeout is detected, stock navigation becomes available again according to its settings.
+On PV5, speed warnings from phone and stock navigation are evaluated independently. When both meet their respective validity and deceleration settings, the HUD shows the nearest warning ahead and the existing slowdown logic uses the lower computed target speed. Route guidance uses the phone when it supplies actual guidance or a route, then an active Mapbox route, then fresh stock-navigation guidance.
 
-`VehicleNaviCanControl` selects when exact camera and speed-bump distances from stock navigation are used on supported Hyundai/Kia CAN-FD vehicles. The modes below apply only without an external navigation connection. Always apply in mode `1` means independent of stock route guidance.
+Other supported vehicles use external navigation for deceleration and countdowns while it is connected. Their stock navigation resumes according to its settings after disconnection or receive timeout.
+
+`VehicleNaviCanControl` selects when exact camera and speed-bump distances from stock navigation are used on supported Hyundai/Kia CAN-FD vehicles. Always apply in mode `1` means independent of stock route guidance.
 
 A current camera warning is associated only with a nearby distance candidate with the same limit. If only a distant same-speed camera is available, the current warning uses its own virtual distance while the distant camera remains queued for a later approach.
 
@@ -198,7 +200,7 @@ If slowing begins too late, lower this value one step. If it begins too early, r
 | `1` | Turn points and speed events, excluding bumps |
 | `2` | Turn points, speed events, and bumps |
 
-The countdown uses only external-navigation distances while connected, and stock-navigation distances otherwise. Changing the connection state resets the previous countdown. It estimates seconds from distance and current speed and does not alter the deceleration calculation.
+On PV5, the speed countdown uses the remaining distance of the eligible phone or stock warning with the lowest computed slowdown target, when that warning has a distance. A change in warning source resets the speed countdown. Other supported vehicles use external-navigation distance while connected and stock-navigation distance otherwise, and reset the countdown when the connection changes. The countdown estimates seconds from distance and current speed. It leaves the deceleration calculation unchanged.
 
 Recommended tuning order: validate event data, set the target with `SafetyFactor`, set the completion position with `CtrlEnd`, and finally tune the approach curve with `DecelRate`.
 

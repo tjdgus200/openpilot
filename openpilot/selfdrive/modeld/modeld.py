@@ -509,7 +509,7 @@ def main(demo=False):
   lane_observer = JetsonLaneObservation() if lane_offload else None
   xiaoge_enabled = False
   lane_threshold = .25
-  nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION))
+  nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION), params=params)
 
 
   frame = 0

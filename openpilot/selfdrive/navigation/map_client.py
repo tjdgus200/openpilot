@@ -10,9 +10,16 @@ from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, vehicle_route_status
 
 
+N16_NOO_PARAM = 'Pv5N16Noo'
+N16_NOO_POLL_INTERVAL = .25
+
+
 class MapInput:
-  def __init__(self, *, pv5: bool = False):
+  def __init__(self, *, pv5: bool = False, params=None):
     self.n16_onnx_sha = self.n16_egpu_checkpoint = None
+    self.params = params
+    self.n16_noo_enabled = True
+    self.next_noo_poll = 0.
     if pv5:
       try:
         n16 = model_spec('n16')
@@ -39,6 +46,24 @@ class MapInput:
     if note_map is not None:
       note_map(None)
     now = time.monotonic()
+    # Jetlink negotiates an ONNX hash. The eGPU artifact identifies its checkpoint and step.
+    pv5_n16 = self.n16_onnx_sha is not None and (
+      getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
+      or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
+    if pv5_n16:
+      if self.params is not None and now >= self.next_noo_poll:
+        self.next_noo_poll = now + N16_NOO_POLL_INTERVAL
+        try:
+          self.n16_noo_enabled = self.params.get(N16_NOO_PARAM, return_default=True) is not False
+        except Exception:
+          # Older native Params registries keep the startup default. A failed
+          # poll leaves the last known setting in effect.
+          pass
+      if not self.n16_noo_enabled:
+        # Both runners zero missing inputs. Clearing the source cache and the
+        # metadata also prevents reusing a deferred Jetson map while disabled.
+        self.image = None
+        return {}
     if self.client is None:
       from msgq.visionipc import VisionIpcClient, VisionStreamType
       self.client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
@@ -56,10 +81,6 @@ class MapInput:
           self.route_time = self.client.timestamp_sof
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
-      # Jetlink exposes the negotiated ONNX hash. The precompiled eGPU artifact exposes its checkpoint and step.
-      filter_n16_maneuvers = self.n16_onnx_sha is not None and (
-        getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
-        or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
       instruction = sm['navInstructionCarrot']
       try:
         route = sm['navRoute']
@@ -70,14 +91,14 @@ class MapInput:
                      and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
       instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
       if vehicle_claimed:
-        if not (filter_n16_maneuvers and vehicle_paired and sm.valid['navRoute']):
+        if not (pv5_n16 and vehicle_paired and sm.valid['navRoute']):
           return result
         instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now))
         if not instruction_deadline:
           return result
       result['navigation'] = navigation_input(instruction.allManeuvers,
                                              max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
-                                             filter_n16_maneuvers=filter_n16_maneuvers)
+                                             filter_n16_maneuvers=pv5_n16)
       if fresh_image:
         result['nav_map'] = self.image
         if note_map is not None:

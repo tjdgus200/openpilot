@@ -65,12 +65,18 @@ def live_naver(sm, now):
   return nav if nav is not None and nav.schemaVersion == 1 and nav.connected else None
 
 
-def naver_guidance(nav, now):
+def _phone_cancelled_at(status):
+  if status.meta.present and (not status.guidanceActive or not status.routePresent):
+    return status.meta.receivedMonoTimeNanos
+  return 0
+
+
+def naver_guidance(nav, now, cancelled_ns=0):
   status = nav.navigationStatus
-  if (status.meta.present and status.offRoute) or (_item_fresh(status, now, 10.) and not status.guidanceActive):
-    return None
   item = nav.guidanceCurrent
-  if not _item_fresh(item, now, 6.):
+  if (getattr(getattr(nav, "vehicle", None), "virtualGps", False)
+      or (status.meta.present and status.offRoute) or not _item_fresh(item, now, 6.)
+      or item.meta.receivedMonoTimeNanos <= max(cancelled_ns, _phone_cancelled_at(status))):
     return None
   turn_type, modifier, _ = nav_type_mapping.get(item.turnType, ("", "", None))
   arrow = TURN_ARROWS.get(modifier, "") if turn_type not in ("", "arrive", "notification") else ""
@@ -78,38 +84,86 @@ def naver_guidance(nav, now):
   return Guidance(title[:96], _distance(item.distanceM), arrow) if title else None
 
 
+def _route_instruction(sm, now):
+  instruction = sm["navInstructionCarrot"] if _fresh(sm, "navInstructionCarrot", now, 2.) else None
+  route = sm["navRoute"] if sm.seen["navRoute"] else None
+  vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
+  vehicle_current = vehicle_paired and sm.valid["navRoute"] and vehicle_instruction_deadline(instruction, now)
+  return route, instruction, vehicle_claimed, vehicle_current
+
+
+def vehicle_guidance(sm, now):
+  _, instruction, _, vehicle_current = _route_instruction(sm, now)
+  return _legacy_guidance(instruction) if vehicle_current else None
+
+
 class NavigationDisplayState:
   def __init__(self):
+    self.clear_route()
+    self._phone_session = None
+    self._phone_cancelled_ns = 0
+    self._merged_phone_boundary_ns = 0
+    self._phone_status_active = None
+
+  def clear_route(self):
     self.route_key = None
     self.route = np.empty((0, 2))
 
-  def sample(self, sm, now, width, height):
-    nav = live_naver(sm, now)
-    instruction = sm["navInstructionCarrot"] if _fresh(sm, "navInstructionCarrot", now, 2.) else None
-    route_key, points, off_route = None, (), False
+  def observe_phone(self, nav):
+    session = nav.sessionId if nav is not None else None
+    switched = self._phone_session is not None and self._phone_session != session
+    if session != self._phone_session:
+      self._phone_session = session
+      self._phone_cancelled_ns = self._merged_phone_boundary_ns = 0
+      self._phone_status_active = None
     if nav is not None:
       status = nav.navigationStatus
+      cancelled_ns = _phone_cancelled_at(status)
+      self._phone_cancelled_ns = max(self._phone_cancelled_ns, cancelled_ns)
+      if status.meta.present:
+        # Track actual cancellations and session changes for the merged route.
+        # Idle status heartbeats do not invalidate an already selected route.
+        had_phone_items = nav.route.meta.present or nav.guidanceCurrent.meta.present
+        cancellation = cancelled_ns and (self._phone_status_active is True or self._phone_status_active is None and had_phone_items)
+        if switched or cancellation:
+          self._merged_phone_boundary_ns = max(self._merged_phone_boundary_ns, status.meta.receivedMonoTimeNanos)
+        self._phone_status_active = not cancelled_ns
+    return self._phone_cancelled_ns
+
+  def sample(self, sm, now, width, height):
+    nav = live_naver(sm, now)
+    route_key, points, off_route = None, (), False
+    guidance = None
+    phone_cancelled_ns = self.observe_phone(nav)
+    route, instruction, vehicle_claimed, vehicle_current = _route_instruction(sm, now)
+    if nav is not None and not vehicle_current:
+      status = nav.navigationStatus
       off_route = status.meta.present and status.offRoute
-      status_fresh = _item_fresh(status, now, 10.)
-      guidance = naver_guidance(nav, now)
-      if not off_route and (not status_fresh or status.guidanceActive):
-        if _item_fresh(nav.route, now, 30.) and (not status_fresh or status.routePresent):
+      if not getattr(getattr(nav, 'vehicle', None), 'virtualGps', False):
+        guidance = naver_guidance(nav, now, phone_cancelled_ns)
+        if (not off_route and _item_fresh(nav.route, now, 30.)
+            and nav.route.meta.receivedMonoTimeNanos > phone_cancelled_ns):
           route_key = ("naver", nav.sessionId, nav.route.meta.sequence)
           points = nav.route.polyline
-      source = "네이버 내비"
-    else:
-      route = sm["navRoute"] if sm.seen["navRoute"] else None
-      vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
+    source = "휴대폰 내비" if nav is not None else "Carrot 내비"
+    if vehicle_current:
+      guidance = _legacy_guidance(instruction)
+      source = "순정 내비"
+    elif guidance is None and not points and not off_route:
       if vehicle_claimed:
-        guidance = (_legacy_guidance(instruction) if vehicle_paired and sm.valid["navRoute"]
-                    and vehicle_instruction_deadline(instruction, now) else None)
-        source = "순정 내비"
-      else:
-        guidance = _legacy_guidance(instruction)
-        if instruction is not None and _fresh(sm, "navRoute", now, 5.) and route.carrotRouteId:
-          route_key = ("carrot", route.carrotRouteId)
-          points = route.coordinates
-        source = "Carrot 내비"
+        if nav is None:
+          source = "순정 내비"
+      elif instruction is not None:
+        # The bridge stamps a generation when it changes selections. A
+        # heartbeat for an older generation cannot restore a phone route.
+        merged_id = route.carrotRouteId if _fresh(sm, "navRoute", now, 5.) else 0
+        if not self._merged_phone_boundary_ns or merged_id > self._merged_phone_boundary_ns:
+          guidance = _legacy_guidance(instruction)
+          if merged_id:
+            route_key = ("carrot", merged_id)
+            points = route.coordinates
+          if guidance is not None or points:
+            source = "Carrot 내비"
 
     if route_key != self.route_key:
       self.route_key = route_key

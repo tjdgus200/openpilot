@@ -23,6 +23,7 @@ class DrivingView(IntEnum):
 
 
 DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingView.SPLIT, DrivingView.DUAL_CAMERA, DrivingView.INFO_BAR)
+DISPLAY_LABELS = ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만')
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
 INK = rl.Color(244, 247, 248, 255)
@@ -461,26 +462,31 @@ class Pv5DrivingLayout:
     self.close_selector()
     return False
 
+  def select(self, view: DrivingView, now: float):
+    if view not in DISPLAY_VIEWS or view == self.selected:
+      return
+    self._selection.store_pending(view, now)
+    try:
+      self._params.put_int_nonblocking(LAYOUT_PARAM, int(view))
+    except Exception:
+      # The selected screen remains usable before the native schema is rebuilt.
+      pass
+
   def release(self, rect, point, now: float):
     open_menu = self.menu_open(now)
     if self._pressed_clock and rl.check_collision_point_rec(point, self._clock_rect(rect)):
       self._selector_deadline = None if open_menu else now + SELECTOR_SECONDS
     elif (self.selector_pinned or open_menu) and self._pressed_view is not None:
       view = self._pressed_view
-      if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)) and self.selected != view:
-        self._selection.store_pending(view, now)
-        try:
-          self._params.put_int_nonblocking(LAYOUT_PARAM, int(view))
-        except Exception:
-          # The selected screen remains usable before the native schema is rebuilt.
-          pass
+      if rl.check_collision_point_rec(point, self._button_rect(rect, view, self.parked)):
+        self.select(view, now)
       self.close_selector()
     self.cancel_press()
 
   def draw_selector(self, rect, font):
     scale = layout_scale(rect)
     font_size = 31 * scale
-    for view, label in zip(DISPLAY_VIEWS, ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만'), strict=True):
+    for view, label in zip(DISPLAY_VIEWS, DISPLAY_LABELS, strict=True):
       box = self._button_rect(rect, view, self.parked)
       selected = view == self.selected
       rl.draw_rectangle_rounded(box, .38, 8, ACCENT if selected else SELECTOR_BG)

@@ -113,6 +113,11 @@ class MainLayout(Widget):
     self._render_main_content()
     self._handle_carrot_record_cmd(ui_state.sm)
 
+  def set_enabled(self, enabled):
+    super().set_enabled(enabled)
+    if not self.enabled:
+      self._layouts[MainState.ONROAD].dismiss_quick_settings()
+
   def _setup_callbacks(self):
     self._sidebar.set_callbacks(on_settings=self._on_settings_clicked,
                                 on_carrot_web=lambda: gui_app.push_widget(CarrotWebDialog()),
@@ -120,7 +125,10 @@ class MainLayout(Widget):
     self._layouts[MainState.HOME]._setup_widget.set_open_settings_callback(lambda: self.open_settings(PanelType.FIREHOSE))
     self._layouts[MainState.HOME].set_settings_callback(lambda: self.open_settings(PanelType.TOGGLES))
     self._layouts[MainState.SETTINGS].set_callbacks(on_close=self._set_mode_for_state)
-    self._layouts[MainState.ONROAD].set_click_callback(self._on_onroad_clicked)
+    road = self._layouts[MainState.ONROAD]
+    road.set_click_callback(self._on_onroad_clicked)
+    road.set_touch_valid_callback(lambda: self.enabled)
+    self._sidebar.set_touch_valid_callback(lambda: not road.quick_settings_visible)
     device.add_interactive_timeout_callback(self._set_mode_for_state)
 
   def _update_layout_rects(self):

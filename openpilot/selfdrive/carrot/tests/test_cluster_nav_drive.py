@@ -87,6 +87,7 @@ def test_native_navigation_ttls_and_no_offroad_route_cues():
 @pytest.mark.parametrize("condition", (
     "vehicle", "both", "phone_only", "legacy_phone", "phone_cache", "none", "expired", "future",
     "wrong_generation", "invalid_route", "queue_delay", "other_car", "not_car", "offroad", "disconnected",
+    "oem_route_phone_camera", "phone_route_oem_camera", "both_cameras", "stale_can", "stale_sdi", "legacy_camera",
 ))
 def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
     now = 20.
@@ -96,7 +97,14 @@ def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
     source = object.__new__(OpenpilotLiveSource)
     source._max_lateral_accel, source._energy_gauge_label = 3., "battery"
     source._carrot_navi_media = None
-    phone = _state(now).navi_live if condition in ("both", "phone_only", "phone_cache") else None
+    phone_connected = condition in ("both", "phone_only", "oem_route_phone_camera", "phone_route_oem_camera", "both_cameras", "stale_can", "stale_sdi")
+    phone = _state(now).navi_live if phone_connected or condition == "phone_cache" else None
+    if condition in ("oem_route_phone_camera", "stale_sdi"):
+        phone = replace(phone, current=None, route=None, status=replace(phone.status, guidance_active=False))
+    if condition in ("phone_route_oem_camera", "stale_can"):
+        phone = replace(phone, speed=None)
+    if condition == "stale_sdi":
+        phone = replace(phone, speed=replace(phone.speed, meta=replace(phone.speed.meta, received_mono_s=now - 3.)))
     source._current_carrot_navi = lambda _: phone
     source._live_cluster_alert = lambda *_: None
     source.sm = SimpleNamespace(steering_warning=0, source_monotonic_offset_ns=80_000_000_000,
@@ -107,23 +115,29 @@ def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
         "carParams": SimpleNamespace(carFingerprint="other" if condition == "other_car" else "KIA_PV5",
                                      notCar=condition == "not_car"),
         "carrotMan": SimpleNamespace(remote="192.168.1.2" if condition == "legacy_phone" else ""),
-        "carrotNavi": SimpleNamespace(connected=condition in ("both", "phone_only")),
+        "carrotNavi": SimpleNamespace(connected=phone_connected),
         "navInstructionCarrot": SimpleNamespace(pv5VehicleRouteId=17, pv5VehicleMonoTime=stamp.get(condition, 99_999_999_999),
                                                 maneuverType="turn", maneuverModifier="left",
                                                 maneuverPrimaryText="좌회전", maneuverDistance=150.),
         "navRoute": SimpleNamespace(carrotRouteId=18 if condition == "wrong_generation" else 17,
                                     pv5VehicleGuidance=True),
     }
-    if condition in ("none", "phone_only"):
+    if condition in ("phone_route_oem_camera", "both_cameras", "stale_can"):
+        messages["carState"] = SimpleNamespace(canValid=True, canTimeout=False, speedLimit=60, speedLimitDistance=80)
+    if condition == "legacy_camera":
+        messages["carrotMan"] = SimpleNamespace(remote="phone", activeCarrot=3, xSpdType=1, xSpdDist=144, xSpdLimit=78)
+    if condition in ("none", "both", "phone_only", "phone_route_oem_camera", "both_cameras", "stale_can"):
         messages.pop("navInstructionCarrot")
         messages.pop("navRoute")
     source._service_data = messages.get
     source._service_alive = lambda service: service in messages and (service, condition) != ("navInstructionCarrot", "disconnected")
     source._service_valid = lambda service: service in messages and (service, condition) != ("navRoute", "invalid_route")
-    source._service_receive_time = lambda service: now - .2 if service in messages else None
+    source._service_receive_time = lambda service: now - (1. if condition == "stale_can" and service == "carState" else .2) if service in messages else None
     state = source._with_live_hud_state(standby_state())
-    assert state.external_nav_active == (condition in ("both", "phone_only", "legacy_phone"))
+    assert state.external_nav_active == (phone_connected or condition in ("legacy_phone", "legacy_camera"))
 
+    if condition == "phone_route_oem_camera":
+        state = replace(state, posted_speed_limit_kph=90, speed_limit_kph=60, speed_limit_source="v")
     renderer = Mock(language="ko", _nav_drive_position=NaviPositionProgress(), is_metric=True)
     renderer._format_navi_distance.side_effect = lambda distance: f"{distance:g} m"
     renderer._ellipsize_text.side_effect = lambda text, *_: text
@@ -133,9 +147,10 @@ def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
     route_progress_draw = Mock()
     monkeypatch.setattr(cluster_nav_drive, "_draw_route_progress", route_progress_draw)
 
+    monkeypatch.setattr(cluster_nav_drive.rl, "draw_circle_v", Mock())
     cluster_nav_drive.draw_nav_drive(renderer, state, (False, False), state.onroad)
     copy = [call.args[0] for call in renderer._draw_text.call_args_list]
-    if condition in ("vehicle", "phone_cache"):
+    if condition in ("vehicle", "phone_cache", "legacy_phone", "oem_route_phone_camera", "stale_sdi", "legacy_camera"):
         assert "150 m" in copy and "좌회전" in copy
         assert state.vehicle_navi_turn is not None
         assert renderer._draw_nav_drive_turn.call_args.args[0] == 12
@@ -143,7 +158,17 @@ def test_mode_9_draws_current_vehicle_guidance_only(condition, monkeypatch):
     else:
         assert "150 m" not in copy and "좌회전" not in copy
         assert state.vehicle_navi_turn is None
-    assert ("480 m" in copy) == (condition in ("both", "phone_only"))
+    assert ("480 m" in copy) == (condition in ("both", "phone_only", "phone_route_oem_camera", "both_cameras", "stale_can"))
+    expected_warning = {
+        "oem_route_phone_camera": (0, 451, 100), "both_cameras": (0, 80, 60),
+        "phone_route_oem_camera": (0, 80, 60), "legacy_camera": (1, 144, None),
+    }
+    if condition == "phone_route_oem_camera":
+        assert "90" in copy and "60" not in copy
+    if condition in expected_warning:
+        assert cluster_nav_drive._draw_warning_chip.call_args.args[1] == expected_warning[condition]
+    elif condition in ("stale_can", "stale_sdi"):
+        cluster_nav_drive._draw_warning_chip.assert_not_called()
 
 
 def test_warning_uses_nearest_supported_sign_and_800m_window():

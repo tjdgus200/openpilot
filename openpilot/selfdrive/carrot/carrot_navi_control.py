@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
+import time
 from typing import Any
 
 
@@ -19,6 +20,7 @@ class NaviGuidanceControl:
   main_text: str = ""
   near_direction: str = ""
   far_direction: str = ""
+  received_mono_time_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class NaviRouteControl:
   remaining_distance_m: int = 0
   remaining_time_sec: int = 0
   polyline: tuple[tuple[float, float], ...] = ()
+  received_mono_time_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,7 @@ class CarrotNaviControl:
   off_route: bool = False
   guidance_active: bool = False
   road_category: int | None = None
+  route_cancelled_ns: int = 0
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -152,6 +156,7 @@ def _guidance(item: Any, enabled: bool) -> NaviGuidanceControl:
     main_text=_text(item, "mainText") if present else "",
     near_direction=_text(item, "nearDirection") if present else "",
     far_direction=_text(item, "farDirection") if present else "",
+    received_mono_time_ns=max(0, _int(_get(item, "meta"), "receivedMonoTimeNanos")),
   )
 
 
@@ -194,6 +199,7 @@ def _route(data: Any) -> NaviRouteControl:
     remaining_distance_m=max(0, _int(item, "remainingDistanceM")) if present else 0,
     remaining_time_sec=max(0, _int(item, "remainingTimeSec")) if present else 0,
     polyline=tuple(points),
+    received_mono_time_ns=max(0, _int(_get(item, "meta"), "receivedMonoTimeNanos")),
   )
 
 
@@ -225,10 +231,28 @@ class CarrotNaviReader:
   """Share only immutable decoded content from one received SubMaster message."""
   def __init__(self):
     self.source = self.generation = self.value = None
+    self.session_id = None
+    self.route_cancelled_ns = 0
+
+  def _decode(self, sm):
+    value = parse_carrot_navi_control(sm['carrotNavi'])
+    if value is None:
+      self._record_disconnect()
+      return None
+    if value.session_id != self.session_id:
+      self.session_id = value.session_id
+      self.route_cancelled_ns = 0
+    self.route_cancelled_ns = max(self.route_cancelled_ns, value.route_cancelled_ns)
+    return replace(value, route_cancelled_ns=self.route_cancelled_ns) if self.route_cancelled_ns != value.route_cancelled_ns else value
+
+  def _record_disconnect(self):
+    if self.value is not None:
+      self.route_cancelled_ns = max(self.route_cancelled_ns, time.monotonic_ns())
 
   def read(self, sm) -> CarrotNaviControl | None:
     # Liveness/validity are live gates, never part of the cached decision.
     if not (sm.alive['carrotNavi'] and sm.valid['carrotNavi']):
+      self._record_disconnect()
       self.source = self.generation = self.value = None
       return None
     try:
@@ -238,7 +262,7 @@ class CarrotNaviReader:
     except (AttributeError, KeyError, TypeError):
       generation = None
     if generation is None or self.source is not sm or self.generation != generation:
-      self.value = parse_carrot_navi_control(sm['carrotNavi'])
+      self.value = self._decode(sm)
       self.source, self.generation = sm, generation
     return self.value
 
@@ -251,6 +275,10 @@ def parse_carrot_navi_control(data: Any) -> CarrotNaviControl | None:
   status_present, _ = _meta(status)
   off_route = status_present and bool(_get(status, "offRoute", False))
   guidance_active = status_present and bool(_get(status, "guidanceActive", False))
+  route_cancelled_ns = (
+    max(0, _int(_get(status, "meta"), "receivedMonoTimeNanos"))
+    if status_present and (not guidance_active or not bool(_get(status, "routePresent", False))) else 0
+  )
 
   speed_item = _get(data, "speed")
   speed_present, speed_sequence = _meta(speed_item)
@@ -317,4 +345,5 @@ def parse_carrot_navi_control(data: Any) -> CarrotNaviControl | None:
     off_route=off_route,
     guidance_active=guidance_active,
     road_category=road_category,
+    route_cancelled_ns=route_cancelled_ns,
   )

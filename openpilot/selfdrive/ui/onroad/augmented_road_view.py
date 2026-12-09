@@ -6,6 +6,7 @@ from openpilot.cereal import car, log, messaging
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
+from openpilot.selfdrive.ui.critical_alert import critical_alert_text
 from openpilot.selfdrive.ui.dm_preview import preview_rect
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
@@ -14,6 +15,7 @@ from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, driving_bar_height, fresh_sample, layout_label, layout_scale
 from openpilot.selfdrive.ui.onroad.pv5_model_nav_display import Pv5ModelNavDisplay
+from openpilot.selfdrive.ui.onroad.pv5_touch import Pv5Touch, TouchTarget
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
 from openpilot.selfdrive.ui.overlay_state import OverlayState
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
@@ -61,6 +63,12 @@ class AugmentedRoadView(CameraView):
     self._content_rect = rl.Rectangle()
     self._suppress_camera_for_cluster = False
     self._pv5_layout = Pv5DrivingLayout(ui_state.params)
+    self._quick_settings = None
+    self._pv5_touch = Pv5Touch()
+    self._pv5_input_routed = False
+    self._quick_touch_blocked = False
+    self._quick_available = False
+    self._pv5_was_awake = True
     self._pv5_model_nav = Pv5ModelNavDisplay(ui_state.params)
     self._pv5_nav = None
     self._map_retry_after = 0.
@@ -115,6 +123,7 @@ class AugmentedRoadView(CameraView):
   def _render(self, rect):
     # plotMode 갱신(가끔 파일 읽기)은 drawTime 창 밖에서 — total을 오염시키지 않는다
     now = time.monotonic()
+    self._pv5_input_routed = self._quick_touch_blocked = False
     self._refresh_plot_mode(now)
     # Only render when system is started to avoid invalid data access
     start_draw = time.monotonic() if self._render_diagnostics.enabled else 0.0
@@ -179,7 +188,16 @@ class AugmentedRoadView(CameraView):
       rect.height - 2 * UI_BORDER_SIZE,
     )
 
-    alert_visible = self.alert_renderer.get_alert(sm) is not None
+    alert = self.alert_renderer.get_alert(sm)
+    alert_visible = alert is not None
+    urgent_alert = alert_visible and (alert.status != log.SelfdriveState.AlertStatus.normal
+                                      or alert.size == log.SelfdriveState.AlertSize.full)
+    quick_available = self._using_pv5_layout and not urgent_alert and critical_alert_text(ui_state, now) is None
+    if self._quick_available and not quick_available:
+      self.dismiss_quick_settings()
+    self._quick_available = quick_available
+    self._hud_renderer.pv5_touch_handler = self._route_pv5_touch if self._using_pv5_layout else None
+    self._hud_renderer.pv5_touch_suspended = self._quick_touch_blocked
     model_nav_visible = self._using_pv5_layout and not alert_visible and view not in (DrivingView.SUMMARY, DrivingView.PARKED)
     self._pv5_layout.model_nav_labels = self._pv5_model_nav.update(
       now, ui_state.started_frame, ui_state.started_time, visible=model_nav_visible, preview_allowed=view == DrivingView.INFO_BAR,
@@ -263,6 +281,10 @@ class AugmentedRoadView(CameraView):
     timing.call('hud', self._hud_renderer.render, self._content_rect)  # includes plot when enabled
     hud_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
+    if self._using_pv5_layout and not self._hud_renderer.clean_layout_visible:
+      self.dismiss_quick_settings()
+    if self.quick_settings_visible:
+      self._quick_settings.render(self._content_rect, self._pv5_font, now)
     self.alert_renderer.footer_clearance = clean_footer
     timing.call('alert', self.alert_renderer.render, self._content_rect)
     alert_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
@@ -444,6 +466,7 @@ class AugmentedRoadView(CameraView):
       pass
 
   def _release_pv5_views(self) -> None:
+    self.dismiss_quick_settings()
     self._pv5_model_nav.close()
     if self._active_pv5_session:
       self._sync_view_resources(DrivingView.CAMERA, False, False, time.monotonic())
@@ -459,6 +482,84 @@ class AugmentedRoadView(CameraView):
     super()._offroad_transition()
     if not ui_state.is_onroad():
       self._release_pv5_views()
+
+  @property
+  def quick_settings_visible(self) -> bool:
+    return self._quick_settings is not None and self._quick_settings.visible
+
+  def dismiss_quick_settings(self) -> None:
+    if self.quick_settings_visible or self._pv5_touch.target is not None:
+      self._quick_touch_blocked = self._pv5_input_routed = True
+    if self._quick_settings is not None:
+      self._quick_settings.close()
+    self._pv5_touch.reset()
+    self._pv5_layout.cancel_press()
+
+  def _process_mouse_events(self):
+    if not self._pv5_input_routed:
+      super()._process_mouse_events()
+
+  def _route_pv5_touch(self, rect, wheel_rect, selector_visible, now):
+    from openpilot.selfdrive.ui.ui_state import device
+
+    self._pv5_input_routed = True
+    awake = self._pv5_was_awake and device.awake
+    self._pv5_was_awake = device.awake
+    if not awake or not self._touch_valid() or self._quick_touch_blocked or not self._quick_available:
+      self.dismiss_quick_settings()
+      return False, False
+
+    wheel_tap = False
+    touch = self._pv5_touch
+    if touch.target is TouchTarget.WHEEL and wheel_rect is None:
+      touch.reset()
+    for event in gui_app.mouse_events:
+      if event.slot != 0:
+        continue
+      point = event.pos
+      if event.left_pressed:
+        self._pv5_layout.cancel_press()
+        touch.reset()
+        if self.quick_settings_visible:
+          self._quick_settings.press(rect, point)
+          target = TouchTarget.PANEL
+        elif not rl.check_collision_point_rec(point, self.rect):
+          continue
+        elif wheel_rect is not None and rl.check_collision_point_rec(point, wheel_rect):
+          target = TouchTarget.WHEEL
+        elif selector_visible and self._pv5_layout.press(rect, point, now):
+          target = TouchTarget.LAYOUT
+        else:
+          target = TouchTarget.CANVAS
+        touch.press(target, point, layout_scale(rect), event.t)
+      elif touch.target is not None and event.left_released:
+        target, tap, swipe = touch.release(point, event.t)
+        if target is TouchTarget.PANEL:
+          if tap:
+            self._quick_settings.release(rect, point, now)
+          else:
+            self._quick_settings.cancel_press()
+          if swipe < 0:
+            self._quick_settings.close()
+        elif target is TouchTarget.WHEEL:
+          wheel_tap |= tap and rl.check_collision_point_rec(point, wheel_rect)
+        elif target is TouchTarget.LAYOUT:
+          if tap and selector_visible:
+            self._pv5_layout.release(rect, point, now)
+          else:
+            self._pv5_layout.cancel_press()
+        elif swipe > 0 and self._quick_available:
+          if self._quick_settings is None:
+            from openpilot.selfdrive.ui.onroad.pv5_quick_settings import Pv5QuickSettings
+            self._quick_settings = Pv5QuickSettings(ui_state.params, self._pv5_layout)
+          self._pv5_layout.close_selector()
+          self._quick_settings.open(now)
+        elif tap and self._click_callback is not None and rl.check_collision_point_rec(point, self.rect):
+          self._click_callback()
+      elif touch.target is not None and event.left_down:
+        touch.move(point)
+
+    return touch.target is TouchTarget.WHEEL and not touch.moved, wheel_tap
 
   def _handle_mouse_press(self, mouse_pos):
     self._pv5_layout.cancel_press()

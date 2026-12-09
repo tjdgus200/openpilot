@@ -1136,6 +1136,18 @@ def test_navigation_status_label_color_priority_and_clock(
   assert draws[1:] == expected
 
 
+def test_paired_oem_turn_labels_actual_source_with_phone_connected():
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.language = "ko"
+  renderer.screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
+  draws = []
+  renderer._draw_text_with_stroke = lambda text, *args, **kwargs: draws.append(text)
+  state = SimpleNamespace(center_clock_text="", external_nav_active=True, navi_dashboard=None,
+                          vehicle_navi_available=True, vehicle_navi_turn=object(), is_real_pv5=True)
+  renderer._draw_center_clock(state)
+  assert draws == ["순정 내비"]
+
+
 @pytest.mark.parametrize("is_real_pv5", (False, True))
 @pytest.mark.parametrize("network_connected", (False, True))
 def test_real_pv5_omits_wifi_and_keeps_other_top_status(is_real_pv5, network_connected):

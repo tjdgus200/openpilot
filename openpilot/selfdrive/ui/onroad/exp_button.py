@@ -22,6 +22,7 @@ class ExpButton(Widget):
     self._experimental_mode: bool = False
     self._engageable: bool = False
     self.pv5_wheel_color: rl.Color | None = None
+    self.pv5_pressed = False
 
     # State hold mechanism
     self._hold_duration = 2.0  # seconds
@@ -45,6 +46,9 @@ class ExpButton(Widget):
 
   def _handle_mouse_release(self, _):
     super()._handle_mouse_release(_)
+    self.activate()
+
+  def activate(self):
     if self._is_toggle_allowed():
       new_mode = not self._experimental_mode
       self._params.put_bool("ExperimentalMode", new_mode)
@@ -57,7 +61,7 @@ class ExpButton(Widget):
     center_x = int(self._rect.x + self._rect.width // 2)
     center_y = int(self._rect.y + self._rect.height // 2)
 
-    self._white_color.a = 180 if self.is_pressed or not self._engageable else 255
+    self._white_color.a = 180 if self.is_pressed or self.pv5_pressed or not self._engageable else 255
 
     experimental = self._held_or_actual_mode()
     if not experimental and self.pv5_wheel_color is not None:

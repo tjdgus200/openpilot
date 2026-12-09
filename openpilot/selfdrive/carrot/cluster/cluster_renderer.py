@@ -5568,8 +5568,8 @@ class ClusterUiRenderer:
             )
         navi_connected = bool(state.navi_dashboard is not None and state.navi_dashboard.connected)
         navi_status = navigation_status_presentation(
-            getattr(state, "vehicle_navi_available", False),
-            state.external_nav_active or navi_connected,
+            getattr(state, "vehicle_navi_available", False) or getattr(state, "vehicle_navi_turn", None) is not None,
+            (state.external_nav_active or navi_connected) and getattr(state, "vehicle_navi_turn", None) is None,
         )
         if navi_status is not None:
             navi_label, navi_color_mode = navi_status

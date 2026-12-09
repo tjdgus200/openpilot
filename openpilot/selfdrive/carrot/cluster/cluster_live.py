@@ -539,6 +539,7 @@ class OpenpilotLiveSource:
         pv5_hud_gear = None
         pv5_cruise_target_kph = None
         is_real_pv5 = False
+        road_warning_fallback = None
         trip_start_ns = None
         trip_driving = False
         if onroad:
@@ -552,6 +553,16 @@ class OpenpilotLiveSource:
                         trip_start_ns = started
                 if (self._service_is_fresh("carState", now, 0.3) and safe_get(car_state, "canValid", False)
                         and not safe_get(car_state, "canTimeout", True)):
+                    # A section or school-zone profile alone does not identify a fixed camera.
+                    distance = safe_optional_float(car_state, "speedLimitDistance")
+                    limit = safe_optional_float(car_state, "speedLimit")
+                    if (distance is not None and distance > 0 and limit is not None and 0 < limit < 200
+                            and not safe_get(car_state, "vehicleNaviSectionActive", False)
+                            and not safe_get(car_state, "schoolZoneActive", False)):
+                        road_warning_fallback = (0, math.ceil(distance), round(limit))
+                    bump = safe_optional_float(car_state, "speedBumpDistance")
+                    if bump is not None and bump > 0 and (road_warning_fallback is None or bump < road_warning_fallback[1]):
+                        road_warning_fallback = (22, math.ceil(bump), None)
                     gear = str(safe_get(car_state, "gearShifter", ""))
                     trip_driving = gear in ("drive", "reverse", "neutral", "sport", "low", "brake", "eco", "manumatic")
                     if gear == "reverse" and state.gear_text == "R":
@@ -560,6 +571,14 @@ class OpenpilotLiveSource:
                         speed = safe_optional_float(car_state, "vEgo")
                         if speed is not None and abs(speed) * 3.6 <= 0.1:
                             pv5_hud_gear = "P"
+                if not carrot_navi_connected and self._service_is_fresh("carrotMan", now, 1.0):
+                    code = safe_get(carrot_man, "xSpdType", -1)
+                    distance = safe_optional_float(carrot_man, "xSpdDist")
+                    if (safe_get(carrot_man, "activeCarrot", 0) > 1 and code in (0, 1, 7, 8, 22, 75, 76, 101)
+                            and distance is not None and distance > 0
+                            and (road_warning_fallback is None or distance < road_warning_fallback[1])):
+                        # Legacy xSpdLimit includes a configurable speed factor, so omit it from the sign.
+                        road_warning_fallback = (code, math.ceil(distance), None)
                 # The confirmed radarCutin alert arrives through selfdriveState.
                 # Retire continuously active risk/tracking/braking popups only.
                 notices = tuple(e for e in driving_notice_events(self.sm, now) if not e.startswith('cutin'))
@@ -611,7 +630,8 @@ class OpenpilotLiveSource:
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
             vehicle_navi_available=vehicle_navi_available,
-            vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 and not external_nav_active else None),
+            road_warning_fallback=road_warning_fallback,
+            vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
             navi_live=navi_live,

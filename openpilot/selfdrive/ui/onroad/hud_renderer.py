@@ -347,6 +347,7 @@ class HudRenderer(Widget):
       self._cruise_speed_animation_time = -1
       if layout is None:
         self._exp_button.pv5_wheel_color = None
+        self._exp_button.pv5_pressed = False
         self._exp_button.set_enabled(True)
     self._clean_layout = layout
 
@@ -375,7 +376,12 @@ class HudRenderer(Widget):
                          urgent=state is not None and state.urgent)
       button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
       button_y = rect.y + UI_CONFIG.border_size
+      suspend_touch = getattr(self, 'pv5_touch_suspended', False)
+      if suspend_touch:
+        self._exp_button.set_enabled(False)
       self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
+      if suspend_touch:
+        self._exp_button.set_enabled(True)
       self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
       self._draw_cruise_speed_animation(rect)
     from openpilot.common.indicator_display import draw as draw_indicator
@@ -441,16 +447,25 @@ class HudRenderer(Widget):
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
                         posted_limit=posted_limit,
                         control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)
-    if self.layout_selector_visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
-      self._clean_layout.draw_selector(rect, self._font_display)
-
     scale = layout_scale(rect)
     size = (92 if parked else 68) * scale
     center_x = rect.x + (rect.width - 75 * scale if parked else WHEEL_ANCHOR * rect.width)
     center_y = bottom_bar_y(rect) if parked else rect.y + 53 * scale
     self._exp_button.pv5_wheel_color = None if parked else ACCENT if lateral == ControlStatus.COMMA else MUTED
-    self._exp_button.set_enabled(self.layout_selector_visible)
-    self._exp_button.render(rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size))
+    wheel_rect = rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size)
+    route_touch = getattr(self, 'pv5_touch_handler', None)
+    visible = self.layout_selector_visible
+    pressed = tapped = False
+    if route_touch is not None:
+      # The parent owns the primary pointer before the widget can act on raw events.
+      pressed, tapped = route_touch(rect, wheel_rect if visible else None, visible, now)
+    if visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
+      self._clean_layout.draw_selector(rect, self._font_display)
+    self._exp_button.pv5_pressed = pressed
+    self._exp_button.set_enabled(route_touch is None and visible)
+    self._exp_button.render(wheel_rect)
+    if tapped:
+      self._exp_button.activate()
     if parked and car_control is not None and car_control.latActive:
       rl.draw_ring(rl.Vector2(center_x, center_y), size / 2 - 3 * scale, size / 2, 0, 360, 40, COLORS.ENGAGED)
 

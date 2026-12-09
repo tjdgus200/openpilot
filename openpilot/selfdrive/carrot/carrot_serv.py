@@ -22,6 +22,9 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.navigation_turns import nav_type_mapping
+from openpilot.selfdrive.navigation.source import (
+  PHONE_GUIDANCE_TTL_NS, PHONE_ROUTE_TTL_NS, VEHICLE_INSTRUCTION_TTL_NS, fresh_navigation_stamp,
+)
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, CarrotNaviReader
 from openpilot.selfdrive.carrot.pv5_posted_speed_limit import (
   NO_POSTED_SPEED_LIMIT, legacy_posted_speed_limit_kph, select_posted_speed_limit,
@@ -42,6 +45,12 @@ class CarrotServ:
     self.nRoadLimitSpeed_last = 30
     self.nRoadLimitSpeed_counter = 0
     self._legacy_posted_speed_limit = NO_POSTED_SPEED_LIMIT
+    self._legacy_guidance_ns = 0
+    self.legacy_destination_changed_ns = 0
+    self._phone_speed_observations = [(0, -1, 0., 0., 0.)] * 2
+    self._pv5_nav_auto = False
+    self._pv5_vehicle_navi_allowed = False
+    self._pv5_countdown_source = None
 
     self.active_carrot = 0     ## 1: CarrotMan Active, 2: sdi active , 3: speed decel active, 4: section active, 5: bump active, 6: speed limit active
     self.active_count = 0
@@ -157,6 +166,7 @@ class CarrotServ:
     self.carrot_navi_speed_sequence = -1
     self.carrot_navi_current_sequence = -1
     self.carrot_navi_next_sequence = -1
+    self._phone_turn_odometer = self._phone_next_turn_odometer = 0.
     self.carrot_navi_vehicle_sequence = -1
     self.carrot_navi_route_sequence = -1
     self.carrot_navi_active = False
@@ -179,7 +189,7 @@ class CarrotServ:
       'AutoNaviSpeedSafetyFactor', 'AutoNaviSpeedDecelRate', 'AutoNaviCountDownMode',
       'TurnSpeedControlMode', 'MapTurnSpeedFactor', 'AutoTurnControlSpeedTurn', 'AutoTurnMapChange',
       'AutoTurnControl', 'AutoTurnControlTurnEnd', 'AutoCurveSpeedLowerLimit', 'IsMetric',
-      'AutoRoadSpeedLimitOffset', 'Pv5StockRouteGuidance', 'LanguageSetting', 'lang',
+      'AutoRoadSpeedLimitOffset', 'LanguageSetting', 'lang',
     ))
     self._params_loaded = False
     self.update_params()
@@ -199,7 +209,6 @@ class CarrotServ:
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
     self.vehicleNaviCanControl = min(3, max(0, self.params.get_int("VehicleNaviCanControl")))
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
-    self.stock_route_guidance = self.params.get_bool("Pv5StockRouteGuidance")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
     self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
@@ -338,6 +347,34 @@ class CarrotServ:
     # Connection freshness, not the presence of a camera/bump or active guidance.
     return self.carrot_navi_active or self.active_count > 0 or self.active_kisa_count > 0
 
+  def phone_guidance_fresh(self, navi, now_ns, *, next_turn=False):
+    if navi is None:
+      return (self.active_count > 0 and self._legacy_guidance_ns >= self.legacy_destination_changed_ns
+              and fresh_navigation_stamp(self._legacy_guidance_ns, now_ns, PHONE_GUIDANCE_TTL_NS))
+    turn = navi.next if next_turn else navi.current
+    return (not navi.off_route and not navi.vehicle.virtual_gps and turn.present and turn.turn_type in nav_type_mapping
+            and turn.received_mono_time_ns > navi.route_cancelled_ns
+            and fresh_navigation_stamp(turn.received_mono_time_ns, now_ns, PHONE_GUIDANCE_TTL_NS))
+
+  def _record_phone_speed(self, v2, stamp):
+    self._phone_speed_observations[v2] = (stamp, self.xSpdType, self.xSpdLimit, self.xSpdDist, self.totalDistance)
+
+  def _pv5_phone_speed(self, now_ns):
+    navi = self.carrot_navi_control
+    stamp, kind, speed, distance, previous_distance = self._phone_speed_observations[navi is not None]
+    if (navi is not None and (navi.off_route or navi.vehicle.virtual_gps)
+        or not fresh_navigation_stamp(stamp, now_ns, 3_000_000_000)
+        or not math.isfinite(speed) or not 0 < speed < 250 or not math.isfinite(distance)):
+      return -1, 0., 0.
+    traveled = self.totalDistance - previous_distance
+    if traveled < 0:
+      return -1, 0., 0.
+    return kind, speed, max(distance - traveled, -1000.)
+
+  def _vehicle_navigation_allowed(self):
+    return (self._pv5_vehicle_navi_allowed if getattr(self, '_pv5_nav_auto', False)
+            else not self.external_navigation_active)
+
   def _update_navigation_source(self):
     external_active = self._external_navigation_connected()
     changed = external_active != self.external_navigation_active
@@ -351,7 +388,7 @@ class CarrotServ:
       self.school_zone_suppressed = False
     return changed
 
-  def _rear_camera_speed(self, CS, delta_dist):
+  def _rear_camera_speed(self, CS, delta_dist, event=None):
     # TMAP EDC SDI 75/76: rear speed / rear signal-and-speed camera.
     # Arm only on the final approach. Keep the wheel-distance endpoint even
     # when the app removes the SDI at the camera or announces the next item.
@@ -363,15 +400,15 @@ class CarrotServ:
 
     self.rear_camera_events = [event for event in self.rear_camera_events
                                if event["target"] + hold_distance > self.totalDistance]
-    if (self.active_carrot > 1 and self.xSpdType in (75, 76) and
-        0 < self.xSpdDist <= 50 and self.xSpdLimit > 0):
-      target = self.totalDistance + self.xSpdDist
+    kind, speed, distance = event if event is not None else (self.xSpdType, self.xSpdLimit, self.xSpdDist)
+    if self.active_carrot > 1 and kind in (75, 76) and 0 < distance <= 50 and speed > 0:
+      target = self.totalDistance + distance
       matching = next((event for event in self.rear_camera_events if abs(event["target"] - target) <= 40), None)
       if matching is None:
-        self.rear_camera_events.append({"target": target, "speed": self.xSpdLimit})
+        self.rear_camera_events.append({"target": target, "speed": speed})
       else:
         # Repeated zero/near-zero reports must not move the hold endpoint.
-        matching["speed"] = min(matching["speed"], self.xSpdLimit)
+        matching["speed"] = min(matching["speed"], speed)
 
     if not self.rear_camera_events:
       return 250.0, 0.0
@@ -379,7 +416,7 @@ class CarrotServ:
     return event["speed"], max(0.0, event["target"] + hold_distance - self.totalDistance)
 
   def _vehicle_speed_camera_enabled(self, CS):
-    return (not self.external_navigation_active and
+    return (self._vehicle_navigation_allowed() and
             self.vehicleSpeedCameraControlMode > 0 and CS.speedLimit > 0 and CS.speedLimitDistance > 0 and
             not (CS.schoolZoneActive and self.school_zone_suppressed) and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
@@ -388,7 +425,7 @@ class CarrotServ:
     return distance > self.autoNaviSpeedBumpEndDistance
 
   def _vehicle_speed_bump_enabled(self, CS):
-    return (not self.external_navigation_active and self.vehicleNaviCanControl and self.autoNaviSpeedCtrlMode >= 2 and
+    return (self._vehicle_navigation_allowed() and self.vehicleNaviCanControl and self.autoNaviSpeedCtrlMode >= 2 and
             self._speed_bump_control_active(CS.speedBumpDistance))
 
   def _vehicle_school_zone_enabled(self, CS):
@@ -396,7 +433,7 @@ class CarrotServ:
       self.school_zone_gas_override_started_at = None
       self.school_zone_suppressed = False
       return False
-    return (not self.external_navigation_active and
+    return (self._vehicle_navigation_allowed() and
             self.vehicleNaviSchoolZoneControl and self.vehicleSpeedCameraControlMode > 0 and not self.school_zone_suppressed and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
 
@@ -404,12 +441,12 @@ class CarrotServ:
     return 30 if self._vehicle_school_zone_enabled(CS) else 250
 
   def _vehicle_section_zone_enabled(self, CS):
-    return (not self.external_navigation_active and self.vehicleNaviCanControl and self.vehicleSpeedCameraControlMode > 0 and
+    return (self._vehicle_navigation_allowed() and self.vehicleNaviCanControl and self.vehicleSpeedCameraControlMode > 0 and
             getattr(CS, "vehicleNaviSectionActive", False) and getattr(CS, "vehicleNaviSpeed", 0) > 0 and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
 
   def _vehicle_navigation_display(self, CS):
-    if self.external_navigation_active or CS is None or not self.vehicleNaviCanControl or not getattr(CS, "vehicleNaviActive", False):
+    if not self._vehicle_navigation_allowed() or CS is None or not self.vehicleNaviCanControl or not getattr(CS, "vehicleNaviActive", False):
       return False, 0, False
     if CS.schoolZoneActive:
       speed = 30
@@ -427,7 +464,7 @@ class CarrotServ:
     if self.external_navigation_active and self.xSpdDist > 0 and not legacy_bump_suppressed:
       distances.append(self.xSpdDist)
 
-    vehicle_navi_active = (not self.external_navigation_active and CS is not None and self.vehicleNaviCanControl and
+    vehicle_navi_active = (self._vehicle_navigation_allowed() and CS is not None and self.vehicleNaviCanControl and
                            getattr(CS, "vehicleNaviActive", False))
     if vehicle_navi_active:
       camera_distance = getattr(CS, "speedLimitDistance", 0)
@@ -960,10 +997,11 @@ class CarrotServ:
       self.nSdiPlusBlockSpeed = 0
       self.nSdiPlusBlockDist = 0
     self._update_sdi()
+    self._record_phone_speed(True, speed.received_mono_time_ns)
 
   def _apply_carrot_navi_vehicle(self, navi: CarrotNaviControl):
     vehicle = navi.vehicle
-    if not vehicle.present:
+    if not vehicle.present or (self._pv5_nav_auto and vehicle.virtual_gps):
       self.last_update_gps_time_navi = 0
       self._gps_sources().remove('external_navi')
       self.szPosRoadName = ""
@@ -1028,6 +1066,7 @@ class CarrotServ:
     old_next_dist = self.xDistToTurnNext
     if current_changed:
       self.carrot_navi_current_sequence = current.sequence
+      self._phone_turn_odometer = self.totalDistance
       self.nTBTDist = current.distance_m if current.present else 0
       self.nTBTTurnType = current.turn_type if current.present else -1
       self.szTBTMainText = current.main_text if current.present else ""
@@ -1036,6 +1075,7 @@ class CarrotServ:
 
     if next_changed:
       self.carrot_navi_next_sequence = next_guidance.sequence
+      self._phone_next_turn_odometer = self.totalDistance
       self.nTBTDistNext = next_guidance.distance_m if next_guidance.present else 0
       self.nTBTTurnTypeNext = next_guidance.turn_type if next_guidance.present else -1
       self.szTBTMainTextNext = next_guidance.main_text if next_guidance.present else ""
@@ -1286,13 +1326,18 @@ class CarrotServ:
         self.xSpdLimit = self.nRoadLimitSpeed * self.autoNaviSpeedSafetyFactor if self.nRoadLimitSpeed > 0 else 0
         self.xSpdDist = distance
         self.xSpdType = xSpdType
+        if data.get("kisawazeroadspdlimit", 0) > 0:
+          self._record_phone_speed(False, time.monotonic_ns())
 
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
-                  stock_turn=None, route_id=0):
+                  stock_turn=None, route_id=0, nav_owner=None, phone_turn=False, phone_geometry=False, mapbox_guidance=False):
 
     self.debugText = ""
+    self._pv5_nav_auto = nav_owner is not None
+    now_ns = time.monotonic_ns()
     self.update_params()
     carrot_navi_active = self._update_carrot_navi(sm)
+    phone_turn = phone_turn and self.phone_guidance_fresh(self.carrot_navi_control, now_ns)
     if sm.alive['carState'] and sm.alive['selfdriveState']:
       CS = sm['carState']
       v_ego = CS.vEgo
@@ -1315,7 +1360,14 @@ class CarrotServ:
     self.active_sdi_count = max(self.active_sdi_count - 1, 0)
     self.active_kisa_count = max(self.active_kisa_count - 1, 0)
     navigation_source_changed = self._update_navigation_source()
-    if not self.external_navigation_active and CS is not None and CS.speedLimit > 0:
+    posted_limit, posted_limit_ns = select_posted_speed_limit(
+      self.carrot_navi_control, self._legacy_posted_speed_limit, now_ns,
+    )
+    if self._pv5_nav_auto:
+      # Stock speedLimit carries the enforcement target on PV5. A posted road
+      # speed must be a fresh road-limit observation from the phone.
+      self.nRoadLimitSpeed = posted_limit or 30
+    elif not self.external_navigation_active and CS is not None and CS.speedLimit > 0:
       self.nRoadLimitSpeed = CS.speedLimit
     road_speed_limit_changed = self.nRoadLimitSpeed != self.nRoadLimitSpeed_last
     self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
@@ -1328,7 +1380,7 @@ class CarrotServ:
       self.active_carrot = 0
 
     limit_speed = 200
-    road_limit_valid = not carrot_navi_active or self.carrot_navi_road_limit_valid
+    road_limit_valid = bool(posted_limit) if self._pv5_nav_auto else not carrot_navi_active or self.carrot_navi_road_limit_valid
     if self.autoRoadSpeedLimitOffset >= 0 and self.active_carrot>=2 and road_limit_valid:
       if self.nRoadLimitSpeed >= 30:
         road_speed_limit_offset = self.autoRoadSpeedLimitOffset
@@ -1345,7 +1397,8 @@ class CarrotServ:
     if self.active_carrot <= 1 or self.active_kisa_count > 0:
       self.update_nav_instruction(sm)
 
-    rear_camera_speed, rear_camera_remaining = self._rear_camera_speed(CS, delta_dist)
+    phone_event = self._pv5_phone_speed(now_ns) if self._pv5_nav_auto else None
+    rear_camera_speed, rear_camera_remaining = self._rear_camera_speed(CS, delta_dist, phone_event)
     if self.xSpdType < 0 or (self.xSpdType not in [100,101] and self.xSpdDist <= 0) or (self.xSpdType in [100,101] and self.xSpdDist < -250):
       self.xSpdType = -1
       self.xSpdDist = self.xSpdLimit = 0
@@ -1357,24 +1410,32 @@ class CarrotServ:
       self.xTurnInfoNext = -1
 
     sdi_speed = 250
-    vehicle_camera_speed = 250
+    speed_type, speed_limit, speed_dist = phone_event if phone_event is not None else (self.xSpdType, self.xSpdLimit, self.xSpdDist)
+    if self._pv5_nav_auto and speed_type not in (100, 101) and speed_dist <= 0:
+      speed_type, speed_limit, speed_dist = -1, 0., 0.
+    if self._pv5_nav_auto and speed_type in (100, 101) and speed_dist < -250:
+      speed_type, speed_limit, speed_dist = -1, 0., 0.
+    legacy_sdi_active = (self.external_navigation_active and speed_limit > 0
+                         and (speed_dist > 0 or speed_type in (100, 101)) and self.active_carrot > 0
+                         and (speed_type != 22 or self._speed_bump_control_active(speed_dist)))
+    if self._pv5_nav_auto:
+      # Native camera/section/bump values already carry their own CAN event
+      # validation in CarState. Qualify them independently from phone SDI.
+      self._pv5_vehicle_navi_allowed = (
+        CS is not None and sm.valid['carState']
+        and 0 <= now_ns * 1e-9 - sm.recv_time['carState'] < .5 and CS.canValid and not CS.canTimeout
+        and all(math.isfinite(value) for value in (CS.speedLimit, CS.speedLimitDistance, CS.speedBumpDistance, CS.vehicleNaviSpeed))
+      )
+    vehicle_camera_speed = vehicle_bump_speed = vehicle_school_zone_speed = vehicle_section_zone_speed = 250
     vehicle_speed_camera_active = CS is not None and self._vehicle_speed_camera_enabled(CS)
     vehicle_bump_active = CS is not None and self._vehicle_speed_bump_enabled(CS)
-    vehicle_bump_speed = 250
-    vehicle_school_zone_speed = 250
-    vehicle_section_zone_speed = 250
-    ### 과속카메라, 사고방지턱
-    legacy_sdi_active = (self.external_navigation_active and
-                         self.xSpdLimit > 0 and (self.xSpdDist > 0 or self.xSpdType in [100, 101]) and
-                         self.active_carrot > 0 and
-                         (self.xSpdType != 22 or self._speed_bump_control_active(self.xSpdDist)))
     if legacy_sdi_active:
-      safe_sec = self.autoNaviSpeedBumpTime if self.xSpdType == 22 else self.autoNaviSpeedCtrlEnd
+      safe_sec = self.autoNaviSpeedBumpTime if speed_type == 22 else self.autoNaviSpeedCtrlEnd
       decel = self.autoNaviSpeedDecelRate
-      sdi_speed = min(sdi_speed, self.calculate_current_speed(self.xSpdDist, self.xSpdLimit, safe_sec, decel))
-      self.active_carrot = 5 if self.xSpdType == 22 else 3
-      if self.xSpdType == 4 or (self.xSpdType in [100, 101] and self.xSpdDist <= 0):
-        sdi_speed = self.xSpdLimit
+      sdi_speed = min(sdi_speed, self.calculate_current_speed(speed_dist, speed_limit, safe_sec, decel))
+      self.active_carrot = 5 if speed_type == 22 else 3
+      if speed_type == 4 or (speed_type in (100, 101) and speed_dist <= 0):
+        sdi_speed = speed_limit
         self.active_carrot = 4
     if vehicle_speed_camera_active:
       vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance,
@@ -1399,9 +1460,16 @@ class CarrotServ:
         self.active_carrot = 4
 
     #print(f"sdi_speed: {sdi_speed}, vehicle_speed_camera_active: {vehicle_speed_camera_active}, xSpdType: {self.xSpdType}, xSpdDist: {self.xSpdDist}, active_carrot: {self.active_carrot}, v_ego_kph: {v_ego_kph}, nRoadLimitSpeed: {self.nRoadLimitSpeed}")
-    ### TBT 속도제어
-    atc_desired, self.atcType, self.atcSpeed, self.atcDist = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfo, self.xDistToTurn, True)
-    atc_desired_next, _, _, _ = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfoNext, self.xDistToTurnNext, False)
+    # The OEM turn is for route display/model input. ATC still uses its existing
+    # phone or Mapbox inputs, subject to the selected route and original limits.
+    selected_turn = (nav_owner is None or (nav_owner == 'external' and phone_turn)
+                     or (nav_owner == 'mapbox' and mapbox_guidance and not self._external_navigation_connected()))
+    selected_next_turn = selected_turn and (nav_owner != 'external'
+                                           or self.phone_guidance_fresh(self.carrot_navi_control, now_ns, next_turn=True))
+    turn_type, turn_dist = (self.xTurnInfo, self.xDistToTurn) if selected_turn else (-1, 0.)
+    next_type, next_dist = (self.xTurnInfoNext, self.xDistToTurnNext) if selected_next_turn else (-1, 0.)
+    atc_desired, self.atcType, self.atcSpeed, self.atcDist = self.update_auto_turn(v_ego_kph, sm, turn_type, turn_dist, True)
+    atc_desired_next, _, _, _ = self.update_auto_turn(v_ego_kph, sm, next_type, next_dist, False)
 
     if self.nSdiType  >= 0: # or self.active_carrot > 0:
       pass
@@ -1430,9 +1498,9 @@ class CarrotServ:
     sdi_speed = min(sdi_speed, rear_camera_speed)
     if rear_camera_holding:
       self.active_carrot = 3
-    sdi_source = ("cam" if rear_camera_holding else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else
-                  "police" if self.xSpdType == 100 else
-                  "waze" if self.xSpdType == 101 else "cam")
+    sdi_source = ("cam" if rear_camera_holding else "bump" if speed_type == 22 else "section" if speed_type == 4 else
+                  "police" if speed_type == 100 else
+                  "waze" if speed_type == 101 else "cam")
     speed_n_sources = [
       (atc_desired, "atc"),
       (atc_desired_next, "atc2"),
@@ -1465,43 +1533,65 @@ class CarrotServ:
 
     left_spd_sec = 100
     left_tbt_sec = 100
+    countdown_source = source
+    countdown_source_changed = False
     speed_countdown_rearmed = False
     turn_countdown_rearmed = False
     if self.autoNaviCountDownMode > 0:
-      speed_countdown_distance = self._speed_countdown_distance(CS)
+      if self._pv5_nav_auto:
+        phone_distance = (
+          speed_dist if legacy_sdi_active and not rear_camera_holding
+          and (speed_type != 22 or self.autoNaviCountDownMode >= 2) else 0.
+        )
+        countdown_speed, countdown_source, speed_countdown_distance = min(
+          (sdi_speed, sdi_source, phone_distance),
+          (vehicle_camera_speed, "hda", CS.speedLimitDistance if vehicle_speed_camera_active else 0.),
+          (vehicle_bump_speed, "hda_bump", CS.speedBumpDistance if vehicle_bump_active and self.autoNaviCountDownMode >= 2 else 0.),
+          (vehicle_school_zone_speed, "school", 0.),
+          (vehicle_section_zone_speed, "hda_section", 0.),
+          key=lambda candidate: candidate[0],
+        )
+        if countdown_speed >= 250:
+          speed_countdown_distance = 0.
+        countdown_source_changed = countdown_source != self._pv5_countdown_source
+        if countdown_source_changed:
+          self._pv5_countdown_source = countdown_source
+          self.speed_countdown_distance_last = 0.
+          self.left_spd_sec = 100
+      else:
+        speed_countdown_distance = self._speed_countdown_distance(CS)
       left_spd_sec, self.speed_countdown_distance_last, speed_countdown_rearmed = self._countdown_channel(
         speed_countdown_distance, self.speed_countdown_distance_last, self.left_spd_sec, v_ego,
       )
       left_tbt_sec, self.turn_countdown_distance_last, turn_countdown_rearmed = self._countdown_channel(
-        self.xDistToTurn, self.turn_countdown_distance_last, self.left_tbt_sec, v_ego,
+        turn_dist, self.turn_countdown_distance_last, self.left_tbt_sec, v_ego,
       )
     else:
+      self._pv5_countdown_source = None
       self.speed_countdown_distance_last = 0.0
       self.turn_countdown_distance_last = 0.0
 
     self.left_spd_sec = left_spd_sec
     self.left_tbt_sec = left_tbt_sec
 
-    left_sec = 100 if navigation_source_changed or speed_countdown_rearmed or turn_countdown_rearmed else min(left_spd_sec, left_tbt_sec)
-    self._update_countdown_alert(left_sec, source, v_ego_kph)
+    left_sec = (100 if navigation_source_changed or countdown_source_changed or speed_countdown_rearmed or turn_countdown_rearmed
+                else min(left_spd_sec, left_tbt_sec))
+    self._update_countdown_alert(left_sec, countdown_source if left_spd_sec <= left_tbt_sec else source, v_ego_kph)
 
     self._update_cmd()
-    posted_limit, posted_limit_ns = select_posted_speed_limit(
-      self.carrot_navi_control, self._legacy_posted_speed_limit, time.monotonic_ns(),
-    )
     msg = messaging.new_message('carrotMan')
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
-    msg.carrotMan.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
+    msg.carrotMan.nRoadLimitSpeed = posted_limit if self._pv5_nav_auto else int(self.nRoadLimitSpeed)
     msg.carrotMan.postedSpeedLimitKph = posted_limit
     msg.carrotMan.postedSpeedLimitMonoTime = posted_limit_ns
     msg.carrotMan.remote = remote_ip
-    msg.carrotMan.xSpdType = int(self.xSpdType)
-    msg.carrotMan.xSpdLimit = int(self.xSpdLimit)
-    msg.carrotMan.xSpdDist = int(self.xSpdDist)
+    msg.carrotMan.xSpdType = int(speed_type)
+    msg.carrotMan.xSpdLimit = int(speed_limit)
+    msg.carrotMan.xSpdDist = int(speed_dist)
     msg.carrotMan.xSpdCountDown = int(left_spd_sec)
-    msg.carrotMan.xTurnInfo = int(self.xTurnInfo)
-    msg.carrotMan.xDistToTurn = int(self.xDistToTurn)
+    msg.carrotMan.xTurnInfo = int(turn_type)
+    msg.carrotMan.xDistToTurn = int(turn_dist)
     msg.carrotMan.xTurnCountDown = int(left_tbt_sec)
     msg.carrotMan.atcType = self.atcType
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
@@ -1518,7 +1608,7 @@ class CarrotServ:
       camera_target = rear_camera_speed
       camera_distance = rear_camera_remaining - self.autoNaviRearCameraHoldDistance
     elif source in ("cam", "waze") and legacy_sdi_active:
-      camera_target, camera_distance = self.xSpdLimit, self.xSpdDist
+      camera_target, camera_distance = speed_limit, speed_dist
     if 0 < camera_target < 200:
       msg.carrotMan.decelCameraTargetKph = int(camera_target)
       if 0 < camera_distance <= 2**31 - 1:
@@ -1544,7 +1634,8 @@ class CarrotServ:
 
     msg.carrotMan.nGoPosDist = self.nGoPosDist
     msg.carrotMan.nGoPosTime = self.nGoPosTime
-    msg.carrotMan.szSdiDescr = self._get_sdi_descr(-1 if self.nSdiType == 0 and self.nSdiDist == 0 else self.nSdiType)
+    display_sdi = speed_type if self._pv5_nav_auto else -1 if self.nSdiType == 0 and self.nSdiDist == 0 else self.nSdiType
+    msg.carrotMan.szSdiDescr = self._get_sdi_descr(display_sdi)
     if rear_camera_holding and source == "cam":
       label = {"ko": "후면단속 속도 유지", "en": "Rear camera speed hold", "zh": "后向测速限速保持"}.get(self.lang, "Rear camera speed hold")
       msg.carrotMan.szSdiDescr = f"{label} {math.ceil(rear_camera_remaining)}m"
@@ -1557,7 +1648,15 @@ class CarrotServ:
     pm.send('carrotMan', msg)
 
     inst = messaging.new_message('navInstructionCarrot', valid=False)
-    if self.active_carrot > 1 and self.active_kisa_count <= 0:
+    if (nav_owner == 'vehicle' and stock_turn is not None and route_id
+        and fresh_navigation_stamp(stock_turn.stamp, now_ns, VEHICLE_INSTRUCTION_TTL_NS)):
+      inst.valid = True
+      stock_turn.populate(inst.navInstructionCarrot, route_id, self.lang)
+    elif nav_owner == 'external' and phone_turn and self.carrot_navi_control is not None:
+      inst.valid = True
+      self._populate_pv5_phone_instruction(inst.navInstructionCarrot, now_ns)
+    elif (self.active_carrot > 1 and self.active_kisa_count <= 0
+          and (nav_owner is None or (nav_owner == 'external' and phone_turn))):
       inst.valid = True
 
       instruction = inst.navInstructionCarrot
@@ -1588,7 +1687,8 @@ class CarrotServ:
         maneuver['type'] = navType
         maneuver['modifier'] = navModifier
         maneuvers.append(maneuver)
-        if self.nTBTDistNext >= self.nTBTDist:
+        if (self.nTBTDistNext >= self.nTBTDist
+            and (nav_owner is None or self.phone_guidance_fresh(self.carrot_navi_control, now_ns, next_turn=True))):
           maneuver = {}
           maneuver['distance'] = float(self.nTBTDistNext)
           maneuver['type'] = navTypeNext
@@ -1596,16 +1696,43 @@ class CarrotServ:
           maneuvers.append(maneuver)
 
       instruction.allManeuvers = maneuvers
-    elif not self._external_navigation_connected() and sm.alive['navInstruction'] and sm.valid['navInstruction']:
+    elif ((nav_owner is None and not self._external_navigation_connected() and sm.alive['navInstruction'] and sm.valid['navInstruction'])
+          or (nav_owner == 'mapbox' and mapbox_guidance)):
       inst.valid = True
       inst.navInstructionCarrot = sm['navInstruction']
-
-    elif (stock_turn is not None and route_id and self.stock_route_guidance and not self._external_navigation_connected()
-          and 0 <= time.monotonic_ns() - stock_turn.stamp < 2_000_000_000):
+    elif nav_owner == 'external' and phone_geometry:
+      # mapsd needs a live instruction alongside route geometry. With no
+      # qualified TBT the maneuver list stays empty, giving a zero turn vector.
       inst.valid = True
-      stock_turn.populate(inst.navInstructionCarrot, route_id, self.lang)
 
     pm.send('navInstructionCarrot', inst)
+
+  def _populate_pv5_phone_instruction(self, instruction, now_ns):
+    navi = self.carrot_navi_control
+    current = navi.current
+    kind, modifier, _ = nav_type_mapping[current.turn_type]
+    distance = max(0., current.distance_m - max(0., self.totalDistance - self._phone_turn_odometer))
+    instruction.maneuverType = kind
+    instruction.maneuverModifier = modifier
+    instruction.maneuverDistance = distance
+    instruction.maneuverPrimaryText = current.main_text
+    instruction.maneuverSecondaryText = current.near_direction
+    if current.far_direction:
+      instruction.maneuverSecondaryText += f"[{current.far_direction}]"
+    if (navi.route.present and navi.route.received_mono_time_ns > navi.route_cancelled_ns
+        and fresh_navigation_stamp(navi.route.received_mono_time_ns, now_ns, PHONE_ROUTE_TTL_NS)):
+      instruction.distanceRemaining = navi.route.remaining_distance_m
+      instruction.timeRemaining = instruction.timeRemainingTypical = navi.route.remaining_time_sec
+    limit, _ = select_posted_speed_limit(navi, NO_POSTED_SPEED_LIMIT, now_ns)
+    instruction.speedLimit = limit / 3.6
+    maneuvers = [dict(distance=distance, type=kind, modifier=modifier)]
+    if self.phone_guidance_fresh(navi, now_ns, next_turn=True):
+      next_turn = navi.next
+      next_dist = max(0., next_turn.distance_m - max(0., self.totalDistance - self._phone_next_turn_odometer))
+      if next_dist >= distance:
+        next_kind, next_modifier, _ = nav_type_mapping[next_turn.turn_type]
+        maneuvers.append(dict(distance=next_dist, type=next_kind, modifier=next_modifier))
+    instruction.allManeuvers = maneuvers
 
   def _update_system_time(self, epoch_time_remote, timezone_remote):
     epoch_time = int(time.time())
@@ -1669,7 +1796,7 @@ class CarrotServ:
       return default if v is None else str(v)  
     if json is None:
       return
-    if road_guidance_received_ns:
+    if road_guidance_received_ns and ("nRoadLimitSpeed" in json or not self._pv5_nav_auto):
       limit = legacy_posted_speed_limit_kph(json.get("nRoadLimitSpeed"))
       self._legacy_posted_speed_limit = (
         (limit, road_guidance_received_ns)
@@ -1705,11 +1832,16 @@ class CarrotServ:
       gx = json.get("goalPosX")
       gy = json.get("goalPosY")
       if gx is not None and gy is not None:
-        self.goalPosX = float(json.get("goalPosX", self.goalPosX))
-        self.goalPosY = float(json.get("goalPosY", self.goalPosY))
+        goal = float(gx), float(gy)
+        previous_goal = self.goalPosX, self.goalPosY
+        if (self._pv5_nav_auto and previous_goal != (0., 0.) and goal != previous_goal
+            and all(math.isfinite(value) for value in goal)):
+          self.legacy_destination_changed_ns = road_guidance_received_ns or time.monotonic_ns()
+        self.goalPosX, self.goalPosY = goal
         self.szGoalName = json.get("szGoalName", self.szGoalName)
 
-    if "nRoadLimitSpeed" in json:
+    road_data = "nRoadLimitSpeed" in json
+    if road_data:
       #print(json)
       self.active_sdi_count = self.active_sdi_count_max
       ### roadLimitSpeed
@@ -1729,7 +1861,12 @@ class CarrotServ:
       else:
         self.nRoadLimitSpeed_counter = 0
 
-      ### SDI
+    has_sdi = ("nSdiType" in json or "nSdiPlusType" in json) if self._pv5_nav_auto else road_data
+    has_turn = ("nTBTTurnType" in json) if self._pv5_nav_auto else road_data
+    stamp = road_guidance_received_ns or time.monotonic_ns()
+    virtual = json.get("virtualGps") or json.get("virtual_gps")
+    if has_sdi:
+      self.active_sdi_count = self.active_sdi_count_max
       self.nSdiType = _i(json.get("nSdiType"), -1)
       self.nSdiSpeedLimit = _i(json.get("nSdiSpeedLimit"), 0)
       self.nSdiSection = _i(json.get("nSdiSection"), -1)
@@ -1744,9 +1881,13 @@ class CarrotServ:
       self.nSdiPlusBlockType = _i(json.get("nSdiPlusBlockType"), -1)
       self.nSdiPlusBlockSpeed = _i(json.get("nSdiPlusBlockSpeed"), 0)
       self.nSdiPlusBlockDist = _i(json.get("nSdiPlusBlockDist"), 0)
-      self.roadcate = _i(json.get("roadcate"), 0)
+      if road_data or "roadcate" in json:
+        self.roadcate = _i(json.get("roadcate"), 0)
+      self._update_sdi()
+      self._record_phone_speed(False, 0 if virtual else stamp)
 
-      ## GuidePoint
+    if has_turn:
+      self.active_sdi_count = self.active_sdi_count_max
       self.nTBTDist = int(json.get("nTBTDist", 0))
       self.nTBTTurnType = int(json.get("nTBTTurnType", -1))
       self.szTBTMainText = _s(json.get("szTBTMainText"))
@@ -1760,13 +1901,17 @@ class CarrotServ:
 
       self.nGoPosDist = int(json.get("nGoPosDist", 0))
       self.nGoPosTime = int(json.get("nGoPosTime", 0))
+      self._update_tbt()
+      self._legacy_guidance_ns = stamp if not virtual and self.nTBTTurnType in nav_type_mapping else 0
+
+    if road_data:
       self.szPosRoadName = _s(json.get("szPosRoadName"))
       if self.szPosRoadName == "null":
         self.szPosRoadName = ""
 
       self.vpPosPointLatNavi = float(json.get("vpPosPointLat", 0.0))
       self.vpPosPointLonNavi = float(json.get("vpPosPointLon", 0.0))
-      if self.vpPosPointLatNavi != 0.0:
+      if self.vpPosPointLatNavi != 0.0 and not (self._pv5_nav_auto and virtual):
         self.last_update_gps_time_navi = self.last_calculate_gps_time = now
         self.nPosAngle = float(json.get("nPosAngle", self.nPosAngle))
         self._gps_sources().put('external_navi', self.vpPosPointLatNavi, self.vpPosPointLonNavi,
@@ -1775,8 +1920,6 @@ class CarrotServ:
         self._gps_sources().remove('external_navi')
 
       self.nPosSpeed = float(json.get("nPosSpeed", self.nPosSpeed))
-      self._update_tbt()
-      self._update_sdi()
       print(
         f"sdi = {self.nSdiType}, {self.nSdiSpeedLimit}, {self.nSdiPlusType}, " +
         f"tbt = {self.nTBTTurnType}, {self.nTBTDist}, " +

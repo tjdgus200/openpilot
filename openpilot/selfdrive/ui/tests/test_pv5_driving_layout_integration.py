@@ -86,6 +86,10 @@ def layout(monkeypatch):
       self.client = None
       self._switching = False
       self._click_callback = paint.record('click')
+      self.rect = None
+
+    def _touch_valid(self):
+      return True
 
     def _set_placeholder_color(self, _):
       pass
@@ -118,6 +122,8 @@ def layout(monkeypatch):
   def draw_hud(rect):
     paint.calls.append('hud')
     hud_rects.append(rect)
+    if hud.pv5_touch_handler is not None and module.gui_app.mouse_events:
+      hud.pv5_touch_handler(rect, None, hud.layout_selector_visible, clock.now)
     if hud.layout_selector_visible and (hud.clean_layout.selector_pinned or hud.clean_layout.menu_open(clock.now)):
       paint.calls.append('selector')
 
@@ -137,7 +143,7 @@ def layout(monkeypatch):
   stubs = {
     'openpilot.common.params': SimpleNamespace(UnknownKeyName=KeyError, Params=object),
     'msgq.visionipc': SimpleNamespace(VisionStreamType=streams),
-    'openpilot.selfdrive.ui.ui_state': SimpleNamespace(ui_state=state, UIStatus=SimpleNamespace(DISENGAGED=0, OVERRIDE=1, ENGAGED=2)),
+    'openpilot.selfdrive.ui.ui_state': SimpleNamespace(ui_state=state, device=SimpleNamespace(awake=True), UIStatus=SimpleNamespace(DISENGAGED=0, OVERRIDE=1, ENGAGED=2)),
     'openpilot.selfdrive.ui.widgets.pv5_dashboard': SimpleNamespace(render_dashboard=paint.record('dashboard')),
     'openpilot.selfdrive.ui.onroad.driver_preview': SimpleNamespace(DriverPreview=lambda: driver),
     'openpilot.selfdrive.ui.onroad.hud_renderer': SimpleNamespace(HudRenderer=lambda: hud),
@@ -192,7 +198,7 @@ def layout(monkeypatch):
   module = load_ui_module(monkeypatch, '_pv5_driving_layout_integration', 'onroad/augmented_road_view.py')
   monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
   monkeypatch.setattr(module, 'gui_app', SimpleNamespace(is_recording=lambda: False, font=lambda _: None,
-                                                          request_render_fps=lambda fps: max(20, fps)))
+                                                          request_render_fps=lambda fps: max(20, fps), mouse_events=[]))
   monkeypatch.setattr(module, 'TICI', True)
   monkeypatch.setattr(module, 'HARDWARE', SimpleNamespace(get_device_type=lambda: 'tizi'))
   monkeypatch.setattr(module.rl, 'begin_scissor_mode', paint.record('clip'))
@@ -213,6 +219,7 @@ def layout(monkeypatch):
     return draw_summary(*args)
   monkeypatch.setattr(view._pv5_layout, 'draw_summary', render_summary)
   rect = module.rl.Rectangle(0., 0., 2160., 1080.)
+  view.rect = rect
   return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect, preview=preview,
                          subscriptions=subscriptions, map_services=nav.MAP_SERVICES, road_instances=road_instances,
                          road_rects=road_rects, camera_rects=camera_rects, hud_rects=hud_rects,

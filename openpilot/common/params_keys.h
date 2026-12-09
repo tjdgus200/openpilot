@@ -376,6 +376,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Pv5CcncClusterDisplay", {PERSISTENT, INT, "0"}},
     {"Pv5CommaDrivingView", {PERSISTENT, INT, "0"}},
     {"Pv5StockRouteGuidance", {PERSISTENT, BOOL, "0"}},
+    {"Pv5N16Noo", {PERSISTENT, BOOL, "1"}},
     {"Pv5ModelNavMapPreview", {PERSISTENT, BOOL, "0"}},
     {"Pv5CcncTrafficBackground", {PERSISTENT, INT, "0"}},
     {"Pv5SimpleSteerRecovery", {PERSISTENT, BOOL, "0"}},

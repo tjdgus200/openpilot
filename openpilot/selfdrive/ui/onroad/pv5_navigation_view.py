@@ -10,7 +10,7 @@ import pyray as rl
 
 from openpilot.cereal import messaging
 from openpilot.selfdrive.ui.onroad.pv5_navigation_basemap import CachedBasemap
-from openpilot.selfdrive.ui.onroad.pv5_navigation_state import NavigationDisplayState, live_naver, naver_guidance
+from openpilot.selfdrive.ui.onroad.pv5_navigation_state import NavigationDisplayState, live_naver, naver_guidance, vehicle_guidance
 from openpilot.selfdrive.ui.onroad.pv5_phone_map import PhoneMapView
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
@@ -71,14 +71,15 @@ class Pv5NavigationView:
     self._active = False
     self._phone.deactivate()
     self._deactivate_fallback()
+    self._subscriptions = None
+    self._sample_time = -math.inf
 
   def _deactivate_fallback(self):
-    if self._subscriptions is None:
+    if self._sample_key is None:
       return
     self._sample_key = self._display = None
-    self._state = NavigationDisplayState()
+    self._state.clear_route()
     basemap, self._basemap = self._basemap, CachedBasemap()
-    self._subscriptions = None
     self._retry_at = 0.
     if self._pending is not None and not self._pending.cancel() and not self._pending.done():
       done = self._retiring = Event()
@@ -102,12 +103,18 @@ class Pv5NavigationView:
     self._active = True
     rl.draw_rectangle_rec(rect, rl.Color(*BACKGROUND))
     nav = live_naver(ui_state.sm, now)
-    if self._phone.draw(rect, nav.sessionId if nav is not None else "", ui_state.params, now):
-      self._deactivate_fallback()
-      self._draw_header(rect, naver_guidance(nav, now), "네이버 내비 · 실시간 지도", False)
-      return
+    cancelled_ns = self._state.observe_phone(nav)
     if self._subscriptions is None:
       self._subscriptions = _NavigationSubscriptions(ui_state.sm)
+    if self._phone.draw(rect, nav.sessionId if nav is not None else "", ui_state.params, now):
+      self._deactivate_fallback()
+      if not 0 <= now - self._sample_time < SAMPLE_INTERVAL:
+        self._subscriptions.update()
+        self._sample_time = now
+      guide = vehicle_guidance(self._subscriptions, time.monotonic())
+      label = "순정 내비 · 휴대폰 지도" if guide is not None else "휴대폰 내비 · 실시간 지도"
+      self._draw_header(rect, guide if guide is not None else naver_guidance(nav, now, cancelled_ns), label, False)
+      return
     key = (ui_state.started_frame, rect.width, rect.height)
     if key != self._sample_key or not 0 <= now - self._sample_time < SAMPLE_INTERVAL:
       self._subscriptions.update()

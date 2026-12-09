@@ -348,8 +348,16 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
     theme = renderer._current_theme()
     now = time.monotonic()
     epoch = time.time()
-    turn = state.vehicle_navi_turn if vehicle_current and not state.external_nav_active else None
+    turn = state.vehicle_navi_turn if vehicle_current else None
     navi = navigation_for_display(state, renderer._nav_drive_position, now, vehicle_current)
+    speed_info = navi.speed if navi is not None else None
+    if state.is_real_pv5:
+        # SDI is independent of the phone's destination, turn list and route geometry.
+        phone = state.navi_live if vehicle_current and state.onroad and state.external_nav_active else None
+        speed_info = phone.speed if phone is not None else None
+        if (speed_info is not None and (not 0 <= now - speed_info.meta.received_mono_s < 3.
+                                        or (phone.vehicle is not None and phone.vehicle.virtual_gps))):
+            speed_info = None
     if turn is not None:
         navi = None
     _draw_vehicle_info(renderer, state, vehicle_current, theme)
@@ -358,8 +366,10 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
     _draw_traffic_lights(renderer, traffic, signal_lights if vehicle_current else (False, False), model_traffic, now, theme)
 
     limit_kph = state.speed_limit_kph
-    if state.speed_limit_source == "n":
-        limit_kph = navi.speed.road_limit_kph if navi is not None and navi.speed is not None else None
+    if state.is_real_pv5:
+        limit_kph = state.posted_speed_limit_kph
+    elif state.speed_limit_source == "n":
+        limit_kph = speed_info.road_limit_kph if speed_info is not None else None
     if vehicle_current and limit_kph is not None and limit_kph > 0:
         center = rl.Vector2(1249, 230)
         rl.draw_circle_v(center, 65, _color((233, 33, 49)))
@@ -369,6 +379,12 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
 
     ko = renderer.language == "ko"
     renderer._draw_text(_clock(epoch, ko), RIGHT, 428, 49, theme.muted, anchor="right")
+    warning = road_warning(speed_info)
+    fallback = state.road_warning_fallback if vehicle_current and state.is_real_pv5 else None
+    if fallback is not None and fallback[1] <= WARNING_RANGE_M and (warning is None or fallback[1] < warning[1]):
+        warning = fallback
+    if warning is not None:
+        _draw_warning_chip(renderer, warning, state.speed_kph if vehicle_current else None, theme)
     if navi is None:
         if turn is not None:
             _draw_turn_guidance(renderer, turn.distance_m, turn.turn_type, turn.main_text, theme)
@@ -376,9 +392,6 @@ def draw_nav_drive(renderer, state, signal_lights, vehicle_current):
     lane = hud_lane_navigation(navi, now)
     if lane is not None:
         _draw_lane_strip(renderer, lane)
-    warning = road_warning(navi.speed)
-    if warning is not None:
-        _draw_warning_chip(renderer, warning, state.speed_kph if vehicle_current else None, theme)
     guidance = navi.current
     if guidance is not None and guidance.distance_m >= 0:
         detail = " · ".join(dict.fromkeys(value for value in (guidance.main_text, guidance.road_name) if value))
