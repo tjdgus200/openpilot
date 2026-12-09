@@ -27,7 +27,7 @@ from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
 from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
   ACTIVE_EVENT, LANE_CHANGE_EVENTS, apply_lane_change_popup, can_play_lane_change_chime, carried_lane_change_wait_direction,
 )
-from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime
+from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
@@ -133,20 +133,21 @@ class SelfdriveD:
       if self.use_wide_camera:
         ignore += ['wideRoadCameraState']
     parked_status = ['parkedDashcamState'] if self.parked_dashcam is not None else []
-    ignore += parked_status  # Optional status cannot become a core readiness dependency.
+    self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    turn_nav = ['navInstructionCarrot'] if self.pv5_oem_ldw_supported and not self.CP.passive else []
+    ignore += parked_status + turn_nav  # Optional status cannot become a core readiness dependency.
     self.sm = messaging.SubMaster(['deviceState', 'pandaStates', 'peripheralState', 'modelV2', 'liveCalibration',
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'livePose', # 'liveDelay',
                                    'managerState', 'liveParameters', 'radarState', 'liveTracks', 'liveTorqueParameters',
                                    'carrotMan',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark', 'audioFeedback'] + \
-                                   self.camera_packets + self.sensor_packets + self.gps_packets + parked_status,
+                                   self.camera_packets + self.sensor_packets + self.gps_packets + parked_status + turn_nav,
                                   ignore_alive=ignore, ignore_avg_freq=ignore,
                                   ignore_valid=ignore, frequency=int(1/DT_CTRL))
 
     # read params
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
-    self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
     self.lane_change_chime = LaneChangeChime() if self.pv5_oem_ldw_supported and not self.CP.passive else None
     self.oem_ldw_side = 0
     self.oem_ldw_episode = 0
@@ -969,7 +970,8 @@ class SelfdriveD:
       quiet = can_play_lane_change_chime(ss) and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none
       ss.pv5LaneChangeChimeMonoTime = self.lane_change_chime.update(
         now, CS, self.sm['modelV2'], self.sm['carControl'], stamp=self.sm.logMonoTime['modelV2'], valid=valid, quiet=quiet,
-        carried_pre_direction=carried_lane_change_wait_direction(ss), active_alert=ss.alertType == ACTIVE_EVENT)
+        carried_pre_direction=carried_lane_change_wait_direction(ss), active_alert=ss.alertType == ACTIVE_EVENT,
+        turn_side=intersection_direction(self.sm, now, CS.vEgo))
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start

@@ -1,21 +1,23 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.common.basedir import BASEDIR
 from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
   ACTIVE_EVENT, CHIME_TYPE, can_play_lane_change_chime, carried_lane_change_wait_direction,
 )
-from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime
-from openpilot.selfdrive.ui.soundd import AudibleAlert, Soundd, sound_list
+from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
+from openpilot.selfdrive.ui.soundd import SAMPLE_RATE, AudibleAlert, Soundd, read_maneuver_ding, sound_list
 
 
 NS = 1_000_000_000
 
 
 class Messages(dict):
-  updated = {'selfdriveState': True}
+  updated = {'selfdriveState': True, 'carrotMan': False}
   valid = {'selfdriveState': True}
 
 
@@ -27,18 +29,18 @@ def inputs():
   return cs, model, control
 
 
-def tick(chime, inputs, ms, *, valid=True, quiet=True, stamp_ms=None, state=None):
+def tick(chime, inputs, ms, *, valid=True, quiet=True, stamp_ms=None, state=None, turn_side=None):
   now = NS + ms * 1_000_000
   stamp = now if stamp_ms is None else NS + stamp_ms * 1_000_000
   if state is None:
-    return chime.update(now, *inputs, stamp=stamp, valid=valid, quiet=quiet)
+    return chime.update(now, *inputs, stamp=stamp, valid=valid, quiet=quiet, turn_side=turn_side)
   return chime.update(now, *inputs, stamp=stamp, valid=valid,
                       quiet=can_play_lane_change_chime(state) and state.alertSound == 'none',
-                      carried_pre_direction=carried_lane_change_wait_direction(state), active_alert=state.alertType == ACTIVE_EVENT)
+                      carried_pre_direction=carried_lane_change_wait_direction(state), active_alert=state.alertType == ACTIVE_EVENT, turn_side=turn_side)
 
 
 @pytest.mark.parametrize('side', ['left', 'right'])
-def test_committed_lane_change_after_wait_chimes_once(inputs, side):
+def test_committed_lane_change_after_wait_preserves_single_pulse(inputs, side):
   cs, model, _ = inputs
   chime = LaneChangeChime()
   setattr(cs, f'{side}Blinker', True)
@@ -50,7 +52,7 @@ def test_committed_lane_change_after_wait_chimes_once(inputs, side):
   assert tick(chime, inputs, 50) == NS + 50_000_000
   assert tick(chime, inputs, 100) == NS + 50_000_000
   assert tick(chime, inputs, 200) == NS + 50_000_000
-  assert tick(chime, inputs, 300) == 0
+  assert tick(chime, inputs, 300) == NS + 50_000_000
   assert tick(chime, inputs, 350, valid=False) == 0
   assert tick(chime, inputs, 400) == 0
   model.meta.laneChangeState = 'laneChangeFinishing'
@@ -109,7 +111,8 @@ def test_committed_lane_change_survives_carried_same_side_silent_wait(inputs, si
   assert tick(chime, inputs, 70, stamp_ms=50, state=state) == NS + 50_000_000
   assert tick(chime, inputs, 150, state=state) == NS + 50_000_000
   for ms in range(300, 2_000, 50):
-    assert tick(chime, inputs, ms, state=state) == 0
+    latest_pulse_ms = 50 + ((ms - 50) // 1200) * 1200
+    assert tick(chime, inputs, ms, state=state) == NS + latest_pulse_ms * 1_000_000
 
 
 @pytest.mark.parametrize('case', ['opposite', 'bsd_label', 'audible', 'dm_label', 'critical', 'bsd_after_wait', 'expired'])
@@ -163,7 +166,7 @@ def test_inferred_lane_change_requires_multiple_fresh_model_samples(inputs, side
   model.meta.laneChangeState, model.meta.laneChangeDirection = 'laneChangeStarting', side
   model.meta.desire = f'laneChange{side.capitalize()}'
   assert tick(chime, inputs, 350) == NS + 200_000_000
-  assert tick(chime, inputs, 450) == 0
+  assert tick(chime, inputs, 450) == NS + 200_000_000
 
 
 @pytest.mark.parametrize('case', ['path_only', 'score_only', 'opposite_path', 'turn', 'no_target_lane', 'low_speed', 'driver'])
@@ -199,17 +202,20 @@ def sound_fixture():
   snd.current_alert_type = ''
   snd.current_sound_frame = 0
   snd.manual_bsd = SimpleNamespace(eligible=False)
-  snd.loaded_sounds = {AudibleAlert.prompt: np.ones(100)}
+  snd.current_volume = 1.0
+  snd.carrot_count_down = 0
+  snd.loaded_sounds = {AudibleAlert.prompt: np.ones(100), CHIME_TYPE: np.ones(100)}
   return snd
 
 
 @pytest.mark.parametrize('alert_type', ['', 'laneChange/warning'])
-def test_soundd_delivers_existing_stock_pcm_once_and_bsd_preempts(alert_type):
+def test_soundd_delivers_ding_once_and_bsd_preempts(alert_type):
   snd = sound_fixture()
   state = sound_state(alertType=alert_type)
   messages = Messages(selfdriveState=state)
   snd.update_lane_change_audio(messages, NS)
-  assert snd.current_alert == AudibleAlert.prompt and snd.current_alert_type == CHIME_TYPE
+  assert snd.current_alert == CHIME_TYPE and snd.current_alert_type == CHIME_TYPE
+  assert sound_list[CHIME_TYPE] == ('pv5_maneuver_ding.wav', 1, 1.0)
   assert sound_list[AudibleAlert.prompt][:2] == ('prompt.wav', 1)
   snd.current_sound_frame = 50
   snd.update_lane_change_audio(messages, NS + 50_000_000)
@@ -226,6 +232,19 @@ def test_soundd_rejects_expired_wire_pulse():
   with log.Event.from_bytes(event.to_bytes()) as packet:
     snd.update_lane_change_audio(Messages(selfdriveState=packet.selfdriveState), NS + 201_000_000)
   assert snd.current_alert == AudibleAlert.none
+
+
+def test_soundd_repeats_while_previous_pulse_still_owns_audio():
+  snd = sound_fixture()
+  messages = Messages(selfdriveState=sound_state())
+  snd.update_lane_change_audio(messages, NS)
+  snd.current_sound_frame = 50
+  messages['selfdriveState'].pv5LaneChangeChimeMonoTime += 1_200_000_000
+  snd.update_lane_change_audio(messages, NS + 1_200_000_000)
+  assert snd.current_alert_type == CHIME_TYPE and snd.current_sound_frame == 0
+  snd.current_sound_frame = 25
+  snd.update_lane_change_audio(messages, NS + 1_250_000_000)
+  assert snd.current_sound_frame == 25
 
 
 @pytest.mark.parametrize('kind', ['critical', 'driver_attention', 'countdown', 'bsd'])
@@ -249,3 +268,196 @@ def test_soundd_consumes_preempted_edge_without_later_playback(kind):
   snd.manual_bsd.eligible = False
   snd.update_lane_change_audio(messages, NS + 50_000_000)
   assert snd.current_alert == AudibleAlert.none
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('maneuver', ['turn', 'lane', 'predicted'])
+def test_active_maneuver_repeats_with_fresh_frames_and_stops_on_completion(inputs, side, maneuver):
+  _, model, control = inputs
+  chime = LaneChangeChime()
+  if maneuver == 'predicted':
+    set_prediction(model, control, side)
+    first_ms = 200
+  else:
+    model.meta.laneChangeDirection = side
+    model.meta.desire = ('turn' if maneuver == 'turn' else 'laneChange') + side.capitalize()
+    model.meta.laneChangeState = 'off' if maneuver == 'turn' else 'laneChangeStarting'
+    first_ms = 0
+
+  turn_side = side if maneuver == 'turn' else None
+  for ms in range(0, 3_851, 50):
+    latest_pulse_ms = first_ms + ((ms - first_ms) // 1200) * 1200
+    expected = NS + latest_pulse_ms * 1_000_000 if ms >= first_ms else 0
+    assert tick(chime, inputs, ms, turn_side=turn_side) == expected
+  model.meta.laneChangeDirection = model.meta.desire = 'none'
+  model.meta.laneChangeState, model.meta.desireState = 'off', []
+  assert tick(chime, inputs, 3_900) == 0
+
+
+@pytest.mark.parametrize('cancel', ['warning', 'bsd', 'stale', 'standstill'])
+def test_turn_cue_stops_during_interruption(inputs, cancel):
+  cs, model, _ = inputs
+  model.meta.laneChangeDirection, model.meta.desire = 'left', 'turnLeft'
+  chime = LaneChangeChime()
+  assert tick(chime, inputs, 0, turn_side='left') == NS
+  if cancel == 'bsd':
+    cs.pv5OemBlindspotLeft = True
+  if cancel == 'standstill':
+    cs.vEgo = 0
+  now_ms = 200 if cancel == 'stale' else 50
+  assert tick(chime, inputs, now_ms, quiet=cancel != 'warning', stamp_ms=0 if cancel == 'stale' else None, turn_side='left') == 0
+
+
+def test_curve_and_raw_turn_prediction_do_not_chime(inputs):
+  _, model, control = inputs
+  chime = LaneChangeChime()
+  set_prediction(model, control, 'left')
+  model.meta.desireState = [0.05, 0.87, 0.02, 0.04, 0.02]
+  for ms in range(0, 2_000, 50):
+    assert tick(chime, inputs, ms) == 0
+
+
+@pytest.mark.parametrize('reason,available,expected', [
+  ('checkingLaneChange', True, NS), ('signalDelay', True, NS),
+  ('checkingLaneChange', False, 0), ('laneSensorsUnavailable', True, 0),
+  ('adjacentVehicleHold', True, 0), ('blindspotHold', True, 0), ('', True, 0),
+])
+def test_manual_wait_requires_a_clear_available_side(inputs, reason, available, expected):
+  cs, model, _ = inputs
+  cs.leftBlinker = True
+  model.meta.laneChangeState, model.meta.laneChangeDirection = 'preLaneChange', 'left'
+  model.meta.laneChangeWaitReason, model.meta.laneChangeAvailableLeft = reason, available
+  state = log.SelfdriveState.new_message(active=True, alertType='preLaneChangeLeft/warning')
+  assert tick(LaneChangeChime(), inputs, 0, state=state) == expected
+
+
+def test_previous_auto_signal_kind_does_not_mute_a_new_manual_request(inputs):
+  cs, model, _ = inputs
+  cs.rightBlinker = True
+  meta = model.meta
+  meta.laneChangeState, meta.laneChangeDirection = 'preLaneChange', 'right'
+  meta.laneChangeWaitReason, meta.laneChangeAvailableRight = 'signalDelay', True
+  meta.autoTurnSignalLaneChange, meta.autoTurnSignal = True, 'none'
+  assert tick(LaneChangeChime(), inputs, 0) == NS
+
+
+def test_confirmed_model_maneuver_keeps_chiming_through_its_own_lamp(inputs):
+  car_state, model, control = inputs
+  set_prediction(model, control, 'left')
+  chime = LaneChangeChime()
+  for ms in range(0, 201, 50):
+    start = tick(chime, inputs, ms)
+  assert start == NS + 200_000_000
+  model.meta.observedIndicator = 'left'
+  model.meta.observedIndicatorMonoTime = start
+  model.meta.observedIndicatorSource = 'model_desire'
+  model.meta.desireState = []
+  car_state.leftBlinker = True
+  for ms in range(250, 1450, 50):
+    start = tick(chime, inputs, ms)
+  assert start == NS + 1_400_000_000
+  # An observer alone cannot initiate a cue, and its completion ends the old cue.
+  assert tick(LaneChangeChime(), inputs, 1400) == 0
+  model.meta.observedIndicator, model.meta.observedIndicatorSource = 'none', 'completed'
+  assert tick(chime, inputs, 1450) == 0
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('case', ['matched', 'wrong_way', 'no_route', 'curve', 'low_score'])
+def test_self_directed_turn_requires_a_matching_intersection_and_plan(inputs, side, case):
+  _, model, _ = inputs
+  sign = -1 if side == 'left' else 1
+  model.meta.desireState = [0.1, .8 if side == 'left' else .05, .8 if side == 'right' else .05, 0., 0.]
+  model.position.t = model.orientation.t = [0., .5, 3.]
+  model.position.y = [0., 0., 4. * sign]
+  model.orientation.z = [0., 0., .75 * sign]
+  if case == 'curve':
+    model.orientation.z = [0., 0., .15 * sign]
+  elif case == 'low_score':
+    model.meta.desireState = [0.5, .2, .2, .05, .05]
+  nav_side = None if case == 'no_route' else side
+  if case == 'wrong_way':
+    nav_side = 'left' if side == 'right' else 'right'
+  chime = LaneChangeChime()
+  for ms in (0, 50, 100, 150):
+    assert tick(chime, inputs, ms, turn_side=nav_side) == 0
+  assert tick(chime, inputs, 200, turn_side=nav_side) == (NS + 200_000_000 if case == 'matched' else 0)
+
+
+@pytest.mark.parametrize('kind,modifier,age,distance,expected', [
+  ('turn', 'left', 0, 25., 'left'), ('turn', 'right', 0, 25., 'right'),
+  ('turn', 'sharp left', 0, 25., 'left'), ('turn', 'sharp right', 0, 25., 'right'),
+  ('turn', 'slight left', 0, 25., None), ('turn', 'slight right', 0, 25., None),
+  ('turn', 'left', 0, 36., None), ('fork', 'sharp left', 0, 10., None),
+  ('on ramp', 'sharp right', 0, 10., None), ('off ramp', 'right', 0, 10., None),
+  ('rotary', 'sharp left', 0, 10., None), ('turn', 'left', 1_000_000_000, 25., None),
+  ('turn', 'left', -1, 25., None),
+])
+def test_intersection_direction_uses_near_fresh_selected_instruction(kind, modifier, age, distance, expected):
+  sm = Messages(navInstructionCarrot=SimpleNamespace(maneuverType=kind, maneuverDistance=distance,
+                                                      maneuverModifier=modifier, pv5VehicleRouteId=0))
+  sm.valid = {'navInstructionCarrot': True}
+  sm.logMonoTime = {'navInstructionCarrot': 2 * NS - age}
+  assert intersection_direction(sm, 2 * NS, 10.) == expected
+
+
+def test_active_turn_resumes_at_next_pulse_after_alert_without_replaying_old_pulse(inputs):
+  _, model, _ = inputs
+  model.meta.desire = 'turnRight'
+  chime = LaneChangeChime()
+  for ms in range(0, 1201, 50):
+    result = tick(chime, inputs, ms, turn_side='right', quiet=ms < 500)
+    assert result == (NS if ms < 500 else 0)
+  for ms in range(1250, 2400, 50):
+    assert tick(chime, inputs, ms, turn_side='right') == 0
+  assert tick(chime, inputs, 2400, turn_side='right') == NS + 2_400_000_000
+
+
+@pytest.mark.parametrize('first_callback_delay_ms', [0, 10, 50])
+def test_active_turn_renders_four_single_dings_with_800_ms_silence(inputs, first_callback_delay_ms):
+  _, model, _ = inputs
+  model.meta.desire = 'turnRight'
+  chime = LaneChangeChime()
+  sound = sound_fixture()
+  wav = Path(BASEDIR) / 'openpilot/selfdrive/assets/sounds_eng' / sound_list[CHIME_TYPE][0]
+  pcm = read_maneuver_ding(str(wav))
+  sound.loaded_sounds[CHIME_TYPE] = pcm
+  state = sound_state()
+  messages = Messages(selfdriveState=state, carrotMan=SimpleNamespace(leftSec=0))
+  frames_per_tick = SAMPLE_RATE // 20
+  rendered = []
+  edges_ms = []
+
+  for ms in range(0, 5_100, 50):
+    if ms == 4_050:
+      model.meta.desire = 'none'
+    now = NS + ms * 1_000_000
+    state.pv5LaneChangeChimeMonoTime = tick(chime, inputs, ms, turn_side='right' if ms < 4_050 else None)
+    sound.get_audible_alert(messages)
+    sound.update_lane_change_audio(messages, now)
+    if state.pv5LaneChangeChimeMonoTime == now:
+      edges_ms.append(ms)
+    # Delay the first audio callback while leaving producer timestamps intact.
+    frames = frames_per_tick - (first_callback_delay_ms * SAMPLE_RATE // 1000 if ms == 0 else 0)
+    if frames:
+      out = np.empty((frames, 1), dtype=np.float32)
+      sound.callback(out, frames, None, None)
+      rendered.append(out[:, 0])
+
+  samples = np.concatenate(rendered)
+  assert edges_ms == [0, 1_200, 2_400, 3_600]
+  assert len(pcm) == 19_200
+  # A multi-strike clip can have the right total duration and a quiet tail.
+  # Check the 10 ms RMS envelope for a single early attack and no reattack.
+  envelope = np.sqrt(np.mean(pcm.reshape(-1, 480) ** 2, axis=1))
+  peak = np.argmax(envelope)
+  assert peak <= 2 and envelope[peak] > 0
+  assert np.all(envelope[peak:] <= np.minimum.accumulate(envelope[peak:]) + 0.025 * envelope[peak])
+  assert envelope[-1] < 0.01 * envelope[peak]
+  for ms in edges_ms:
+    start = ms * SAMPLE_RATE // 1000
+    end = start + 19_200
+    np.testing.assert_array_equal(samples[start:end], pcm)
+    gap = samples[end:end + 38_400]
+    assert len(gap) == 38_400
+    assert not np.any(gap)

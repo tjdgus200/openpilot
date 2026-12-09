@@ -16,6 +16,7 @@ from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
 )
 from openpilot.common.hud_driving_feedback import wheel_slip_audio_state
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, can_play_lane_change_chime
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import OFFICIAL_SOUND_FILES, load_official_sound_pack
 
@@ -38,6 +39,10 @@ def production_class(text=None):
     'SELFDRIVE_STATE_TIMEOUT': 5.0,
     'MODEL_LDW_ALERT': MODEL_LDW_ALERT,
     'OEM_LDW_ALERT': OEM_LDW_ALERT,
+    'CHIME_TYPE': CHIME_TYPE,
+    'CHIME_DURATION_MS': CHIME_DURATION_MS,
+    'CHIME_REST_MS': CHIME_REST_MS,
+    'can_play_lane_change_chime': can_play_lane_change_chime,
     'OEM_LDW_BSD_CRITICAL_ALERT': OEM_LDW_BSD_CRITICAL_ALERT,
     'oem_ldw_bsd_critical_fresh': oem_ldw_bsd_critical_fresh,
     'time': NS(monotonic=lambda: 100.0),
@@ -433,3 +438,35 @@ def test_turn_signal_warning_uses_native_default_and_honors_saved_off(saved, exp
   sound.update_language()
   assert sound.manual_bsd.enabled is expected
   assert sound.manual_bsd.gain == (0.0 if expected else 0.5)
+
+
+@pytest.mark.parametrize('kind', ['missing', 'invalid_header', 'wrong_duration', 'truncated'])
+def test_optional_ding_failure_keeps_official_and_legacy_warnings(tmp_path, kind):
+  sound = engine()
+  legacy_prompt = sound.legacy_sounds[A.prompt]
+  official_prompt = sound.pv5_sounds[A.prompt]
+  helpers = sound.load_sounds.__globals__
+  read_ding = helpers['read_maneuver_ding']
+  file = tmp_path / 'pv5_maneuver_ding.wav'
+  if kind == 'invalid_header':
+    file.write_bytes(b'invalid WAV')
+  elif kind in ('wrong_duration', 'truncated'):
+    with wave.open(str(file), 'wb') as wav:
+      wav.setnchannels(1)
+      wav.setsampwidth(2)
+      wav.setframerate(48000)
+      wav.writeframes(b'\x01\x00' * (19_200 if kind == 'truncated' else 19_199))
+    if kind == 'truncated':
+      file.write_bytes(file.read_bytes()[:-2])
+  with pytest.raises((OSError, EOFError, ValueError, wave.Error)):
+    read_ding(str(file))
+
+  helpers['read_maneuver_ding'] = lambda _path: read_ding(str(file))
+  sound.load_sounds()
+  sound.update_sound_profile(ProfileSM())
+  assert sound.pv5_pack_ready and sound.pv5_profile
+  assert CHIME_TYPE not in sound.legacy_sounds and CHIME_TYPE not in sound.pv5_sounds
+  np.testing.assert_array_equal(sound.legacy_sounds[A.prompt], legacy_prompt)
+  np.testing.assert_array_equal(sound.pv5_sounds[A.prompt], official_prompt)
+  sound.update_alert(A.prompt)
+  assert np.any(sound.get_sound_data(len(official_prompt)))

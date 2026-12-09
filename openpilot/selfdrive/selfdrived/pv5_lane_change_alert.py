@@ -6,6 +6,8 @@ WAIT_EVENTS = {'preLaneChangeLeft/warning': 'left', 'preLaneChangeRight/warning'
 ACTIVE_EVENT = 'laneChange/warning'
 CHIME_TYPE = 'pv5LaneChangeStart'
 CHIME_WINDOW_NS = 200_000_000
+CHIME_DURATION_MS = 400
+CHIME_REST_MS = 800
 LANE_CHANGE_EVENTS = frozenset((*WAIT_EVENTS, ACTIVE_EVENT))
 DIRECTIONS = {'left': '왼쪽', 'right': '오른쪽'}
 WAIT_REASONS = {
@@ -23,8 +25,9 @@ WAIT_REASONS = {
 }
 
 
-def can_play_lane_change_chime(state):
-  return state.active and state.alertStatus == 'normal' and state.alertType in ('', ACTIVE_EVENT)
+def can_play_lane_change_chime(state, *, allow_wait=False):
+  permitted = state.alertType in ('', ACTIVE_EVENT) or (allow_wait and WAIT_EVENTS.get(state.alertType) is not None)
+  return state.active and state.alertStatus == 'normal' and permitted
 
 
 def carried_lane_change_wait_direction(state):

@@ -871,7 +871,7 @@ struct SelfdriveState {
   pv5ParkedResumeMonoTime @18 :UInt64;  # Latest recovery boundary, retained for this onroad session.
   pv5OemLaneDepartureEpisode @19 :UInt64;  # First carState boot timestamp of an audible OEM LDW episode, or zero.
   pv5OemLdwBsdUntil @20 :UInt64;  # Monotonic expiry of validated concurrent OEM warnings, or zero.
-  pv5LaneChangeChimeMonoTime @21 :UInt64;  # Start of a PV5 lane-change audio cue, or zero.
+  pv5LaneChangeChimeMonoTime @21 :UInt64;  # Latest PV5 turn/lane-change cue pulse, or zero when silent.
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;

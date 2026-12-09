@@ -17,7 +17,7 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
-from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_TYPE, CHIME_WINDOW_NS, can_play_lane_change_chime
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, CHIME_WINDOW_NS, can_play_lane_change_chime
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import load_official_sound_pack
 
@@ -43,13 +43,14 @@ AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 ButtonType = car.CarState.ButtonEvent.Type
 
 
-sound_list: dict[int, tuple[str, int | None, float]] = {
+sound_list: dict[int | str, tuple[str, int | None, float]] = {
   # AudibleAlert, file name, play count (none for infinite)
   AudibleAlert.engage: ("engage.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
   AudibleAlert.disengage: ("disengage.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
   AudibleAlert.refuse: ("refuse.wav", 1, MAX_VOLUME),
 
   AudibleAlert.prompt: ("prompt.wav", 1, MAX_VOLUME),
+  CHIME_TYPE: ("pv5_maneuver_ding.wav", 1, MAX_VOLUME),
   AudibleAlert.promptRepeat: ("prompt.wav", None, MAX_VOLUME),
   AudibleAlert.promptDistracted: ("prompt_distracted.wav", None, MAX_VOLUME),
 
@@ -131,6 +132,17 @@ def resolve_sound_path(sound_dir: str, fallback_dir: str, filename: str) -> str:
 
   raise FileNotFoundError(f"soundd missing assets: {path}, {fallback_path}, and {prompt_path}")
 
+def read_maneuver_ding(path):
+  frames = SAMPLE_RATE * CHIME_DURATION_MS // 1000
+  with wave.open(path, 'rb') as wav:
+    if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) != (1, 2, SAMPLE_RATE, frames):
+      raise ValueError('Invalid PV5 maneuver ding format or duration')
+    data = wav.readframes(frames)
+  if len(data) != 2 * frames:
+    raise ValueError('Truncated PV5 maneuver ding')
+  return np.frombuffer(data, dtype='<i2').astype(np.float32) / 32768.0
+
+
 def check_selfdrive_timeout_alert(sm):
   ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
 
@@ -180,6 +192,7 @@ def linear_resample(samples, original_rate, new_rate):
 
 
 class Soundd:
+  _frames_to_next_ding = 0
   manual_bsd_type = 'pv5ManualBsd'
   wheel_slip_type = 'pv5WheelSlip'
   current_alert_critical = False
@@ -209,14 +222,21 @@ class Soundd:
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
   def load_sounds(self):
-    loaded_sounds: dict[int, np.ndarray] = {}
-    critical_gains: dict[int, float] = {}
+    loaded_sounds: dict[int | str, np.ndarray] = {}
+    critical_gains: dict[int | str, float] = {}
     sound_dir = os.path.join(BASEDIR, "openpilot", "selfdrive", "assets", sound_asset_dir_for_language(self.lang))
     fallback_dir = os.path.join(BASEDIR, "openpilot", "selfdrive", "assets", "sounds_eng")
 
     # Load all sounds
     for sound in sound_list:
       filename, play_count, volume = sound_list[sound]
+      if sound == CHIME_TYPE:
+        # One language-independent cue. Never substitute the multi-strike warning.
+        try:
+          loaded_sounds[sound] = read_maneuver_ding(os.path.join(fallback_dir, filename))
+        except (OSError, EOFError, ValueError, MemoryError, wave.Error):
+          cloudlog.exception('PV5 maneuver ding unavailable')
+        continue
       path = resolve_sound_path(sound_dir, fallback_dir, filename)
       wavefile = wave.open(path, 'r')
 
@@ -291,7 +311,7 @@ class Soundd:
         percentage = 0
       self.manual_bsd.gain = max(0, min(100, percentage)) / 100.0
     lang = read_sound_language_setting(self.params)
-    if lang == self.lang:
+    if lang == self.lang or self.current_alert == CHIME_TYPE:
       return
     self.lang = lang
     self.load_sounds()
@@ -301,6 +321,11 @@ class Soundd:
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 
     ret = np.zeros(frames, dtype=np.float32)
+    # Count on the output sample clock: an early event or callback boundary
+    # must not shorten the quiet time between two audible strikes.
+    prior_interval = self._frames_to_next_ding
+    if prior_interval:
+      self._frames_to_next_ding = max(0, prior_interval - frames)
     alert, alert_type, volume = self.current_alert, self.current_alert_type, self.current_volume
     critical = self.current_alert_critical
     # Snapshot samples and gains together so a completed tone's callback tail
@@ -310,8 +335,14 @@ class Soundd:
 
     if alert != AudibleAlert.none:
       num_loops = 1 if alert_type == self.manual_bsd_type else sound_list[alert][1]
-      sound_data = loaded_sounds[alert]
+      sound_data = loaded_sounds.get(alert)
+      if sound_data is None:  # A profile reload can retire an optional clip between snapshots.
+        return ret
       written_frames = 0
+      if alert == CHIME_TYPE and self.current_sound_frame == 0:
+        written_frames = min(frames, prior_interval)
+        if written_frames < frames:
+          self._frames_to_next_ding = max(0, len(sound_data) + SAMPLE_RATE * CHIME_REST_MS // 1000 - (frames - written_frames))
       playable_frames = frames
       if alert_type == OEM_LDW_BSD_CRITICAL_ALERT:
         remaining_ns = self._oem_ldw_bsd_until - time.monotonic_ns()
@@ -435,7 +466,8 @@ class Soundd:
       if state_fresh and new_alert == AudibleAlert.none and (wheel_slip_preempted or oem_ldw_preempted):
         self.current_alert = AudibleAlert.none
         self.current_alert_type = ""
-      if current_type == CHIME_TYPE and (not state_fresh or not can_play_lane_change_chime(state)):
+      if current_type == CHIME_TYPE and (not state_fresh or not sm.valid['selfdriveState']
+          or not state.pv5LaneChangeChimeMonoTime or not can_play_lane_change_chime(state, allow_wait=True)):
         self.current_alert = AudibleAlert.none
         self.current_alert_type = ""
       if new_alert == AudibleAlert.none and self.steering_attention_pending:
@@ -493,9 +525,12 @@ class Soundd:
       return
     # Consume edges masked by an existing warning instead of replaying them later.
     self._lane_change_chime_start = start
-    if (can_play_lane_change_chime(state) and state.alertSound.raw == AudibleAlert.none
-        and self.current_alert == AudibleAlert.none and not self.manual_bsd.eligible):
-      self.update_alert(AudibleAlert.prompt, CHIME_TYPE)
+    if self._frames_to_next_ding > SAMPLE_RATE * CHIME_WINDOW_NS // 1_000_000_000:
+      return  # Drop an overlapping request instead of queuing a late cue.
+    if (CHIME_TYPE in self.loaded_sounds and can_play_lane_change_chime(state, allow_wait=True) and state.alertSound.raw == AudibleAlert.none
+        and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE) and not self.manual_bsd.eligible):
+      # A late audio callback may still own the previous pulse when the next one is due.
+      self.update_alert(CHIME_TYPE, CHIME_TYPE, restart=True)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
