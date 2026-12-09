@@ -1,4 +1,5 @@
-from unittest.mock import Mock
+from itertools import combinations
+from unittest.mock import Mock, call
 
 import pyray as rl
 import pytest
@@ -53,6 +54,98 @@ def test_switch_uses_registered_param_type_and_preserves_pending_write(settings,
   tap(panel, rect, target, 100.2)
   assert write.call_count == 2
   assert write.call_args.args == (key, type(expected)(not expected))
+
+
+ATC = 'AutoTurnControl'
+ATC_LAST_MODE = 'Pv5AtcLastMode'
+
+
+@pytest.fixture
+def atc_settings(settings):
+  panel, layout, params, rect = settings
+  values = {'Pv5N16Noo': True, ATC: 0, ATC_LAST_MODE: 1}
+  params.get.side_effect = lambda key, **_: values.get(key)
+  return panel, layout, params, rect, values
+
+
+def atc_writes(params):
+  params.put_bool_nonblocking.assert_not_called()
+  writes = [entry.args[1] for entry in params.put_int_nonblocking.call_args_list if entry.args[0] == ATC]
+  assert all(type(mode) is int for mode in writes)
+  return writes
+
+
+def test_atc_initial_enable_and_disable_before_write_acknowledgement(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  params.put_int_nonblocking.assert_not_called()
+  tap(panel, rect, target)
+  tap(panel, rect, target, 100.2)
+  tap(panel, rect, target, 100.3)
+  assert values[ATC] == 0
+  assert atc_writes(params) == [1, 0, 1]
+
+
+@pytest.mark.parametrize('mode', (1, 2, 3))
+def test_atc_restores_mode_after_disable_and_panel_recreation(atc_settings, mode):
+  panel, layout, params, rect, values = atc_settings
+  values[ATC] = mode
+  params.put_int_nonblocking.side_effect = values.__setitem__
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  tap(panel, rect, target)
+  assert values[ATC] == 0
+  assert values[ATC_LAST_MODE] == mode
+  panel.close()
+
+  reopened = Pv5QuickSettings(params, layout)
+  reopened.open(101)
+  tap(reopened, rect, target, 101.1)
+  assert values[ATC] == mode
+  assert atc_writes(params) == [0, mode]
+
+
+@pytest.mark.parametrize('last_mode', (None, -1, 4))
+def test_atc_invalid_last_mode_uses_first_mode(atc_settings, last_mode):
+  panel, _, params, rect, values = atc_settings
+  values[ATC_LAST_MODE] = last_mode
+  panel.open(100)
+  tap(panel, rect, center(_controls(rect)[ATC]))
+  assert atc_writes(params) == [1]
+
+
+def test_atc_legacy_mode_defers_to_startup_migration(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  values[ATC] = 4
+  panel.open(100)
+  tap(panel, rect, center(_controls(rect)[ATC]))
+  params.put_int_nonblocking.assert_not_called()
+  params.put_bool_nonblocking.assert_not_called()
+
+
+def test_atc_rapid_disable_and_restore_preserves_active_mode(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  values[ATC] = 3
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  tap(panel, rect, target)
+  tap(panel, rect, target, 100.2)
+  assert values[ATC_LAST_MODE] == 1
+  assert call(ATC_LAST_MODE, 3) in params.put_int_nonblocking.call_args_list
+  assert atc_writes(params) == [0, 3]
+
+
+def test_atc_observes_web_mode_change_before_touch(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  values[ATC] = 2
+  params.put_int_nonblocking.side_effect = values.__setitem__
+  tap(panel, rect, target)
+  assert values[ATC_LAST_MODE] == 2
+  tap(panel, rect, target, 100.2)
+  assert atc_writes(params) == [0, 2]
 
 
 @pytest.mark.parametrize('view', DISPLAY_VIEWS)
@@ -123,7 +216,8 @@ def test_right_swipe_opens_left_swipe_closes_and_neither_writes(route):
   assert view.quick_settings_visible
   params.get_bool.assert_called_once_with('Pv5ModelNavMapPreview')
   params.get.assert_any_call('Pv5N16Noo', return_default=True)
-  control = center(_controls(rect)['Pv5N16Noo'])
+  params.get.assert_any_call(ATC, return_default=True)
+  control = center(_controls(rect)[ATC])
   gesture(control, rl.Vector2(control.x - 160, control.y))
   assert not view.quick_settings_visible
   params.put_bool_nonblocking.assert_not_called()
@@ -145,6 +239,14 @@ def test_rejected_gesture_has_no_param_io(route, end, duration, slot, available)
   assert not view.quick_settings_visible
   assert not params.mock_calls
   view._click_callback.assert_not_called()
+
+
+def test_atc_touch_routes_through_open_quick_settings(route):
+  _, params, rect, gesture = route
+  gesture(rl.Vector2(400, 400), rl.Vector2(700, 400))
+  control = center(_controls(rect)[ATC])
+  assert gesture(control, control) == (False, False)
+  assert atc_writes(params) == [1]
 
 
 def test_wheel_tap_remains_reachable_and_wheel_swipe_does_not_open_panel(route):
@@ -213,9 +315,12 @@ def test_large_targets_fit_available_content(width):
   controls = _controls(rect)
   assert panel.width == pytest.approx(width * .70)
   assert panel.height == pytest.approx(970)
+  assert ATC in SWITCH_LABELS
   assert controls['close'].height >= 108
   assert all(controls[key].height >= 144 for key in SWITCH_LABELS)
   assert all(controls[view].height >= 124 for view in DISPLAY_VIEWS)
   for box in controls.values():
     assert panel.x <= box.x < box.x + box.width <= panel.x + panel.width
     assert panel.y <= box.y < box.y + box.height <= panel.y + panel.height
+  for left, right in combinations(controls.values(), 2):
+    assert not rl.check_collision_recs(left, right)

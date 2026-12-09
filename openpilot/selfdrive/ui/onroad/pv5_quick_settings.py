@@ -1,4 +1,4 @@
-"""Quick display controls for the PV5 comma 3/3X."""
+"""Quick settings for the PV5 comma 3/3X."""
 
 import pyray as rl
 
@@ -12,11 +12,18 @@ from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
 NOO_KEY = 'Pv5N16Noo'
 CAMERA_KEY = 'ShowCameraWithCluster'
 PREVIEW_KEY = 'Pv5ModelNavMapPreview'
+ATC_KEY = 'AutoTurnControl'
+ATC_LAST_MODE_KEY = 'Pv5AtcLastMode'
+_DEFAULT_ATC_MODE = 1
+_LEGACY_ATC_MODE = 4
+_ATC_MODE_LABELS = {1: '차선변경·턴', 2: '차선변경·턴+속도', 3: '속도'}
 SWITCH_LABELS = {
-  NOO_KEY: 'N16 NOO 경로 사용',
+  NOO_KEY: 'N16 NOO',
+  ATC_KEY: 'ATC',
   PREVIEW_KEY: 'N16 지도 미리보기',
   CAMERA_KEY: 'HUD 연결 중 콤마 카메라 표시',
 }
+_SWITCH_DETAILS = {NOO_KEY: '경로 사용', PREVIEW_KEY: '정보 바만 화면에 표시'}
 _CLOSE = 'close'
 _OUTSIDE = object()
 _PRESSED_BG = rl.Color(42, 59, 67, 255)
@@ -45,8 +52,11 @@ def _controls(rect):
 
   close_width = 116 * scale
   controls = {_CLOSE: box(panel.width - inset - close_width, 16, close_width, 108)}
-  for i, key in enumerate(SWITCH_LABELS):
-    controls[key] = box(inset, 140 + 160 * i, inner_width, 144)
+  switch_width = (inner_width - gap) / 2
+  controls[NOO_KEY] = box(inset, 140, switch_width, 144)
+  controls[ATC_KEY] = box(inset + switch_width + gap, 140, switch_width, 144)
+  controls[PREVIEW_KEY] = box(inset, 300, inner_width, 144)
+  controls[CAMERA_KEY] = box(inset, 460, inner_width, 144)
   for i, view in enumerate(DISPLAY_VIEWS):
     row, col = divmod(i, 3)
     controls[view] = box(inset + col * (tile_width + gap), 688 + 140 * row, tile_width, 124)
@@ -70,8 +80,9 @@ class Pv5QuickSettings:
     self._layout = layout
     self._switches = {
       key: TimedSnapshotCache(False, lambda key=key: self._read_switch(key))
-      for key in SWITCH_LABELS
+      for key in SWITCH_LABELS if key != ATC_KEY
     }
+    self._atc = TimedSnapshotCache((0, _DEFAULT_ATC_MODE), self._read_atc)
     self._pressed = None
     self.visible = False
 
@@ -82,6 +93,15 @@ class Pv5QuickSettings:
     if key == NOO_KEY:
       return self._params.get(key, return_default=True) is True
     return self._params.get_bool(key)
+
+  def _read_atc(self):
+    mode = self._params.get(ATC_KEY, return_default=True)
+    last_mode = self._params.get(ATC_LAST_MODE_KEY, return_default=True)
+    if type(mode) is not int or not 0 <= mode <= _LEGACY_ATC_MODE:
+      mode = 0
+    if type(last_mode) is not int or last_mode not in _ATC_MODE_LABELS:
+      last_mode = _DEFAULT_ATC_MODE
+    return mode, last_mode
 
   def open(self, now):
     self.cancel_press()
@@ -98,6 +118,7 @@ class Pv5QuickSettings:
   def _refresh(self, now):
     for cache in self._switches.values():
       cache.refresh(now)
+    self._atc.refresh(now)
 
   def press(self, rect, point):
     if self.visible:
@@ -110,6 +131,8 @@ class Pv5QuickSettings:
       return
     if pressed is _OUTSIDE or pressed == _CLOSE:
       self.close()
+    elif pressed == ATC_KEY:
+      self._toggle_atc(now)
     elif pressed in self._switches:
       self._toggle(pressed, now)
     else:
@@ -126,6 +149,24 @@ class Pv5QuickSettings:
     except Exception:
       return
     cache.store_pending(enabled, now)
+
+  def _toggle_atc(self, now):
+    try:
+      if self._atc.has_pending_write:
+        self._atc.refresh(now)
+      # Read again at the tap so an intervening web edit is preserved on OFF.
+      mode, last_mode = self._atc.value if self._atc.has_pending_write else self._read_atc()
+      if mode == _LEGACY_ATC_MODE:
+        # Leave the existing manager migration to preserve its right-lane add-on.
+        return
+      if mode and mode != last_mode:
+        self._params.put_int_nonblocking(ATC_LAST_MODE_KEY, mode)
+        last_mode = mode
+      mode = 0 if mode else last_mode
+      self._params.put_int_nonblocking(ATC_KEY, mode)
+    except Exception:
+      return
+    self._atc.store_pending((mode, last_mode), now)
 
   def render(self, rect, font, now):
     if not self.visible:
@@ -145,9 +186,13 @@ class Pv5QuickSettings:
     rl.draw_line_ex(rl.Vector2(x - span, y - span), rl.Vector2(x + span, y + span), 6 * scale, INK)
     rl.draw_line_ex(rl.Vector2(x - span, y + span), rl.Vector2(x + span, y - span), 6 * scale, INK)
 
+    atc_mode, _ = self._atc.value
     for key, label in SWITCH_LABELS.items():
-      detail = '정보 바만 화면에 표시' if key == PREVIEW_KEY else ''
-      self._draw_switch(controls[key], label, detail, self._switches[key].value, self._pressed == key, scale, font)
+      if key == ATC_KEY:
+        enabled, detail = atc_mode != 0, _ATC_MODE_LABELS.get(atc_mode, '')
+      else:
+        enabled, detail = self._switches[key].value, _SWITCH_DETAILS.get(key, '')
+      self._draw_switch(controls[key], label, detail, enabled, self._pressed == key, scale, font)
 
     layout_label('콤마 화면 레이아웃', panel.x + 36 * scale, panel.y + 646 * scale, 43 * scale, font, MUTED, 'left_center')
     for view, label in zip(DISPLAY_VIEWS, DISPLAY_LABELS, strict=True):

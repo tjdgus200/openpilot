@@ -33,6 +33,10 @@ class TimedSnapshotCache(Generic[T]):
   def next_refresh_time(self) -> float:
     return self._next_refresh_time
 
+  @property
+  def has_pending_write(self) -> bool:
+    return self._pending_write is not _NO_PENDING_WRITE
+
   def refresh(self, now: float) -> T:
     if now < self._next_refresh_time:
       return self._value
