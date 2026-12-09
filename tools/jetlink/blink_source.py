@@ -1,4 +1,4 @@
-"""Low-priority source for explicit Bluetooth physical-indicator mappings."""
+"""Source for automatic physical-indicator requests and feedback."""
 import json
 from pathlib import Path
 import select
@@ -8,6 +8,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from openpilot.common.atc_params import right_lane_change_distance
+from openpilot.common.physical_indicator import BOUNDARY_PATH, HOLD_PATH, atomic_json, read_json
 from blink_protocol import PACKAGE_CONFIG, LIMIT, encode, finite, fresh
 from blink_policy import Policy, AutomaticSignals
 from blink_tbt import TbtBlinker, right_front_clear
@@ -51,28 +52,6 @@ def turn_heading(sm, now):
                                   pose.orientationNED.valid and finite(pose.orientationNED.z)) else None
 
 
-class Events:
-  def __init__(self, started):
-    self.started = started
-
-  def read(self, journal, settings, status, learning, cancelled, now):
-    if not fresh(status.get('time'), now):
-      return []
-    result = []
-    for event in journal.get('events', [])[-64:]:
-      if not isinstance(event, dict) or not fresh(event.get('time'), now) or event['time'] < self.started:
-        continue
-      mac, action = event.get('address'), event.get('action')
-      device = settings.get('devices', {}).get(mac, {})
-      if (device.get('enabled') is not True or mac not in status.get('grabbed', []) or
-          action not in ('blinkerLeft', 'blinkerRight') or action not in device.get('mapping', {}).values() or
-          event.get('repeat') or event['time'] <= cancelled.get(mac, 0) or
-          (learning.get('address') == mac and learning.get('until', 0) > now)):
-        continue
-      result.append({'id': event['id'], 'time': event['time'], 'direction': 'left' if action=='blinkerLeft' else 'right', 'device':mac})
-    return result[-4:]
-
-
 def main(fd, spas=False):
   if spas:
     import os
@@ -82,8 +61,6 @@ def main(fd, spas=False):
     except OSError:
       pass
   from openpilot.cereal import messaging
-  from openpilot.selfdrive.carrot.bluetooth.model import RUNTIME, config, read_json, atomic_json
-  from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
   from openpilot.common.params import Params
   from openpilot.cereal import car
   with car.CarParams.from_bytes(Params().get('CarParams')) as cp:
@@ -99,25 +76,24 @@ def main(fd, spas=False):
   sock.setblocking(False)
   sm = messaging.SubMaster(['carState', 'carControl', 'selfdriveState', 'pandaStates', 'modelV2', 'carrotMan', 'livePose', 'radarState',
                              'gpsLocation', 'gpsLocationExternal', 'carrotNavi'])
-  events = Events(time.monotonic())
   policy, params = Policy(), Params()
   automatic = AutomaticSignals()
   tbt = TbtBlinker()
-  boundary = BoundaryEvents(read_json(RUNTIME/'boundary-indicator.json', {}))
-  observation = ObservationSignals(read_json(RUNTIME/'boundary-indicator.json', {}))
+  boundary = BoundaryEvents(read_json(BOUNDARY_PATH, {}))
+  observation = ObservationSignals(read_json(BOUNDARY_PATH, {}))
   low_speed_ownership, travel = LowSpeedOwnership(), Travel()
   display = Publisher()
   feedback, activated_id = {}, None
   observation_feedback, tap_echo = ObservationFeedback(), TapEcho()
   release_until = 0.
   def record_ownership(value):
-    previous = read_json(RUNTIME/'boundary-indicator.json', {})
+    previous = read_json(BOUNDARY_PATH, {})
     previous = previous if isinstance(previous, dict) else {}
     stamp = previous.get('time')
     mask = previous.get('mask', previous.get('direction', 0))
     if finite(stamp) and 0 <= time.monotonic()-stamp < 20 and type(mask) is int and mask in (1, 2, 3):
       value = {**value, 'mask':value.get('mask', value['direction']) | mask}
-    atomic_json(RUNTIME/'boundary-indicator.json', value)
+    atomic_json(BOUNDARY_PATH, value)
   while True:
     now = time.monotonic()
     for _ in range(8):
@@ -135,17 +111,6 @@ def main(fd, spas=False):
     sm.update(0)
     now = time.monotonic()  # SubMaster assigns receive timestamps during update.
     ok = vehicle_ready(sm, now, fingerprint, spas)
-    status = read_json(RUNTIME/'status.json', {})
-    settings, learning, cancelled = config(), read_json(RUNTIME/'learn.json', {}), read_json(RUNTIME/'cancelled.json', {})
-    commands = events.read(read_json(RUNTIME/'blinker.json', {}), settings, status, learning, cancelled, now)
-    remote = False
-    if policy.hold and policy.hold['source'] == 'bluetooth' and fresh(status.get('time'), now):
-      mac = policy.hold.get('device')
-      device = settings.get('devices', {}).get(mac, {})
-      action = 'blinkerLeft' if policy.hold['direction'] == 'left' else 'blinkerRight'
-      remote = (mac in status.get('grabbed', []) and device.get('enabled') is True and
-                action in device.get('mapping', {}).values() and policy.hold['time'] > cancelled.get(mac, 0) and
-                not (learning.get('address') == mac and learning.get('until', 0) > now))
     cs = sm['carState']
     mode = params.get_int('AutoBlinkerControl')
     mode = mode if mode in (0, 1, 2) else 0
@@ -182,7 +147,7 @@ def main(fd, spas=False):
                           valid=(auto_valid and fresh(sm.recv_time['carrotMan'], now, .35) and
                                  sm['carControl'].latActive and params.get_int('LaneChangeNeedTorque') == 0),
                           cs=cs, model=sm['modelV2'] if auto_fresh else None, nav=sm['carrotMan'] if auto_fresh else None,
-                          manual=bool(commands) or (fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'driver_override'),
+                          manual=(fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'driver_override'),
                           busy=auto is not None or (policy.hold is not None and tbt.phase not in ('waiting', 'changing', 'finishing')))
     if tbt_auto is not None:
       if tbt_auto[0] != 'tbt_display' or low_speed_ownership.ready(now, tbt.started, sm['modelV2'].meta,
@@ -200,15 +165,14 @@ def main(fd, spas=False):
       allowed=(not spas and mode in (1, 2) and observation_enabled and ok and model_fresh and
                observation_allowed(cs, sm['carControl'], sm['modelV2'], observed_source, now, observation.owned is not None, own_tap) and
                (observation.owned is not None or fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'ready')),
-      busy=bool(commands) or auto is not None or (policy.hold is not None and policy.hold['source'] != 'observation') or
+      busy=auto is not None or (policy.hold is not None and policy.hold['source'] != 'observation') or
            (fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'driver_override'),
       record=record_ownership)
     if auto is None and observe_auto:
       auto = observe_auto
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
     policy_valid = (ok and model_fresh) if local_observation else auto_valid
-    commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
-                                  str(cs.gearShifter), remote, auto, policy_valid)
+    hold = policy.update(now, mode, ok, str(cs.gearShifter), auto, policy_valid)
     observation_feedback.prepare(now, hold, meta, cs)
     hold = policy.acknowledged(now, activated_id, fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'driver_override')
     acknowledged = (hold and fresh(feedback.get('stamp'), now, .35) and feedback.get('accepted_id') == hold['id'] and
@@ -223,7 +187,7 @@ def main(fd, spas=False):
     activated_id = observation_feedback.activation(now, hold, cs, feedback, acknowledged, activated_id, ok)
     if feedback.get('state') == 'driver_override':
       release_until = 0.
-    if commands or feedback.get('state') == 'driver_override':
+    if feedback.get('state') == 'driver_override':
       automatic.pending = None
       automatic.journey.pending = None
       automatic.journey.active = None
@@ -237,24 +201,20 @@ def main(fd, spas=False):
     boundary_commands = boundary.read(now, boundary_direction,
       getattr(meta, 'manualLaneIndicatorMonoTime', 0)/1e9,
       allowed=(not hasattr(meta, 'observedIndicator') and not spas and mode in (1, 2) and params.get_bool('ManualLaneChangeIndicator') and
-               ok and model_fresh and not commands and not hold and
+               ok and model_fresh and not hold and
                boundary_vehicle_allowed(cs, boundary_direction) and
                adjacent_lane(cs, sm['modelV2'], boundary_direction, now) and
                str(meta.laneChangeState) in ('off', 'preLaneChange') and
                fresh(feedback.get('stamp'), now, .35) and feedback.get('state') == 'ready'),
       record=record_ownership)
-    commands = commands + boundary_commands
     display.update(now, mode=mode, ok=ok, cs=cs, meta=meta, hold=hold,
       activated=hold is not None and activated_id == hold['id'],
       peer=feedback.get('state') if fresh(feedback.get('stamp'), now, .35) else 'missing',
       automatic=automatic, tbt=tbt, tbt_enabled=tbt_enabled and auto_fresh, front_clear=front_clear,
       observed_source=observed_source, auto_valid=auto_valid, atc_type=sm['carrotMan'].atcType if auto_fresh else '')
-    devices = [mac for mac in status.get('grabbed', []) if fresh(status.get('time'), now) and
-               settings.get('devices', {}).get(mac, {}).get('enabled') is True and
-               not (learning.get('address') == mac and learning.get('until', 0) > now)]
     submitted = False
     try:
-      sock.send(encode({'stamp': now, 'ok': bool(ok), 'events': commands, 'hold': wire_hold(hold), 'devices':devices,
+      sock.send(encode({'stamp': now, 'ok': bool(ok), 'events': boundary_commands, 'hold': wire_hold(hold),
                         'activated':activated_id is not None, 'relights':policy.relights,
                         'turn_phase':automatic.reason, 'turn_position':bool(automatic.journey.active and automatic.journey.active['target'] is not None),
                         'tbt_phase':tbt.reason, 'observation_phase':observed_source,

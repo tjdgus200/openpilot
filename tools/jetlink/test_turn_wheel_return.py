@@ -37,14 +37,14 @@ def test_straight_approach_and_traffic_light_wait_are_not_turn_completion(fault)
 
 @pytest.mark.parametrize('next_direction',['left','right'])
 def test_fresh_next_turn_hands_over_at_wheel_return(next_direction):
-  j,s=turn();policy=Policy();policy.update(10,2,True,[],5.,0.,'drive',False)
-  original=policy.update(11,2,True,[],5.,0.,'drive',False,('turn','left'))[1]['id']
+  j,s=turn();policy=Policy();policy.update(10,2,True,'drive')
+  original=policy.update(11,2,True,'drive',('turn','left'))['id']
   assert s(12.,travel=(0,35.),angle=160.,heading=-.5)
   assert s(13.,cue=13.,direction=next_direction,atc='turn '+next_direction,travel=(0,40.),distance=25.,angle=80.,heading=-1.3)==('turn','left')
   assert j.active['turn']==40. and j.pending[1]==65.
   result=s(13.1,travel=(0,41.),angle=25.,heading=-1.5)
   assert result==('turn',next_direction) and not j.active['entered'] and j.active['end']==95.
-  h=policy.update(13.1,2,True,[],5.,25.,'drive',False,result)[1]
+  h=policy.update(13.1,2,True,'drive',result)
   assert h and (h['id']==original)==(next_direction=='left')
   assert s(13.2,travel=(0,41.5),angle=0.,heading=-1.5)==result
 
@@ -57,9 +57,9 @@ def test_invalid_pose_and_three_hundred_second_expiry_still_cancel():
 
 
 def test_wheel_return_removes_source_hold_immediately_without_new_tap():
-  j,s=turn();p=Policy();p.update(10,2,True,[],5.,0.,'drive',False)
-  p.update(11,2,True,[],5.,0.,'drive',False,('turn','left'))
+  j,s=turn();p=Policy();p.update(10,2,True,'drive')
+  p.update(11,2,True,'drive',('turn','left'))
   assert s(12.,angle=100.,heading=-.7)
   output=s(13.,angle=25.,heading=-1.5,travel=(0,45.))
-  commands,hold=p.update(13,2,True,[],5.,25.,'drive',False,output)
-  assert output is None and hold is None and commands==[]
+  hold=p.update(13,2,True,'drive',output)
+  assert output is None and hold is None

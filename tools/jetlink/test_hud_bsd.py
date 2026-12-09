@@ -73,7 +73,7 @@ def test_parked_brightness_preserves_bsd_and_restores_driving_setting(monkeypatc
 
 
 @pytest.mark.parametrize('condition', ['parked', 'off', 'other_car', 'not_car', 'passive', 'reverse', 'resume',
-                                       'stale', 'invalid', 'critical', 'can_charge', 'ble_charge',
+                                       'stale', 'invalid', 'critical', 'can_charge', 'legacy_charge_only',
                                        'charge_manual', 'charge_wide', 'charge_offroad', 'charge_stale_device',
                                        'charge_stale', 'charge_critical', 'charge_no_dashcam'])
 def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatch, condition):
@@ -105,7 +105,6 @@ def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatc
   builder.steering_car_params = cp
   builder.settings = {}
   builder.battery = None
-  builder.charge_obd = NS(update=lambda *a, **k: None, charge_port=lambda _: None)
   monkeypatch.setattr(pv5_parked_dashcam, 'supported', lambda replay=False: True)
   monkeypatch.setattr(pv5_charge_display, 'charge_hardware_supported', lambda: True)
   charging_case = 'charge' in condition
@@ -129,7 +128,7 @@ def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatc
     builder.sm.valid['parkedDashcamState'] = False
   elif condition == 'critical':
     selfdrive.alertStatus = 'critical'
-  elif condition == 'ble_charge':
+  elif condition == 'legacy_charge_only':
     car.pv5ChargeInputMonoTime = 0
     ble_record = {'version': 1, 'updated': 99.95, 'config_id': 'example', 'state': 'receiving',
                   'candidates': {'charge_port_candidate': 'ac'}, 'field_times': {'charge_port_candidate': 99.9}}
@@ -151,12 +150,12 @@ def test_snapshot_parked_brightness_only_for_confirmed_active_dashcam(monkeypatc
     ack.inferencePaused = False
 
   source_now = round(now * 1e9)
-  charging = builder.charging_display(now, source_now)
-  assert charging == (charging_case and condition != 'charge_stale')
+  charging = builder.charging_display(source_now)
+  assert charging == (charging_case and condition not in ('charge_stale', 'legacy_charge_only'))
   expected = None
-  if condition in ('parked', 'charge_stale'):
+  if condition in ('parked', 'charge_stale', 'legacy_charge_only'):
     expected = [20, .15]
-  elif condition in ('can_charge', 'ble_charge', 'charge_no_dashcam'):
+  elif condition in ('can_charge', 'charge_no_dashcam'):
     expected = [80, .15]
   assert builder.parked_brightness(now, charging_source_now=source_now if charging else None) == expected
   assert device.screenBrightnessPercent == 5

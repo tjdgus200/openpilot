@@ -11,7 +11,6 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_battery as h
 from hud_protocol import SnapshotBuilder
-from openpilot.selfdrive.carrot import obd_battery
 from openpilot.selfdrive.carrot.cluster.cluster_battery import remote_panel
 
 
@@ -76,8 +75,6 @@ class CellBroadcastTest(unittest.TestCase):
         self.receives = 0
         self.now = 100.
         temp = self.enterContext(TemporaryDirectory())
-        config = Path(temp) / 'ble.json'
-        self.enterContext(patch.object(obd_battery, 'CONFIG', config))
         self.source = h.BatteryPublisher(Path(temp) / 'passive.json')
         self.enterContext(patch.dict(sys.modules, {'openpilot.cereal': NS(messaging=NS(
             sub_sock=self.open, recv_one_or_none=self.receive,
@@ -194,35 +191,28 @@ class CellBroadcastTest(unittest.TestCase):
             self.source.update('KIA_PV5', True, 101.4, clock=self.clock, receive_cells=True)
             self.assertEqual(self.receives - reads, 1)
 
-    def test_cells_soc_and_coolant_never_fall_back_to_ble_on_native_screen(self):
-        obd_battery.CONFIG.touch()
-        ble_cells = [3.81] * 108
-        def ble_packet(_record, _identity, now):
-            return h.packet_from_metrics({'soc_percent': (64., 100.), 'coolant_inlet_c': (11., 100.),
-                                          'cell_voltages_v': (ble_cells, 100.)},
-                                         now, unverified=('cell_voltages_v', 'soc_percent', 'coolant_inlet_c'))
-        with patch.object(self.source, 'ble_packet', side_effect=ble_packet):
-            self.poll(100.)
-            events = sweep(100.05)
-            self.queue.extend(events[:-1])
-            self.poll(100.86)
-            self.queue.append(events[-1])
-            report = self.poll(101.)
-            self.assertEqual(report['fields']['cell_voltages_v']['value'][0], 3.701)
-            self.assertEqual(report['fields']['cell_voltages_v']['source'], 'can')
-            self.assertNotIn('soc_percent', report['fields'])
-            self.assertNotIn('coolant_inlet_c', report['fields'])
-            self.assertNotIn('unverified_fields', report)
-            self.queue.append(event(101.05, current_frame(0, coolant=24)))
-            report = self.poll(101.1)
-            self.assertEqual(report['fields']['coolant_inlet_c']['value'], 24)
-            self.assertEqual(report['fields']['coolant_inlet_c']['source'], 'can')
-            self.assertEqual(report['unverified_fields'], ['coolant_inlet_c'])
-            report = self.poll(102.6)
-            self.assertNotIn('cell_voltages_v', report['fields'])
-            self.assertNotIn('cell_delta_mv', report['fields'])
-            self.assertNotIn('coolant_inlet_c', report['fields'])
-            self.assertNotIn('unverified_fields', report)
+    def test_cells_and_coolant_expire_independently_of_soc(self):
+        self.poll(100.)
+        events = sweep(100.05)
+        self.queue.extend(events[:-1])
+        self.poll(100.86)
+        self.queue.append(events[-1])
+        report = self.poll(101.)
+        self.assertEqual(report['fields']['cell_voltages_v']['value'][0], 3.701)
+        self.assertEqual(report['fields']['cell_voltages_v']['source'], 'can')
+        self.assertNotIn('soc_percent', report['fields'])
+        self.assertNotIn('coolant_inlet_c', report['fields'])
+        self.assertNotIn('unverified_fields', report)
+        self.queue.append(event(101.05, current_frame(0, coolant=24)))
+        report = self.poll(101.1)
+        self.assertEqual(report['fields']['coolant_inlet_c']['value'], 24)
+        self.assertEqual(report['fields']['coolant_inlet_c']['source'], 'can')
+        self.assertEqual(report['unverified_fields'], ['coolant_inlet_c'])
+        report = self.poll(102.6)
+        self.assertNotIn('cell_voltages_v', report['fields'])
+        self.assertNotIn('cell_delta_mv', report['fields'])
+        self.assertNotIn('coolant_inlet_c', report['fields'])
+        self.assertNotIn('unverified_fields', report)
         self.assertEqual(len(self.opens), 1)
 
     def test_temperature_pair_is_independent_and_keeps_slot_order_and_age(self):
@@ -276,31 +266,25 @@ class CellBroadcastTest(unittest.TestCase):
                 assembler.consume(event(102.6, frame(second)), 102.6)
                 self.assertEqual(assembler.temp_sample, ((15.,) * 13 + (18.5, 24.), 102., 102.6))
 
-    def test_temperature_needs_new_can_sweep_after_reentry_even_with_ble(self):
-        obd_battery.CONFIG.touch()
-        ble_temperature = (12.5,) * 15
-        def ble_packet(_record, _identity, now):
-            return h.packet_from_metrics({'module_temps_c': (ble_temperature, 100.)},
-                                         now, unverified=('module_temps_c',))
-        with patch.object(self.source, 'ble_packet', side_effect=ble_packet):
-            self.poll(100.)
-            self.queue.append(event(100.05, frame(temp_page(1, (1600,) * 13))))
-            self.assertNotIn('module_temps_c', self.poll(100.1)['fields'])
-            self.queue.append(event(100.65, frame(temp_page(14, (1800, 1900)))))
-            self.assertIsNone(self.poll(100.2, active=False))
-            report = self.poll(100.7)
-            self.assertNotIn('module_temps_c', report['fields'])
-            self.assertNotIn('unverified_fields', report)
-            self.queue.append(event(101., frame(temp_page(1, (2600,) * 13))))
-            self.poll(101.1)
-            self.queue.append(event(101.6, frame(temp_page(14, (2800, 2900)))))
-            report = self.poll(101.65)
-            self.assertEqual(report['fields']['module_temps_c']['value'], (26.,) * 13 + (28., 29.))
-            self.assertNotIn('unverified_fields', report)
-            report = self.poll(103.55)
-            self.assertNotIn('module_temps_c', report['fields'])
-            self.assertNotIn('max_temp_c', report['fields'])
-            self.assertNotIn('unverified_fields', report)
+    def test_temperature_needs_new_can_sweep_after_reentry(self):
+        self.poll(100.)
+        self.queue.append(event(100.05, frame(temp_page(1, (1600,) * 13))))
+        self.assertNotIn('module_temps_c', self.poll(100.1)['fields'])
+        self.queue.append(event(100.65, frame(temp_page(14, (1800, 1900)))))
+        self.assertIsNone(self.poll(100.2, active=False))
+        report = self.poll(100.7)
+        self.assertNotIn('module_temps_c', report['fields'])
+        self.assertNotIn('unverified_fields', report)
+        self.queue.append(event(101., frame(temp_page(1, (2600,) * 13))))
+        self.poll(101.1)
+        self.queue.append(event(101.6, frame(temp_page(14, (2800, 2900)))))
+        report = self.poll(101.65)
+        self.assertEqual(report['fields']['module_temps_c']['value'], (26.,) * 13 + (28., 29.))
+        self.assertNotIn('unverified_fields', report)
+        report = self.poll(103.55)
+        self.assertNotIn('module_temps_c', report['fields'])
+        self.assertNotIn('max_temp_c', report['fields'])
+        self.assertNotIn('unverified_fields', report)
         self.assertEqual(len(self.opens), 1)
 
     def test_shared_passive_scalar_socket_rejects_pre_activation_replies(self):
@@ -419,7 +403,6 @@ class CellBroadcastTest(unittest.TestCase):
                          -4.7847)
         self.assertFalse(self.source.sweeps.pages)
         self.assertEqual(self.source.next_profile, 0.)
-        self.assertEqual(self.source.next_ble_read, 0.)
         self.now = 100.52
         self.assertIsNone(builder.battery_snapshot(self.now))
 

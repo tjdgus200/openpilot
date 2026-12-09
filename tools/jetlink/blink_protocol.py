@@ -151,13 +151,13 @@ def wire_record(value, token, offset, now):
     return None
   events = []
   for event in value.get('events', [])[:4]:
-    if (isinstance(event, dict) and isinstance(event.get('id'), str) and len(event['id']) <= 100 and
+    if (isinstance(event, dict) and not event.get('device') and isinstance(event.get('id'), str) and len(event['id']) <= 100 and
         event.get('direction') in ('left', 'right') and fresh(event.get('time'), now)):
       events.append({'id': event['id'], 'direction': event['direction'], 'deadline': event['time']+offset+.4,
                      'device':event.get('device')})
   hold = value.get('hold')
   if (isinstance(hold, dict) and isinstance(hold.get('id'), str) and len(hold['id']) <= 100 and
-      hold.get('direction') in ('left', 'right') and hold.get('source') in ('bluetooth', 'turn', 'lane') and
+      hold.get('direction') in ('left', 'right') and hold.get('source') in ('turn', 'lane') and
       finite(hold.get('time')) and 0 <= now-hold['time'] < 300):
     hold = {**hold, 'deadline':hold['time']+offset+.4}
     hold.pop('time')
@@ -166,7 +166,7 @@ def wire_record(value, token, offset, now):
     hold = None
   return {'token': token, 'ok': value.get('ok') is True,
           'guard_deadline': value['stamp']+offset+.35, 'events': events, 'hold':hold,
-          'devices':[d for d in value.get('devices', [])[:16] if isinstance(d,str) and len(d)<=32]}
+          'devices': []}
 
 
 class Sender:

@@ -169,7 +169,6 @@ class Publisher:
 class SnapshotBuilder:
   def __init__(self, nav_map=False, rate_control=False):
     from openpilot.cereal import messaging
-    from openpilot.common.obd_status import ObdBadgeStatus
     from openpilot.common.params import Params
     from hud_radar_source import HudRadarSource, radar_socket_errors
     try:
@@ -185,7 +184,6 @@ class SnapshotBuilder:
     self.parked_brightness_percent = 0
     self.parked_screen_off_enabled = False
     self.parked_screen_timeout = None
-    self.charge_obd = ObdBadgeStatus()
     self.next_params = self.next_send = 0.
     self.target_fps, self.requested_fps = 10, 10
     self.rate_control = rate_control
@@ -305,21 +303,13 @@ class SnapshotBuilder:
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
 
 
-  def charging_display(self, sent, source_now):
+  def charging_display(self, source_now):
     from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked
-    from openpilot.selfdrive.carrot.obd_battery import charge_port_observation
 
-    parked = charge_display_parked(self.sm, source_now, getattr(self, 'steering_car_params', None))
-    if not parked:
-      if getattr(self, 'charge_obd', None) is not None:
-        self.charge_obd.update(sent, enabled=False)
-      return False
-    if can_charge_active(self.sm['carState'], source_now):
-      return True
-    if self.battery is not None and self.battery.next_ble_read:
-      return charge_port_observation(self.battery.ble_record, sent, self.battery.ble_identity) is not None
-    self.charge_obd.update(sent, enabled=True, charge_parked=True)
-    return self.charge_obd.charge_port(sent) is not None
+    return (
+      charge_display_parked(self.sm, source_now, getattr(self, 'steering_car_params', None))
+      and can_charge_active(self.sm['carState'], source_now)
+    )
 
   def charging_auto_brightness(self, sent, source_now):
     from openpilot.selfdrive.carrot.cluster.cluster_config import normalize_cluster_brightness_percent
@@ -556,7 +546,7 @@ class SnapshotBuilder:
         record['source_can_offset_ns'] = max(0, source_now - sent_ns)
     elif radar_input is not None:
       radar_input.history.clear()
-    charging_source_now = source_now if self.charging_display(record['sent'], source_now) else None
+    charging_source_now = source_now if self.charging_display(source_now) else None
     parked_brightness = self.parked_brightness(record['sent'], charging_source_now=charging_source_now)
     if parked_brightness is not None:
       record['parked_brightness'] = parked_brightness

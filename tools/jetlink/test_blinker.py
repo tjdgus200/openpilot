@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import blink_protocol as protocol
 from blink_can import Controller, frames, crc
 import blink_can
-from blink_source import Events, vehicle_ready
+from blink_source import vehicle_ready
 
 
 class Bus:
@@ -124,23 +124,18 @@ def test_no_worker_or_usb_traffic_without_explicit_peer_capability():
   assert sender.worker is None
 
 
-def test_source_and_wire_drop_old_future_disconnected_and_cancelled_input():
-  source = Events(10)
-  event = {'id': 'one', 'address': 'A', 'time': 11.0, 'action': 'blinkerLeft'}
-  config = {'devices': {'A': {'enabled': True, 'mapping': {'left': 'blinkerLeft'}}}}
-  status = {'time': 11.0, 'grabbed': ['A']}
-  def read(**kw):
-    return source.read({'events': [dict(event, **kw)]}, config, status, {}, {}, 11.1)
-  assert read()[0]['direction'] == 'left'
-  for changes in ({'time': 9.9}, {'time': 12}, {'time': float('nan')}, {'action': 'laneLeft'}, {'repeat': True}):
-    assert read(**changes) == []
-  assert source.read({'events': [event]}, config, status, {}, {'A': 11.0}, 11.1) == []
-  status['grabbed'] = []
-  assert read() == []
+def test_wire_drops_expired_packets_and_legacy_remote_actions():
   value = {'stamp': 11.0, 'ok': True, 'events': [{'id': 'one', 'time': 10.9, 'direction': 'left'}]}
   wire = protocol.wire_record(value, 'session', 100.0, 11.1)
   assert wire['guard_deadline'] == pytest.approx(111.35) and wire['events'][0]['deadline'] == pytest.approx(111.3)
   assert protocol.wire_record(value, 'session', 100.0, 11.3) is None
+  value['events'].append({'id': 'remote', 'time': 10.9, 'direction': 'right', 'device': 'remote'})
+  value['hold'] = {'id': 'held', 'time': 10.9, 'direction': 'right', 'source': 'bluetooth'}
+  value['devices'] = ['remote']
+  wire = protocol.wire_record(value, 'session', 100.0, 11.1)
+  assert [event['id'] for event in wire['events']] == ['one']
+  assert wire['hold'] is None
+  assert wire['devices'] == []
 
 
 def test_host_ignores_old_sequence_and_does_not_start_without_negotiation():
@@ -278,7 +273,6 @@ def test_source_uses_time_after_receiving_vehicle_messages(monkeypatch):
   import blink_source as source
   import types
   from contextlib import nullcontext
-  from openpilot.selfdrive.carrot.bluetooth import model
   clock, sent = [10.], []
   sm = Vehicle()
   def update(_):
@@ -297,8 +291,7 @@ def test_source_uses_time_after_receiving_vehicle_messages(monkeypatch):
   monkeypatch.setattr(source.select, 'select', lambda *a:([sock] if sent else [],[],[]))
   monkeypatch.setattr(source.time, 'monotonic', lambda:clock[0])
   monkeypatch.setattr(source.time, 'sleep', lambda _:None)
-  monkeypatch.setattr(model, 'read_json', lambda *a:{})
-  monkeypatch.setattr(model, 'config', dict)
+  monkeypatch.setattr(source, 'read_json', lambda *a:{})
   source.main(0)
   assert len(sent) == 1 and sent[0]['ok'] is True
   assert sent[0]['stamp'] == clock[0]
