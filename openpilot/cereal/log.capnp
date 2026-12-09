@@ -2645,6 +2645,8 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+  pv5VehicleRouteId @13 :UInt64;  # nonzero only for a selected PV5 stock maneuver
+  pv5VehicleMonoTime @14 :UInt64; # original ECAN sample time converted to comma CLOCK_MONOTONIC, ns
 
   struct Lane {
     directions @0 :List(Direction);
@@ -2676,6 +2678,7 @@ struct NavInstruction {
 struct NavRoute {
   coordinates @0 :List(Coordinate);
   carrotRouteId @1 :UInt64;  # stable across route heartbeats; changes on source/geometry replacement
+  pv5VehicleGuidance @2 :Bool;  # route geometry is synthesized locally from the paired turn
 
   struct Coordinate {
     latitude @0 :Float32;

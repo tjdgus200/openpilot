@@ -19,6 +19,7 @@ from cluster_models import (
     NaviDebugInfo,
     NaviGuidanceImage,
     NaviTrafficLightInfo,
+    VehicleNaviTurn,
 )
 from cluster_navi import MAX_ROAD_LIMIT_KPH, fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
@@ -53,6 +54,10 @@ from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
 )
+
+VEHICLE_NAV_TURN_AGE_NS = 2_000_000_000
+VEHICLE_NAV_TURN_ICONS = {"left": 12, "sharp left": 12, "slight left": 12, "right": 13,
+                          "sharp right": 13, "slight right": 13, "straight": 11, "uturn": 14}
 
 LIVE_NAV_ROUTE_MAX_POINTS = 4096
 LIVE_NAVI_IMAGE_BASE64_MAX_CHARS = 2 * 1024 * 1024
@@ -532,7 +537,9 @@ class OpenpilotLiveSource:
         curve_speed = None
         lane_change_direction = None
         pv5_hud_gear = None
+        pv5_cruise_target_kph = None
         is_real_pv5 = False
+        road_warning_fallback = None
         trip_start_ns = None
         trip_driving = False
         if onroad:
@@ -546,6 +553,16 @@ class OpenpilotLiveSource:
                         trip_start_ns = started
                 if (self._service_is_fresh("carState", now, 0.3) and safe_get(car_state, "canValid", False)
                         and not safe_get(car_state, "canTimeout", True)):
+                    # A section or school-zone profile alone does not identify a fixed camera.
+                    distance = safe_optional_float(car_state, "speedLimitDistance")
+                    limit = safe_optional_float(car_state, "speedLimit")
+                    if (distance is not None and distance > 0 and limit is not None and 0 < limit < 200
+                            and not safe_get(car_state, "vehicleNaviSectionActive", False)
+                            and not safe_get(car_state, "schoolZoneActive", False)):
+                        road_warning_fallback = (0, math.ceil(distance), round(limit))
+                    bump = safe_optional_float(car_state, "speedBumpDistance")
+                    if bump is not None and bump > 0 and (road_warning_fallback is None or bump < road_warning_fallback[1]):
+                        road_warning_fallback = (22, math.ceil(bump), None)
                     gear = str(safe_get(car_state, "gearShifter", ""))
                     trip_driving = gear in ("drive", "reverse", "neutral", "sport", "low", "brake", "eco", "manumatic")
                     if gear == "reverse" and state.gear_text == "R":
@@ -554,6 +571,14 @@ class OpenpilotLiveSource:
                         speed = safe_optional_float(car_state, "vEgo")
                         if speed is not None and abs(speed) * 3.6 <= 0.1:
                             pv5_hud_gear = "P"
+                if not carrot_navi_connected and self._service_is_fresh("carrotMan", now, 1.0):
+                    code = safe_get(carrot_man, "xSpdType", -1)
+                    distance = safe_optional_float(carrot_man, "xSpdDist")
+                    if (safe_get(carrot_man, "activeCarrot", 0) > 1 and code in (0, 1, 7, 8, 22, 75, 76, 101)
+                            and distance is not None and distance > 0
+                            and (road_warning_fallback is None or distance < road_warning_fallback[1])):
+                        # Legacy xSpdLimit includes a configurable speed factor, so omit it from the sign.
+                        road_warning_fallback = (code, math.ceil(distance), None)
                 # The confirmed radarCutin alert arrives through selfdriveState.
                 # Retire continuously active risk/tracking/braking popups only.
                 notices = tuple(e for e in driving_notice_events(self.sm, now) if not e.startswith('cutin'))
@@ -567,17 +592,22 @@ class OpenpilotLiveSource:
             if self._service_is_fresh("modelV2", now, 0.5):
                 model = self._service_data("modelV2")
                 left_lane_probability, right_lane_probability = lane_line_probabilities(model)
-            if (cruise_override_label is not None and cruise_override_label != "eco"
+            pv5_target_visible = is_real_pv5 and state.cruise_display_state == "engaged" and state.cruise_kph is not None
+            banner_candidate = cruise_override_label is not None and cruise_override_label != "eco"
+            if ((pv5_target_visible or banner_candidate)
                     and self._service_is_fresh("carState", now, 0.3)
                     and self._service_is_fresh("carControl", now, 0.3)
                     and self._service_is_fresh("longitudinalPlan", now, 0.5)
-                    and self._service_is_fresh("carrotMan", now, 1.0)
                     and bool(safe_get(self._service_data("carControl"), "longActive", False))):
                 plan = self._service_data("longitudinalPlan")
-                deceleration_banner = deceleration_banner_text(
-                    carrot_man, state.speed_kph, state.cruise_kph,
-                    safe_optional_float(plan, "cruiseTarget"), safe_optional_float(plan, "aTarget"),
-                )
+                plan_target = safe_optional_float(plan, "cruiseTarget")
+                # Cruise target zero is uninitialized. Stops use separate plan fields.
+                if pv5_target_visible and plan_target is not None and 0 < plan_target < state.cruise_kph - 0.5:
+                    pv5_cruise_target_kph = plan_target
+                if banner_candidate and self._service_is_fresh("carrotMan", now, 1.0):
+                    deceleration_banner = deceleration_banner_text(
+                        carrot_man, state.speed_kph, state.cruise_kph, plan_target, safe_optional_float(plan, "aTarget"),
+                    )
 
         return replace(
             state,
@@ -600,6 +630,8 @@ class OpenpilotLiveSource:
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
             vehicle_navi_available=vehicle_navi_available,
+            road_warning_fallback=road_warning_fallback,
+            vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
             navi_live=navi_live,
@@ -617,6 +649,7 @@ class OpenpilotLiveSource:
             cruise_override_label=cruise_override_label,
             cruise_override_color_mode=cruise_override_color_mode,
             camera_target_kph=camera_target_kph,
+            pv5_cruise_target_kph=pv5_cruise_target_kph,
             posted_speed_limit_kph=posted_speed_limit_kph,
         )
 
@@ -1200,6 +1233,35 @@ class OpenpilotLiveSource:
             return bool(int(value))
         except Exception:
             return None
+
+    def _vehicle_navi_turn(self, now: float) -> VehicleNaviTurn | None:
+        service = "navInstructionCarrot"
+        if not self._service_is_fresh(service, now, VEHICLE_NAV_TURN_AGE_NS / 1e9):
+            return None
+        if not self._service_alive("navRoute") or not self._service_valid("navRoute"):
+            return None
+        instruction = self._service_data(service)
+        route = self._service_data("navRoute")
+        route_id = safe_get(instruction, "pv5VehicleRouteId", 0)
+        if not (route_id and safe_get(route, "pv5VehicleGuidance", False)
+                and route_id == safe_get(route, "carrotRouteId", 0)):
+            return None
+
+        # The publisher puts the CAN sample time in the comma's monotonic domain.
+        comma_now_ns = (round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+                        + getattr(self.sm, "hud_role_wait_ns", 0))
+        stamp = safe_get(instruction, "pv5VehicleMonoTime", 0)
+        if not (stamp > 0 and 0 <= comma_now_ns - stamp < VEHICLE_NAV_TURN_AGE_NS):
+            return None
+        distance = safe_optional_float(instruction, "maneuverDistance")
+        text = str(safe_get(instruction, "maneuverPrimaryText", "")).strip()[:96]
+        if distance is None or distance < 0 or not text:
+            return None
+        modifier = safe_get(instruction, "maneuverModifier", "")
+        turn_type = safe_get(instruction, "maneuverType", "")
+        icon = (0 if turn_type in ("", "invalid", "arrive", "notification")
+                else VEHICLE_NAV_TURN_ICONS.get(modifier, 0))
+        return VehicleNaviTurn(distance, icon, text)
 
     def _update_nav_route(self, data: Any) -> None:
         coords = safe_get(data, "coordinates")

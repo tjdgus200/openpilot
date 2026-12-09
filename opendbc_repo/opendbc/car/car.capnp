@@ -312,6 +312,14 @@ struct CarState {
   pv5OemCruiseMonoTime @126 :UInt64; # accepted non-openpilot SCC_CONTROL timestamp, zero if unknown
   pv5ChargeInputMonoTime @127 :UInt64; # display-only fresh stationary pack input evidence, zero if unavailable
 
+  # Native PV5 route preview. No turn, stale data and older producers default to invalid.
+  vehicleNaviTurnInfo @128 :Int8 = -1; # Carrot turn code, 9 straight guidance, -1 unavailable
+  vehicleNaviTurnDistance @129 :Float32; # raw OEM countdown to next maneuver, m
+  vehicleNaviTurnNextDistance @130 :Float32; # countdown to second maneuver, m, zero if unknown
+  vehicleNaviTurnDisplayType @131 :UInt8; # OEM icon byte from the accepted 0x2A3
+  vehicleNaviTurnMonoTime @132 :UInt64; # accepted CAN event timestamp, zero if unavailable
+  vehicleNaviTurnValid @133 :Bool;
+
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
     left @1 :LaneCurve;

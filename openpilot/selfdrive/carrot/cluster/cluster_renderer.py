@@ -380,7 +380,12 @@ SIDE_GAUGE_OUTLINE = (240, 244, 248, 190)
 SPEED_LIMIT_SIGN_CENTER_X = 80
 SPEED_LIMIT_SIGN_CENTER_Y = 160
 SPEED_LIMIT_SIGN_RADIUS = 42.0
+PV5_NAV_STATUS_FONT_SIZE = 18.0
+PV5_NAV_STATUS_STROKE_WIDTH = 2
+PV5_NAV_STATUS_SIGN_GAP = 4.0
 SPEED_LIMIT_SIGN_RING_WIDTH = 6.0
+BATTERY_SPEED_LEFT_X = 28
+PV5_BATTERY_CRUISE_TARGET_Y = 224
 CRUISE_OVERRIDE_APPLY_COLOR = (184, 112, 24)
 SYSTEM_PANEL_X = 1416
 SYSTEM_PANEL_Y = 118
@@ -1694,6 +1699,7 @@ class ClusterUiRenderer:
             self._render_world(state, signal_lights)
         self._profile_add("render.world", profile_stage)
         profile_stage = self._profile_start()
+        self._charge_summary_drawn = False
         self._draw_hud(state, signal_lights)
         self._profile_add("render.hud", profile_stage)
         profile_stage = self._profile_start()
@@ -4595,6 +4601,7 @@ class ClusterUiRenderer:
                 else:
                     self._draw_charging_history(charging)
                     self._draw_charge_overview(state, charging)
+                    self._charge_summary_drawn = True
                 self._draw_status_footer(state)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
@@ -4980,6 +4987,7 @@ class ClusterUiRenderer:
             if index == 1 and value.startswith('-') and value != '-- kW':
                 color = (80, 235, 140) if theme.is_dark else (0, 110, 64)
             self._draw_text(value, card_x + 4, row_y + 51, 31, color)
+        self._draw_thermal_estimates(data, panel_labels(data, self.language), left, right, 445, 13)
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
@@ -5180,16 +5188,13 @@ class ClusterUiRenderer:
             power_label = 'OBD ' + (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else
                                     labels['regeneration'] if power is not None and power < 0 else labels['consumption'])
         power_text = f'{format_pack_power_kw(power)} kW'
-        mode = data.value('thermal_mode')
-        mode_text = labels.get(mode, '--')
         rows = (
             (power_label, power_text),
             (labels['coolant'], number('coolant_inlet_c', suffix='°C')),
-            (labels['thermal'], f"{mode_text} · {number('thermal_power_kw', 1, ' kW')}"),
         )
         if stationary:
             rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
-        row_centers = (219, 273, 327, 381) if stationary else (201, 231, 261)
+        row_centers = (219, 273, 381) if stationary else (201, 231)
         row_height = 38 if stationary else 28
         divider = 27 if stationary else 15
         for index, (y, (label, value)) in enumerate(zip(row_centers, rows, strict=True)):
@@ -5204,9 +5209,47 @@ class ClusterUiRenderer:
                     self._rounded_rect(right - width * 0.25 - 6, y - row_height * .5, width * 0.25 + 12, row_height,
                                        6, (18, 23, 29), (18, 23, 29), 0)
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
+
+        self._draw_thermal_estimates(data, labels, left, right, 327 if stationary else 261, divider,
+                                     include_legacy=True)
         if not stationary:
             self._draw_trip_soc_chart(state, data, left, right)
         self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
+
+    def _draw_thermal_estimates(self, data, labels, left, right, y, divider, *, include_legacy=False):
+        theme = self._current_theme()
+        compressor = data.value('compressor_rpm_est')
+        heater = data.value('pack_heater_kw_est')
+        columns = (
+            (labels['compressor_est'], f'{compressor:.0f} rpm' if compressor is not None else '-- rpm'),
+            (labels['pack_heater_est'], f'{heater:.1f} kW' if heater is not None else '-- kW'),
+        )
+        if include_legacy:
+            mode = data.value('thermal_mode')
+            power = data.value('thermal_power_kw')
+            if mode is not None or power is not None:
+                power_text = f'{power:.1f} kW' if power is not None else '-- kW'
+                mode_text = labels.get(mode)
+                legacy_label = f"{labels['thermal']} · {mode_text}" if mode_text else labels['thermal']
+                columns += ((legacy_label, power_text),)
+
+        rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1, rl_color(theme.faint))
+        column_width = (right - left) / len(columns)
+        label_size, value_size = (15, 17) if len(columns) == 3 else (18, 22)
+        for index, (label, value) in enumerate(columns):
+            column_left = left + index * column_width
+            column_right = column_left + column_width
+            if index:
+                rl.draw_line_ex(rl.Vector2(column_left, y - 10), rl.Vector2(column_left, y + 10),
+                                1, rl_color(theme.faint))
+                column_left += 12
+            if index < len(columns) - 1:
+                column_right -= 12
+            value_width = min(145., (column_right - column_left) * .48)
+            label_width = column_right - column_left - value_width - 8
+            self._draw_text(self._ellipsize_text(label, label_size, label_width), column_left, y, label_size, theme.muted)
+            color = theme.muted if value.startswith('--') else theme.text
+            self._draw_text(self._ellipsize_text(value, value_size, value_width), column_right, y, value_size, color, anchor='right')
 
     def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:
         critical = alert is not None and alert.status == 2
@@ -5452,7 +5495,7 @@ class ClusterUiRenderer:
         else:
             self._draw_git_status(state.git_status, state.network_address, state.actual_fps)
         self._profile_add("hud.git_status", profile_stage)
-        if include_core_usage:
+        if include_core_usage and not getattr(self, '_charge_summary_drawn', False):
             profile_stage = self._profile_start()
             self._draw_cluster_core_usage(
                 state.cluster_core_usage_text,
@@ -5563,20 +5606,30 @@ class ClusterUiRenderer:
             )
         navi_connected = bool(state.navi_dashboard is not None and state.navi_dashboard.connected)
         navi_status = navigation_status_presentation(
-            getattr(state, "vehicle_navi_available", False),
-            state.external_nav_active or navi_connected,
+            getattr(state, "vehicle_navi_available", False) or getattr(state, "vehicle_navi_turn", None) is not None,
+            (state.external_nav_active or navi_connected) and getattr(state, "vehicle_navi_turn", None) is None,
         )
         if navi_status is not None:
             navi_label, navi_color_mode = navi_status
+            vehicle_navi = navi_color_mode == 3
+            if state.is_real_pv5:
+                ko = self.language == CLUSTER_LANGUAGE_KO
+                if vehicle_navi:
+                    navi_label = "순정 내비" if ko else "Built-in nav"
+                else:
+                    navi_label = "휴대폰 내비" if ko else "Phone nav"
+                x = SPEED_LIMIT_SIGN_CENTER_X + SPEED_LIMIT_SIGN_RADIUS
+                y = (SPEED_LIMIT_SIGN_CENTER_Y - SPEED_LIMIT_SIGN_RADIUS - PV5_NAV_STATUS_SIGN_GAP
+                     - PV5_NAV_STATUS_FONT_SIZE * 0.5 - PV5_NAV_STATUS_STROKE_WIDTH)
+                font_size, stroke_width, anchor = PV5_NAV_STATUS_FONT_SIZE, PV5_NAV_STATUS_STROKE_WIDTH, "right"
+            else:
+                x, y, font_size, stroke_width, anchor = NAV_STATUS_CENTER_X, NAV_STATUS_CENTER_Y, NAV_STATUS_FONT_SIZE, 2, "center"
             self._draw_text_with_stroke(
-                navi_label,
-                NAV_STATUS_CENTER_X,
-                NAV_STATUS_CENTER_Y,
-                NAV_STATUS_FONT_SIZE,
-                VEHICLE_NAVI if navi_color_mode == 3 else AMBER,
+                navi_label, x, y, font_size,
+                VEHICLE_NAVI if vehicle_navi else AMBER,
                 (10, 13, 16),
-                2,
-                anchor="center",
+                stroke_width,
+                anchor=anchor,
                 cache=True,
             )
 
@@ -8344,7 +8397,8 @@ class ClusterUiRenderer:
         ):
             return
 
-        self._draw_network_status(state, TOP_STATUS_CENTER_Y + WIFI_STATUS_ICON_SIZE * 0.5)
+        if not state.is_real_pv5:
+            self._draw_network_status(state, TOP_STATUS_CENTER_Y + WIFI_STATUS_ICON_SIZE * 0.5)
         self._draw_egpu_status(state)
         if self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY:
             self._draw_lfa_status_icon(state, TOP_STATUS_CENTER_Y + LFA_STATUS_ICON_SIZE * 0.5)
@@ -8561,7 +8615,7 @@ class ClusterUiRenderer:
 
     def _draw_battery_speed(self, state: ClusterUiState, speed_text: str | None) -> None:
         # Reserve the last two rows for network and build status, even when panels swap.
-        x, speed_y, detail_y = 28, 302, 375
+        x, speed_y, detail_y = BATTERY_SPEED_LEFT_X, 302, 375
         size = 100 if speed_text is None or len(speed_text) < 3 else 88
         ink = (5, 9, 12)
         color = WHITE if speed_text is not None else self._current_theme().muted
@@ -8675,13 +8729,20 @@ class ClusterUiRenderer:
         display_speed_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
         speed_text = str(int(round(display_speed(clamp(display_speed_kph, 0.0, MAX_SPEED_KPH), self.is_metric))))
         battery_layout = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY
+        pv5_battery_layout = battery_layout and state.is_real_pv5
+        override_kph = state.pv5_cruise_target_kph if pv5_battery_layout else state.cruise_override_kph
+        show_override = self._cruise_set_visible(state) and override_kph is not None
+
         if battery_layout:
             self._draw_battery_speed(state, speed_text)
         else:
             self._draw_classic_speed(state, speed_text)
             self._draw_speed_gear_badge(state)
         if battery_layout:
-            self._draw_driving_mode_indicator(state, center_x=80, center_y=232)
+            if pv5_battery_layout and show_override:
+                self._draw_driving_mode_indicator(state, center_x=270, center_y=PV5_BATTERY_CRUISE_TARGET_Y)
+            else:
+                self._draw_driving_mode_indicator(state, center_x=80, center_y=232)
             self._draw_ev_mode_indicator(state, center_x=288)
         else:
             self._draw_driving_mode_indicator(state)
@@ -8698,7 +8759,7 @@ class ClusterUiRenderer:
             if tpms_translated:
                 rl.rl_pop_matrix()
 
-        if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
+        if show_override:
             override_color = (
                 GREEN
                 if state.cruise_override_color_mode == 1
@@ -8710,8 +8771,13 @@ class ClusterUiRenderer:
                 if state.cruise_override_color_mode == 2
                 else theme.text
             )
-            override_text = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            if battery_layout:
+            override_text = str(int(round(display_speed(override_kph, self.is_metric))))
+            if pv5_battery_layout:
+                label = "목표" if self.language == CLUSTER_LANGUAGE_KO else "Target"
+                text, size = self._fit_alert_text(f"{label}: {override_text} {speed_unit(self.is_metric)}", 28, 177, 16)
+                self._draw_text_with_stroke(text, BATTERY_SPEED_LEFT_X, PV5_BATTERY_CRUISE_TARGET_Y,
+                                            size, CRUISE_OVERRIDE_APPLY_COLOR, (5, 9, 12), 2, cache=True)
+            elif battery_layout:
                 self._draw_battery_cruise_target(state, override_text, override_color)
             else:
                 override_label = state.cruise_override_label or ""
@@ -8727,8 +8793,7 @@ class ClusterUiRenderer:
 
         road_limit = state.speed_limit_kph
         if battery_layout:
-            # A vehicle speed limit may represent a camera. Preserve road and vehicle
-            # navigation values as separate items even when the cruise target is hidden.
+            # A vehicle speed limit may represent a camera. Resolve the posted sign separately.
             road_limit = state.posted_speed_limit_kph
             if road_limit is None:
                 navi_speed = state.navi_live.speed if state.navi_live is not None else None
@@ -8737,7 +8802,7 @@ class ClusterUiRenderer:
                 elif state.speed_limit_source == "n":
                     road_limit = state.speed_limit_kph
             vehicle_limit = state.speed_limit_kph if state.speed_limit_source == "v" else None
-            if vehicle_limit is not None and 0 < vehicle_limit <= 200:
+            if not pv5_battery_layout and vehicle_limit is not None and 0 < vehicle_limit <= 200:
                 ko = self.language == CLUSTER_LANGUAGE_KO
                 known_camera = state.camera_target_kph == vehicle_limit
                 if known_camera:

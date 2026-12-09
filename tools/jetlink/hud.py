@@ -155,7 +155,8 @@ class RemoteSubMaster:
       self.recv_time[name] = received + (value['received'].get(name, 0.) - value['sent'])
       mono = value['mono'].get(name, 0)
       if name not in value['events'] and (
-          name == 'carrotNavi' or (name == 'modelV2' and mono != self.generations.get(name))):
+          name == 'carrotNavi' or (name in ('modelV2', 'navInstructionCarrot', 'navRoute')
+                                     and mono != self.generations.get(name))):
         self.valid[name] = False
         continue
       self.logMonoTime[name] = int(mono + shift * 1e9)

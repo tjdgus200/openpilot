@@ -15,7 +15,7 @@ from openpilot.common.pv5_charge_display import (
     CURRENT_SOC_ADDRESS, MAX_POWER_PAIR_GAP_S, VOLTAGE_ADDRESS, pack_current_deciamps, pack_voltage,
 )
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, METRICS, PASSIVE_CAN_SCALARS,
+    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, METRICS, PASSIVE_CAN_SCALARS,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
@@ -29,7 +29,10 @@ POWER_INTERVAL_S = 0.5
 HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
 SECOND_SOC_ADDRESS = 0x235
-BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS))
+COMPRESSOR_ADDRESS = 0x145
+PACK_HEATER_ADDRESS = 0x25A
+BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS,
+                                COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS))
 POWER_BROADCASTS = frozenset((VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS))
 CAN_COOLANT_MAX_AGE_S = 1.2
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
@@ -268,6 +271,20 @@ class BatterySweeps:
                 self._feed_scalar_frame(address, data, stamp)
 
     def _feed_scalar_frame(self, address, data, stamp):
+        if address in (COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS):
+            # R28/R01: raw compressor speed and tenths of kW are candidate scales.
+            # A bad frame clears only its own display, while a received zero is meaningful.
+            if address == COMPRESSOR_ADDRESS:
+                name = 'compressor_rpm_est'
+                value = int.from_bytes(data[13:15], 'little') if len(data) == 32 else None
+            else:
+                name = 'pack_heater_kw_est'
+                value = data[18] / 10 if len(data) == 32 else None
+            if valid_value(name, value):
+                self.scalar_samples[name] = value, stamp
+            else:
+                self.scalar_samples.pop(name, None)
+            return
         if address == CURRENT_SOC_ADDRESS and not self.power_only:
             self.coolant_sample = None
             if len(data) == 32 and data[5] != 0xFF:
@@ -500,7 +517,7 @@ class BatteryPublisher:
     def _with_can_battery(self, report, now):
         if self.sweeps is None or self.sweeps.power_only:
             return report
-        estimates = packet_from_metrics(self.sweeps.scalar_samples, now).get('can_estimates')
+        can_packet = packet_from_metrics(self.sweeps.scalar_samples, now)
         observed = {}
         for name, sample in (('cell_voltages_v', self.sweeps.cell_sample),
                              ('module_temps_c', self.sweeps.temp_sample)):
@@ -536,12 +553,14 @@ class BatteryPublisher:
                   for name, item in report['fields'].items() if name not in NATIVE_CAN_FIELDS}
         fields.update(observed)
         result = {**report, 'sampled_at': now, 'fields': fields}
-        if observed or estimates:
+        for key in CAN_WIRE_GROUPS:
+            if key in can_packet:
+                result[key] = can_packet[key]
+            else:
+                result.pop(key, None)
+        if observed or any(key in can_packet for key in CAN_WIRE_GROUPS):
             result['status'] = 'receiving'
         result.pop('unverified_fields', None)
-        result.pop('can_estimates', None)
-        if estimates:
-            result['can_estimates'] = estimates
         if pending:
             result['unverified_fields'] = sorted(pending)
         return result
