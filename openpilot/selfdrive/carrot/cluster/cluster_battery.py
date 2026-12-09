@@ -11,7 +11,12 @@ CAN_MODULE_TEMPS_MAX_AGE_S = 2.5
 CAN_CELL_VOLTAGES_MAX_AGE_S = 2.5
 PV5_CAN_SOC_FIELD = 'can_soc_235_percent'
 CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235'))
-PASSIVE_CAN_SCALARS = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
+CAN_POWER_SOC_ESTIMATES = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
+CAN_THERMAL_ESTIMATES = frozenset(('compressor_rpm_est', 'pack_heater_kw_est'))
+# An older HUD bounds can_estimates to the original three power/SOC fields.
+CAN_WIRE_GROUPS = {'can_estimates': CAN_POWER_SOC_ESTIMATES, 'can_thermal_estimates': CAN_THERMAL_ESTIMATES}
+CAN_WIRE_KEY = {name: key for key, names in CAN_WIRE_GROUPS.items() for name in names}
+PASSIVE_CAN_SCALARS = frozenset(CAN_WIRE_KEY)
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
 CHARGE_MODES = frozenset(('off', 'ac', 'dc'))
 # Observed PV5 response topology, not a claim about physical pack geometry.
@@ -26,6 +31,9 @@ LIMITS = {
     'cell_delta_mv': (0.0, 5000.0),
     'coolant_inlet_c': (-50.0, 130.0),
     'thermal_power_kw': (0.0, 100.0),
+    # Raw unsigned encodings, with the all-ones value withheld.
+    'compressor_rpm_est': (0, 65534),
+    'pack_heater_kw_est': (0.0, 25.4),
     'dc_charge_80_min': (0.0, 3600.0),
     'temp_change_5min_c': (-180.0, 180.0),
     'pack_voltage_v': (150.0, 550.0),
@@ -129,14 +137,17 @@ def panel_from_wire(record, elapsed_s=0.0):
     if (not isinstance(pending, list) or len(pending) > len(LEGACY_METRICS)
             or any(not isinstance(name, str) or name not in LEGACY_METRICS for name in pending)):
         return BatteryPanelData()
-    estimates = record.get('can_estimates', {})
-    if not isinstance(estimates, dict) or len(estimates) > len(PASSIVE_CAN_SCALARS):
-        estimates = {}
+    groups = {'fields': fields}
+    for key, names in CAN_WIRE_GROUPS.items():
+        bucket = record.get(key)
+        if isinstance(bucket, dict) and len(bucket) <= len(names):
+            groups[key] = bucket
     accepted = []
     can_module_temps = can_module_temps_sampled_at = pack_power_sampled_at = can_cell_voltages = None
     sampled_at = record.get('sampled_at')
     for name in sorted(METRICS):
-        item = (estimates if name in PASSIVE_CAN_SCALARS else fields).get(name)
+        group = groups.get(CAN_WIRE_KEY.get(name, 'fields'))
+        item = group.get(name) if group is not None else None
         if not isinstance(item, dict):
             continue
         value, age = item.get('value'), item.get('age_s')
@@ -172,16 +183,13 @@ def panel_from_wire(record, elapsed_s=0.0):
 
 
 def packet_from_metrics(metrics, now, status='waiting', unverified=()):
-    fields, estimates = {}, {}
+    fields = {}
+    packet = {'version': 1, 'sampled_at': now, 'status': status, 'fields': fields}
     for name, (value, stamp) in metrics.items():
         if name in METRICS and valid_value(name, value) and finite_number(stamp) and 0 <= now - stamp <= field_max_age_s(name):
-            target = estimates if name in PASSIVE_CAN_SCALARS else fields
+            key = CAN_WIRE_KEY.get(name)
+            target = fields if key is None else packet.setdefault(key, {})
             target[name] = {'value': value, 'age_s': now - stamp}
-    packet = {'version': 1, 'sampled_at': now, 'status': status, 'fields': fields}
-    # Older v1 receivers enforce the original field count and pending names.
-    # Keep passive CAN readings under their original v1 wire key.
-    if estimates:
-        packet['can_estimates'] = estimates
     pending = sorted(name for name in fields if name in unverified)
     if pending:
         packet['unverified_fields'] = pending
@@ -521,6 +529,7 @@ def panel_labels(data, language='en'):
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 입구',
             'charging_power': '배터리 충전 전력',
+            'compressor_est': '컴프레서', 'pack_heater_est': '팩 히터',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
             'cells': '셀 전압차', 'waiting': '배터리 데이터 수신 대기',
             'profile_required': 'PV5 신호 검증 · 프로필 등록 필요',
@@ -534,6 +543,7 @@ def panel_labels(data, language='en'):
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液入口',
             'charging_power': '电池充电功率',
+            'compressor_est': '压缩机', 'pack_heater_est': '电池加热器',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
             'cells': '电芯电压差', 'waiting': '等待电池数据',
             'profile_required': '需要验证PV5信号并安装配置',
@@ -546,6 +556,7 @@ def panel_labels(data, language='en'):
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant inlet',
         'charging_power': 'Battery charge power',
+        'compressor_est': 'Compressor', 'pack_heater_est': 'Pack heater',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',
         'cells': 'Cell voltage spread', 'waiting': 'Waiting for battery data',
         'profile_required': 'PV5 signals need validation and a profile',
