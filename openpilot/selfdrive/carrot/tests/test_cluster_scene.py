@@ -1301,6 +1301,8 @@ def test_screen8_preserves_separate_road_and_vehicle_guidance(monkeypatch, poste
 @pytest.mark.parametrize("language,metric,target,expected", [
   ("ko", True, 30., ["목표: 30 km/h", "50"]),
   ("en", False, 30., ["Target: 19 mph", "31"]),
+  ("ko", True, 130., ["목표: 130 km/h", "50"]),
+  ("en", True, 130., ["Target: 130 km/h", "50"]),
   ("ko", True, None, ["50"]),
 ])
 def test_pv5_battery_speed_renders_only_applied_target_and_legal_sign(monkeypatch, language, metric, target, expected):
@@ -1309,22 +1311,33 @@ def test_pv5_battery_speed_renders_only_applied_target_and_legal_sign(monkeypatc
   renderer.language, renderer.is_metric = language, metric
   renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
   renderer._draw_battery_speed = lambda *_: None
-  renderer._draw_driving_mode_indicator = lambda *_a, **_kw: None
+  renderer._text = lambda key: key
   renderer._draw_ev_mode_indicator = lambda *_a, **_kw: None
   renderer._draw_tpms_status = lambda *_: None
   renderer._measure_text = lambda text, size, *_: (len(text) * size * .55, size)
   labels, circles = [], []
-  renderer._draw_text = lambda text, *_a, **_kw: labels.append(text)
+  renderer._draw_text = lambda *args, **kwargs: labels.append((args, kwargs))
   renderer._draw_text_with_stroke = renderer._draw_text
   monkeypatch.setattr(cluster_renderer.rl, "draw_circle_v", lambda *args: circles.append(args))
   state = _cluster_state(is_real_pv5=True, speed_limit_kph=50, speed_limit_source="v",
-                         posted_speed_limit_kph=50, cruise_kph=80., cruise_display_state="engaged",
+                         posted_speed_limit_kph=50, cruise_kph=max(80., (target or 0.) + 10.),
+                         cruise_display_state="engaged", driving_mode=3,
                          cruise_override_label="route", cruise_override_kph=30.,
                          cruise_override_color_mode=4, camera_target_kph=20., pv5_cruise_target_kph=target)
 
   renderer._draw_speed_block(state)
 
-  assert labels == expected
+  (mode_text, mode_x, mode_y, *_), mode_kwargs = labels[0]
+  assert mode_text == "driving_mode_normal" and mode_kwargs["anchor"] == "center"
+  assert [args[0] for args, _ in labels[1:]] == expected
+  if target is None:
+    assert (mode_x, mode_y) == (80, 232)
+  else:
+    assert (mode_x, mode_y) == (270, 224)
+    (_, x, y, font_size, _, _, stroke), kwargs = labels[1]
+    assert (x, y, kwargs.get("anchor", "left")) == (28, 224, "left")
+    assert 160 + 42 < y - font_size / 2 - stroke
+    assert y + font_size / 2 + stroke < 302 - 100 / 2 - 3
   assert [call[1] for call in circles] == [
     cluster_renderer.SPEED_LIMIT_SIGN_RADIUS,
     cluster_renderer.SPEED_LIMIT_SIGN_RADIUS - cluster_renderer.SPEED_LIMIT_SIGN_RING_WIDTH,

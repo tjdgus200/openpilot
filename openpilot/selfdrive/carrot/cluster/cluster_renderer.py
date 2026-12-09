@@ -381,6 +381,8 @@ SPEED_LIMIT_SIGN_CENTER_X = 80
 SPEED_LIMIT_SIGN_CENTER_Y = 160
 SPEED_LIMIT_SIGN_RADIUS = 42.0
 SPEED_LIMIT_SIGN_RING_WIDTH = 6.0
+BATTERY_SPEED_LEFT_X = 28
+PV5_BATTERY_CRUISE_TARGET_Y = 224
 CRUISE_OVERRIDE_APPLY_COLOR = (184, 112, 24)
 SYSTEM_PANEL_X = 1416
 SYSTEM_PANEL_Y = 118
@@ -8561,7 +8563,7 @@ class ClusterUiRenderer:
 
     def _draw_battery_speed(self, state: ClusterUiState, speed_text: str | None) -> None:
         # Reserve the last two rows for network and build status, even when panels swap.
-        x, speed_y, detail_y = 28, 302, 375
+        x, speed_y, detail_y = BATTERY_SPEED_LEFT_X, 302, 375
         size = 100 if speed_text is None or len(speed_text) < 3 else 88
         ink = (5, 9, 12)
         color = WHITE if speed_text is not None else self._current_theme().muted
@@ -8675,13 +8677,20 @@ class ClusterUiRenderer:
         display_speed_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
         speed_text = str(int(round(display_speed(clamp(display_speed_kph, 0.0, MAX_SPEED_KPH), self.is_metric))))
         battery_layout = getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY
+        pv5_battery_layout = battery_layout and state.is_real_pv5
+        override_kph = state.pv5_cruise_target_kph if pv5_battery_layout else state.cruise_override_kph
+        show_override = self._cruise_set_visible(state) and override_kph is not None
+
         if battery_layout:
             self._draw_battery_speed(state, speed_text)
         else:
             self._draw_classic_speed(state, speed_text)
             self._draw_speed_gear_badge(state)
         if battery_layout:
-            self._draw_driving_mode_indicator(state, center_x=80, center_y=232)
+            if pv5_battery_layout and show_override:
+                self._draw_driving_mode_indicator(state, center_x=270, center_y=PV5_BATTERY_CRUISE_TARGET_Y)
+            else:
+                self._draw_driving_mode_indicator(state, center_x=80, center_y=232)
             self._draw_ev_mode_indicator(state, center_x=288)
         else:
             self._draw_driving_mode_indicator(state)
@@ -8698,9 +8707,7 @@ class ClusterUiRenderer:
             if tpms_translated:
                 rl.rl_pop_matrix()
 
-        pv5_battery_layout = battery_layout and state.is_real_pv5
-        override_kph = state.pv5_cruise_target_kph if pv5_battery_layout else state.cruise_override_kph
-        if self._cruise_set_visible(state) and override_kph is not None:
+        if show_override:
             override_color = (
                 GREEN
                 if state.cruise_override_color_mode == 1
@@ -8716,7 +8723,8 @@ class ClusterUiRenderer:
             if pv5_battery_layout:
                 label = "목표" if self.language == CLUSTER_LANGUAGE_KO else "Target"
                 text, size = self._fit_alert_text(f"{label}: {override_text} {speed_unit(self.is_metric)}", 28, 177, 16)
-                self._draw_text_with_stroke(text, 315, 311, size, CRUISE_OVERRIDE_APPLY_COLOR, (5, 9, 12), 2, cache=True)
+                self._draw_text_with_stroke(text, BATTERY_SPEED_LEFT_X, PV5_BATTERY_CRUISE_TARGET_Y,
+                                            size, CRUISE_OVERRIDE_APPLY_COLOR, (5, 9, 12), 2, cache=True)
             elif battery_layout:
                 self._draw_battery_cruise_target(state, override_text, override_color)
             else:
