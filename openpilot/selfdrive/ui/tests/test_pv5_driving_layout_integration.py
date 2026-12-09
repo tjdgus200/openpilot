@@ -743,7 +743,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _driving_feedback=SimpleNamespace(warning=False, sample=lambda *_: SimpleNamespace(steer=.5)),
     _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=wheels.append),
     _plot_renderer=SimpleNamespace(paint=lambda *_: None),
-    _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_, **_kw: None, _draw_bleobd_badge=lambda *_: None,
+    _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_, **_kw: None,
     _draw_carrot_traffic_light=lambda *_: None,
   )
   renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)

@@ -99,7 +99,6 @@ def test_live_reenable_cadence_and_camera_recovery(monkeypatch, experimental):
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: SimpleNamespace(read=lambda **kw: None))
   monkeypatch.setattr(dm2d, 'time', clock)
   monkeypatch.setattr(dm2_cadence, 'time', clock)
   # Keep the real production ratekeeper and dispatcher; earlier policy tests
@@ -291,10 +290,6 @@ def test_disabled_driver_view_keeps_face_preview_without_enforcement(monkeypatch
                 selfdriveState=log.SelfdriveState.new_message(enabled=False),
                 driverStateV2=make_msg(True, distracted=True))
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -314,7 +309,6 @@ def test_disabled_driver_view_keeps_face_preview_without_enforcement(monkeypatch
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -384,10 +378,6 @@ def test_three_physical_cancel_presses_disable_for_current_session_at_any_gear_o
     state['carState'] = sample
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -407,7 +397,6 @@ def test_three_physical_cancel_presses_disable_for_current_session_at_any_gear_o
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -470,10 +459,6 @@ def test_automatic_cancel_echo_racing_between_socket_drains_is_not_counted(monke
     pending_request[0] = pressed
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -493,7 +478,6 @@ def test_automatic_cancel_echo_racing_between_socket_drains_is_not_counted(monke
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -558,10 +542,6 @@ def test_hyundai_openpilot_long_cancel_level_does_not_mask_physical_gesture(monk
       state['selfdriveState'] = log.SelfdriveState.new_message(enabled=False)
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -584,7 +564,6 @@ def test_hyundai_openpilot_long_cancel_level_does_not_mask_physical_gesture(monk
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -650,10 +629,6 @@ def test_replay_route_time_gap_resets_cancel_sequence(monkeypatch):
     sample.buttonEvents = [{'type': 'cancel', 'pressed': pressed}]
     return [SimpleNamespace(valid=True, logMonoTime=int(current_time[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -674,7 +649,6 @@ def test_replay_route_time_gap_resets_cancel_sequence(monkeypatch):
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'Ratekeeper', lambda *a, **kw: Rate())
   with pytest.raises(Done):
     dm2d.run_dm2(params, experimental=False)
@@ -725,10 +699,6 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
                 selfdriveState=log.SelfdriveState.new_message(enabled=True),
                 radarState=log.RadarState.new_message(), modelV2=log.ModelDataV2.new_message())
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -756,7 +726,6 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'new_driver_monitor', factory)
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
@@ -769,8 +738,7 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
 
 
 @pytest.mark.parametrize('experimental', [False, True])
-@pytest.mark.parametrize('source', ['bt', 'touch'])
-def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, experimental, source):
+def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, experimental):
   clock, packets = [100.0], []
 
   class Params:
@@ -787,9 +755,8 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
     def update(self, _):
       clock[0] += .05
       self.logMonoTime['driverStateV2'] = int(clock[0] * 1e9)
-      if source == 'touch':
-        self['carState'].steeringTouch = {'available': True, 'valid': True, 'touched': clock[0] >= 103,
-                                         'sampleMonoTime': int(clock[0] * 1e9)}
+      self['carState'].steeringTouch = {'available': True, 'valid': True, 'touched': clock[0] >= 103,
+                                       'sampleMonoTime': int(clock[0] * 1e9)}
 
     def all_checks(self, _):
       return True
@@ -804,15 +771,6 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
                 selfdriveState=log.SelfdriveState.new_message(enabled=True), modelV2=model.as_reader(),
                 radarState=log.RadarState.new_message(), liveCalibration=log.LiveCalibrationData.new_message(rpyCalib=[0., 0., 0.]),
                 driverStateV2=make_msg(True, distracted=True))
-
-  class Bluetooth:
-    sent = False
-
-    def read(self, allowed, now):
-      if source == 'bt' and allowed and not self.sent and now >= 103:
-        self.sent = True
-        return 'none'  # an unmapped real BT button still counts
-      return None
 
   class Done(Exception):
     pass
@@ -833,7 +791,6 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):

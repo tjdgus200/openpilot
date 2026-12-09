@@ -13,7 +13,6 @@ from openpilot.selfdrive.carrot.deceleration_source import (
 # from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar # 아이콘에 토크 적용: 토크바 미사용
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -179,7 +178,6 @@ class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
     self._overlay = OverlayLayer(1)
-    self._obd_debug = ObdDebugOverlay()
     self._driving_feedback = Pv5DrivingFeedbackOverlay(compact=True)
     self._overlay_state = None
     self._traffic_light_info = None
@@ -311,9 +309,6 @@ class HudRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
-    if self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
-      self._driving_feedback.popup_slide.reset()
-      return
     state = self._overlay_state
     key = (state.key if state else None, self._traffic_light_info, self._can_draw_top_icons, self._show_wheel_critical,
            self.large_feedback_visible())
@@ -338,19 +333,6 @@ class HudRenderer(Widget):
     self._draw_steering_wheel(rect)
 
     self._draw_egpu_badge(rect)
-    self._draw_bleobd_badge(rect)
-
-  def _draw_bleobd_badge(self, rect: rl.Rectangle) -> None:
-    if not getattr(ui_state, 'bleobd_receiving', False):
-      return
-    size = measure_text_cached(self._font_semi_bold, 'BLEOBD', 22)
-    width = size.x + 20
-    badge = rl.Rectangle(rect.x + rect.width - width - 24, rect.y + 56, width, size.y + 10)
-    color = rl.Color(0, 255, 0, 230)
-    rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
-    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2, color)
-    rl.draw_text_ex(self._font_semi_bold, 'BLEOBD', rl.Vector2(badge.x + 10, badge.y + 5), 22, 0, color)
-
 
   def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a

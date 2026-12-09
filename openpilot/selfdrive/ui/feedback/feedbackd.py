@@ -2,6 +2,8 @@
 import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 
+FEEDBACK_MAX_DURATION = 10.0  # Shared with the audio-feedback countdown alert.
+
 
 def main():
   pm = messaging.PubMaster(['userBookmark', 'audioFeedback'])

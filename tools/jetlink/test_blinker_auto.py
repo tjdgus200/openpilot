@@ -10,86 +10,43 @@ from blink_protocol import wire_record
 from test_blinker import setup, packet
 
 
-def update(p, t=10., mode=1, commands=(), **kw):
-  values = dict(now=t, mode=mode, ok=True, commands=commands, speed=0., angle=0., gear='drive', remote=True)
+def update(p, t=10., mode=1, **kw):
+  values = dict(now=t, mode=mode, ok=True, gear='drive')
   values.update(kw)
   return p.update(**values)
-
-
-def event(t=10., direction='left', ident='a'):
-  return dict(id=ident, time=t, direction=direction)
-
-
-@pytest.mark.parametrize('mode,speed,held', [(0,0,False),(1,0,True),(1,5/3.6,True),(2,0,True),(1,6/3.6,False)])
-def test_manual_threshold_and_mode(mode,speed,held):
-  taps, hold = update(Policy(), mode=mode, speed=speed, commands=[event()])
-  assert bool(hold) == held
-  assert bool(taps) != held
-
-
-def test_manual_hold_survives_departure_then_completes_turn():
-  p = Policy()
-  update(p, commands=[event()])
-  assert update(p,t=11,speed=3)[1]
-  assert update(p,t=12,speed=3,angle=40)[1]
-  assert update(p,t=13,speed=3,angle=5)[1]
-  assert update(p,t=13.41,speed=3,angle=5)[1] is None
-
-
-def test_wrong_direction_steering_does_not_complete_selected_turn():
-  p = Policy()
-  update(p,commands=[event()])
-  update(p,t=11,speed=3,angle=-60)
-  update(p,t=12,speed=3,angle=0)
-  assert update(p,t=13,speed=3)[1]
-
-
-def test_same_button_cancels_opposite_switches_and_duplicates_do_nothing():
-  p = Policy()
-  _, first = update(p,commands=[event()])
-  assert update(p,t=10.1,commands=[event()])[1]['id'] == first['id']
-  assert update(p,t=10.2,commands=[event(10.2,'right','b')])[1]['direction'] == 'right'
-  assert update(p,t=10.3,commands=[event(10.3,'right','c')])[1] is None
-
-
-@pytest.mark.parametrize('kw', [dict(ok=False),dict(mode=0),dict(remote=False),dict(gear='reverse'),dict(angle=float('nan')),dict(t=311)])
-def test_manual_hold_cancel_paths(kw):
-  p=Policy()
-  update(p,commands=[event()])
-  assert update(p,**kw)[1] is None
 
 
 @pytest.mark.parametrize('kind,mode,allowed',[('turn',1,True),('turn',2,True),('lane',1,False),('lane',2,True)])
 def test_automatic_modes_and_end(kind,mode,allowed):
   p=Policy()
   update(p,mode=mode)
-  assert bool(update(p,t=11,mode=mode,automatic=(kind,'left'))[1]) == allowed
+  assert bool(update(p,t=11,mode=mode,automatic=(kind,'left'))) == allowed
   if allowed:
-    assert update(p,t=12,mode=mode,automatic=(kind,'left'))[1]
-  assert update(p,t=13,mode=mode)[1] is None
+    assert update(p,t=12,mode=mode,automatic=(kind,'left'))
+  assert update(p,t=13,mode=mode) is None
 
 
 def test_no_join_at_startup_setting_change_or_after_stale_model():
   p=Policy()
-  assert update(p,automatic=('turn','left'))[1] is None
-  assert update(p,t=11,mode=2,automatic=('turn','left'))[1] is None
+  assert update(p,automatic=('turn','left')) is None
+  assert update(p,t=11,mode=2,automatic=('turn','left')) is None
   update(p,t=12,mode=2)
-  assert update(p,t=13,mode=2,automatic=('turn','left'))[1]
-  assert update(p,t=14,mode=2,auto_valid=False)[1] is None
-  assert update(p,t=15,mode=2,automatic=('turn','left'))[1] is None
+  assert update(p,t=13,mode=2,automatic=('turn','left'))
+  assert update(p,t=14,mode=2,auto_valid=False) is None
+  assert update(p,t=15,mode=2,automatic=('turn','left')) is None
   update(p,t=16,mode=2)
-  assert update(p,t=17,mode=2,automatic=('turn','left'))[1]
+  assert update(p,t=17,mode=2,automatic=('turn','left'))
 
 
-def test_manual_cancel_suppresses_current_automatic_episode():
-  p=Policy()
-  update(p)
-  update(p,t=11,automatic=('turn','left'))
-  assert update(p,t=12,commands=[event(12)],automatic=('turn','left'))[1] is None
-  assert update(p,t=13,automatic=('turn','left'))[1] is None
-  update(p,t=14)
-  assert update(p,t=15,automatic=('turn','left'))[1]
-
+def test_driver_override_does_not_restart_the_same_automatic_turn():
+  policy = Policy()
+  update(policy)
+  active_turn = ('turn', 'left')
+  assert update(policy, t=11, automatic=active_turn)
+  assert policy.acknowledged(11.1, None, driver_override=True) is None
+  assert update(policy, t=12, automatic=active_turn) is None
+  assert update(policy, t=13) is None
+  assert update(policy, t=14, automatic=active_turn)
 
 
 def test_reverse_waits_for_actual_idle_and_keeps_only_latest(tmp_path):
@@ -140,7 +97,7 @@ def test_only_one_touch_can_is_sent_for_a_continuing_hold(tmp_path):
 def test_native_hold_reader_clears_stale_and_preserves_unrelated_vehicles(tmp_path):
   import json
   from types import SimpleNamespace
-  from openpilot.selfdrive.carrot.bluetooth.physical import HoldReader,FINGERPRINT
+  from openpilot.common.physical_indicator import HoldReader,FINGERPRINT
   path=tmp_path/'lease.json'
   params=SimpleNamespace(get_int=lambda _:1)
   reader=HoldReader(FINGERPRINT,params,path)
@@ -155,18 +112,19 @@ def test_native_hold_reader_clears_stale_and_preserves_unrelated_vehicles(tmp_pa
 
 @pytest.mark.parametrize('value',[{}, {'stamp':float('nan')}, {'stamp':12}, {'stamp':10,'fingerprint':'other','mode':1,'direction':'left'}])
 def test_invalid_native_hold_lease_never_sets_hold(value):
-  from openpilot.selfdrive.carrot.bluetooth.physical import lease_value
+  from openpilot.common.physical_indicator import lease_value
   assert lease_value(value,10.1)==0
 
 
 def test_unaccepted_start_expires_without_becoming_invisible_toggle():
   p=Policy()
-  update(p,commands=[event()])
-  assert p.acknowledged(13.9,None)
-  assert p.acknowledged(14.01,None) is None
-  assert update(p,t=15,commands=[event(15,'left','next')])[1]
-  held=p.hold
-  assert p.acknowledged(20,held['id'])
+  update(p)
+  update(p,t=11,automatic=('turn','left'))
+  assert p.acknowledged(14.9,None)
+  assert p.acknowledged(15.01,None) is None
+  update(p,t=16)
+  held=update(p,t=17,automatic=('turn','left'))
+  assert p.acknowledged(18,held['id'])
   assert p.acknowledged(20,held['id'],driver_override=True) is None
 
 
@@ -176,7 +134,7 @@ def test_audio_cue_holds_through_stop_and_desire_end_until_physical_turn(directi
   a,p=AutomaticSignals(),Policy()
   def step(t,cue=0.,atc_type='none',turn='none',speed=0.,angle=0.,heading=0.):
     auto=a.update(t,1,True,cue,direction,atc_type,turn,speed=speed,angle=angle,heading=heading)
-    return update(p,t=t,automatic=auto)[1]
+    return update(p,t=t,automatic=auto)
   assert step(10) is None
   first=step(11,11,'turn '+direction)
   assert first and first['direction']==direction
@@ -219,23 +177,12 @@ def test_audio_cue_cancel_before_entry_and_stale_recovery():
   assert a.update(12.2,1,True,12.,'left','turn left','turnLeft') is None
 
 
-def test_audio_cue_same_button_cancel_does_not_restart_on_turn_entry():
-  from blink_policy import AutomaticSignals
-  a,p=AutomaticSignals(),Policy()
-  a.update(10,1,True,0.,'none','none','none');update(p)
-  auto=a.update(11,1,True,11.,'left','turn left','none')
-  assert update(p,t=11,automatic=auto)[1]
-  assert update(p,t=11.1,automatic=auto,commands=[event(11.1)])[1] is None
-  auto=a.update(12,1,True,11.,'left','turn left','turnLeft')
-  assert update(p,t=12,automatic=auto)[1] is None
-
-
 def test_mode_two_lane_start_still_waits_and_does_not_join_on_setting_change():
   from blink_policy import AutomaticSignals
   a,p=AutomaticSignals(),Policy()
   def step(t,mode,lane=None):
     auto=a.update(t,mode,True,0.,'none','fork left','none',lane)
-    return update(p,t=t,mode=mode,automatic=auto)[1]
+    return update(p,t=t,mode=mode,automatic=auto)
   assert step(10,1) is None
   assert step(11,1,'left') is None
   assert step(12,2,'left') is None
@@ -288,7 +235,6 @@ def test_actual_source_loop_starts_from_audio_cue_before_model_turn(monkeypatch)
   from contextlib import nullcontext
   from types import SimpleNamespace as NS
   from test_blinker import Vehicle
-  from openpilot.selfdrive.carrot.bluetooth import model
   clock,sent=[10.],[]
   sm=Vehicle()
   sm['modelV2']=NS(meta=NS(desire='none',autoTurnSignal='none',autoTurnSignalLaneChange=False))
@@ -319,9 +265,8 @@ def test_actual_source_loop_starts_from_audio_cue_before_model_turn(monkeypatch)
   monkeypatch.setattr(source.select,'select',lambda *a:([sock] if len(sent)==13 else [],[],[]))
   monkeypatch.setattr(source.time,'monotonic',lambda:clock[0])
   monkeypatch.setattr(source.time,'sleep',lambda _:None)
-  monkeypatch.setattr(model,'read_json',lambda *a:{})
-  monkeypatch.setattr(model,'config',dict)
-  monkeypatch.setattr(model,'atomic_json',lambda *a:None)
+  monkeypatch.setattr(source,'read_json',lambda *a:{})
+  monkeypatch.setattr(source,'atomic_json',lambda *a:None)
   source.main(0)
   assert sent[0]['hold'] is None
   assert sent[1]['hold']['source']=='turn' and sent[1]['hold']['direction']=='left'

@@ -230,7 +230,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
 
   def test_process_set_stops_cold_dependencies_and_keeps_park_safety_sources(self):
     cold_processes = {'camerad', 'encoderd', 'loggerd', 'modeld', 'locationd', 'plannerd', 'dmonitoringmodeld',
-                      'feedbackd', 'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'carrot_bluetooth', 'cweb_push'}
+                      'feedbackd', 'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'cweb_push'}
     park_sources = {'card', 'controlsd', 'selfdrived', 'pandad', 'hardwared', 'ui', 'soundd', 'beep', 'jetlinkd',
                     'sensord', 'dmonitoringd', 'carrot_server', 'manage_athenad'}
     self.assertLessEqual(cold_processes, PARK_TELEMETRY_STOP)

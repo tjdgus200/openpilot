@@ -179,10 +179,9 @@ def test_automatic_lane_change_cannot_start_without_matching_lamp_confirmation(s
 
 
 @pytest.mark.parametrize("direction", [1, 2])
-@pytest.mark.parametrize("source", ["app", "bluetooth"])
 @pytest.mark.parametrize("wait", ["delay", "bsd", "torque"])
 @pytest.mark.parametrize("template_period", [20, 40], ids=["1s", "2s"])
-def test_single_app_action_waits_then_emits_through_all_lane_phases_with_native_safety(setup, direction, source, wait,
+def test_single_app_action_waits_then_emits_through_all_lane_phases_with_native_safety(setup, direction, wait,
                                                                                    template_period):
   from opendbc.can import CANPacker
   from opendbc.car.structs import CarParams
@@ -192,9 +191,6 @@ def test_single_app_action_waits_then_emits_through_all_lane_phases_with_native_
   from openpilot.selfdrive.car.tesla_turn_signals import BODY, FRONT, UI, TeslaTurnSignals
 
   app_request(setup, direction)
-  if source == "bluetooth":
-    setup.carrot_man.carrotCmd = ""
-    setup.helper.bluetooth_commands.read.side_effect = ["laneLeft" if direction == 1 else "laneRight"] + [None] * 199
   h = setup.helper
   side = h.left if direction == 1 else h.right
   h.laneChangeDelay = 1.5 if wait == "delay" else 0.

@@ -1,11 +1,36 @@
-"""Fresh opt-in hold lease for the existing Hyundai 0x1EA indicator fields."""
+"""Shared feedback files for automatic physical indicators and the native hold lease."""
 import json
 import math
+import os
 import time
 from pathlib import Path
+import uuid
 
-HOLD_PATH = Path('/dev/shm/carrot-bluetooth/physical-hold.json')
+_RUNTIME = Path('/dev/shm/carrot-indicator')
+HOLD_PATH = _RUNTIME / 'physical-hold.json'
+BOUNDARY_PATH = _RUNTIME / 'boundary-indicator.json'
 FINGERPRINT = 'HYUNDAI_IONIQ_5_PE'
+
+
+def read_json(path, default=None):
+  try:
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+  except (OSError, ValueError):
+    return default
+
+
+def atomic_json(path, value):
+  path = Path(path)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+  try:
+    with temporary.open('x', encoding='utf-8') as f:
+      os.chmod(temporary, 0o600)
+      json.dump(value, f, ensure_ascii=False)
+      f.flush()
+    os.replace(temporary, path)
+  finally:
+    temporary.unlink(missing_ok=True)
 
 
 def lease_value(value, now):

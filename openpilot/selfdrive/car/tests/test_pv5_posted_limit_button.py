@@ -18,7 +18,6 @@ class CruiseHarness:
     self.helper = cruise.VCruiseCarrot(car.CarParams.new_message(
       carFingerprint=fingerprint, pcmCruise=pcm, openpilotLongitudinalControl=not pcm, passive=passive,
     ))
-    self.helper.bluetooth_commands = SimpleNamespace(read=lambda **_: None)
     self.helper.v_cruise_kph = self.helper.v_cruise_cluster_kph = set_speed
     self.helper.enabled_last = self.helper.cruise_state_available_last = True
     self.helper._gas_pressed_count = self.helper._brake_pressed_count = -10
@@ -152,10 +151,3 @@ def test_unqualified_or_unowned_press_keeps_existing_repeat_timing(monkeypatch, 
   for ms in range(10, 400, 10):
     assert inputs.tick(ms, button) == 80
   assert inputs.tick(400, button) == 90
-
-
-def test_bluetooth_long_never_uses_posted_limit(monkeypatch):
-  inputs = CruiseHarness(monkeypatch)
-  inputs.helper.bluetooth_commands = SimpleNamespace(read=lambda allowed: "accelCruiseLong" if allowed else None)
-  assert inputs.tick(0, "unknown") == 90
-  assert inputs.helper._posted_limit_hold is None

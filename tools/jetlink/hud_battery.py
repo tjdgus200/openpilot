@@ -4,8 +4,6 @@ PV5 cell voltages, module temperatures, their derived statistics, pack power,
 displayed 0x235 SOC and the owner's raw coolant candidate use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
-A separately configured BLE reader supplies a bounded RAM snapshot; this HUD
-worker itself never opens Bluetooth or issues diagnostic requests.
 """
 import json
 from pathlib import Path
@@ -426,14 +424,6 @@ class BatteryPublisher:
         self.messaging = None
         self.profile_bytes = None
         self.slow_metrics = {}
-        self.ble_record = None
-        self.ble_enabled = False
-        self.ble_identity = None
-        self.next_ble_read = 0.0
-        self.ble_cache_identity = None
-        self.ble_metrics = {}
-        self.ble_cells = {}
-        self.ble_unverified = set()
 
     def close(self, *, keep_can=False):
         if not keep_can:
@@ -444,67 +434,6 @@ class BatteryPublisher:
         self.vehicle = None
         self.next_profile = self.next_report = self.next_power_report = 0.0
         self.slow_metrics = {}
-        self.ble_record = None
-        self.ble_enabled = False
-        self.ble_identity = None
-        self.next_ble_read = 0.0
-        self.ble_cache_identity = None
-        self.ble_metrics = {}
-        self.ble_cells = {}
-        self.ble_unverified = set()
-
-    def ble_packet(self, record, identity, now):
-        """One bounded last-good value per field, scoped to the enrolled config."""
-        from openpilot.selfdrive.carrot.obd_battery import CELL_BLOCKS, snapshot_packet
-        if identity is None or identity != self.ble_cache_identity:
-            self.ble_metrics.clear()
-            self.ble_cells.clear()
-            self.ble_unverified.clear()
-            self.ble_cache_identity = identity
-        packet = snapshot_packet(record, now, identity)
-        pending = packet.get('unverified_fields', ())
-        for name, item in packet['fields'].items():
-            stamp = packet['sampled_at'] - item['age_s']
-            if name == 'cell_voltages_v':
-                ages = item.get('page_ages_s', [item['age_s']] * len(CELL_BLOCKS))
-                start = 0
-                for index, (_, count) in enumerate(CELL_BLOCKS):
-                    if ages[index] is not None:
-                        page_stamp = packet['sampled_at'] - ages[index]
-                        previous = self.ble_cells.get(index)
-                        if previous is None or page_stamp > previous[1]:
-                            self.ble_cells[index] = tuple(item['value'][start:start+count]), page_stamp
-                    start += count
-                self.ble_unverified.discard(name)
-                if name in pending:
-                    self.ble_unverified.add(name)
-                continue
-            previous = self.ble_metrics.get(name)
-            if previous is None or stamp > previous[1]:
-                value = tuple(item['value']) if name in ARRAYS else item['value']
-                self.ble_metrics[name] = value, stamp
-                self.ble_unverified.discard(name)
-                if name in pending:
-                    self.ble_unverified.add(name)
-        # Four fixed page caches, with independent original ages. A new page
-        # never revives an old page; all valid slots use the oldest retained age
-        # on the unchanged HUD wire, so older receivers also expire safely.
-        self.ble_cells = {index: page for index, page in self.ble_cells.items()
-                          if 0 <= now - page[1] <= field_max_age_s('cell_voltages_v')}
-        if self.ble_cells:
-            cells = []
-            for index, (_, count) in enumerate(CELL_BLOCKS):
-                page = self.ble_cells.get(index)
-                cells.extend(page[0] if page is not None else (None,) * count)
-            self.ble_metrics['cell_voltages_v'] = tuple(cells), min(page[1] for page in self.ble_cells.values())
-        else:
-            self.ble_metrics.pop('cell_voltages_v', None)
-        # Reconnect/setup/status writes never renew an observation. No history,
-        # disk persistence, BLE operations or additional thread in this worker.
-        self.ble_metrics = {name: item for name, item in self.ble_metrics.items()
-                            if 0 <= now - item[1] <= field_max_age_s(name)}
-        self.ble_unverified.intersection_update(self.ble_metrics)
-        return packet_from_metrics(self.ble_metrics, now, packet['status'], unverified=self.ble_unverified)
 
     def _open_can(self):
         if self._can_connection is None:
@@ -551,7 +480,7 @@ class BatteryPublisher:
                     observed['max_temp_c'] = {**item, 'value': max(values)}
                     observed['min_temp_c'] = {**item, 'value': min(values)}
         # Only native CAN supplies these fields on screen 8. An absent or
-        # expired broadcast must not bring a BLE or UDS sample back into view.
+        # expired broadcast must not bring a UDS sample back into view.
         # Rebase the base report ages to the same clock as the CAN fields.
         # Each HUD tick can carry the latest passive samples at their native cadence.
         elapsed = now - report['sampled_at']
@@ -598,37 +527,6 @@ class BatteryPublisher:
             self.sweeps = None
         elif self.sweeps is None:
             self.sweeps = BatterySweeps(clock() if clock is not None else now)
-        # Bounded RAM read at 2 Hz; no Bluetooth, subprocess or vehicle requests
-        # on the USB HUD worker. BLE connection/response waits run elsewhere.
-        from openpilot.selfdrive.carrot.obd_battery import CONFIG, SNAPSHOT, config_id, configuration, read_json
-        if now >= self.next_ble_read:
-            self.next_ble_read = now + POWER_INTERVAL_S
-            self.ble_enabled = vehicle == 'KIA_PV5' and CONFIG.is_file()
-            self.ble_record = None
-            self.ble_identity = None
-            if self.ble_enabled:
-                try:
-                    self.ble_identity = config_id(configuration(read_json(CONFIG)))
-                    self.ble_record = read_json(SNAPSHOT)
-                except (OSError, ValueError, TypeError):
-                    pass
-        if self.ble_enabled:
-            # Compare against the post-read clock. Neither a newly published
-            # snapshot nor a just-expired field may use the earlier IO time.
-            self.decoder = None
-            self.report = None
-            self.slow_metrics.clear()
-            if self.sweeps is not None:
-                now = self._drain_can(now, clock)
-            else:
-                self.socket = self.messaging = None
-                if clock is not None:
-                    now = clock()
-            return self._with_can_battery(self.ble_packet(self.ble_record, self.ble_identity, now), now)
-        self.ble_metrics.clear()
-        self.ble_cells.clear()
-        self.ble_unverified.clear()
-        self.ble_cache_identity = None
         if now >= self.next_profile:
             self.next_profile = now + 5.0
             try:
@@ -684,7 +582,7 @@ class BatteryPublisher:
         return packet if 'can_estimates' in packet else None
 
     def parked_can(self, now, *, clock):
-        """Keep the existing passive CAN sweep running with no BLE/profile work."""
+        """Keep the existing passive CAN sweep running with no profile work."""
         if self.vehicle != 'KIA_PV5' or self.sweeps is None or self.sweeps.power_only:
             self.close(keep_can=True)
             self.vehicle = 'KIA_PV5'

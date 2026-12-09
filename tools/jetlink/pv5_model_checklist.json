@@ -57,14 +57,14 @@
       ]
     },
     "battery_and_ble": {
-      "preserve": "108 voltage channels, 15 temperatures, progressive heatmaps, trip SOC, zero-speed/P/charging view and per-field TTL; sequential BLE requests and recovery.",
+      "preserve": "Receive-only PV5 CAN supplies 108 cell voltages and 15 module temperatures. Preserve heatmaps, trip SOC, parked charging views, source timestamps and per-field expiry when external accessories are absent.",
       "tests": [
         "tools/jetlink/test_hud_battery.py",
         "tools/jetlink/test_battery_heatmap.py",
         "tools/jetlink/test_battery_retention.py",
         "tools/jetlink/test_stationary_battery.py",
-        "tools/jetlink/test_obd_priority.py",
-        "tools/jetlink/test_obd_resync.py"
+        "tools/jetlink/test_hud_can_cells.py",
+        "tools/jetlink/test_charge_session.py"
       ]
     },
     "resources_and_state": {

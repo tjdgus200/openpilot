@@ -43,16 +43,6 @@ class MemoryParams:
     self.values[key] = bool(value)
 
 
-class MemoryReader:
-  def __init__(self, *args, **kwargs):
-    self.action = None
-    self.is_repeat = False
-
-  def read(self, *, allowed):
-    value, self.action = self.action, None
-    return value if allowed else None
-
-
 class SubMaster(dict):
   def __init__(self, cs, *, speed=250, source="road"):
     event = log.Event.new_message()
@@ -83,7 +73,6 @@ def make_cs(speed=75., *, enabled=False, cluster=None):
 @pytest.fixture
 def full_helper(monkeypatch):
   monkeypatch.setattr(cruise, "Params", MemoryParams)
-  monkeypatch.setattr(cruise, "CommandReader", MemoryReader)
   value = cruise.VCruiseCarrot(make_cp())
   value.v_cruise_kph = value.v_cruise_cluster_kph = 83.
   value.cruise_state_available_last = True
@@ -156,18 +145,6 @@ def test_first_set_after_disabled_unset_zero_is_observed(full_helper):
   cs.cruiseState.enabled = True
   assert step(full_helper, cs) == pytest.approx(60.)
   assert full_helper.v_cruise_cluster_kph == pytest.approx(61.)
-
-
-def test_real_bluetooth_button_wins_over_same_frame_pcm_and_stable_followup(full_helper):
-  cs = make_cs(enabled=True)
-  step(full_helper, cs)
-  cs.cruiseState.speed = 74 / 3.6
-  full_helper.bluetooth_commands.action = "decelCruise"
-  assert step(full_helper, cs) == 82.
-  assert step(full_helper, cs) == 82.
-  cs.cruiseState.speed = 73 / 3.6
-  assert step(full_helper, cs) == pytest.approx(73.)
-  assert not cs.buttonEvents
 
 
 def test_direct_carrot_speed_command_wins_and_refreshes_pcm_baseline(full_helper):

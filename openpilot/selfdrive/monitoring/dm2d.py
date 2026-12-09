@@ -10,7 +10,6 @@ from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_DMON, Ratekeeper, config_realtime_process
 from openpilot.selfdrive.monitoring.config import experimental_mode
-from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
 from openpilot.selfdrive.monitoring.dm2 import DriverMonitoring2
 from openpilot.selfdrive.monitoring.dm2_cadence import DmRatekeeper
 from openpilot.selfdrive.monitoring.dm2_context import (AutomaticCancelFilter, CameraAvailability, CancelPressSequence,
@@ -221,7 +220,6 @@ def run_dm2(params, experimental, initial_car_params=None):
   cancel_sequence = CancelPressSequence()
   automatic_cancel = AutomaticCancelFilter()
   filter_automatic_cancel = cancel_echo_filter_required(initial_car_params)
-  bluetooth = CommandReader('attention')
   camera_health = CameraAvailability()
   touch_evidence = SteeringTouchEvidence()
   rk = Ratekeeper(int(1 / DT_DMON), print_delay_threshold=None) if replay else DmRatekeeper(DT_DMON)
@@ -259,8 +257,6 @@ def run_dm2(params, experimental, initial_car_params=None):
         last_deep_wake_ns = stamp_ns
         input_sock = messaging.sub_sock('carState', conflate=False)
         control_sock = messaging.sub_sock('carControl', conflate=False)
-        # Exclude Bluetooth events created during standby as well.
-        bluetooth = CommandReader('attention')
         last_fresh_car_state = -math.inf
       if pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns):
         parked_previous = True
@@ -365,10 +361,6 @@ def run_dm2(params, experimental, initial_car_params=None):
     if now - last_fresh_car_state >= INPUT_FRESHNESS_SECONDS:
       cancel_sequence.reset_input_stream()
       automatic_cancel.reset_input_stream()
-    bt_action = bluetooth.read(allowed=valid and monitoring_enabled, now=now)
-    if bt_action is not None:
-      response = True
-      inputs.last_response = now
     if not monitoring_enabled:
       camera_ok = False
       if demo_mode:

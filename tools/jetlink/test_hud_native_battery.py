@@ -217,7 +217,6 @@ class TestNativeBatteryFields(unittest.TestCase):
     def test_standard_screen_8_snapshot_carries_thermal_estimates(self):
         publisher = self.publisher
         publisher.vehicle = 'KIA_PV5'
-        publisher.next_ble_read = 101.
         samples = iter((event(100.125, compressor_frame(4007), pack_heater_frame(43)),))
         publisher.messaging = type('Messaging', (), {'recv_one_or_none': lambda *args: next(samples, None)})()
         publisher.socket = object()

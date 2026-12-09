@@ -10,7 +10,6 @@ from openpilot.selfdrive.controls.lib import desire_helper
 @pytest.fixture
 def scenario(monkeypatch):
   monkeypatch.setattr(desire_helper, 'Params', Mock())
-  monkeypatch.setattr(desire_helper, 'CommandReader', lambda _scope: SimpleNamespace(read=lambda **kwargs: None))
 
   def setup(side, mode, raw, *, obstacle=None, torque=False, pv5=False):
     helper = desire_helper.DesireHelper()

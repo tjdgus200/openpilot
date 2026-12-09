@@ -165,7 +165,6 @@ def test_dispatcher_publishes_parked_release(monkeypatch, experimental, camera):
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **k: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **k: [], raising=False)
   monkeypatch.setattr(dm2d, 'DriverMonitoring2', lambda **k: dm)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: SimpleNamespace(read=lambda **k: None))
   monkeypatch.setattr(dm2d, 'CameraAvailability', lambda: SimpleNamespace(update=lambda *a: camera))
   monkeypatch.setattr(dm2d, 'camera_sample_usable', lambda *a, **k: camera)
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])

@@ -107,7 +107,6 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
     set_experimental=Mock(),
   )
   monitor_factory = Mock(return_value=monitor)
-  bluetooth_factory = Mock(side_effect=lambda *_: SimpleNamespace(read=lambda **_: None))
   params = SimpleNamespace(get_bool=lambda key: enabled and key == 'DriverMonitoringEnabled',
                            get_int=lambda _: 0)
 
@@ -122,7 +121,6 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', sub_sock, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
   monkeypatch.setattr(dm2d, 'new_driver_monitor', monitor_factory)
-  monkeypatch.setattr(dm2d, 'CommandReader', bluetooth_factory)
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda _: Rate())
   monkeypatch.setattr(dm2d, 'camera_sample_usable', lambda *_, **__: True)
   monkeypatch.setattr(dm2d, 'parked_reset_eligible', lambda *_, **__: False)
@@ -137,7 +135,6 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
   assert [service for service, _ in socket_refs] == ['carState', 'carControl'] * 2
   assert [tick for tick in resets if tick <= 3] == [1]
   monitor_factory.assert_called_once()
-  assert bluetooth_factory.call_count == 2
 
   wake_packet = published[1][2]
   assert wake_packet['cameraFrameMonoTime'] == 0

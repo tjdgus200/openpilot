@@ -15,10 +15,8 @@ class TestDesireHelperStalkRequest:
   """Turn-signal lever presses (carState.*BlinkerStalkCount) as explicit next-lane-change requests."""
 
   def setup_method(self):
-    # These FSM tests must not read workstation/device settings or Bluetooth IO.
-    with patch('openpilot.selfdrive.controls.lib.desire_helper.Params'), \
-         patch('openpilot.selfdrive.controls.lib.desire_helper.CommandReader') as reader:
-      reader.return_value.read.return_value = None
+    # These FSM tests must not read workstation/device settings.
+    with patch('openpilot.selfdrive.controls.lib.desire_helper.Params'):
       self.helper = DesireHelper()
     self.helper._update_params_periodic = lambda: None
     self.helper._process_sides = lambda car, model, radar, pv5_lane_codes=None: None

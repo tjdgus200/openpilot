@@ -640,7 +640,6 @@ def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, re
   renderer._show_plot_mode = 6
   renderer._font_display = object()
   renderer._font_semi_bold = object()
-  renderer._obd_debug = SimpleNamespace(draw=lambda *args: None)
   renderer._overlay_state = None
   renderer._clean_layout = None
   renderer._blink_timer = renderer._disp_timer = 0
@@ -677,7 +676,6 @@ def test_info_bar_only_keeps_popup_and_indicator_above_the_bar(hud_module, monke
   calls = []
   renderer._clean_layout = SimpleNamespace(info_bar_only=True)
   renderer._font_display = renderer._font_semi_bold = None
-  renderer._obd_debug = SimpleNamespace(draw=lambda *args: pytest.fail("OBD diagnostics replaced the bar"))
   renderer._plot_renderer = SimpleNamespace(update=lambda mode: calls.append(("plot", mode)))
   renderer._refresh_hud_params = lambda now: None
   renderer._draw_clean_layout = lambda rect, now: calls.append("bar")

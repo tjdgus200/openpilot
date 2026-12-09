@@ -4,7 +4,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from openpilot.common import pv5_charge_display as charge
-from openpilot.selfdrive.carrot.obd_battery import charge_candidate, charge_port_candidate, charge_port_observation
 
 STEP = 200_000_000
 
@@ -81,27 +80,3 @@ def test_display_requires_fresh_disabled_stationary_pv5(monkeypatch):
     setattr(obj, key, old)
   monkeypatch.setattr(charge, 'charge_hardware_supported', lambda: False)
   assert not charge.charge_display_parked(sm, 2_000_000_000, cp)
-
-
-@pytest.mark.parametrize(('flags', 'port', 'active'), [
-  (0x00, None, 'off'), (0x20, 'ac', 'off'), (0x40, 'dc', 'off'), (0x60, None, 'off'),
-  (0x80, None, None), (0xA0, 'ac', 'ac'), (0xC0, 'dc', 'dc'), (0xE0, None, None),
-])
-def test_obd_port_is_independent_of_charging_active(flags, port, active):
-  payload = bytearray(62)
-  payload[:3] = b'\x62\x01\x01'
-  payload[12] = flags
-  assert charge_port_candidate(payload) == port
-  assert charge_candidate(payload).get('charge_mode') == active
-
-
-def test_obd_port_requires_live_snapshot_provenance():
-  record = {'version': 1, 'config_id': 'local', 'state': 'receiving', 'updated': 3.8,
-            'candidates': {'charge_port_candidate': 'ac'}, 'field_times': {'charge_port_candidate': 3.0}}
-  assert charge_port_observation(record, 5., 'local') == 'ac'
-  assert charge_port_observation(record, 5.001, 'local') is None
-  assert charge_port_observation(record, 3.7, 'local') is None
-  assert charge_port_observation(record, 4., 'other') is None
-  assert charge_port_observation(record | {'state': 'disabled'}, 4., 'local') is None
-  assert charge_port_observation(record | {'field_times': {}}, 4., 'local') is None
-  assert charge_port_observation(record | {'candidates': {}}, 4., 'local') is None

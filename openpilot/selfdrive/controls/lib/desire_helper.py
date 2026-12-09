@@ -5,8 +5,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
-from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, read_json
-from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
+from openpilot.common.physical_indicator import BOUNDARY_PATH, HOLD_PATH, read_json
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_blinker_wait_reason, pv5_initial_boundary_distance, pv5_right_front_clear
@@ -34,12 +33,11 @@ class DesireHelper:
     self.boundary_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_enabled = False
     self.boundary_indicator = BoundaryIndicator(
-      read_json(RUNTIME/'boundary-indicator.json', {}) if boundary_indicator_supported else None)
+      read_json(BOUNDARY_PATH, {}) if boundary_indicator_supported else None)
     self.model_indicator = ModelIndicator()
     self.model_desire_indicator_enabled = False
     self.model_path_indicator_enabled = False
     self.indicator_journal_time = 0.
-    self.bluetooth_commands = CommandReader('lane')
     self.frame = 0
 
     # FSM core
@@ -140,7 +138,7 @@ class DesireHelper:
       self.model_path_indicator_enabled = lamp_mode and self.params.get_bool("ModelPathIndicator")
       # Low-speed TBT source waits for this ownership acknowledgement BEFORE
       # sending a lamp-only command. Also restores masks after process restart.
-      journal = read_json(RUNTIME/'boundary-indicator.json', {})
+      journal = read_json(BOUNDARY_PATH, {})
       stamp, direction = journal.get('time'), journal.get('mask', journal.get('direction'))
       now = time.monotonic()
       if (type(stamp) in (int, float) and math.isfinite(stamp) and self.indicator_journal_time < stamp <= now and
@@ -234,7 +232,7 @@ class DesireHelper:
       return BLINKER_RIGHT
     return BLINKER_NONE
 
-  def _update_atc_blinker(self, carrotMan, driver_blinker_state, remote=None):
+  def _update_atc_blinker(self, carrotMan, driver_blinker_state):
     atc_type = carrotMan.atcType
     atc_blinker_state = BLINKER_NONE
 
@@ -242,10 +240,6 @@ class DesireHelper:
     if self.tesla_auto_signals and self._auto_app_direction:
       atc_blinker_state = self._auto_app_direction
     elif self.carrot_lane_change_count > 0:
-      atc_blinker_state = self.carrot_blinker_state
-    elif not self.tesla_auto_signals and remote in ('laneLeft', 'laneRight'):
-      self.carrot_lane_change_count = int(0.2 / DT_MDL)
-      self.carrot_blinker_state = BLINKER_LEFT if remote == 'laneLeft' else BLINKER_RIGHT
       atc_blinker_state = self.carrot_blinker_state
     elif not self.tesla_auto_signals and carrotMan.carrotCmdIndex != self.carrot_cmd_index_last and carrotMan.carrotCmd == "LANECHANGE":
       self.carrot_cmd_index_last = carrotMan.carrotCmdIndex
@@ -290,13 +284,12 @@ class DesireHelper:
 
     return atc_blinker_state, atc_desire_enabled
 
-  def _update_auto_app_request(self, carstate, lateral_active, carrot_man, remote, driver_st, stalk_press):
+  def _update_auto_app_request(self, carstate, lateral_active, carrot_man, driver_st, stalk_press):
     new_command = carrot_man.carrotCmdIndex != self.carrot_cmd_index_last and carrot_man.carrotCmd == "LANECHANGE"
     if new_command:
       # Consume even rejected commands: recovery must never execute an old App action.
       self.carrot_cmd_index_last = carrot_man.carrotCmdIndex
-    requested = (BLINKER_LEFT if remote == "laneLeft" else BLINKER_RIGHT if remote == "laneRight" else
-                 BLINKER_LEFT if new_command and carrot_man.carrotArg == "LEFT" else
+    requested = (BLINKER_LEFT if new_command and carrot_man.carrotArg == "LEFT" else
                  BLINKER_RIGHT if new_command and carrot_man.carrotArg == "RIGHT" else BLINKER_NONE)
     waiting = self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange)
     now = time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
@@ -453,11 +446,9 @@ class DesireHelper:
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
       driver_enabled = driver_changed = False  # one-touch request timed out: ignore the lamp until it goes dark
-    remote = self.bluetooth_commands.read(allowed=(lateral_active and carstate.canValid and
-      not below_lane_change_speed and not trailer_maneuver_blocked))
     if self.tesla_auto_signals:
-      self._update_auto_app_request(carstate, lateral_active, carrotMan, remote, driver_st, stalk_press)
-    atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote)
+      self._update_auto_app_request(carstate, lateral_active, carrotMan, driver_st, stalk_press)
+    atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st)
 
     desire_enabled = driver_enabled or atc_enabled
     blinker_state = driver_st if driver_enabled else atc_st

@@ -154,7 +154,7 @@ jobs:
         run: >-
           python -m pytest -o addopts='' -o faulthandler_timeout=60 -vv -s
           openpilot/selfdrive/controls/tests/test_leads.py
-      - name: Check model, monitoring and Bluetooth integration
+      - name: Check model and driver monitoring integration
         timeout-minutes: 4
         run: |
           python -m pytest -o addopts='' -o faulthandler_timeout=60 -vv \
@@ -185,7 +185,6 @@ jobs:
             openpilot/selfdrive/carrot/tests/test_radar_cutout_fast_path.py \
             openpilot/selfdrive/carrot/tests/test_cluster_performance_safeguards.py \
             openpilot/selfdrive/carrot/tests/test_cluster_autorun.py \
-            openpilot/selfdrive/carrot/bluetooth/tests \
             openpilot/selfdrive/car/tests/test_carrot_cruise_buttons.py \
             opendbc_repo/opendbc/car/volkswagen/tests/test_carstate_buttons.py \
             opendbc_repo/opendbc/car/volkswagen/tests/test_volkswagen.py::test_golf_mk7_wheel_speed_update \
@@ -196,11 +195,11 @@ jobs:
             openpilot/system/tests/test_c3_agnos_manifest.py
 
   model_web:
-    name: Model and Bluetooth web controls
+    name: Model and navigation web controls
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - run: node --test openpilot/selfdrive/carrot/web/tests/bluetooth_mapping.test.mjs openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs openpilot/selfdrive/carrot/web/tests/viewport_keyboard.test.mjs openpilot/selfdrive/carrot/web/tests/settings_parent_navigation.test.mjs
+      - run: node --test openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs openpilot/selfdrive/carrot/web/tests/viewport_keyboard.test.mjs openpilot/selfdrive/carrot/web/tests/settings_parent_navigation.test.mjs

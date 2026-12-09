@@ -8,7 +8,6 @@ from openpilot.common.jetlink_status import jetson_connection_state
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
 from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_speed_limit_kph
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
-from openpilot.selfdrive.ui.onroad.obd_debug import ObdDebugOverlay
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
@@ -187,7 +186,6 @@ class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
     self._overlay = OverlayLayer(1)
-    self._obd_debug = ObdDebugOverlay()
     self._mounting_angle = MountingAngleDisplay()
     self._driving_feedback = Pv5DrivingFeedbackOverlay()
     self._clean_layout = None
@@ -355,13 +353,6 @@ class HudRenderer(Widget):
     """Render HUD elements to the screen."""
     self.clean_layout_visible = self.layout_selector_visible = False
     info_bar_only = self._clean_layout is not None and self._clean_layout.info_bar_only
-    if not info_bar_only and self._obd_debug.draw(rect, self._font_semi_bold, ui_state):
-      if self._clean_layout is not None:
-        self._clean_layout.close_selector()
-        self._set_speed_feedback = SetSpeedFeedback()
-        self._control_feedback = CommaControlFeedback()
-      self._driving_feedback.popup_slide.reset()
-      return
     now = time.monotonic()
     self._refresh_hud_params(now)
     self._plot_renderer.update(0 if info_bar_only else self._show_plot_mode)
@@ -477,7 +468,6 @@ class HudRenderer(Widget):
     self._plot_renderer.paint(rect, self._font_display)
     self._draw_mounting_angle(rect)
     self._draw_egpu_badge(rect, compact_jetson=not parked)
-    self._draw_bleobd_badge(rect)
     self._draw_carrot_traffic_light(int(rect.x + 70 * scale), int(rect.y + rect.height - 235 * scale - 270))
     if car_state is not None and self._show_tpms in (1, 2, 3):
       tpms = car_state.tpms
@@ -506,7 +496,6 @@ class HudRenderer(Widget):
     self._draw_mounting_angle(rect)
     self._draw_tpms(rect)
     self._draw_egpu_badge(rect)
-    self._draw_bleobd_badge(rect)
 
   def _draw_mounting_angle(self, rect: rl.Rectangle) -> None:
     display = self._mounting_angle
@@ -523,18 +512,6 @@ class HudRenderer(Widget):
     rl.draw_rectangle_rounded(badge, 0.25, 8, rl.Color(0, 0, 0, 180))
     color = COLORS.WHITE_220 if display.valid else COLORS.GREY
     rl.draw_text_ex(self._font_display, text, rl.Vector2(badge.x + 14, badge.y + 8), font_size, 0, color)
-
-  def _draw_bleobd_badge(self, rect: rl.Rectangle) -> None:
-    if not getattr(ui_state, 'bleobd_receiving', False):
-      return
-    size = measure_text_cached(self._font_semi_bold, 'BLEOBD', 30)
-    width = size.x + 36
-    right = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size - 24
-    badge = rl.Rectangle(right - width, rect.y + 88, width, size.y + 16)
-    color = COLORS.GREEN_210
-    rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
-    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3, color)
-    rl.draw_text_ex(self._font_semi_bold, 'BLEOBD', rl.Vector2(badge.x + 18, badge.y + 8), 30, 0, color)
 
   def user_interacting(self) -> bool:
     return self._exp_button.is_pressed

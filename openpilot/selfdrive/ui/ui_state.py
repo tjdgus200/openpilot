@@ -10,7 +10,6 @@ from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
 from openpilot.common.pv5_charge_display import can_charge_active, charge_display_parked, charge_source_now_ns, stationary_park
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh
-from openpilot.common.obd_status import ObdBadgeStatus
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery, recovery_badge
 from openpilot.common.jetlink_status import read_status as read_jetlink_status
@@ -135,8 +134,6 @@ class UIState:
     self.jetlink_badge = None
     self.jetlink_status_snapshot = None
     self._jetlink_status_cache = TimedSnapshotCache(None, read_jetlink_status, interval=1.0)
-    self._obd_status = ObdBadgeStatus()
-    self.bleobd_receiving = False
 
     self.update_params()
 
@@ -174,15 +171,10 @@ class UIState:
       and pv5_parked_dashcam.monitoring_pause_allowed(self.sm, time.monotonic_ns())
     )
     now = time.monotonic()
-    charge_parked = self.started and charge_display_parked(self.sm, charge_source_now_ns(), self.CP)
-    self.bleobd_receiving = self._obd_status.update(
-      now, self.started and self.CP is not None and not self.CP.notCar and self.CP.carFingerprint == 'KIA_PV5',
-      clock=time.monotonic, charge_parked=charge_parked)
-    now = time.monotonic()
-    source_now = charge_source_now_ns() if charge_parked else 0
+    source_now = charge_source_now_ns() if self.started else 0
     self.charge_dashcam_active = (
-      charge_parked and charge_display_parked(self.sm, source_now, self.CP)
-      and (can_charge_active(self.sm['carState'], source_now) or self._obd_status.charge_port(now) is not None)
+      self.started and charge_display_parked(self.sm, source_now, self.CP)
+      and can_charge_active(self.sm['carState'], source_now)
     )
     if now - self._param_update_time > 5.0:
       self.update_params()

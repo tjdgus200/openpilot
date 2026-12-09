@@ -473,8 +473,6 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   ui.prime_state = NS(start=lambda: None)
   ui._update_state = lambda: None
   ui._update_status = lambda: None
-  port = [None]
-  ui._obd_status = NS(update=lambda *args, **kwargs: False, charge_port=lambda now: port[0])
   ui._update_pv5_jetlink_status = lambda now: None
   monkeypatch.setattr(charge_display, 'charge_hardware_supported', lambda: True)
   ui._param_update_time = 0.
@@ -550,24 +548,18 @@ def test_comma_summary_and_brightness_track_acknowledged_park_and_restore_in_dri
   assert tick(now + 10*TICK, now + 10*TICK) == DrivingView.SUMMARY
   assert sent[-1] == 50
 
-  # A fresh connector candidate selects the display even at zero pack input.
-  port[0] = 'ac'
-  assert tick(now + 11*TICK, now + 11*TICK) == DrivingView.PARKED
-  assert tick(now + 12*TICK, now + 12*TICK, critical_visible=True) == DrivingView.PARKED
-  assert sent[-1] == 100
-  port[0] = None
-  assert tick(now + 13*TICK, now + 13*TICK) == DrivingView.SUMMARY
-  assert sent[-1] == 50
-
-  # A configured info-bar-only layout yields to the charge dashcam display and restores on unplug.
+  # Charge takes over a configured info bar until CAN charge input expires.
   detected = now + 14*TICK
   layout._selection.store_pending(DrivingView.INFO_BAR, detected / 1e9)
-  port[0] = 'dc'
+  sm['carState'].pv5ChargeInputMonoTime = detected
   assert tick(detected, detected) == DrivingView.PARKED
   assert layout.selector_pinned and not layout.info_bar_only
-  port[0] = None
-  assert tick(detected + TICK, detected + TICK) == DrivingView.INFO_BAR
+  assert tick(detected + TICK, detected + TICK, critical_visible=True) == DrivingView.PARKED
+  assert sent[-1] == 100
+  expired = detected + charge_display.CAN_POWER_TTL_NS
+  assert tick(expired, expired) == DrivingView.INFO_BAR
   assert layout.info_bar_only and not layout.selector_pinned
+  assert sent[-1] == 50
 
   # The recording lease also applies on other panel families while the
   # C3-specific parked brightness policy remains disabled.
