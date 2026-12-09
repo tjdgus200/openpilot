@@ -9,7 +9,6 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import car, log
 from openpilot.cereal.messaging import PubMaster, SubMaster
 from msgq.visionipc import VisionIpcClient, VisionStreamType, VisionBuf
-from opendbc.car.car_helpers import get_demo_car_params
 from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld.egpu_events import log_event
@@ -468,6 +467,8 @@ def main(demo=False):
 
 
   if demo:
+    from opendbc.car.car_helpers import get_demo_car_params
+
     CP = get_demo_car_params()
   elif CP is None:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)

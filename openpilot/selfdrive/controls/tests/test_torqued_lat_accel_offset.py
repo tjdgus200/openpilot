@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from openpilot.cereal import car, messaging
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car import structs
@@ -45,11 +46,17 @@ def simulate_straight_road_msgs(est):
   carControl.latActive = True
   carState.vEgo = V_EGO
   carState.steeringPressed = False
+  livePose.angularVelocityDevice.valid = True
+  livePose.orientationNED.valid = True
+  livePose.inputsOK = True
+  livePose.sensorsOK = True
+  livePose.posenetOK = True
   ts = DT_MDL*np.arange(2*POINTS_PER_BUCKET)
   steer_torques = np.concat((np.linspace(-0.03, -0.02, POINTS_PER_BUCKET), np.linspace(0.02, 0.03, POINTS_PER_BUCKET)))
   lat_accels = TORQUE_TUNE.latAccelFactor * steer_torques
   for t, steer_torque, lat_accel in zip(ts, steer_torques, lat_accels, strict=True):
     carOutput.actuatorsOutput.torque = float(-steer_torque)
+    livePose.timestamp = round(t * 1e9)
     livePose.orientationNED.x = float(np.deg2rad(ROLL_BIAS_DEG))
     livePose.angularVelocityDevice.z = float(lat_accel / V_EGO)
     for which, msg in (('carControl', carControl), ('carOutput', carOutput), ('carState', carState), ('livePose', livePose)):
@@ -62,9 +69,12 @@ def test_estimated_offset():
   # TODO add lataccelfactor and friction check when we have more accurate estimates
   assert abs(msg.liveTorqueParameters.latAccelOffsetRaw - TORQUE_TUNE_BIASED.latAccelOffset) < 0.1
 
+@pytest.mark.filterwarnings("ignore:Setting the shape on a NumPy array has been deprecated:DeprecationWarning:openpilot.common.transformations.orientation")
 def test_straight_road_roll_bias():
   steer_torques, lat_accels = generate_inputs(TORQUE_TUNE, la_err_std=LA_ERR_STD, input_noise_std=INPUT_NOISE_STD)
   est = get_warmed_up_estimator(steer_torques, lat_accels)
+  initial_points = len(est.filtered_points)
   simulate_straight_road_msgs(est)
+  assert len(est.filtered_points) > initial_points
   msg = est.get_msg()
   assert (msg.liveTorqueParameters.latAccelOffsetRaw < -0.05) and np.isfinite(msg.liveTorqueParameters.latAccelOffsetRaw)

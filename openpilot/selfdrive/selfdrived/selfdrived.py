@@ -36,6 +36,7 @@ from openpilot.common.pv5_lane_departure_alert import (
   OEM_LDW_BSD_CRITICAL_ALERT, OEM_LDW_BSD_CRITICAL_TITLES, OEM_LDW_BSD_CRITICAL_REASON,
 )
 from openpilot.common.pv5_oem_bsd import boot_time_ns, oem_bsd_remaining_ns
+from openpilot.common.pv5_torque import pv5_uses_angle_pid
 from opendbc.car.hyundai.collision_warning import OffCruiseWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -119,8 +120,7 @@ class SelfdriveD:
     # PV5 angle control with PID/default tuning never consumes live torque estimates.
     # Use the static controller contract, not the estimator's runtime useParams/valid
     # flags: missing or invalid estimates must still block torque-controlled cars.
-    if (not self.CP.notCar and self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and
-        self.CP.steerControlType == car.CarParams.SteerControlType.angle and self.CP.lateralTuning.which() == 'pid'):
+    if pv5_uses_angle_pid(self.CP):
       ignore += ['liveTorqueParameters']
     if SIMULATION:
       ignore += ['driverCameraState', 'managerState']

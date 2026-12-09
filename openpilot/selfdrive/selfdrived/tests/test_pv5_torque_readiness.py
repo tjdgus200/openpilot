@@ -12,6 +12,7 @@ import pytest
 
 from openpilot.cereal import car, log
 from openpilot.cereal.services import SERVICE_LIST
+from openpilot.common.pv5_torque import pv5_uses_angle_pid
 from openpilot.selfdrive.selfdrived.tests.test_model_startup_events import Events, state_machine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +59,7 @@ def make_sm(params=None, simulation=False, replay=False):
   obj = NS(CP=params if params is not None else cp(), sensor_packets=['accelerometer', 'gyroscope'],
            gps_packets=['gpsLocation'], camera_packets=['roadCameraState', 'wideRoadCameraState', 'driverCameraState'],
            use_wide_camera=True, parked_dashcam=None)
-  ns = dict(self=obj, car=car, SIMULATION=simulation, REPLAY=replay, DT_CTRL=.01, messaging=NS(SubMaster=Messages))
+  ns = dict(self=obj, pv5_uses_angle_pid=pv5_uses_angle_pid, SIMULATION=simulation, REPLAY=replay, DT_CTRL=.01, messaging=NS(SubMaster=Messages))
   exec(compile(ast.Module(body=init.body[start:end + 1], type_ignores=[]), '<production readiness wiring>', 'exec'), ns)
   return obj.sm
 
