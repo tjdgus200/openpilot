@@ -648,7 +648,7 @@ class HealthRenderer(ClusterUiRenderer):
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if not message and not vehicle_alert and not nav_drive:
+      if not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False):
         self._draw_inference_timing()
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))

@@ -1,17 +1,35 @@
 """Native CAN battery fields and auxiliary-source isolation for PV5 screen 8."""
+import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_battery as h
-from test_hud_can_cells import current_frame, event, frame, sweep, temp_page
+from hud_protocol import SnapshotBuilder
+from test_hud_can_cells import current_frame, event, frame, sweep, temp_page, voltage_frame
 from openpilot.selfdrive.carrot.cluster.cluster_battery import panel_from_wire, remote_panel
+
+
+def compressor_frame(rpm, *, bus=0, dlc=32):
+    data = bytearray(32)
+    data[13:15] = rpm.to_bytes(2, 'little')
+    return frame(bytes(data[:dlc]), address=0x145, bus=bus)
+
+
+def pack_heater_frame(deci_kw, *, bus=0, dlc=32):
+    data = bytearray(32)
+    data[18] = deci_kw
+    return frame(bytes(data[:dlc]), address=0x25A, bus=bus)
 
 
 class TestNativeBatteryFields(unittest.TestCase):
     def setUp(self):
-        self.publisher = h.BatteryPublisher()
+        temp = self.enterContext(TemporaryDirectory())
+        self.publisher = h.BatteryPublisher(Path(temp) / "absent-profile.json")
         self.publisher.sweeps = h.BatterySweeps(100.)
         metrics = {
             'cell_voltages_v': (3.812,) * 108,
@@ -143,3 +161,76 @@ class TestNativeBatteryFields(unittest.TestCase):
             with self.subTest(sweeps=sweeps):
                 self.publisher.sweeps = sweeps
                 self.assertIs(self.publisher.prepare_for_send(self.auxiliary, 102.1), self.auxiliary)
+
+
+    def test_native_thermal_estimates_keep_zero_and_expire_independently_on_wire(self):
+        self.feed(event(100., compressor_frame(4007)), event(100.25, pack_heater_frame(43)))
+        packet = self.merge(100.375)
+        self.assertEqual(packet['can_thermal_estimates'], {
+            'compressor_rpm_est': {'value': 4007, 'age_s': .375},
+            'pack_heater_kw_est': {'value': 4.3, 'age_s': .125},
+        })
+        outgoing = json.loads(json.dumps({'sent': 100.4375, 'battery_hud': packet}))
+        at_deadline = remote_panel((500., outgoing), 500.0625)
+        self.assertEqual(at_deadline.value('compressor_rpm_est'), 4007)
+        expired = remote_panel((500., outgoing), 500.125)
+        self.assertIsNone(expired.value('compressor_rpm_est'))
+        self.assertEqual(expired.value('pack_heater_kw_est'), 4.3)
+        self.assertNotIn('can_thermal_estimates', self.merge(100.875))
+        self.feed(event(100.625, compressor_frame(0), pack_heater_frame(0)))
+        zero = panel_from_wire(self.merge(100.75))
+        self.assertEqual(zero.value('compressor_rpm_est'), 0)
+        self.assertEqual(zero.value('pack_heater_kw_est'), 0)
+
+    def test_thermal_frames_require_can0_and_native_dlc_and_clear_unavailable_samples(self):
+        for source in (2, 0x80, 0x82, 0xc0):
+            self.feed(event(100.0625, compressor_frame(4007, bus=source), pack_heater_frame(43, bus=source)))
+        self.feed(event(100.125, compressor_frame(4007, dlc=24), pack_heater_frame(43, dlc=24)),
+                  event(100.25, compressor_frame(4007), pack_heater_frame(43), valid=False))
+        self.assertNotIn('can_thermal_estimates', self.merge(100.25))
+        self.feed(event(100.25, compressor_frame(4007), pack_heater_frame(43)),
+                  event(100.375, compressor_frame(0xFFFF)))
+        self.assertEqual(set(self.merge(100.375)['can_thermal_estimates']), {'pack_heater_kw_est'})
+        self.feed(event(100.5, pack_heater_frame(0xFF)))
+        self.assertNotIn('can_thermal_estimates', self.merge(100.5))
+
+    def test_parked_page_observes_same_frames_but_power_only_ignores_thermal(self):
+        publisher = self.publisher
+        publisher.vehicle = 'KIA_PV5'
+        frames = (compressor_frame(4007), pack_heater_frame(43), voltage_frame(389), current_frame(-123))
+        samples = iter((event(100.125, *frames),))
+        publisher.messaging = type('Messaging', (), {'recv_one_or_none': lambda *args: next(samples, None)})()
+        publisher.socket = object()
+        parked = publisher.parked_can(100.25, clock=lambda: 100.25)
+        parked_panel = panel_from_wire(parked)
+        self.assertEqual(parked_panel.value('compressor_rpm_est'), 4007)
+        self.assertEqual(parked_panel.value('pack_heater_kw_est'), 4.3)
+        self.assertNotIn('can_thermal_estimates', publisher.parked_can(100.75, clock=lambda: 100.75))
+
+        publisher.sweeps = h.BatterySweeps(101., power_only=True)
+        samples = iter((event(101.125, *frames),))
+        power = publisher.live_power(101.25, clock=lambda: 101.25)
+        self.assertEqual(set(power['can_estimates']), {'can_pack_power_kw'})
+        self.assertNotIn('can_thermal_estimates', power)
+
+
+    def test_standard_screen_8_snapshot_carries_thermal_estimates(self):
+        publisher = self.publisher
+        publisher.vehicle = 'KIA_PV5'
+        publisher.next_ble_read = 101.
+        samples = iter((event(100.125, compressor_frame(4007), pack_heater_frame(43)),))
+        publisher.messaging = type('Messaging', (), {'recv_one_or_none': lambda *args: next(samples, None)})()
+        publisher.socket = object()
+        builder = SnapshotBuilder.__new__(SnapshotBuilder)
+        builder.battery, builder.battery_retry_at = publisher, 0.
+        builder.params = NS(get=lambda _: b'8')
+
+        class Source(dict):
+            valid = {'carParams': True}
+
+        builder.sm = Source(carParams=NS(carFingerprint='KIA_PV5', notCar=False))
+        with patch.object(h.time, 'monotonic', return_value=100.25):
+            wire = builder.battery_snapshot(100.25)
+        panel = remote_panel((500., {'sent': 100.25, 'battery_hud': wire}), 500.)
+        self.assertEqual(panel.value('compressor_rpm_est'), 4007)
+        self.assertEqual(panel.value('pack_heater_kw_est'), 4.3)

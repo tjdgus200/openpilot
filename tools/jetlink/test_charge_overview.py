@@ -22,13 +22,14 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   data = BatteryPanelData(
     fields=(('can_soc_2fa_percent', 49., .05), ('can_soc_235_percent', 51.1, .06),
             ('max_temp_c', 68., .25), ('min_temp_c', 60., .25), ('coolant_inlet_c', 4., .25),
-            ('cell_delta_mv', 99., .25), ('soc_percent', 76., .25), ('can_pack_power_kw', -58.234, .1)),
+            ('cell_delta_mv', 99., .25), ('soc_percent', 76., .25), ('can_pack_power_kw', -58.234, .1),
+            ('compressor_rpm_est', 4007, .02), ('pack_heater_kw_est', 0., .1)),
     can_cell_voltages_v=(3.901,) * 107 + (3.94,),
   )
   state = replace(standby_state(), battery=data)
   texts = {}
   monkeypatch.setattr(ui, '_rounded_rect', lambda *args: None)
-  monkeypatch.setattr(ui, '_draw_text', lambda text, x, y, size, *args: texts.update({text: (x, y, size)}))
+  monkeypatch.setattr(ui, '_draw_text', lambda text, x, y, size, *args, **kwargs: texts.update({text: (x, y, size)}))
   monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *args: None)
 
   ui._draw_charge_overview(state, history())
@@ -40,9 +41,16 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   assert {'4.25 kWh', '63.20 kW', '-58.23 kW', '51.1%', '3°C', '39 mV'}.issubset(texts)
   assert not {'58.2 kW', '68°C', '60°C', '21.5°C', '18.5°C', '4°C', '99 mV', '76%', '49%'}.intersection(texts)
   panel_x = ui._information_panel_x(r.NAVI_LIVE_PANEL_X)
-  for x, y, size in texts.values():
+  components = {'컴프레서', '팩 히터'} if language == 'ko' else {'Compressor', 'Pack heater'}
+  thermal = components | {'4007 rpm', '0.0 kW'}
+  assert thermal <= texts.keys()
+  for text, (x, y, size) in texts.items():
     assert panel_x <= x < panel_x + r.NAVI_LIVE_PANEL_W
-    assert 76 <= y - size / 2 <= y + size / 2 <= 430
+    if text in thermal:
+      assert y == 445
+      assert 430 < y - size / 2 <= y + size / 2 <= r.DESIGN_HEIGHT - 20
+    else:
+      assert 76 <= y - size / 2 <= y + size / 2 <= 430
 
   texts.clear()
   ui._draw_charge_overview(state, history(park_confirmed=False))
@@ -52,13 +60,14 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   texts.clear()
   history_without_inputs = replace(history(), observed_energy_kwh=None, peak_input_kw=None)
   ui._draw_charge_overview(replace(state, battery=None), history_without_inputs)
-  assert {'-- kWh', '-- kW', '--%', '-- mV', '3°C'}.issubset(texts)
+  assert {'-- kWh', '-- kW', '-- rpm', '--%', '-- mV', '3°C'}.issubset(texts)
+  assert not {'4007 rpm', '0.0 kW'}.intersection(texts)
 
 
 @pytest.mark.parametrize("active,session,expected", [
   (True, True, ['clear', 'history', 'summary', 'footer', 'alert']),
-  (True, False, ['clear', 'ordinary', 'details', 'footer', 'alert']),
-  (False, False, ['world', 'driving', 'ordinary', 'footer', 'alert']),
+  (True, False, ['clear', 'ordinary', 'details', 'footer', 'usage', 'alert']),
+  (False, False, ['world', 'driving', 'ordinary', 'footer', 'usage', 'alert']),
 ])
 def test_screen8_renders_summary_only_with_active_charge_history(monkeypatch, active, session, expected):
   ui = r.ClusterUiRenderer(language='en', screen_mode=8)
@@ -68,10 +77,11 @@ def test_screen8_renders_summary_only_with_active_charge_history(monkeypatch, ac
   for method, item in (
     ('_clear_world', 'clear'), ('_render_world', 'world'), ('_draw_driving_hud_content', 'driving'),
     ('_draw_charging_history', 'history'), ('_draw_charge_overview', 'summary'), ('_draw_battery_panel', 'ordinary'),
-    ('_draw_charging_detail', 'details'), ('_draw_status_footer', 'footer'), ('_draw_alert_overlay', 'alert'),
+    ('_draw_charging_detail', 'details'), ('_draw_git_status', 'footer'), ('_draw_alert_overlay', 'alert'),
   ):
     monkeypatch.setattr(ui, method, lambda *args, item=item: calls.append(item))
-  for function in ('rl_push_matrix', 'rl_pop_matrix', 'rl_scalef'):
+  monkeypatch.setattr(ui, '_draw_cluster_core_usage', lambda *args, **kwargs: calls.append('usage'))
+  for function in ('rl_push_matrix', 'rl_pop_matrix', 'rl_scalef', 'rl_translatef'):
     monkeypatch.setattr(r.rl, function, lambda *args: None)
 
   ui.render(state, (False, False))

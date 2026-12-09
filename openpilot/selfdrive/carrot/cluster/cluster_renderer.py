@@ -1699,6 +1699,7 @@ class ClusterUiRenderer:
             self._render_world(state, signal_lights)
         self._profile_add("render.world", profile_stage)
         profile_stage = self._profile_start()
+        self._charge_summary_drawn = False
         self._draw_hud(state, signal_lights)
         self._profile_add("render.hud", profile_stage)
         profile_stage = self._profile_start()
@@ -4600,6 +4601,7 @@ class ClusterUiRenderer:
                 else:
                     self._draw_charging_history(charging)
                     self._draw_charge_overview(state, charging)
+                    self._charge_summary_drawn = True
                 self._draw_status_footer(state)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
@@ -4985,6 +4987,7 @@ class ClusterUiRenderer:
             if index == 1 and value.startswith('-') and value != '-- kW':
                 color = (80, 235, 140) if theme.is_dark else (0, 110, 64)
             self._draw_text(value, card_x + 4, row_y + 51, 31, color)
+        self._draw_thermal_estimates(data, panel_labels(data, self.language), left, right, 445, 13)
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
@@ -5185,16 +5188,13 @@ class ClusterUiRenderer:
             power_label = 'OBD ' + (labels['charging_power'] if data.value('charge_mode') in ('ac', 'dc') else
                                     labels['regeneration'] if power is not None and power < 0 else labels['consumption'])
         power_text = f'{format_pack_power_kw(power)} kW'
-        mode = data.value('thermal_mode')
-        mode_text = labels.get(mode, '--')
         rows = (
             (power_label, power_text),
             (labels['coolant'], number('coolant_inlet_c', suffix='°C')),
-            (labels['thermal'], f"{mode_text} · {number('thermal_power_kw', 1, ' kW')}"),
         )
         if stationary:
             rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
-        row_centers = (219, 273, 327, 381) if stationary else (201, 231, 261)
+        row_centers = (219, 273, 381) if stationary else (201, 231)
         row_height = 38 if stationary else 28
         divider = 27 if stationary else 15
         for index, (y, (label, value)) in enumerate(zip(row_centers, rows, strict=True)):
@@ -5209,9 +5209,47 @@ class ClusterUiRenderer:
                     self._rounded_rect(right - width * 0.25 - 6, y - row_height * .5, width * 0.25 + 12, row_height,
                                        6, (18, 23, 29), (18, 23, 29), 0)
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
+
+        self._draw_thermal_estimates(data, labels, left, right, 327 if stationary else 261, divider,
+                                     include_legacy=True)
         if not stationary:
             self._draw_trip_soc_chart(state, data, left, right)
         self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
+
+    def _draw_thermal_estimates(self, data, labels, left, right, y, divider, *, include_legacy=False):
+        theme = self._current_theme()
+        compressor = data.value('compressor_rpm_est')
+        heater = data.value('pack_heater_kw_est')
+        columns = (
+            (labels['compressor_est'], f'{compressor:.0f} rpm' if compressor is not None else '-- rpm'),
+            (labels['pack_heater_est'], f'{heater:.1f} kW' if heater is not None else '-- kW'),
+        )
+        if include_legacy:
+            mode = data.value('thermal_mode')
+            power = data.value('thermal_power_kw')
+            if mode is not None or power is not None:
+                power_text = f'{power:.1f} kW' if power is not None else '-- kW'
+                mode_text = labels.get(mode)
+                legacy_label = f"{labels['thermal']} · {mode_text}" if mode_text else labels['thermal']
+                columns += ((legacy_label, power_text),)
+
+        rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1, rl_color(theme.faint))
+        column_width = (right - left) / len(columns)
+        label_size, value_size = (15, 17) if len(columns) == 3 else (18, 22)
+        for index, (label, value) in enumerate(columns):
+            column_left = left + index * column_width
+            column_right = column_left + column_width
+            if index:
+                rl.draw_line_ex(rl.Vector2(column_left, y - 10), rl.Vector2(column_left, y + 10),
+                                1, rl_color(theme.faint))
+                column_left += 12
+            if index < len(columns) - 1:
+                column_right -= 12
+            value_width = min(145., (column_right - column_left) * .48)
+            label_width = column_right - column_left - value_width - 8
+            self._draw_text(self._ellipsize_text(label, label_size, label_width), column_left, y, label_size, theme.muted)
+            color = theme.muted if value.startswith('--') else theme.text
+            self._draw_text(self._ellipsize_text(value, value_size, value_width), column_right, y, value_size, color, anchor='right')
 
     def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:
         critical = alert is not None and alert.status == 2
@@ -5457,7 +5495,7 @@ class ClusterUiRenderer:
         else:
             self._draw_git_status(state.git_status, state.network_address, state.actual_fps)
         self._profile_add("hud.git_status", profile_stage)
-        if include_core_usage:
+        if include_core_usage and not getattr(self, '_charge_summary_drawn', False):
             profile_stage = self._profile_start()
             self._draw_cluster_core_usage(
                 state.cluster_core_usage_text,

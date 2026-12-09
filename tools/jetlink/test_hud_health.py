@@ -546,13 +546,15 @@ def test_valid_vehicle_data_restores_normal_speed_renderer(monkeypatch):
   renderer._draw_speed_block(NS(), tpms_offset_x=7.0)
   assert calls == [{'tpms_offset_x': 7.0}]
 
-@pytest.mark.parametrize('screen_mode,keys', [
-  (hud.CLUSTER_SCREEN_MODE_BATTERY, ['infer']),
-  (7, ['infer', 'comma-infer']),
-  (hud.CLUSTER_SCREEN_MODE_NAV_DRIVE, []),
+@pytest.mark.parametrize('screen_mode,charge_summary,keys', [
+  (hud.CLUSTER_SCREEN_MODE_BATTERY, False, ['infer']),
+  (hud.CLUSTER_SCREEN_MODE_BATTERY, True, []),
+  (7, False, ['infer', 'comma-infer']),
+  (hud.CLUSTER_SCREEN_MODE_NAV_DRIVE, False, []),
 ])
-def test_performance_rows_by_screen(monkeypatch, screen_mode, keys):
+def test_performance_rows_by_screen(monkeypatch, screen_mode, charge_summary, keys):
   renderer = hud.HealthRenderer(screen_mode=screen_mode)
+  renderer._charge_summary_drawn = charge_summary
   renderer.host_health = {'severity': 'ok'}
   renderer.host_telemetry_drawn = True
   renderer._pv5_hud_gear = 'D'

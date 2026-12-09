@@ -343,7 +343,7 @@ def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypa
     ui._draw_text = lambda text, *a, **kw: texts.append(text)
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
     ui._draw_battery_panel(standby_state())
-    assert '배터리 종합' in texts and '--%' in texts and '-- · -- kW' in texts
+    assert {'배터리 종합', '--%', '컴프레서', '-- rpm', '팩 히터', '-- kW'} <= set(texts)
     assert not any(word in text for word in ('SOH', '팩 전압', '보조배터리', '전류') for text in texts)
     assert '배터리 데이터 수신 대기' in texts
     calls = []
