@@ -1,4 +1,6 @@
 """Read-only display of the Jetson N16 input on the PV5 comma driving UI."""
+import math
+
 import pyray as rl
 
 from openpilot.common.params import UnknownKeyName
@@ -7,6 +9,7 @@ from openpilot.selfdrive.ui.onroad.pv5_driving_view import CARD_BG, DIVIDER, MUT
 
 MAP_SIZE = 256
 POLL_SECONDS = .25
+PREVIOUS_MAP_HOLD_NS = 500_000_000
 MANEUVERS = {
   8: '직진', 9: '완만한 우회전', 10: '우회전', 11: '급우회전', 12: '유턴', 13: '유턴',
   14: '급좌회전', 15: '좌회전', 16: '완만한 좌회전',
@@ -41,6 +44,9 @@ class Pv5ModelNavDisplay:
     self._enabled = False
     self._texture = None
     self._image_ns = None
+    self._texture_hold_limit_ns = None
+    self._gap_deadline_ns = None
+    self._last_update_ns = None
     self._attempted_image_ns = None
     self.preview_visible = False
     self.map_state = 'unknown'
@@ -50,6 +56,8 @@ class Pv5ModelNavDisplay:
       rl.unload_texture(self._texture)
       self._texture = None
     self._image_ns = None
+    self._texture_hold_limit_ns = None
+    self._gap_deadline_ns = None
 
   def close(self):
     self._release_texture()
@@ -57,18 +65,24 @@ class Pv5ModelNavDisplay:
     self._next_status = self._next_setting = 0.
     self._session = self._status = None
     self._status_deadline_ns = None
+    self._last_update_ns = None
     self._enabled = self.preview_visible = False
     self.map_state = 'unknown'
 
   def update(self, now: float, session: int, session_start: float, *, visible: bool,
              preview_allowed: bool) -> tuple[str, str] | None:
-    if not visible:
+    if not visible or not (math.isfinite(now * 1e9) and math.isfinite(session_start * 1e9)
+                           and 0 <= session_start <= now):
       self.close()
       return None
     if self._session != session:
       self.close()
       self._session = session
     now_ns = int(now * 1e9)
+    if self._last_update_ns is not None and now_ns < self._last_update_ns:
+      self.close()
+      return None
+    self._last_update_ns = now_ns
     deadline_reached = self._status_deadline_ns is not None and now_ns >= self._status_deadline_ns
     regular_poll = now >= self._next_status
     poll_status = regular_poll or deadline_reached
@@ -94,7 +108,17 @@ class Pv5ModelNavDisplay:
       except (UnknownKeyName, OSError, ValueError):
         self._enabled = False
     self.preview_visible = preview_allowed and self._enabled
-    if not self.preview_visible or self.map_state != 'ready' or not status['preview']:
+    if not self.preview_visible or status is None:
+      self._release_texture()
+      self._attempted_image_ns = None
+    elif self.map_state in ('blank', 'missing'):
+      self._attempted_image_ns = None
+      if self._texture_hold_limit_ns is not None:
+        if self._gap_deadline_ns is None:
+          self._gap_deadline_ns = min(self._texture_hold_limit_ns, now_ns + PREVIOUS_MAP_HOLD_NS)
+        if now_ns >= self._gap_deadline_ns:
+          self._release_texture()
+    elif not status['preview']:
       self._release_texture()
       self._attempted_image_ns = None
     else:
@@ -103,6 +127,10 @@ class Pv5ModelNavDisplay:
         self._attempted_image_ns = image_ns
         self._next_image_retry = now + POLL_SECONDS
         self._update_texture(status, now_ns)
+      if self._texture is not None and self._image_ns == image_ns:
+        self._gap_deadline_ns = None
+        self._texture_hold_limit_ns = min(status['expires_ns'],
+                                          status['map_expires_ns'] + PREVIOUS_MAP_HOLD_NS)
     return model_nav_labels(status, self.map_state)
 
   def _update_texture(self, status, now_ns: int):
@@ -140,9 +168,12 @@ class Pv5ModelNavDisplay:
     tile = rl.Rectangle(x + inset, y + title_height, size, size)
     rl.draw_rectangle_rounded(card, .08, 8, CARD_BG)
     rl.draw_rectangle_rounded_lines_ex(card, .08, 8, 2 * scale, DIVIDER)
-    layout_label('모델 지도 입력', x + width / 2, y + title_height / 2, 31 * scale, font)
+    previous_map = self.map_state in ('blank', 'missing') and self._gap_deadline_ns is not None
+    title = '직전 모델 지도' if previous_map else '모델 지도 입력'
+    layout_label(title, x + width / 2, y + title_height / 2, 31 * scale, font)
     rl.draw_rectangle_rec(tile, rl.BLACK)
-    if self._texture is not None and self._status is not None and self._image_ns == self._status['map_image_ns']:
+    current_map = self.map_state == 'ready' and self._image_ns == self._status['map_image_ns']
+    if self._texture is not None and (previous_map or current_map):
       rl.draw_texture_pro(self._texture, rl.Rectangle(0, 0, MAP_SIZE, MAP_SIZE), tile, rl.Vector2(0, 0), 0., rl.WHITE)
     else:
       layout_label(MAP_PLACEHOLDERS[self.map_state], x + width / 2, tile.y + size / 2, 27 * scale, font, MUTED)
