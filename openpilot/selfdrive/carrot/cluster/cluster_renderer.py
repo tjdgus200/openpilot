@@ -380,6 +380,9 @@ SIDE_GAUGE_OUTLINE = (240, 244, 248, 190)
 SPEED_LIMIT_SIGN_CENTER_X = 80
 SPEED_LIMIT_SIGN_CENTER_Y = 160
 SPEED_LIMIT_SIGN_RADIUS = 42.0
+PV5_NAV_STATUS_FONT_SIZE = 18.0
+PV5_NAV_STATUS_STROKE_WIDTH = 2
+PV5_NAV_STATUS_SIGN_GAP = 4.0
 SPEED_LIMIT_SIGN_RING_WIDTH = 6.0
 BATTERY_SPEED_LEFT_X = 28
 PV5_BATTERY_CRUISE_TARGET_Y = 224
@@ -5570,15 +5573,25 @@ class ClusterUiRenderer:
         )
         if navi_status is not None:
             navi_label, navi_color_mode = navi_status
+            vehicle_navi = navi_color_mode == 3
+            if state.is_real_pv5:
+                ko = self.language == CLUSTER_LANGUAGE_KO
+                if vehicle_navi:
+                    navi_label = "순정 내비" if ko else "Built-in nav"
+                else:
+                    navi_label = "휴대폰 내비" if ko else "Phone nav"
+                x = SPEED_LIMIT_SIGN_CENTER_X + SPEED_LIMIT_SIGN_RADIUS
+                y = (SPEED_LIMIT_SIGN_CENTER_Y - SPEED_LIMIT_SIGN_RADIUS - PV5_NAV_STATUS_SIGN_GAP
+                     - PV5_NAV_STATUS_FONT_SIZE * 0.5 - PV5_NAV_STATUS_STROKE_WIDTH)
+                font_size, stroke_width, anchor = PV5_NAV_STATUS_FONT_SIZE, PV5_NAV_STATUS_STROKE_WIDTH, "right"
+            else:
+                x, y, font_size, stroke_width, anchor = NAV_STATUS_CENTER_X, NAV_STATUS_CENTER_Y, NAV_STATUS_FONT_SIZE, 2, "center"
             self._draw_text_with_stroke(
-                navi_label,
-                NAV_STATUS_CENTER_X,
-                NAV_STATUS_CENTER_Y,
-                NAV_STATUS_FONT_SIZE,
-                VEHICLE_NAVI if navi_color_mode == 3 else AMBER,
+                navi_label, x, y, font_size,
+                VEHICLE_NAVI if vehicle_navi else AMBER,
                 (10, 13, 16),
-                2,
-                anchor="center",
+                stroke_width,
+                anchor=anchor,
                 cache=True,
             )
 
@@ -8346,7 +8359,8 @@ class ClusterUiRenderer:
         ):
             return
 
-        self._draw_network_status(state, TOP_STATUS_CENTER_Y + WIFI_STATUS_ICON_SIZE * 0.5)
+        if not state.is_real_pv5:
+            self._draw_network_status(state, TOP_STATUS_CENTER_Y + WIFI_STATUS_ICON_SIZE * 0.5)
         self._draw_egpu_status(state)
         if self.screen_mode != CLUSTER_SCREEN_MODE_BATTERY:
             self._draw_lfa_status_icon(state, TOP_STATUS_CENTER_Y + LFA_STATUS_ICON_SIZE * 0.5)

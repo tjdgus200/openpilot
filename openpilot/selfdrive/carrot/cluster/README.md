@@ -482,10 +482,14 @@ value is drawn inside its corresponding enlarged tire. It remains hidden only
 when all four pressure values are unavailable; individual missing values show
 `--`, and values below 31 psi are red. The surrounding area stays transparent. When
 legacy external navigation has a recent remote sender, or an alive and valid
-Carrot Navi v2 service reports `connected`, the orange `NAVI` status appears one
-character-width left of the Wi-Fi center. It takes priority over vehicle
-navigation availability. Once Hyundai CAN-FD `0x4BE` has been observed during
-the drive, lavender `vNAVI` appears in the same status slot instead. This
+Carrot Navi v2 service reports `connected`, an orange external navigation badge
+takes priority over vehicle navigation availability. The PV5 Jetson HUD shows
+`휴대폰 내비` (`Phone nav`) directly above the speed-limit sign and hides the top
+Wi-Fi icon. When only the vehicle navigation feed has been observed during the
+drive, the same PV5 position shows lavender `순정 내비` (`Built-in nav`). Other
+vehicles use `NAVI` and `vNAVI` next to the Wi-Fi icon. The PV5 recognizes the
+wrapped `CANFD_NAVI_PROFILE_093` message or supported speed-zone evidence.
+Other supported Hyundai CAN-FD vehicles use the `0x4BE` message. This
 availability status never follows `activeCarrot`, because vehicle-CAN speed
 candidates also change that control state. The center clock, EV indicator, and
 fuel/DEF gauges are unchanged.
