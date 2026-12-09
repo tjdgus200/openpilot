@@ -185,6 +185,7 @@
     "pigeond",
     "plannerd",
     "proclogd",
+    "pv5_basemap_install",
     "qcomgpsd",
     "radarcan",
     "radard",
