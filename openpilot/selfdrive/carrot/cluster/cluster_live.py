@@ -532,6 +532,7 @@ class OpenpilotLiveSource:
         curve_speed = None
         lane_change_direction = None
         pv5_hud_gear = None
+        pv5_cruise_target_kph = None
         is_real_pv5 = False
         trip_start_ns = None
         trip_driving = False
@@ -567,17 +568,22 @@ class OpenpilotLiveSource:
             if self._service_is_fresh("modelV2", now, 0.5):
                 model = self._service_data("modelV2")
                 left_lane_probability, right_lane_probability = lane_line_probabilities(model)
-            if (cruise_override_label is not None and cruise_override_label != "eco"
+            pv5_target_visible = is_real_pv5 and state.cruise_display_state == "engaged" and state.cruise_kph is not None
+            banner_candidate = cruise_override_label is not None and cruise_override_label != "eco"
+            if ((pv5_target_visible or banner_candidate)
                     and self._service_is_fresh("carState", now, 0.3)
                     and self._service_is_fresh("carControl", now, 0.3)
                     and self._service_is_fresh("longitudinalPlan", now, 0.5)
-                    and self._service_is_fresh("carrotMan", now, 1.0)
                     and bool(safe_get(self._service_data("carControl"), "longActive", False))):
                 plan = self._service_data("longitudinalPlan")
-                deceleration_banner = deceleration_banner_text(
-                    carrot_man, state.speed_kph, state.cruise_kph,
-                    safe_optional_float(plan, "cruiseTarget"), safe_optional_float(plan, "aTarget"),
-                )
+                plan_target = safe_optional_float(plan, "cruiseTarget")
+                # Cruise target zero is uninitialized. Stops use separate plan fields.
+                if pv5_target_visible and plan_target is not None and 0 < plan_target < state.cruise_kph - 0.5:
+                    pv5_cruise_target_kph = plan_target
+                if banner_candidate and self._service_is_fresh("carrotMan", now, 1.0):
+                    deceleration_banner = deceleration_banner_text(
+                        carrot_man, state.speed_kph, state.cruise_kph, plan_target, safe_optional_float(plan, "aTarget"),
+                    )
 
         return replace(
             state,
@@ -617,6 +623,7 @@ class OpenpilotLiveSource:
             cruise_override_label=cruise_override_label,
             cruise_override_color_mode=cruise_override_color_mode,
             camera_target_kph=camera_target_kph,
+            pv5_cruise_target_kph=pv5_cruise_target_kph,
             posted_speed_limit_kph=posted_speed_limit_kph,
         )
 

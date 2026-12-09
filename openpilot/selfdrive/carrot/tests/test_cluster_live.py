@@ -161,6 +161,67 @@ def test_posted_and_camera_targets_use_fresh_source_fields(monkeypatch, source_s
   assert decorated.speed_limit_kph == 40
 
 
+@pytest.mark.parametrize("condition, expected", [
+  ("active", 30.0),
+  ("fresh_vehicle_speed_wins", 50.0),
+  ("inactive", None),
+  ("paused", None),
+  ("off", None),
+  ("carState", None),
+  ("carControl", None),
+  ("longitudinalPlan", None),
+  ("carrotMan", 30.0),
+  ("absent_raw_navigation", 30.0),
+  ("mismatch", 42.0),
+  ("driver_set_speed_wins", None),
+  ("above_set", None),
+  ("uninitialized_target", None),
+  ("invalid_target", None),
+  ("other_car", None),
+  ("not_car", None),
+])
+def test_pv5_battery_target_requires_current_planner_application(monkeypatch, condition, expected):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel, source._energy_gauge_label = 3., "battery"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _: None
+  source._live_cluster_alert = lambda *_: None
+  source.sm = SimpleNamespace(steering_warning=0)
+  desired_speed = 50 if condition == "fresh_vehicle_speed_wins" else 30
+  desired_source = "hda" if condition == "fresh_vehicle_speed_wins" else "route"
+  plan_target = {
+    "mismatch": 42.,
+    "driver_set_speed_wins": 80.,
+    "above_set": 90.,
+    "uninitialized_target": 0.,
+    "invalid_target": float("nan"),
+  }.get(condition, desired_speed)
+  messages = {
+    "deviceState": SimpleNamespace(started=True),
+    "carParams": SimpleNamespace(carFingerprint="other" if condition == "other_car" else "KIA_PV5",
+                                 notCar=condition == "not_car"),
+    "carState": SimpleNamespace(),
+    "carControl": SimpleNamespace(longActive=condition != "inactive"),
+    "carrotMan": SimpleNamespace(desiredSpeed=desired_speed, desiredSource=desired_source,
+                                 vehicleNaviSpeed=50, decelCameraTargetKph=20),
+    "longitudinalPlan": SimpleNamespace(cruiseTarget=plan_target, aTarget=0.),
+  }
+  if condition == "absent_raw_navigation":
+    del messages["carrotMan"]
+  source._service_data = messages.get
+  source._service_alive = source._service_valid = messages.__contains__
+  source._service_is_fresh = lambda service, *_: service in messages and service != condition
+  monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_: ())
+  monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_: None)
+  state = replace(standby_state(), cruise_kph=80,
+                  cruise_display_state=condition if condition in ("paused", "off") else "engaged",
+                  pv5_cruise_target_kph=70.)
+
+  result = source._with_live_hud_state(state)
+
+  assert result.pv5_cruise_target_kph == expected
+
+
 def test_live_hud_reads_active_egpu_param(monkeypatch) -> None:
   source = object.__new__(OpenpilotLiveSource)
   source._max_lateral_accel = 3.0

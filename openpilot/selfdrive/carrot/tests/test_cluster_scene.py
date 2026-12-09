@@ -1298,6 +1298,39 @@ def test_screen8_preserves_separate_road_and_vehicle_guidance(monkeypatch, poste
   assert labels == expected
 
 
+@pytest.mark.parametrize("language,metric,target,expected", [
+  ("ko", True, 30., ["목표: 30 km/h", "50"]),
+  ("en", False, 30., ["Target: 19 mph", "31"]),
+  ("ko", True, None, ["50"]),
+])
+def test_pv5_battery_speed_renders_only_applied_target_and_legal_sign(monkeypatch, language, metric, target, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = cluster_renderer.CLUSTER_SCREEN_MODE_BATTERY
+  renderer.language, renderer.is_metric = language, metric
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._draw_battery_speed = lambda *_: None
+  renderer._draw_driving_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_ev_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_tpms_status = lambda *_: None
+  renderer._measure_text = lambda text, size, *_: (len(text) * size * .55, size)
+  labels, circles = [], []
+  renderer._draw_text = lambda text, *_a, **_kw: labels.append(text)
+  renderer._draw_text_with_stroke = renderer._draw_text
+  monkeypatch.setattr(cluster_renderer.rl, "draw_circle_v", lambda *args: circles.append(args))
+  state = _cluster_state(is_real_pv5=True, speed_limit_kph=50, speed_limit_source="v",
+                         posted_speed_limit_kph=50, cruise_kph=80., cruise_display_state="engaged",
+                         cruise_override_label="route", cruise_override_kph=30.,
+                         cruise_override_color_mode=4, camera_target_kph=20., pv5_cruise_target_kph=target)
+
+  renderer._draw_speed_block(state)
+
+  assert labels == expected
+  assert [call[1] for call in circles] == [
+    cluster_renderer.SPEED_LIMIT_SIGN_RADIUS,
+    cluster_renderer.SPEED_LIMIT_SIGN_RADIUS - cluster_renderer.SPEED_LIMIT_SIGN_RING_WIDTH,
+  ]
+
+
 def test_screen8_enlarged_readouts_clear_ip_footer(monkeypatch):
   renderer = object.__new__(ClusterUiRenderer)
   renderer._current_theme = lambda: LIGHT_CLUSTER_THEME

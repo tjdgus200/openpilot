@@ -8698,7 +8698,9 @@ class ClusterUiRenderer:
             if tpms_translated:
                 rl.rl_pop_matrix()
 
-        if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
+        pv5_battery_layout = battery_layout and state.is_real_pv5
+        override_kph = state.pv5_cruise_target_kph if pv5_battery_layout else state.cruise_override_kph
+        if self._cruise_set_visible(state) and override_kph is not None:
             override_color = (
                 GREEN
                 if state.cruise_override_color_mode == 1
@@ -8710,8 +8712,12 @@ class ClusterUiRenderer:
                 if state.cruise_override_color_mode == 2
                 else theme.text
             )
-            override_text = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            if battery_layout:
+            override_text = str(int(round(display_speed(override_kph, self.is_metric))))
+            if pv5_battery_layout:
+                label = "목표" if self.language == CLUSTER_LANGUAGE_KO else "Target"
+                text, size = self._fit_alert_text(f"{label}: {override_text} {speed_unit(self.is_metric)}", 28, 177, 16)
+                self._draw_text_with_stroke(text, 315, 311, size, CRUISE_OVERRIDE_APPLY_COLOR, (5, 9, 12), 2, cache=True)
+            elif battery_layout:
                 self._draw_battery_cruise_target(state, override_text, override_color)
             else:
                 override_label = state.cruise_override_label or ""
@@ -8727,8 +8733,7 @@ class ClusterUiRenderer:
 
         road_limit = state.speed_limit_kph
         if battery_layout:
-            # A vehicle speed limit may represent a camera. Preserve road and vehicle
-            # navigation values as separate items even when the cruise target is hidden.
+            # A vehicle speed limit may represent a camera. Resolve the posted sign separately.
             road_limit = state.posted_speed_limit_kph
             if road_limit is None:
                 navi_speed = state.navi_live.speed if state.navi_live is not None else None
@@ -8737,7 +8742,7 @@ class ClusterUiRenderer:
                 elif state.speed_limit_source == "n":
                     road_limit = state.speed_limit_kph
             vehicle_limit = state.speed_limit_kph if state.speed_limit_source == "v" else None
-            if vehicle_limit is not None and 0 < vehicle_limit <= 200:
+            if not pv5_battery_layout and vehicle_limit is not None and 0 < vehicle_limit <= 200:
                 ko = self.language == CLUSTER_LANGUAGE_KO
                 known_camera = state.camera_target_kph == vehicle_limit
                 if known_camera:

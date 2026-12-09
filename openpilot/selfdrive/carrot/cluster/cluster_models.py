@@ -539,6 +539,7 @@ class ClusterUiState:
     cruise_override_label: str | None = None
     cruise_override_color_mode: int = 0
     camera_target_kph: float | None = None
+    pv5_cruise_target_kph: float | None = None
     posted_speed_limit_kph: int | None = None
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
