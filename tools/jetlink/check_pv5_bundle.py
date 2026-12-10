@@ -215,7 +215,7 @@ try:
      'can_pack_power_kw':(+15.2964,record['sent']), 'can_soc_2fa_percent':(77.5,record['sent']),
      'can_soc_235_percent':(76.1,record['sent'])}
  record['battery_hud']=packet_from_metrics(chart_metrics,record['sent'])
- def assert_can_readouts(png,soc_235,power,source='CAN',parked=False):
+ def assert_can_readouts(png,soc_235,power,source='CAN',parked=False,is_real_pv5=False):
   with Image.open(png) as frame:
    rgb=frame.convert('RGB')
   def visible(left,right,y):
@@ -247,7 +247,9 @@ try:
   assert label[1]+label_height/2<digits[1]-value_height/2<digits[1]+value_height/2<usage_top
   assert visible(label[0],label_end,76) and visible(value_start,digits[0],121)
   assert not any(text.startswith('CAN SOC ') for text,_,_ in temperature_texts)
-  power_y=219 if parked else 201
+  power_y=201
+  if parked:
+   power_y=230 if is_real_pv5 else 219
   power_args=observed(power,power_y)
   label_text = ('전력 사용량' if ui.language=='ko' else 'Pack power usage') if source=='CAN' else (
       'OBD 전체 회생 전력' if ui.language=='ko' else 'OBD Total regeneration')
@@ -263,7 +265,7 @@ try:
    ui.render_to_file(chart_state,png)
   profile_calls=[call for call in strip.call_args_list if call.args[1]==216]
   assert len(profile_calls)==1
-  assert_can_readouts(png,'76.1%','15.3 kW',parked=True)
+  assert_can_readouts(png,'76.1%','15.3 kW',parked=True,is_real_pv5=chart_state.is_real_pv5)
   assert not any(text in ('77%', '77.5%') and args[1]==121 for text,args,_ in temperature_texts)
   ko=ui.language=='ko'
   chart_title='108셀 전압 · 중앙값 기준 (mV)' if ko else '108-cell voltage vs. median (mV)'

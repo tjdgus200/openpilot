@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/carrot/cluster')]
-from cluster_battery import BatteryPanelData, ChargeHistory, ChargeSample
+from cluster_battery import BatteryPanelData, ChargeHistory, ChargeSample, PV5_CAN_REGEN_LIMIT_FIELD
 from cluster_live import standby_state
 import cluster_renderer as r
 
@@ -90,3 +90,45 @@ def test_screen8_renders_summary_only_with_active_charge_history(monkeypatch, ac
 
   ui.render(state, (False, False))
   assert calls == expected
+
+
+@pytest.mark.parametrize('language,label', [('en', 'Regen limit'), ('ko', '회생 한도')])
+@pytest.mark.parametrize('limit,expected', [(72.85, '72.85'), (655.34, '655.34'), (0., '0'), (None, '--')])
+@pytest.mark.parametrize('power,shown', [(-58.234, '-58.23'), (136.58, '136.58'), (0., '0'), (None, '--')])
+@pytest.mark.parametrize('layout', [r.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT, r.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT])
+def test_pv5_stationary_and_charging_put_regen_limit_above_pack_power(
+    monkeypatch, language, label, limit, expected, power, shown, layout,
+):
+  ui = r.ClusterUiRenderer(language=language, screen_mode=8, panel_layout=layout)
+  fields = tuple((name, value, .1) for name, value in
+                 (('can_pack_power_kw', power), (PV5_CAN_REGEN_LIMIT_FIELD, limit)) if value is not None)
+  state = replace(standby_state(), battery=BatteryPanelData(fields=fields), gear_text='P', is_real_pv5=True)
+  texts = {}
+  lines = []
+  monkeypatch.setattr(ui, '_rounded_rect', lambda *args: None)
+  monkeypatch.setattr(ui, '_draw_text',
+                      lambda text, x, y, size, color, anchor='left': texts.setdefault(text, []).append((x, y, size, anchor)))
+  monkeypatch.setattr(ui, '_measure_text', lambda text, size, *args: (len(text) * size * .6, size))
+  monkeypatch.setattr(ui, '_draw_trip_soc_chart', lambda *_: None)
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda start, end, *_: lines.append((start.x, start.y, end.x, end.y)))
+  limit_text = f'{label} {expected} kW'
+  power_text = f'{shown} kW'
+
+  ui._draw_battery_panel(state)
+  assert limit_text not in texts
+  ui._charging_dashboard_active = True
+  for draw, power_size in (
+    (lambda: ui._draw_battery_panel(state), 26),
+    (lambda: ui._draw_charge_overview(state, history()), 31),
+  ):
+    texts.clear()
+    lines.clear()
+    draw()
+    ceiling, = texts[limit_text]
+    actual, = (entry for entry in texts[power_text] if entry[2:] == (power_size, 'right'))
+    assert ceiling[0] == actual[0]
+    assert ceiling[2:] == (17, 'right')
+    assert ceiling[1] + ceiling[2] / 2 < actual[1] - actual[2] / 2
+    bottom = actual[1] + actual[2] / 2
+    top = ceiling[1] - ceiling[2] / 2
+    assert all(not (x1 < actual[0] <= x2 and top <= y1 == y2 <= bottom) for x1, y1, x2, y2 in lines)

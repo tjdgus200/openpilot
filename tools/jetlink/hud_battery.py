@@ -1,6 +1,6 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
-PV5 cell voltages, module temperatures, their derived statistics, pack power,
+PV5 cell voltages, module temperatures, their derived statistics, pack power, BMS regen limit,
 displayed 0x235 SOC and coolant temperature estimates use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
@@ -16,8 +16,11 @@ from openpilot.common.pv5_charge_display import (
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
     ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, CAN_WIRE_KEY,
     COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD, METRICS, PASSIVE_CAN_SCALARS,
+    PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
+
+from hud_stop import STOP_ADDRESSES
 
 PROFILE_PATH = Path('/data/jetlink/pv5-battery-profile.json')
 MAX_PROFILE_BYTES = 8192
@@ -269,8 +272,9 @@ class BatterySweeps:
         self.coolant_sample = None
         self.scalar_samples = {}
 
-    def consume(self, event, now):
+    def consume(self, event, now, stop_motion=None):
         stamp = event.logMonoTime / 1e9
+        listen_stop = stop_motion is not None and stop_motion.accept_event(stamp, now, event.valid)
         if (not event.valid or not 0 <= now - stamp <= 1.0
             or stamp < max(self.admitted_at, self.last_event_stamp)):
             return
@@ -279,10 +283,14 @@ class BatterySweeps:
             if index >= 512:
                 break
             address = frame.address
-            if address not in self.broadcasts or frame.src != 0:
+            battery_frame = address in self.broadcasts
+            stop_frame = listen_stop and address in STOP_ADDRESSES
+            if not (battery_frame or stop_frame) or frame.src != 0:
                 continue
             data = bytes(frame.dat)
-            if address == CELL_ADDRESS:
+            if stop_frame:
+                stop_motion.feed(address, data, stamp)
+            elif address == CELL_ADDRESS:
                 self.feed(data, stamp)
             else:
                 self._feed_scalar_frame(address, data, stamp)
@@ -334,6 +342,13 @@ class BatterySweeps:
             current_raw = pack_current_deciamps(data)
             self.current_sample = (current_raw, stamp) if current_raw is not None else None
         elif address == PACK_VOLTAGE_SOC_ADDRESS:
+            # Bus 0 0x235 bytes 4-5 report BMS charge/regen acceptance,
+            # independently of the voltage/current pair for actual pack power.
+            limit = int.from_bytes(data[4:6], 'little') / 100 if len(data) == 32 else None
+            if valid_value(PV5_CAN_REGEN_LIMIT_FIELD, limit):
+                self.scalar_samples[PV5_CAN_REGEN_LIMIT_FIELD] = limit, stamp
+            else:
+                self.scalar_samples.pop(PV5_CAN_REGEN_LIMIT_FIELD, None)
             decivolts = int.from_bytes(data[13:15], 'little') if len(data) == 32 else 0
             lo, hi = CAN_VOLTAGE_RANGE_V
             if lo * 10 <= decivolts <= hi * 10:
@@ -442,6 +457,7 @@ class BatteryPublisher:
     def __init__(self, profile_path=PROFILE_PATH):
         self.path = profile_path
         self._can_connection = None
+        self.stop_motion = None
         self.sweeps = None
         self.vehicle = None
         self.next_profile = self.next_report = self.next_power_report = 0.0
@@ -479,7 +495,10 @@ class BatteryPublisher:
                 break
             observed_now = clock() if self.sweeps is not None and clock is not None else now
             if self.sweeps is not None:
-                self.sweeps.consume(event, observed_now)
+                if self.stop_motion is not None and self.stop_motion.active:
+                    self.sweeps.consume(event, observed_now, self.stop_motion)
+                else:
+                    self.sweeps.consume(event, observed_now)
             if self.decoder is not None:
                 self.decoder.consume(event, observed_now)
         return clock() if self.sweeps is not None and clock is not None else now
@@ -600,14 +619,14 @@ class BatteryPublisher:
         return self._with_can_battery(self.report, now)
 
     def live_power(self, now, *, clock):
-        """Send only fresh CAN power outside screen 8 using the same receive slot."""
+        """Send fresh CAN pack power and regen limit using the same receive slot."""
         if self.sweeps is None or not self.sweeps.power_only:
             self.close(keep_can=True)
             self.vehicle = 'KIA_PV5'
             self.sweeps = BatterySweeps(clock(), power_only=True)
         now = self._drain_can(now, clock)
         packet = packet_from_metrics(self.sweeps.scalar_samples, now, 'receiving')
-        return packet if 'can_estimates' in packet else None
+        return packet if 'can_estimates' in packet or PV5_CAN_REGEN_LIMIT_KEY in packet else None
 
     def parked_can(self, now, *, clock):
         """Keep the existing passive CAN sweep running with no profile work."""

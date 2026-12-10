@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
 from hud_protocol import read_snapshot, snapshot_event_bytes, SERVICES
+from hud_stop import age_stop_packet
 from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PARAM
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 
@@ -114,11 +115,19 @@ class RemoteSubMaster:
       from hud_track_classes import HUD_RADAR
       self.label_radar = HUD_RADAR
     self.steering_warning = 0
+    self._stop_motion = None
     for name in services:
       self.data[name] = log.Event.new_message(**{name: {}}) if name != 'liveTracks' else log.Event.new_message(liveTracks={})
 
   def __getitem__(self, key):
     return getattr(self.data[key], key)
+
+  def stop_motion(self, now):
+    if self._stop_motion is None:
+      return None
+    received, wire = self._stop_motion
+    aged = age_stop_packet(wire, now - received)
+    return (aged[1], aged[3]) if aged is not None else None
 
   def update(self, timeout=0):
     self.updated = dict.fromkeys(self.services, False)
@@ -130,6 +139,7 @@ class RemoteSubMaster:
       self.valid = dict.fromkeys(self.services, False)
       self.alive = dict.fromkeys(self.services, False)
       self.steering_warning = 0
+      self._stop_motion = None
       return
     received, value = snapshot
     warning = value.get('steering_warning')
@@ -137,6 +147,7 @@ class RemoteSubMaster:
     if received == self.last_received:
       return
     self.last_received = received
+    self._stop_motion = received, value.get('pv5_stop_motion')
     shift = received - value['sent']
     # Embedded carState timestamps still use the comma's monotonic clock.
     self.source_monotonic_offset_ns = -round(shift * 1e9)

@@ -7,7 +7,7 @@ import pytest
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/carrot/cluster')]
 import hud_health as hud
 from host_health import thermal_health, storage_health
-from cluster_battery import BatteryPanelData, packet_from_metrics, panel_from_wire
+from cluster_battery import BatteryPanelData, PV5_CAN_REGEN_LIMIT_FIELD, packet_from_metrics, panel_from_wire
 
 
 def test_wide_class_is_drawn_for_the_exact_measured_front_id(tmp_path, monkeypatch):
@@ -222,6 +222,47 @@ def test_pack_power_shares_battery_panel_snapshot_and_expires(monkeypatch):
   monkeypatch.setattr(hud_protocol, 'read_snapshot', lambda: None)
   renderer.render(state)
   assert records[-1].value('pack_power_kw') is None and draws == ['tpms']
+
+
+@pytest.mark.parametrize('mode', [hud.CLUSTER_SCREEN_MODE_BATTERY, hud.CLUSTER_SCREEN_MODE_FULLSCREEN_3D])
+@pytest.mark.parametrize('language,label', [('en', 'Regen limit'), ('ko', '회생 한도')])
+@pytest.mark.parametrize('limit,number', [(72.85, '72.85'), (0., '0'), (None, '--'), (655.34, '655.34')])
+@pytest.mark.parametrize('power', [-143.56, 87.65, 0., None])
+def test_live_regen_limit_readout_is_independent_of_pack_power(monkeypatch, mode, language, label, limit, number, power):
+  renderer = hud.HealthRenderer(screen_mode=mode, language=language)
+  monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_tpms_status', lambda *_: None)
+  renderer._measure_text = lambda text, size: (len(text) * size * .6, size)
+  calls = []
+  renderer._draw_text_with_stroke = lambda *args, anchor: calls.append((*args, anchor))
+  packet = packet_from_metrics({PV5_CAN_REGEN_LIMIT_FIELD: (limit, 100.), 'can_pack_power_kw': (power, 100.)}, 100.)
+  state = NS(battery=panel_from_wire(packet), is_real_pv5=False, fuel_gauge=None, urea_gauge=None)
+  renderer._draw_tpms_status(state)
+  baseline_power = calls.copy()
+  calls.clear()
+  state.is_real_pv5 = True
+  renderer._draw_tpms_status(state)
+
+  ceiling, *primary = calls
+  assert ceiling[0] == f'{label} {number} kW'
+  assert ceiling[3] == 22
+  assert ceiling[4] == (hud.WHITE if limit is not None else hud.UNKNOWN)
+  assert ceiling[1] == renderer._power_readout_right(state)
+  assert ceiling[7] == 'right'
+  assert primary == baseline_power
+  assert bool(primary) == (power is not None)
+  if primary:
+    value, unit = primary
+    assert ceiling[1] == unit[1] and ceiling[7] == unit[7]
+    assert ceiling[3] < value[3]
+    if power == -143.56:
+      assert value[3] < hud.SPEED_VALUE_FONT_SIZE
+    visible_gap = (value[2] - value[3] / 2 - value[6]) - (ceiling[2] + ceiling[3] / 2 + ceiling[6])
+    assert visible_gap == pytest.approx(5)
+
+  calls.clear()
+  renderer.set_screen_mode(hud.CLUSTER_SCREEN_MODE_DEBUG_GRAPH)
+  renderer._draw_tpms_status(state)
+  assert not calls
 
 
 def test_reverse_replaces_forward_view_keeps_alert_order_and_releases_on_snapshot_loss(monkeypatch):

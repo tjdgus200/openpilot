@@ -34,6 +34,7 @@ SERVICES = ('carState', 'carParams', 'modelV2', 'radarState', 'liveTracks', 'lon
             'roadCameraState', 'cameraOdometry', 'liveCalibration', 'livePose', 'drivingModelData',
             'liveDelay', 'liveParameters', 'liveTorqueParameters', 'navInstruction', 'navInstructionCarrot',
             'navRoute', 'carrotMan', 'carrotNavi', 'wideRoadCameraState')
+PARK_TELEMETRY_SERVICES = ('carState', 'carParams', 'selfdriveState', 'deviceState')
 HUD_TRACK_ROLE_MODES = ('OA==', 'MTA=')  # Stored settings for displayed modes 8 and 9.
 PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 'ClusterHudBrightness', 'ClusterHudOrientation',
           'ClusterHudMirror', 'ClusterHudTheme', 'ClusterHudRadarInfo', 'ClusterHudRadarDisplay',
@@ -76,19 +77,36 @@ class Publisher:
     self.target_fps = 10
     self.rate_control = rate_control
     self.nav_map = nav_map
+    self.park_telemetry_only = False
     self.snapshot_child = None
     self.media_socket = self.media_process = None
-    if navi:
-      self.media_socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-      self.media_socket.setblocking(False)
+    self.navi = navi
+    self.map_demand = map_demand
+    self.set_media_paused(False)
+    self.snapshot_child = ExitedChild(self._start_snapshot, self._clear_snapshot)
+
+  def set_media_paused(self, paused):
+    from hud_recovery import stop_child
+    if paused:
+      process, source = self.media_process, self.media_socket
+      self.media_process = self.media_socket = None
+      if source is not None:
+        source.close()
+      stop_child(process)
+    elif self.navi and self.media_process is None:
+      source, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
       try:
+        source.setblocking(False)
         self.media_process = subprocess.Popen(['chrt', '--other', '0', sys.executable,
           str(Path(__file__).with_name('hud_navi.py')), str(child.fileno()),
-          *(['--map-demand'] if map_demand else [])], pass_fds=(child.fileno(),),
+          *(['--map-demand'] if self.map_demand else [])], pass_fds=(child.fileno(),),
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.media_socket = source
+      except BaseException:
+        source.close()
+        raise
       finally:
         child.close()
-    self.snapshot_child = ExitedChild(self._start_snapshot, self._clear_snapshot)
 
   @property
   def process(self):
@@ -112,7 +130,7 @@ class Publisher:
       child.request_if_exited()
 
   def media_packet(self):
-    if self.media_socket is not None:
+    if self.media_socket is not None and not getattr(self, 'park_telemetry_only', False):
       from hud_navi import CHUNK, HEADER as MEDIA_HEADER
       try:
         return self.media_socket.recv(CHUNK + MEDIA_HEADER.size)
@@ -143,9 +161,11 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
+      self.park_telemetry_only = b'"park_telemetry_only":' in body
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
-          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body):
+          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body
+          or b'"can_regen_limits":' in body or b'"pv5_stop_motion":' in body or self.park_telemetry_only):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -153,13 +173,10 @@ class Publisher:
       return None
 
   def close(self):
-    from hud_recovery import stop_child
     if self.snapshot_child is not None:
       self.snapshot_child.closed.set()
     try:
-      stop_child(self.media_process)
-      if self.media_socket is not None:
-        self.media_socket.close()
+      self.set_media_paused(True)
     finally:
       if self.snapshot_child is not None:
         self.snapshot_child.close()
@@ -176,7 +193,7 @@ class SnapshotBuilder:
     except radar_socket_errors(messaging):
       self.radar_input = None
     services = [name for name in SERVICES if name != 'radarState' or self.radar_input is None]
-    self.sm = messaging.SubMaster([*services, 'driverMonitoringState', 'parkedDashcamState'])
+    self.sm = messaging.SubMaster([*services, 'driverMonitoringState', 'parkedDashcamState', 'managerState'])
     self.params = Params()
     self.cached = {}
     self.settings = {}
@@ -222,6 +239,8 @@ class SnapshotBuilder:
     radar_input = getattr(self, 'radar_input', None)
     if radar_input is not None:
       radar_input.close()
+    if getattr(self, 'route_traffic', None) is not None:
+      self.route_traffic.close()
     if self.battery is not None:
       self.battery.close()
     if getattr(self, 'radar_context', None) is not None:
@@ -262,6 +281,20 @@ class SnapshotBuilder:
       self.camera_retry_at = now + 2.
       return {}
 
+  def configure_stop_motion(self, now):
+    from hud_stop import StopMotion, stop_state
+    if not hasattr(self, 'stop_motion'):
+      self.stop_motion = StopMotion()
+    self.stop_motion.configure(stop_state(self.sm, time.monotonic()), now)
+    self.battery.stop_motion = self.stop_motion
+
+  def add_stop_motion(self, record):
+    stop_motion = getattr(self, 'stop_motion', None)
+    if stop_motion is not None:
+      wire = stop_motion.packet(record['sent'])
+      if wire is not None:
+        record['pv5_stop_motion'] = wire
+
   def battery_snapshot(self, now):
     try:
       from openpilot.selfdrive.carrot.cluster.cluster_config import (
@@ -279,9 +312,16 @@ class SnapshotBuilder:
         # to the auxiliary temperature readings or carry a previous CAN sweep.
         if self.battery is not None and self.battery.vehicle is not None:
           self.battery.close(keep_can=True)
+        if getattr(self, 'stop_motion', None) is not None:
+          self.stop_motion.configure(None, now)
         return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
       power_only = live_pv5 and mode not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI) and not details
       if not (details or power_only):
+        if getattr(self, 'stop_motion', None) is not None:
+          if self.sm.valid.get('carParams') and not live_pv5:
+            self.stop_motion.reset()
+          else:
+            self.stop_motion.configure(None, now)
         if self.battery is not None and self.battery.vehicle is not None:
           # Pause decoding; MSGQ cannot reclaim a reader slot on each toggle.
           self.battery.close(keep_can=True)
@@ -291,6 +331,10 @@ class SnapshotBuilder:
       if self.battery is None:
         from hud_battery import BatteryPublisher
         self.battery = BatteryPublisher()
+      if live_pv5:
+        self.configure_stop_motion(now)
+      elif getattr(self, 'stop_motion', None) is not None:
+        self.stop_motion.reset()
       if power_only:
         return self.battery.live_power(now, clock=time.monotonic)
       return self.battery.update(vehicle, True, now, clock=time.monotonic, receive_cells=live_pv5)
@@ -299,8 +343,48 @@ class SnapshotBuilder:
       # Retry slowly without forwarding exception text or CAN payloads.
       if self.battery is not None:
         self.battery.close(keep_can=True)
+      if getattr(self, 'stop_motion', None) is not None:
+        self.stop_motion.configure(None, now)
       self.battery_retry_at = now + 5.0
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
+
+  def parked_telemetry_packet(self, now, boot_now):
+    if self.camera is not None and self.camera.close() is not False:
+      self.camera = None
+    self.parked_screen_timeout = None
+    self.target_fps = 10
+    self.next_send = now + .1
+    battery = {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
+    if now >= self.battery_retry_at:
+      try:
+        if self.battery is None:
+          from hud_battery import BatteryPublisher
+          self.battery = BatteryPublisher()
+        self.configure_stop_motion(now)
+        battery = self.battery.parked_can(now, clock=time.monotonic)
+      except Exception:
+        if self.battery is not None:
+          self.battery.close(keep_can=True)
+        if getattr(self, 'stop_motion', None) is not None:
+          self.stop_motion.configure(None, now)
+        self.battery_retry_at = now + 5.
+    sent = time.monotonic()
+    if self.battery is not None:
+      battery = self.battery.prepare_for_send(battery, sent)
+    fields = PARK_TELEMETRY_SERVICES
+    record = {'version': 1, 'sent': sent, 'events': {k: self.cached[k] for k in fields if k in self.cached},
+              'params': {**self.settings, FPS_PARAM: 'MA=='},
+              'received': {k: self.sm.recv_time[k] for k in fields},
+              'mono': {k: self.sm.logMonoTime[k] for k in fields},
+              'valid': {k: self.sm.valid[k] for k in fields},
+              'alive': {k: self.sm.alive[k] for k in fields},
+              'battery_hud': {**battery, 'parked': True}, 'park_telemetry_only': True}
+    self.add_stop_motion(record)
+    oldest = min(self.sm.logMonoTime[k] for k in ('carState', 'carControl', 'selfdriveState'))
+    remaining = pv5_parked_dashcam.FRESH_NS - (round(sent * 1e9) - oldest)
+    if 0 < remaining <= pv5_parked_dashcam.FRESH_NS and pv5_parked_dashcam.quiet_park_notice(self.sm['selfdriveState']):
+      record['parked_screen_off_ns'] = boot_now + remaining
+    return encode_snapshot(record)
 
 
   def charging_display(self, source_now):
@@ -431,16 +515,23 @@ class SnapshotBuilder:
     if now < self.next_send:
       return None
     self.sm.update(0)
+    deep_park = pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
+    was_deep_park = getattr(self, 'was_deep_park', False)
     radar_input = getattr(self, 'radar_input', None)
     if radar_input is not None:
       known_mode = self.settings.get('ClusterHudScreenMode') in HUD_TRACK_ROLE_MODES
-      radar_input.update(self.sm, time.monotonic(), record=known_mode)
-    for name in SERVICES:
+      radar_input.update(self.sm, time.monotonic(), record=known_mode and not deep_park)
+    for name in PARK_TELEMETRY_SERVICES if deep_park else SERVICES:
       if self.sm.updated[name]:
         event = log.Event.new_message(logMonoTime=self.sm.logMonoTime[name], valid=self.sm.valid[name])
         setattr(event, name, self.sm[name])
+        if (deep_park and name == 'selfdriveState' and event.selfdriveState.alertType == 'dashcamMode/permanent'
+            and pv5_parked_dashcam.quiet_park_notice(event.selfdriveState)):
+          # Existing Jetson receivers ignore the sleep lease under visible
+          # alerts. Hide only the normal recording label in this HUD copy.
+          event.selfdriveState.alertSize = 'none'
         self.cached[name] = base64.b64encode(event.to_bytes()).decode()
-    if now >= self.next_params:
+    if now >= self.next_params or deep_park != was_deep_park:
       previous_car_params = self.settings.get('CarParams')
       previous_yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
       self.settings = {}
@@ -488,13 +579,24 @@ class SnapshotBuilder:
         self.camera_preview_requested = (cluster_camera_view_is_road_camera(view) and
                                          screen not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI))
       yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
-      if car_params != previous_car_params or yolo_enabled != previous_yolo_enabled:
+      if not deep_park and (car_params != previous_car_params or yolo_enabled != previous_yolo_enabled or was_deep_park):
         self.select_radar_context(self.steering_car_params, yolo_enabled)
       self.next_params = now + 1
       try:
         self.requested_fps = RATES[selection(base64.b64decode(self.settings.get(FPS_PARAM, 'MA==')))]
       except (ValueError, TypeError):
         self.requested_fps = 10
+    nav_drive = not deep_park and self.settings.get('ClusterHudScreenMode') == 'MTA='  # stored value 10
+    if not nav_drive and getattr(self, 'route_traffic', None) is not None:
+      self.route_traffic.close()
+      self.route_traffic = None
+    if deep_park:
+      if not was_deep_park:
+        self.select_radar_context(None, False)
+        self.cached = {k: self.cached[k] for k in PARK_TELEMETRY_SERVICES if k in self.cached}
+      self.was_deep_park = True
+      return self.parked_telemetry_packet(now, charge_source_now_ns())
+    self.was_deep_park = False
     # Display cadence follows the saved selection onroad too, including
     # startup/reconnect in Drive. It does not require or validate vehicle data;
     # the USB owner's model-first idle budget still limits actual transmissions.
@@ -515,6 +617,16 @@ class SnapshotBuilder:
         self.source_rate = FrameRate()
       self.source_rate.frame(now)
       record['hud_source_fps'] = self.source_rate.sample(now)
+    if nav_drive:
+      from openpilot.selfdrive.carrot.cluster.cluster_nav_traffic import RouteTrafficReceiver
+      if getattr(self, 'route_traffic', None) is None:
+        self.route_traffic = RouteTrafficReceiver()
+      nav = self.sm['carrotNavi']
+      active = (self.sm.valid.get('carrotNavi') and self.sm.alive.get('carrotNavi') and nav.connected
+                and nav.navigationStatus.meta.present and nav.navigationStatus.guidanceActive and not nav.navigationStatus.offRoute)
+      traffic = self.route_traffic.poll(nav.sessionId if active else '', now)
+      if traffic is not None:
+        record['nav_drive_traffic'] = traffic
     from hud_signal import signal_packet
     record['signal_display'] = signal_packet(now)
     from openpilot.common.indicator_display import current
@@ -528,6 +640,7 @@ class SnapshotBuilder:
     # above. Seal the snapshot after sampling/building so fresh services never
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
+    self.add_stop_motion(record)
     if battery is not None:
       if self.battery is not None:
         battery = self.battery.prepare_for_send(battery, record['sent'])
@@ -591,6 +704,11 @@ def age_warning_packet(body, now):
     age_ns = round((now - record['sent']) * 1e9)
   except (ValueError, TypeError, KeyError, OverflowError):
     return body
+  if 'pv5_stop_motion' in record:
+    from hud_stop import age_stop_packet
+    stop_motion = age_stop_packet(record.pop('pv5_stop_motion'), age_ns / 1e9)
+    if stop_motion is not None:
+      record['pv5_stop_motion'] = stop_motion
   if 'hud_role_wait_ns' in record:
     record['hud_role_wait_ns'] = max(0, age_ns)
   remaining = record.pop('pv5_early_bsd_ns', None)
@@ -620,6 +738,25 @@ def age_warning_packet(body, now):
     if 0 < remaining <= pv5_parked_dashcam.FRESH_NS:
       # Only the relative lease crosses the link. The two hosts' clocks differ.
       record['parked_screen_off_ns'] = remaining
+  if record.pop('park_telemetry_only', False):
+    from hud_battery import prepare_native_can_for_send
+    record['battery_hud'] = prepare_native_can_for_send(record['battery_hud'], now)
+    # Use actual send time so the existing receiver can account for producer wait.
+    # Source receipt times are already in the same clock domain.
+    record['sent'] = now
+  elif isinstance(battery := record.get('battery_hud'), dict) and 'can_regen_limits' in battery:
+    from openpilot.selfdrive.carrot.cluster.cluster_battery import (
+      CAN_MAX_AGE_S, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY,
+    )
+    # The normal path preserves record['sent'] for older HUD consumers.
+    # Include model-first USB queue time in the new limit's independent age.
+    if age_ns >= 0:
+      item = battery[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]
+      item['age_s'] += age_ns / 1e9
+      if item['age_s'] + (record['sent'] - battery['sampled_at']) > CAN_MAX_AGE_S:
+        battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
+    else:
+      battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
   return encode_snapshot(record) if 'hud_role_wait_ns' in record else json.dumps(record, separators=(',', ':')).encode()
 
 

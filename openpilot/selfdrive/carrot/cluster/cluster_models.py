@@ -567,6 +567,8 @@ class ClusterUiState:
     right_native_lane_kind: str = "unknown"
     world_lane_markings: tuple[LaneMarking, ...] | None = None
     world_lane_geometry_fresh: bool = True
+    # Present only while eligible. Each absent value means its source is unavailable.
+    pv5_stop_motion: tuple[int | None, int | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)

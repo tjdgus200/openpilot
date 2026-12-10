@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_battery as h
-from hud_protocol import SnapshotBuilder
-from openpilot.selfdrive.carrot.cluster.cluster_battery import remote_panel
+from hud_protocol import HEADER, Publisher, SnapshotBuilder, age_warning_packet, encode_snapshot
+from openpilot.selfdrive.carrot.cluster.cluster_battery import PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY, remote_panel
 
 
 WIRE_ORDER = (1, 27, 53, 79, 105, 14, 40, 66, 92)
@@ -29,8 +29,9 @@ def frame(data, *, bus=0, address=0x215):
     return NS(src=bus, address=address, dat=data)
 
 
-def voltage_frame(volts, *, bus=0, dlc=32, soc=0):
+def voltage_frame(volts, *, bus=0, dlc=32, soc=0, regen_raw=0):
     data = bytearray(dlc)
+    data[4:6] = regen_raw.to_bytes(2, 'little')
     data[10] = soc
     data[13:15] = round(volts * 10).to_bytes(2, 'little')
     return frame(bytes(data), bus=bus, address=0x235)
@@ -382,6 +383,83 @@ class CellBroadcastTest(unittest.TestCase):
         builder.params.get = lambda _: b'0'
         self.assertIsNone(builder.battery_snapshot(100.03))
         self.assertTrue(self.source.sweeps.power_only)
+
+    def test_regen_limit_is_independent_of_current_voltage_and_legacy_wire_fields(self):
+        self.poll(100.)
+        self.queue.append(event(100.10, voltage_frame(0, regen_raw=7285)))
+        wire = self.poll(100.15)
+        panel = remote_panel((150., {'sent': 100.15, 'battery_hud': wire}), 150.)
+        self.assertEqual(panel.value(PV5_CAN_REGEN_LIMIT_FIELD), 72.85)
+        self.assertNotIn('can_pack_power_kw', wire.get('can_estimates', {}))
+        self.assertNotIn(PV5_CAN_REGEN_LIMIT_FIELD, wire['fields'])
+        self.assertNotIn(PV5_CAN_REGEN_LIMIT_FIELD, wire['can_estimates'])
+
+        self.queue.extend((
+            event(100.20, voltage_frame(389, bus=2, regen_raw=14300)),
+            event(100.25, voltage_frame(389, regen_raw=14300), valid=False),
+        ))
+        self.assertEqual(self.poll(100.30)[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]['value'], 72.85)
+        self.assertNotIn(PV5_CAN_REGEN_LIMIT_KEY, self.poll(100.61))
+
+        self.queue.append(event(100.70, voltage_frame(389, regen_raw=0)))
+        good = self.poll(100.75)
+        self.assertEqual(good[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]['value'], 0.)
+        for stamp, bad in ((100.80, voltage_frame(389, dlc=24)), (100.90, voltage_frame(389, regen_raw=0xffff))):
+            self.queue.append(event(stamp - .01, voltage_frame(389, regen_raw=14300)))
+            self.assertIn(PV5_CAN_REGEN_LIMIT_KEY, self.poll(stamp - .005))
+            self.queue.append(event(stamp, bad))
+            self.assertNotIn(PV5_CAN_REGEN_LIMIT_KEY, self.poll(stamp))
+
+    def test_regen_limit_remains_available_in_power_only_and_parked_packets(self):
+        builder = SnapshotBuilder.__new__(SnapshotBuilder)
+        builder.battery, builder.battery_retry_at = self.source, 0.
+        builder.params = NS(get=lambda _: b'0')
+        class Source(dict):
+            valid = {'carParams': True}
+        builder.sm = Source(carParams=NS(carFingerprint='KIA_PV5', notCar=False))
+        self.assertIsNone(builder.battery_snapshot(self.now))
+        self.queue.append(event(100.10, voltage_frame(389, regen_raw=14300)))
+        self.now = 100.15
+        wire = builder.battery_snapshot(self.now)
+        self.assertNotIn('can_estimates', wire)
+        self.assertEqual(wire[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]['value'], 143.)
+        self.assertEqual(len(self.opens), 1)
+        self.now = 100.20
+        self.source.parked_can(self.now, clock=self.clock)
+        self.queue.append(event(100.25, voltage_frame(389, regen_raw=7276)))
+        self.now = 100.30
+        park_wire = self.source.parked_can(self.now, clock=self.clock)
+        self.assertEqual(park_wire[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]['value'], 72.76)
+        self.assertEqual(len(self.opens), 1)
+
+    def test_regen_limit_expires_over_source_queue_and_receiver_time(self):
+        self.poll(100.)
+        self.queue.append(event(100.10, voltage_frame(389, regen_raw=14300), current_frame(0)))
+        packet = self.poll(100.15)
+        for parked in (False, True):
+            with self.subTest(parked=parked):
+                wire = encode_snapshot({'sent': 100.20, 'battery_hud': packet, 'park_telemetry_only': parked})
+                delivered = json.loads(age_warning_packet(wire, 100.55))
+                panel = remote_panel((150., delivered), 150.04)
+                self.assertEqual(panel.value(PV5_CAN_REGEN_LIMIT_FIELD), 143.)
+                self.assertIsNone(remote_panel((150., delivered), 150.06).value(PV5_CAN_REGEN_LIMIT_FIELD))
+                expired = json.loads(age_warning_packet(wire, 100.61))
+                self.assertIsNone(remote_panel((150., expired), 150.).value(PV5_CAN_REGEN_LIMIT_FIELD))
+                del delivered['battery_hud'][PV5_CAN_REGEN_LIMIT_KEY]
+                self.assertIsNone(remote_panel((150., delivered), 150.).value(PV5_CAN_REGEN_LIMIT_FIELD))
+
+    def test_publisher_accounts_for_regen_queue_wait_without_other_warning_metadata(self):
+        self.poll(100.)
+        self.queue.append(event(100.10, voltage_frame(389, regen_raw=14300)))
+        packet = self.poll(100.33)
+        publisher = Publisher.__new__(Publisher)
+        publisher.last_sent = 0.
+        publisher.path = self.source.path.with_suffix('.packet')
+        publisher.path.write_bytes(HEADER.pack(100.35) + encode_snapshot({'sent': 100.35, 'battery_hud': packet}))
+        self.now = 100.61
+        delivered = json.loads(publisher.packet())
+        self.assertEqual(delivered['sent'], 100.35)
+        self.assertNotIn(PV5_CAN_REGEN_LIMIT_KEY, delivered['battery_hud'])
 
     def test_non_battery_driving_mode_sends_only_fresh_pack_power(self):
         builder = SnapshotBuilder.__new__(SnapshotBuilder)
