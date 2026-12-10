@@ -328,6 +328,74 @@ def test_lane_change_finishes_before_a_held_signal_can_start_another_cue(inputs,
   assert tick(chime, inputs, 3_950, state=state) == NS + 3_950_000_000
 
 
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('fault', ['invalid', 'gap_at_completion', 'gap_after_completion'])
+@pytest.mark.parametrize('next_request', ['release', 'reverse', 'committed'])
+def test_held_signal_stays_silent_after_unreliable_completion_samples(inputs, side, fault, next_request):
+  cs, model, _ = inputs
+  chime = LaneChangeChime()
+  opposite = 'right' if side == 'left' else 'left'
+  lamp = f'{side}Blinker'
+  setattr(cs, lamp, True)
+  meta = model.meta
+  meta.laneChangeState, meta.laneChangeDirection = 'laneChangeStarting', side
+  meta.desire = f'laneChange{side.capitalize()}'
+  assert tick(chime, inputs, 0) == NS
+  meta.laneChangeState, meta.desire = 'laneChangeFinishing', 'none'
+  assert tick(chime, inputs, 50) == NS
+  meta.laneChangeState, meta.laneChangeWaitReason = 'preLaneChange', 'steeringTorqueRequired'
+  setattr(meta, f'laneChangeAvailable{side.capitalize()}', True)
+  wait = log.SelfdriveState.new_message(active=True, alertType=f'preLaneChange{side.capitalize()}/warning')
+
+  if fault != 'gap_at_completion':
+    assert tick(chime, inputs, 100, state=wait) == 0
+  if fault == 'invalid':
+    # Bad data may appear to show the driver releasing the lamp.
+    setattr(cs, lamp, False)
+    assert tick(chime, inputs, 150, valid=False, state=wait) == 0
+    setattr(cs, lamp, True)
+  # Long enough to expose a new pulse even if the repeat limit still applies.
+  for ms in range(175 if fault == 'invalid' else 300, 1_500, 50):
+    assert tick(chime, inputs, ms, state=wait) == 0
+
+  if next_request == 'committed':
+    meta.laneChangeState, meta.desire = 'laneChangeStarting', f'laneChange{side.capitalize()}'
+    assert tick(chime, inputs, 1_500) == NS + 1_500_000_000
+    return
+  setattr(cs, lamp, False)
+  if next_request == 'release':
+    # A fresh release rearms the same direction for a new driver request.
+    meta.laneChangeState, meta.laneChangeDirection = 'off', 'none'
+    assert tick(chime, inputs, 1_500) == 0
+    setattr(cs, lamp, True)
+    meta.laneChangeState, meta.laneChangeDirection = 'preLaneChange', side
+    assert tick(chime, inputs, 1_550, state=wait) == NS + 1_550_000_000
+  else:
+    setattr(cs, f'{opposite}Blinker', True)
+    setattr(meta, f'laneChangeAvailable{opposite.capitalize()}', True)
+    meta.laneChangeDirection = opposite
+    wait.alertType = f'preLaneChange{opposite.capitalize()}/warning'
+    assert tick(chime, inputs, 1_500, state=wait) == NS + 1_500_000_000
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('fault', ['invalid', 'gap'])
+def test_held_signal_suppression_does_not_restore_old_neutral_finishing_evidence(inputs, side, fault):
+  cs, model, _ = inputs
+  chime = LaneChangeChime()
+  setattr(cs, f'{side}Blinker', True)
+  meta = model.meta
+  meta.laneChangeState, meta.laneChangeDirection = 'laneChangeStarting', side
+  meta.desire = f'laneChange{side.capitalize()}'
+  assert tick(chime, inputs, 0) == NS
+  meta.laneChangeState, meta.desire = 'laneChangeFinishing', 'none'
+  assert tick(chime, inputs, 50) == NS
+  if fault == 'invalid':
+    assert tick(chime, inputs, 100, valid=False) == 0
+  for ms in range(150 if fault == 'invalid' else 250, 1_500, 50):
+    assert tick(chime, inputs, ms) == 0
+
+
 @pytest.mark.parametrize('cancel', ['warning', 'bsd', 'stale', 'ineligible', 'direction_changed', 'off', 'turn_desire'])
 def test_lane_change_finishing_cancels_when_ongoing_evidence_is_lost(inputs, cancel):
   cs, model, control = inputs

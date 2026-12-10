@@ -558,6 +558,62 @@ def test_reset_defaults_restores_driver_monitoring_enabled_to_on(monkeypatch):
   assert writes == [("DriverMonitoringEnabled", True)]
 
 
+def test_reset_defaults_restores_native_sound_volumes(monkeypatch):
+  import asyncio
+  from enum import Enum
+
+  from openpilot.selfdrive.carrot.server.features import system
+  from openpilot.selfdrive.carrot.server.services import param_changes, settings
+
+  defaults = {"SoundVolumeAdjust": 100, "SoundVolumeAdjustEngage": 10}
+  root = Path(__file__).resolve().parents[3]
+  catalog = json.loads((root / "carrot_settings.json").read_text(encoding="utf-8"))
+  by_name = {item["name"]: item for item in catalog["params"] if item["name"] in defaults}
+  native = (root.parent / "common/params_keys.h").read_text(encoding="utf-8")
+  for key, default in defaults.items():
+    assert f'{{"{key}", {{PERSISTENT, INT, "{default}"}}}}' in native
+
+  class FakeParamKeyType(Enum):
+    BOOL = "bool"
+    INT = "int"
+    FLOAT = "float"
+    TIME = "time"
+    STRING = "string"
+    JSON = "json"
+    BYTES = "bytes"
+
+  saved = {"SoundVolumeAdjust": 70, "SoundVolumeAdjustEngage": 35}
+
+  class RestoreParams:
+    def get_type(self, key):
+      assert key in defaults
+      return FakeParamKeyType.INT
+
+    def get_int(self, key):
+      return saved[key]
+
+    def put_int(self, key, value):
+      saved[key] = value
+
+  def get_sound_settings():
+    return catalog, {}, by_name, []
+
+  monkeypatch.setattr(system, "HAS_PARAMS", True)
+  monkeypatch.setattr(system, "get_settings_cached", get_sound_settings)
+  monkeypatch.setattr(settings, "get_settings_cached", get_sound_settings)
+  monkeypatch.setattr(params_service, "HAS_PARAMS", True)
+  monkeypatch.setattr(params_service, "ParamKeyType", FakeParamKeyType)
+  monkeypatch.setattr(params_service, "Params", RestoreParams)
+  monkeypatch.setattr(param_changes, "append_param_change", lambda *args, **kwargs: None)
+
+  response = asyncio.run(system.api_set_default(None))
+  assert response.status == 200
+  result = json.loads(response.text)
+  assert result["values"] == defaults
+  assert result["result"] == {"ok_cnt": 2, "fail_cnt": 0, "fails": []}
+  assert params_service.get_param_values(list(defaults)) == defaults
+
+
 def test_old_params_backup_file_is_filtered_before_download(tmp_path):
   backup_path = tmp_path / "params_backup.json"
   backup_path.write_text(json.dumps({

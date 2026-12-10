@@ -378,7 +378,8 @@ class Soundd:
       return ret * dm_warning_volume(alert, alert_type, volume)
     ret *= volume
     ret *= gain
-    if gain > MAX_VOLUME:
+    # The two float32 multiplications can overshoot full scale at unity gain.
+    if abs(volume) > MAX_VOLUME or gain > MAX_VOLUME:
       np.clip(ret, -1.0, 1.0, out=ret)
     return ret
 

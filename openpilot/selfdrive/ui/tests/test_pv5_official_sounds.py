@@ -445,15 +445,16 @@ def test_turn_signal_warning_uses_native_default_and_honors_saved_off(saved, exp
   assert sound.manual_bsd.gain == (0.0 if expected else 0.5)
 
 
-@pytest.mark.parametrize('volume', [0, 10, 50, 100, 150, 200, 201, -1])
+@pytest.mark.parametrize('master', [0.0, 0.75, 1.0, 2.0])
+@pytest.mark.parametrize('volume', [0, 10, 50, 75, 100, 150, 200, 201, -1])
 @pytest.mark.parametrize('cue', ['ding', 'bsd'])
-def test_pv5_chime_gain_applies_only_to_its_pcm_and_bounds_boost(volume, cue):
+def test_pv5_chime_gain_applies_only_to_its_pcm_and_bounds_boost(master, volume, cue):
   sound = production_class()()
   sound.manual_bsd = ManualBsd()
   sound.lang = 'ko'
   sound.next_language_check_time = 0.0
   sound.current_alert, sound.current_alert_type = A.none, ''
-  sound.current_sound_frame, sound.current_volume = 0, 0.75
+  sound.current_sound_frame, sound.current_volume = 0, master
   samples = np.array([-0.9, -0.25, 0.25, 0.9], dtype=np.float32)
   sound.loaded_sounds = {A.prompt: samples, CHIME_TYPE: samples}
   settings = {
@@ -471,11 +472,53 @@ def test_pv5_chime_gain_applies_only_to_its_pcm_and_bounds_boost(volume, cue):
     sound.update_alert(CHIME_TYPE, CHIME_TYPE)
   else:
     sound.update_alert(A.prompt, sound.manual_bsd_type)
-  expected = np.clip(samples * 0.75 * expected_gain, -1, 1)
+  expected = np.clip(samples * master * expected_gain, -1, 1)
   np.testing.assert_array_equal(sound.get_sound_data(len(samples)), expected)
 
   sound.update_alert(A.prompt, 'generic/warning')
-  np.testing.assert_array_equal(sound.get_sound_data(len(samples)), samples * 0.75)
+  np.testing.assert_array_equal(sound.get_sound_data(len(samples)), samples * master)
+
+
+def test_pv5_ding_clips_float32_roundoff_at_full_scale():
+  sound = production_class()()
+  sound.current_alert = sound.current_alert_type = CHIME_TYPE
+  sound.current_sound_frame = 0
+  sound.current_volume = 1.0 / 0.91
+  sound.lane_change_chime_gain = 0.91
+  samples = np.array([-1.0], dtype=np.float32)
+  sound.loaded_sounds = {CHIME_TYPE: samples}
+  np.testing.assert_array_equal(sound.get_sound_data(1), samples)
+
+
+@pytest.mark.parametrize('cue', ['ding', 'bsd'])
+def test_recorded_pv5_chimes_bound_pcm_with_master_boost_and_unity_cue_gain(cue):
+  sound = engine()
+  sound.update_sound_profile(ProfileSM())
+  sound.current_volume = 2.0
+  if cue == 'ding':
+    sound.update_alert(CHIME_TYPE, CHIME_TYPE)
+  else:
+    sound.manual_bsd.gain = 1.0
+    sound.update_alert(A.prompt, sound.manual_bsd_type)
+
+  boosted = sound.loaded_sounds[sound.current_alert] * sound.current_volume
+  assert np.any(np.abs(boosted) > 1.0)
+  np.testing.assert_array_equal(sound.get_sound_data(len(boosted)), np.clip(boosted, -1.0, 1.0))
+
+
+def test_pv5_chime_clipping_preserves_existing_dm_warning_gains():
+  sound = engine()
+  sound.update_sound_profile(ProfileSM())
+  sound.current_volume = 2.0
+
+  sound.update_alert(A.promptDistracted, 'driverDistracted2/permanent')
+  pcm = sound.loaded_sounds[A.promptDistracted]
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm)), pcm * 2.0)
+
+  sound.update_alert(A.warningImmediate, 'driverDistracted3/permanent', critical=True)
+  pcm = sound.loaded_sounds[A.warningImmediate]
+  critical_gain = sound.critical_gains[A.warningImmediate]
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm)), pcm * critical_gain)
 
 
 def test_ding_gain_uses_original_level_with_a_stale_native_registry():

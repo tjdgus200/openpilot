@@ -111,6 +111,7 @@ class LaneChangeChime:
     self.candidate_frames = 0
     self.active_side = None
     self.explicit_lane_side = None
+    self.suppressed_wait_side = None
     self.held_side = None
     self.idle_since = 0
     self.started = 0
@@ -149,14 +150,20 @@ class LaneChangeChime:
     finishing = phase == 'laneChangeFinishing' and (lane_request or
                                                    (desire == 'none' and self.explicit_lane_side == direction))
     if fresh_frame:
+      signal_side = 'left' if car.leftBlinker else 'right' if car.rightBlinker else None
+      if signal_side != self.suppressed_wait_side:
+        self.suppressed_wait_side = None
       if committed or finishing:
         self.explicit_lane_side = direction
-      elif phase != 'preLaneChange' or not (car.leftBlinker if self.explicit_lane_side == 'left' else car.rightBlinker):
+        if signal_side == direction:
+          self.suppressed_wait_side = direction
+      elif phase != 'preLaneChange' or self.explicit_lane_side != signal_side:
         self.explicit_lane_side = None
 
-    # A held signal can enter preLaneChange again as soon as the change ends.
-    # Keep the cue off until another change starts or the driver makes a new request.
-    pre = phase == 'preLaneChange' and direction != self.explicit_lane_side and clear_manual_wait(meta, car, direction)
+    # Keep a completed maneuver's held signal quiet through input faults.
+    # Only fresh signal evidence can release the wait suppression.
+    pre = (phase == 'preLaneChange' and direction != self.explicit_lane_side and direction != self.suppressed_wait_side
+           and clear_manual_wait(meta, car, direction))
     if fresh_frame:
       self.last_stamp = stamp
       prediction = None
