@@ -320,6 +320,9 @@ struct CarState {
   vehicleNaviTurnMonoTime @132 :UInt64; # accepted CAN event timestamp, zero if unavailable
   vehicleNaviTurnValid @133 :Bool;
 
+  pv5VehicleVoltageMv @134 :UInt16; # display-only bus 0 12 V system measurement, zero if unavailable
+  pv5VehicleVoltageMonoTime @135 :UInt64; # source CAN frame time (ns), zero if unavailable
+
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
     left @1 :LaneCurve;

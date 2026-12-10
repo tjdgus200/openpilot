@@ -26,6 +26,7 @@ DISPLAY_VIEWS = (DrivingView.CAMERA, DrivingView.ROAD, DrivingView.MAP, DrivingV
 DISPLAY_LABELS = ('카메라', 'HUD 도로', '네이버 지도', '카메라+레이더', '일반각+광각', '정보 바만')
 LAYOUT_PARAM = 'Pv5CommaDrivingView'
 CAR_STATE_AGE = .25
+PV5_VOLTAGE_MAX_AGE_NS = 650_000_000
 INK = rl.Color(244, 247, 248, 255)
 MUTED = rl.Color(183, 196, 202, 255)
 ACCENT = rl.Color(151, 226, 188, 255)
@@ -39,8 +40,9 @@ BAR_DARK = rl.Color(10, 16, 21, 245)
 BAR_CLOCK_SIZE = 49
 DRIVING_BAR_HEIGHT = 264
 DRIVING_HEADER_HEIGHT = 96
-DRIVING_HEADER_WIDTH = 1720
-DRIVING_HEADER_BASE_WIDTH = 1430
+DRIVING_HEADER_WIDTH = 1808
+DRIVING_HEADER_BASE_WIDTH = 1518
+DRIVING_HEADER_JETSON_OFFSET = 1190
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
 CONTROL_ACTIVE_BG = rl.Color(16, 76, 58, 255)
@@ -241,8 +243,16 @@ def driving_bar_height(rect):
   return DRIVING_BAR_HEIGHT * layout_scale(rect)
 
 
+def vehicle_voltage_text(car_state, now_ns: int) -> str:
+  stamp = getattr(car_state, "pv5VehicleVoltageMonoTime", 0)
+  millivolts = getattr(car_state, "pv5VehicleVoltageMv", 0)
+  if 0 < stamp and 0 <= now_ns - stamp < PV5_VOLTAGE_MAX_AGE_NS and 0 < millivolts < 0xFFFF:
+    return f"{millivolts / 1000:.1f} V"
+  return "--"
+
+
 def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool,
-                          nav_input_labels: tuple[str, str] | None = None):
+                          nav_input_labels: tuple[str, str] | None = None, *, vehicle_voltage: str = "--"):
   scale = layout_scale(rect)
   clock_box = Pv5DrivingLayout._clock_rect(rect)
   y = clock_box.y + clock_box.height / 2
@@ -260,7 +270,12 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
     layout_label(label, x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
     layout_label(value, x + value_offset * scale, y, 37 * scale, font, color, 'left_center')
 
-  x = clock_box.x + 1102 * scale
+  x = clock_box.x + 1118 * scale
+  layout_label('차량 12V', x, y - 15 * scale, 21 * scale, font, MUTED)
+  layout_label(vehicle_voltage, x, y + 15 * scale, 24 * scale, font,
+               HEALTH_UNKNOWN if vehicle_voltage == "--" else INK)
+
+  x = clock_box.x + DRIVING_HEADER_JETSON_OFFSET * scale
   text, color = JETSON_STATUS[jetson_status]
   rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
   layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')

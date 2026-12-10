@@ -12,8 +12,8 @@ from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
-from cluster_battery import (ChargeSession, PV5_CAN_SOC_FIELD, StationaryBatteryView, finite_number, format_pack_power_kw,
-                             remote_panel, valid_value)
+from cluster_battery import (ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD, StationaryBatteryView,
+                             finite_number, format_pack_power_kw, remote_panel, valid_value)
 from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
@@ -438,7 +438,8 @@ class HealthRenderer(ClusterUiRenderer):
       self._charge_session = ChargeSession()
     parked = charging_parked(snapshot, now) if battery_screen else False
     history = self._charge_session.update(battery, parked, now)
-    if battery_screen or battery.value('can_pack_power_kw') is not None or battery.value('pack_power_kw') is not None:
+    if (battery_screen or battery.value('can_pack_power_kw') is not None or battery.value('pack_power_kw') is not None
+        or battery.value(PV5_CAN_REGEN_LIMIT_FIELD) is not None):
       state = replace(state, battery=battery, charging_history=history)
     if not hasattr(self, '_battery_view'):
       self._battery_view = StationaryBatteryView()
@@ -515,14 +516,16 @@ class HealthRenderer(ClusterUiRenderer):
 
   def _draw_tpms_status(self, state):
     super()._draw_tpms_status(state)
-    if self.screen_mode == CLUSTER_SCREEN_MODE_DEBUG_GRAPH or state.battery is None:
+    if self.screen_mode == CLUSTER_SCREEN_MODE_DEBUG_GRAPH:
       return
-    power = state.battery.value('can_pack_power_kw')
+    battery = state.battery
+    power = battery.value('can_pack_power_kw') if battery is not None else None
     unit = 'kW'
-    if power is None:
-      power = state.battery.value('pack_power_kw')
+    if power is None and battery is not None:
+      power = battery.value('pack_power_kw')
       unit = 'OBD kW'
-    if power is None:
+    is_pv5 = getattr(state, 'is_real_pv5', False)
+    if power is None and not is_pv5:
       return
 
     # Share the TPMS transform so the reading follows the edge of either driving panel.
@@ -531,11 +534,21 @@ class HealthRenderer(ClusterUiRenderer):
       center_y = DESIGN_HEIGHT - 56
     else:
       center_y = TPMS_STATUS_CAR_CENTER_Y - TPMS_STATUS_ICON_H / 2 - 8 - SPEED_VALUE_FONT_SIZE / 2
-    unit_size = 24
-    unit_width = self._measure_text(unit, unit_size)[0] + 9
-    number = format_pack_power_kw(power)
-    width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]
-    number_size = SPEED_VALUE_FONT_SIZE * min(1., (258 - unit_width) / max(width, 1.))
+    number_size = SPEED_VALUE_FONT_SIZE
+    if power is not None:
+      unit_size = 24
+      unit_width = self._measure_text(unit, unit_size)[0] + 9
+      number = format_pack_power_kw(power)
+      width = self._measure_text(number, SPEED_VALUE_FONT_SIZE)[0]
+      number_size *= min(1., (258 - unit_width) / max(width, 1.))
+    if is_pv5:
+      limit = battery.value(PV5_CAN_REGEN_LIMIT_FIELD) if battery is not None else None
+      limit_y = center_y - number_size / 2 - 21
+      self._draw_text_with_stroke(self._regen_limit_text(limit), right, limit_y, 22,
+                                  WHITE if limit is not None else UNKNOWN, (0, 0, 0), 2, anchor='right')
+    if power is None:
+      return
+
     color = (80, 235, 140) if number.startswith('-') else WHITE
     self._draw_text_with_stroke(number, right - unit_width, center_y, number_size,
                                 color, (0, 0, 0), 3, anchor='right')

@@ -164,7 +164,8 @@ class Publisher:
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
-          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body or self.park_telemetry_only):
+          or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body
+          or b'"can_regen_limits":' in body or b'"pv5_stop_motion":' in body or self.park_telemetry_only):
         return age_warning_packet(body, time.monotonic())
       return body
     except (OSError, struct.error):
@@ -280,6 +281,20 @@ class SnapshotBuilder:
       self.camera_retry_at = now + 2.
       return {}
 
+  def configure_stop_motion(self, now):
+    from hud_stop import StopMotion, stop_state
+    if not hasattr(self, 'stop_motion'):
+      self.stop_motion = StopMotion()
+    self.stop_motion.configure(stop_state(self.sm, time.monotonic()), now)
+    self.battery.stop_motion = self.stop_motion
+
+  def add_stop_motion(self, record):
+    stop_motion = getattr(self, 'stop_motion', None)
+    if stop_motion is not None:
+      wire = stop_motion.packet(record['sent'])
+      if wire is not None:
+        record['pv5_stop_motion'] = wire
+
   def battery_snapshot(self, now):
     try:
       from openpilot.selfdrive.carrot.cluster.cluster_config import (
@@ -297,9 +312,16 @@ class SnapshotBuilder:
         # to the auxiliary temperature readings or carry a previous CAN sweep.
         if self.battery is not None and self.battery.vehicle is not None:
           self.battery.close(keep_can=True)
+        if getattr(self, 'stop_motion', None) is not None:
+          self.stop_motion.configure(None, now)
         return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
       power_only = live_pv5 and mode not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI) and not details
       if not (details or power_only):
+        if getattr(self, 'stop_motion', None) is not None:
+          if self.sm.valid.get('carParams') and not live_pv5:
+            self.stop_motion.reset()
+          else:
+            self.stop_motion.configure(None, now)
         if self.battery is not None and self.battery.vehicle is not None:
           # Pause decoding; MSGQ cannot reclaim a reader slot on each toggle.
           self.battery.close(keep_can=True)
@@ -309,6 +331,10 @@ class SnapshotBuilder:
       if self.battery is None:
         from hud_battery import BatteryPublisher
         self.battery = BatteryPublisher()
+      if live_pv5:
+        self.configure_stop_motion(now)
+      elif getattr(self, 'stop_motion', None) is not None:
+        self.stop_motion.reset()
       if power_only:
         return self.battery.live_power(now, clock=time.monotonic)
       return self.battery.update(vehicle, True, now, clock=time.monotonic, receive_cells=live_pv5)
@@ -317,6 +343,8 @@ class SnapshotBuilder:
       # Retry slowly without forwarding exception text or CAN payloads.
       if self.battery is not None:
         self.battery.close(keep_can=True)
+      if getattr(self, 'stop_motion', None) is not None:
+        self.stop_motion.configure(None, now)
       self.battery_retry_at = now + 5.0
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
 
@@ -332,10 +360,13 @@ class SnapshotBuilder:
         if self.battery is None:
           from hud_battery import BatteryPublisher
           self.battery = BatteryPublisher()
+        self.configure_stop_motion(now)
         battery = self.battery.parked_can(now, clock=time.monotonic)
       except Exception:
         if self.battery is not None:
           self.battery.close(keep_can=True)
+        if getattr(self, 'stop_motion', None) is not None:
+          self.stop_motion.configure(None, now)
         self.battery_retry_at = now + 5.
     sent = time.monotonic()
     if self.battery is not None:
@@ -348,6 +379,7 @@ class SnapshotBuilder:
               'valid': {k: self.sm.valid[k] for k in fields},
               'alive': {k: self.sm.alive[k] for k in fields},
               'battery_hud': {**battery, 'parked': True}, 'park_telemetry_only': True}
+    self.add_stop_motion(record)
     oldest = min(self.sm.logMonoTime[k] for k in ('carState', 'carControl', 'selfdriveState'))
     remaining = pv5_parked_dashcam.FRESH_NS - (round(sent * 1e9) - oldest)
     if 0 < remaining <= pv5_parked_dashcam.FRESH_NS and pv5_parked_dashcam.quiet_park_notice(self.sm['selfdriveState']):
@@ -608,6 +640,7 @@ class SnapshotBuilder:
     # above. Seal the snapshot after sampling/building so fresh services never
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
+    self.add_stop_motion(record)
     if battery is not None:
       if self.battery is not None:
         battery = self.battery.prepare_for_send(battery, record['sent'])
@@ -671,6 +704,11 @@ def age_warning_packet(body, now):
     age_ns = round((now - record['sent']) * 1e9)
   except (ValueError, TypeError, KeyError, OverflowError):
     return body
+  if 'pv5_stop_motion' in record:
+    from hud_stop import age_stop_packet
+    stop_motion = age_stop_packet(record.pop('pv5_stop_motion'), age_ns / 1e9)
+    if stop_motion is not None:
+      record['pv5_stop_motion'] = stop_motion
   if 'hud_role_wait_ns' in record:
     record['hud_role_wait_ns'] = max(0, age_ns)
   remaining = record.pop('pv5_early_bsd_ns', None)
@@ -706,6 +744,19 @@ def age_warning_packet(body, now):
     # Use actual send time so the existing receiver can account for producer wait.
     # Source receipt times are already in the same clock domain.
     record['sent'] = now
+  elif isinstance(battery := record.get('battery_hud'), dict) and 'can_regen_limits' in battery:
+    from openpilot.selfdrive.carrot.cluster.cluster_battery import (
+      CAN_MAX_AGE_S, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY,
+    )
+    # The normal path preserves record['sent'] for older HUD consumers.
+    # Include model-first USB queue time in the new limit's independent age.
+    if age_ns >= 0:
+      item = battery[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]
+      item['age_s'] += age_ns / 1e9
+      if item['age_s'] + (record['sent'] - battery['sampled_at']) > CAN_MAX_AGE_S:
+        battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
+    else:
+      battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
   return encode_snapshot(record) if 'hud_role_wait_ns' in record else json.dumps(record, separators=(',', ':')).encode()
 
 

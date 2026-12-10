@@ -734,6 +734,9 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     {'updated': 99.9, 'active': True, 'sha256': 'a' * 64},
   )
   real_hud = load_ui_module(monkeypatch, '_pv5_strip_test_hud', 'onroad/hud_renderer.py')
+  monkeypatch.setattr(real_hud, 'charge_source_now_ns', lambda: int(layout.clock.now * 1e9))
+  sm['carState'].pv5VehicleVoltageMv = 13876
+  sm['carState'].pv5VehicleVoltageMonoTime = 99_900_000_000
   monkeypatch.setattr(driving.rl, 'draw_circle_v', lambda *_: None)
   real_hud.time = SimpleNamespace(localtime=lambda: time.struct_time((2026, 12, 1, 12, 5, 0, 1, 335, -1)), strftime=time.strftime)
   renderer = SimpleNamespace(
@@ -779,7 +782,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
   if page == 'parked':
-    assert not {'CPU', 'MEM', '칩', '젯슨', '제한속도', '100', '62'}.intersection(texts)
+    assert not {'CPU', 'MEM', '칩', '차량 12V', '13.9 V', '젯슨', '제한속도', '100', '62'}.intersection(texts)
     return
 
   steering = '상태 미확인' if stale else '콤마 조향 중' if lat else '콤마 꺼짐'
@@ -818,10 +821,15 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
     assert content.x <= label_x <= content.x + content.width / 2 + 90 * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
+  voltage_labels = [label for label in labels if label[0] in ('차량 12V', '13.9 V')]
+  assert len(voltage_labels) == 2
+  for _, label_x, _, size, _ in voltage_labels:
+    assert clock_hit.x + 921 * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale
+    assert 18 * scale < size < 37 * scale
   jetson_labels = [label for label in labels if label[0] in ('젯슨', jetson_caption)]
   assert len(jetson_labels) == 2
   for _, label_x, label_y, *_ in jetson_labels:
-    assert clock_hit.x + 1102 * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
+    assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
   for text, fraction, delta_y in (('실제 속도', .032, 65), ('제한속도', .24, 65),
                                  ('조향', .4125, 78), ('가감속', .6595, 78), ('설정 속도', .886, 77)):
@@ -830,6 +838,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     assert label_y == pytest.approx(top + delta_y * scale)
   assert wheels[-1].y + wheels[-1].height < content.y + driving.DRIVING_HEADER_HEIGHT * scale
   assert wheels[-1].x > content.x + content.width * .9
+  assert wheels[-1].x > clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
 
   open_view_menu(layout)
   labels.clear()
@@ -844,11 +853,19 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert choices.isdisjoint(text for text, *_ in labels)
 
   if page == 'info_bar':
+    assert driving.vehicle_voltage_text(SimpleNamespace(), 100_000_000_000) == '--'
+    assert driving.vehicle_voltage_text(sm['carState'], 100_549_999_999) == '13.9 V'
+    assert driving.vehicle_voltage_text(sm['carState'], 100_550_000_000) == '--'
+    assert driving.vehicle_voltage_text(sm['carState'], 99_899_999_999) == '--'
+    sm['carState'].pv5VehicleVoltageMonoTime = 99_349_999_999
     sm['carrotMan'].postedSpeedLimitMonoTime = 96_000_000_000
     labels.clear()
     layout.view._render(layout.rect)
     assert (posted_speed, content.x + .24 * content.width) not in [(text, x) for text, x, *_ in labels]
     assert ('--', content.x + .24 * content.width) in [(text, x) for text, x, *_ in labels]
+    assert '13.9 V' not in [text for text, *_ in labels]
+    voltage_x = next(x for text, x, *_ in labels if text == '차량 12V')
+    assert ('--', voltage_x) in [(text, x) for text, x, *_ in labels]
 
 
 def sample(layout, *, time=100., speed=10., raw_speed=None, gear='drive', standstill=False):

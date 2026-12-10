@@ -617,6 +617,8 @@ class OpenpilotLiveSource:
             trip_driving=trip_driving,
             pv5_hud_gear=pv5_hud_gear,
             is_real_pv5=is_real_pv5,
+            pv5_stop_motion=self.sm.stop_motion(now)
+            if is_real_pv5 and callable(getattr(self.sm, 'stop_motion', None)) else None,
             left_lane_probability=left_lane_probability,
             right_lane_probability=right_lane_probability,
             deceleration_banner=deceleration_banner,

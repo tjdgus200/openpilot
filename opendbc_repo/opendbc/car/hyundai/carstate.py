@@ -58,6 +58,9 @@ CANFD_NAVI_PROFILE_MSG = "CANFD_NAVI_PROFILE_093"
 CANFD_NAVI_STATUS_MSG = "CANFD_NAVI_STATUS_380"
 CANFD_NAVI_CAMERA_ACTIVE_BIT = 0x40
 CANFD_NAVI_STATUS_TIMEOUT_NS = 1_000_000_000
+PV5_VOLTAGE_MSG = "PV5_12V_STATUS"
+PV5_VOLTAGE_ADDRESS = 0x357
+PV5_VOLTAGE_SIGNAL = "SYSTEM_VOLTAGE_MV"
 STANDSTILL_THRESHOLD = 12 * 0.03125 * CV.KPH_TO_MS
 CANFD_AVH_RELEASE_GRACE_FRAMES = round(0.5 / DT_CTRL)
 CANFD_AVH_LAMP_ACTIVE = 2
@@ -1427,12 +1430,29 @@ class CarState(CarStateBase):
       return None
     return BUTTONS_DICT.get(raw, ButtonType.unknown), timestamp
 
+  @staticmethod
+  def _write_pv5_vehicle_voltage(ret, parser):
+    if parser is None or parser.bus != 0:
+      return
+    state = parser.message_states.get(PV5_VOLTAGE_ADDRESS)
+    if state is None:
+      return
+    stamp = parser.ts_nanos[PV5_VOLTAGE_MSG][PV5_VOLTAGE_SIGNAL]
+    if stamp <= state.last_invalid_nanos or len(parser.dat.get(PV5_VOLTAGE_ADDRESS, b"")) != 32:
+      return
+    millivolts = int(parser.vl[PV5_VOLTAGE_MSG][PV5_VOLTAGE_SIGNAL])
+    if 0 < millivolts < 0xFFFF:
+      ret.pv5VehicleVoltageMv = millivolts
+      ret.pv5VehicleVoltageMonoTime = stamp
+
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     cp_alt = can_parsers[Bus.alt] if Bus.alt in can_parsers else None
 
     ret = structs.CarState()
+    if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CP.notCar:
+      self._write_pv5_vehicle_voltage(ret, cp if cp.bus == 0 else cp_alt)
     if self.pv5_gear_required and self.use_accelerator:
       # Keep the parser-owned live mapping; count 125 discovery must not decide
       # whether gear/pedal data are available for the rest of this drive.
@@ -1803,10 +1823,20 @@ class CarState(CarStateBase):
       # gate the value without making a counter/alive fault disable controls.
       pt_parser._add_message(EV_MODE_STATUS_MSG, math.nan, ignore_counter=True)
 
+    alt_parser = CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN)
+    if wrapped_navi and not CP.notCar:
+      voltage_parser = pt_parser if pt_parser.bus == 0 else alt_parser
+      if voltage_parser.bus == 0:
+        # Atlas: bus 0 original at 5 Hz, CRC16 valid in 336,842 of 336,842 frames.
+        # Display telemetry must not participate in CAN alive/counter validity.
+        voltage_parser._add_message(PV5_VOLTAGE_MSG, math.nan)
+        # Keep rate learning for this optional signal out of the shared bus timeout calculation.
+        voltage_parser.message_states[PV5_VOLTAGE_ADDRESS].frequency = 5.0
+
     return {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM),
-      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
+      Bus.alt: alt_parser,
     }
 
   def get_can_parsers(self, CP):

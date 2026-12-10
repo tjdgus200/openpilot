@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from openpilot.common.constants import CV
 from openpilot.common.hud_driving_feedback import STATIC_CAMERA_ASSET, STATIC_NOTICE_ASSET
 from openpilot.common.jetlink_status import jetson_connection_state
+from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
 from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_speed_limit_kph
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
@@ -14,6 +15,7 @@ from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
   ACCENT, CAR_STATE_AGE, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
   CommaControlFeedback, CommaHealth, ControlStatus, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
+  vehicle_voltage_text,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
@@ -433,8 +435,9 @@ class HudRenderer(Widget):
         posted_limit = current_posted_speed_limit_kph(sm, int(now * 1e9))
         if posted_limit is not None and not metric:
           posted_limit = round(posted_limit * KM_TO_MILE)
+      voltage = vehicle_voltage_text(car_state, charge_source_now_ns()) if can_valid else '--'
       render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
-                            getattr(self._clean_layout, 'model_nav_labels', None))
+                            getattr(self._clean_layout, 'model_nav_labels', None), vehicle_voltage=voltage)
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
                         posted_limit=posted_limit,
                         control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)

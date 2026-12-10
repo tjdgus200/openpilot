@@ -10,6 +10,8 @@ CAN_MAX_AGE_S = 0.5
 CAN_MODULE_TEMPS_MAX_AGE_S = 2.5
 CAN_CELL_VOLTAGES_MAX_AGE_S = 2.5
 PV5_CAN_SOC_FIELD = 'can_soc_235_percent'
+PV5_CAN_REGEN_LIMIT_FIELD = 'can_regen_limit_kw'
+PV5_CAN_REGEN_LIMIT_KEY = 'can_regen_limits'
 CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235'))
 CAN_POWER_SOC_ESTIMATES = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 # Legacy wire names for the raw compressor count and confirmed pack heater kW.
@@ -19,6 +21,7 @@ COOLANT_TEMP_B_FIELD = 'coolant_temp_b_c'
 DRIVE_COOLING_TEMP_FIELD = 'drive_cooling_temp_c_est'
 CAN_WIRE_GROUPS = {
     'can_estimates': CAN_POWER_SOC_ESTIMATES,
+    PV5_CAN_REGEN_LIMIT_KEY: frozenset((PV5_CAN_REGEN_LIMIT_FIELD,)),
     'can_thermal_estimates': CAN_THERMAL_ESTIMATES,
     'can_coolant_estimates': frozenset((COOLANT_TEMP_B_FIELD,)),
     # Keep the existing one-field A/B-era bucket readable by older HUDs.
@@ -36,6 +39,8 @@ LIMITS = {
     'min_temp_c': (-50.0, 130.0),
     'pack_power_kw': (-2000.0, 2000.0),
     'can_pack_power_kw': (-500.0, 500.0),
+    # Unsigned centikilowatts, with the unverified all-ones code omitted.
+    PV5_CAN_REGEN_LIMIT_FIELD: (0.0, 655.34),
     **{name: (0.0, 100.0) for name, _ in CAN_SOC_FIELDS},
     'cell_delta_mv': (0.0, 5000.0),
     'coolant_inlet_c': (-50.0, 130.0),  # Legacy wire key for temperature A.

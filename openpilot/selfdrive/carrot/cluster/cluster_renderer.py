@@ -27,7 +27,8 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
+    PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels,
+    COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
     battery_temperature_color, cell_voltage_profile,
     format_module_temperature, format_pack_power_kw, format_soc_percent, module_temperature_profile, panel_labels,
 )
@@ -4603,12 +4604,15 @@ class ClusterUiRenderer:
                     self._draw_charging_history(charging)
                     self._draw_charge_overview(state, charging)
                     self._charge_summary_drawn = True
+                # Leave the top health strip, power legends and graph clear.
+                self._draw_pv5_stop_motion(state, self._driving_panel_offset_design_x() + 440, 66)
                 self._draw_status_footer(state)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
                 if getattr(self, "_nav_drive_position", None) is None:
                     self._nav_drive_position = NaviPositionProgress()
                 draw_nav_drive(self, state, signal_lights, self._nav_drive_vehicle_current(state))
+                self._draw_pv5_stop_motion(state, 55, 268)
                 self._draw_driving_popup(state, CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_NAV_MODEL:
@@ -4983,11 +4987,21 @@ class ClusterUiRenderer:
             card_x = left + (index % 2) * (card_width + 16)
             row_y = 273 + (index // 2) * 81
             rl.draw_line_ex(rl.Vector2(card_x, row_y), rl.Vector2(card_x + card_width, row_y), 1, rl_color(theme.faint))
-            self._draw_text(label, card_x + 4, row_y + 20, 21, theme.muted)
             color = theme.muted if value.startswith('--') else theme.text
             if index == 1 and value.startswith('-') and value != '-- kW':
                 color = (80, 235, 140) if theme.is_dark else (0, 110, 64)
-            self._draw_text(value, card_x + 4, row_y + 51, 31, color)
+            if index == 1 and getattr(state, 'is_real_pv5', False):
+                limit = data.value(PV5_CAN_REGEN_LIMIT_FIELD) if history.park_confirmed else None
+                limit_text = self._regen_limit_text(limit)
+                card_right = card_x + card_width - 4
+                label_width = card_width - self._measure_text(limit_text, 17)[0] - 20
+                self._draw_text(self._ellipsize_text(label, 21, label_width), card_x + 4, row_y + 20, 21, theme.muted)
+                self._draw_text(limit_text, card_right, row_y + 20, 17,
+                                theme.muted if limit is None else theme.text, anchor='right')
+                self._draw_text(value, card_right, row_y + 51, 31, color, anchor='right')
+            else:
+                self._draw_text(label, card_x + 4, row_y + 20, 21, theme.muted)
+                self._draw_text(value, card_x + 4, row_y + 51, 31, color)
         self._draw_thermal_readings(data, panel_labels(data, self.language), left, right, 445, 13)
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
@@ -5123,6 +5137,10 @@ class ClusterUiRenderer:
         message = "Jetson HUD에서 표시됩니다" if self.language == "ko" else "Available on the Jetson HUD"
         self._draw_text(message, x + NAVI_LIVE_PANEL_W / 2, DESIGN_HEIGHT / 2, 27, theme.text, anchor="center")
 
+    def _regen_limit_text(self, limit: float | None) -> str:
+        label = '회생 한도' if self.language == 'ko' else 'Regen limit'
+        return f'{label} {format_pack_power_kw(limit)} kW'
+
     def _draw_battery_panel(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
         labels = panel_labels(data, self.language)
@@ -5200,27 +5218,34 @@ class ClusterUiRenderer:
             and self._nav_drive_vehicle_current(state) and state.gear_text == 'D'
             and data.value('charge_mode') not in ('ac', 'dc')
         )
+        show_regen_limit = stationary and getattr(state, 'is_real_pv5', False)
         row_centers = (219, 273, 381) if stationary else (201, 231)
         row_height = 38 if stationary else 28
         divider = 27 if stationary else 15
         for index, (y, (label, value)) in enumerate(zip(row_centers, rows, strict=True)):
             rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1.0, rl_color(theme.faint))
+            if index == 0 and show_regen_limit:
+                limit = data.value(PV5_CAN_REGEN_LIMIT_FIELD)
+                self._draw_text(self._regen_limit_text(limit), right, y - 14, 17,
+                                theme.muted if limit is None else theme.text, anchor='right')
+                y += 11
             if index == 0 and show_drive_cooling:
                 center = (left + right) * .5
                 rl.draw_line_ex(rl.Vector2(center, y - 10), rl.Vector2(center, y + 10),
                                 1, rl_color(theme.faint))
-                cooling = number(DRIVE_COOLING_TEMP_FIELD, decimals=1, suffix='°C')
+                side_label = labels['drive_cooling']
+                side_value = number(DRIVE_COOLING_TEMP_FIELD, decimals=1, suffix='°C')
                 columns = (
-                    (label, value, left, center - 12,
+                    (label, value, left, center - 12, 26,
                      (80, 235, 140) if power is not None and value.startswith('-') else theme.text),
-                    (labels['drive_cooling'], cooling, center + 12, right,
-                     theme.muted if cooling.startswith('--') else theme.text),
+                    (side_label, side_value, center + 12, right, 26,
+                     theme.muted if side_value.startswith('--') else theme.text),
                 )
-                for column_label, column_value, start, end, color in columns:
-                    value_width = self._measure_text(column_value, 26)[0]
+                for column_label, column_value, start, end, size, color in columns:
+                    value_width = self._measure_text(column_value, size)[0]
                     self._draw_text(self._ellipsize_text(column_label, 20, end - start - value_width - 12),
                                     start, y, 20, theme.muted)
-                    self._draw_text(column_value, end, y, 26, color, anchor='right')
+                    self._draw_text(column_value, end, y, size, color, anchor='right')
                 continue
             # Reserve a fixed right column so English/Korean labels cannot overlap values.
             self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
@@ -5405,6 +5430,10 @@ class ClusterUiRenderer:
         try:
             profile_stage = self._profile_start()
             self._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
+            if screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
+                self._draw_pv5_stop_motion(state, 210, 345)
+            else:
+                self._draw_pv5_stop_motion(state, 392, 386)
             self._profile_add("hud.speed_block", profile_stage)
             if screen_mode == CLUSTER_SCREEN_MODE_BATTERY:
                 self._draw_hud_lane_navigation(state)
@@ -8920,6 +8949,21 @@ class ClusterUiRenderer:
             anchor="center",
             cache=True,
         )
+
+    def _draw_pv5_stop_motion(self, state: ClusterUiState, x: float, y: float) -> None:
+        readings = getattr(state, 'pv5_stop_motion', None)
+        if readings is None or not state.is_real_pv5 or getattr(state.alert, 'status', None) == 2:
+            return
+        distance, grade = readings
+        roll = '--' if distance is None else f'{distance} cm'
+        grade_text = '--' if grade is None else ('0%' if grade == 0 else f'{grade:+d}%')
+        ko = self.language == CLUSTER_LANGUAGE_KO
+        roll_label, grade_label = ('정차 이동', '경사') if ko else ('Stop roll', 'Grade')
+        self._rounded_rect(x, y - 17, 269, 34, 10, (13, 21, 33, 238), (128, 151, 169, 175), 1)
+        self._draw_text(roll_label, x + 10, y, 16, (182, 200, 214))
+        self._draw_text(roll, x + 148, y, 20, WHITE, anchor='right')
+        self._draw_text(grade_label, x + 165, y, 16, (182, 200, 214))
+        self._draw_text(grade_text, x + 259, y, 20, WHITE, anchor='right')
 
     def _draw_speed_gear_badge(self, state: ClusterUiState) -> None:
         gear = (state.gear_text or "").strip().upper()[:2]
