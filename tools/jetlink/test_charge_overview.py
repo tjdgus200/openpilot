@@ -16,7 +16,10 @@ def history(park_confirmed=True):
   return ChargeHistory(300., sample, (sample,), observed_energy_kwh=4.25, peak_input_kw=63.2, park_confirmed=park_confirmed)
 
 
-@pytest.mark.parametrize("language,layout", [('en', r.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT), ('ko', r.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT)])
+@pytest.mark.parametrize("language,layout", [
+  ('en', r.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT),
+  ('ko', r.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT),
+])
 def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatch, language, layout):
   ui = r.ClusterUiRenderer(language=language, screen_mode=8, panel_layout=layout)
   data = BatteryPanelData(
@@ -41,9 +44,10 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   assert {'4.25 kWh', '63.20 kW', '-58.23 kW', '51.1%', '3°C', '39 mV'}.issubset(texts)
   assert not {'58.2 kW', '68°C', '60°C', '21.5°C', '18.5°C', '4°C', '99 mV', '76%', '49%'}.intersection(texts)
   panel_x = ui._information_panel_x(r.NAVI_LIVE_PANEL_X)
-  components = {'컴프레서', '팩 히터'} if language == 'ko' else {'Compressor', 'Pack heater'}
-  thermal = components | {'4007 rpm', '0.0 kW'}
+  components = {'컴프레서 원시값', '팩 히터'} if language == 'ko' else {'Raw compressor', 'Pack heater'}
+  thermal = components | {'4007', '0.0 kW'}
   assert thermal <= texts.keys()
+  assert not any('rpm' in text.lower() for text in texts)
   for text, (x, y, size) in texts.items():
     assert panel_x <= x < panel_x + r.NAVI_LIVE_PANEL_W
     if text in thermal:
@@ -60,8 +64,8 @@ def test_charging_summary_uses_fresh_signals_and_current_graph_spread(monkeypatc
   texts.clear()
   history_without_inputs = replace(history(), observed_energy_kwh=None, peak_input_kw=None)
   ui._draw_charge_overview(replace(state, battery=None), history_without_inputs)
-  assert {'-- kWh', '-- kW', '-- rpm', '--%', '-- mV', '3°C'}.issubset(texts)
-  assert not {'4007 rpm', '0.0 kW'}.intersection(texts)
+  assert {'-- kWh', '-- kW', '--', '--%', '-- mV', '3°C'}.issubset(texts)
+  assert not {'4007', '0.0 kW'}.intersection(texts)
 
 
 @pytest.mark.parametrize("active,session,expected", [

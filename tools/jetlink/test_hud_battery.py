@@ -163,6 +163,16 @@ def test_unrelated_can_payload_is_not_copied_and_frame_scan_stays_bounded():
 
 
 
+def test_confirmed_heater_reading_is_independent_of_coolant_status():
+    metrics = {'pack_heater_kw_est': (4.3, 100.)}
+    heater = panel_from_wire(packet_from_metrics(metrics, 100.))
+    assert heater.status == 'receiving' and heater.value('pack_heater_kw_est') == 4.3
+    metrics['coolant_temp_b_c'] = (22., 100.)
+    mixed = panel_from_wire(packet_from_metrics(metrics, 100.))
+    assert mixed.status == 'unverified' and mixed.value('pack_heater_kw_est') == 4.3
+    assert renderer.panel_labels(mixed, 'ko')[mixed.status] == '일부 항목 실차 미검증'
+
+
 def test_thermal_power_does_not_infer_cooling_or_heating():
     decoder = b.PassiveDecoder([signal('thermal_power_kw', signed=False, scale=0.1)])
     decoder.decode_payload(1, 0x612, b'\x62\xab\xcd\x18', 10)
@@ -343,7 +353,7 @@ def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypa
     ui._draw_text = lambda text, *a, **kw: texts.append(text)
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
     ui._draw_battery_panel(standby_state())
-    assert {'배터리 종합', '--%', '컴프레서', '-- rpm', '팩 히터', '-- kW'} <= set(texts)
+    assert {'배터리 종합', '--%', '컴프레서 원시값', '--', '팩 히터', '-- kW'} <= set(texts)
     assert not any(word in text for word in ('SOH', '팩 전압', '보조배터리', '전류') for text in texts)
     assert '배터리 데이터 수신 대기' in texts
     calls = []

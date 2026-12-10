@@ -27,7 +27,8 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, COOLANT_TEMP_B_FIELD, battery_temperature_color, cell_voltage_profile,
+    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
+    battery_temperature_color, cell_voltage_profile,
     format_module_temperature, format_pack_power_kw, format_soc_percent, module_temperature_profile, panel_labels,
 )
 
@@ -4987,7 +4988,7 @@ class ClusterUiRenderer:
             if index == 1 and value.startswith('-') and value != '-- kW':
                 color = (80, 235, 140) if theme.is_dark else (0, 110, 64)
             self._draw_text(value, card_x + 4, row_y + 51, 31, color)
-        self._draw_thermal_estimates(data, panel_labels(data, self.language), left, right, 445, 13)
+        self._draw_thermal_readings(data, panel_labels(data, self.language), left, right, 445, 13)
 
     def _draw_charging_detail(self, state: ClusterUiState) -> None:
         data = state.battery or BatteryPanelData()
@@ -5194,11 +5195,33 @@ class ClusterUiRenderer:
         )
         if stationary:
             rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
+        show_drive_cooling = (
+            not stationary and getattr(state, 'is_real_pv5', False)
+            and self._nav_drive_vehicle_current(state) and state.gear_text == 'D'
+            and data.value('charge_mode') not in ('ac', 'dc')
+        )
         row_centers = (219, 273, 381) if stationary else (201, 231)
         row_height = 38 if stationary else 28
         divider = 27 if stationary else 15
         for index, (y, (label, value)) in enumerate(zip(row_centers, rows, strict=True)):
             rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1.0, rl_color(theme.faint))
+            if index == 0 and show_drive_cooling:
+                center = (left + right) * .5
+                rl.draw_line_ex(rl.Vector2(center, y - 10), rl.Vector2(center, y + 10),
+                                1, rl_color(theme.faint))
+                cooling = number(DRIVE_COOLING_TEMP_FIELD, decimals=1, suffix='°C')
+                columns = (
+                    (label, value, left, center - 12,
+                     (80, 235, 140) if power is not None and value.startswith('-') else theme.text),
+                    (labels['drive_cooling'], cooling, center + 12, right,
+                     theme.muted if cooling.startswith('--') else theme.text),
+                )
+                for column_label, column_value, start, end, color in columns:
+                    value_width = self._measure_text(column_value, 26)[0]
+                    self._draw_text(self._ellipsize_text(column_label, 20, end - start - value_width - 12),
+                                    start, y, 20, theme.muted)
+                    self._draw_text(column_value, end, y, 26, color, anchor='right')
+                continue
             # Reserve a fixed right column so English/Korean labels cannot overlap values.
             self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
             if index == 1:
@@ -5214,19 +5237,19 @@ class ClusterUiRenderer:
             color = (80, 235, 140) if index == 0 and power is not None and value.startswith('-') else theme.text
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
 
-        self._draw_thermal_estimates(data, labels, left, right, 327 if stationary else 261, divider,
+        self._draw_thermal_readings(data, labels, left, right, 327 if stationary else 261, divider,
                                      include_legacy=True)
         if not stationary:
             self._draw_trip_soc_chart(state, data, left, right)
         self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
 
-    def _draw_thermal_estimates(self, data, labels, left, right, y, divider, *, include_legacy=False):
+    def _draw_thermal_readings(self, data, labels, left, right, y, divider, *, include_legacy=False):
         theme = self._current_theme()
-        compressor = data.value('compressor_rpm_est')
+        compressor_raw = data.value('compressor_rpm_est')
         heater = data.value('pack_heater_kw_est')
         columns = (
-            (labels['compressor_est'], f'{compressor:.0f} rpm' if compressor is not None else '-- rpm'),
-            (labels['pack_heater_est'], f'{heater:.1f} kW' if heater is not None else '-- kW'),
+            (labels['compressor_raw'], f'{compressor_raw:.0f}' if compressor_raw is not None else '--'),
+            (labels['pack_heater'], f'{heater:.1f} kW' if heater is not None else '-- kW'),
         )
         if include_legacy:
             mode = data.value('thermal_mode')
@@ -5249,7 +5272,8 @@ class ClusterUiRenderer:
                 column_left += 12
             if index < len(columns) - 1:
                 column_right -= 12
-            value_width = min(145., (column_right - column_left) * .48)
+            value_fraction = .34 if index == 0 else .48
+            value_width = min(145., (column_right - column_left) * value_fraction)
             label_width = column_right - column_left - value_width - 8
             self._draw_text(self._ellipsize_text(label, label_size, label_width), column_left, y, label_size, theme.muted)
             color = theme.muted if value.startswith('--') else theme.text

@@ -12,13 +12,17 @@ CAN_CELL_VOLTAGES_MAX_AGE_S = 2.5
 PV5_CAN_SOC_FIELD = 'can_soc_235_percent'
 CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235'))
 CAN_POWER_SOC_ESTIMATES = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
+# Legacy wire names for the raw compressor count and confirmed pack heater kW.
 CAN_THERMAL_ESTIMATES = frozenset(('compressor_rpm_est', 'pack_heater_kw_est'))
 # An older HUD bounds can_estimates to the original three power/SOC fields.
 COOLANT_TEMP_B_FIELD = 'coolant_temp_b_c'
+DRIVE_COOLING_TEMP_FIELD = 'drive_cooling_temp_c_est'
 CAN_WIRE_GROUPS = {
     'can_estimates': CAN_POWER_SOC_ESTIMATES,
     'can_thermal_estimates': CAN_THERMAL_ESTIMATES,
     'can_coolant_estimates': frozenset((COOLANT_TEMP_B_FIELD,)),
+    # Keep the existing one-field A/B-era bucket readable by older HUDs.
+    'can_drive_cooling_estimates': frozenset((DRIVE_COOLING_TEMP_FIELD,)),
 }
 CAN_WIRE_KEY = {name: key for key, names in CAN_WIRE_GROUPS.items() for name in names}
 PASSIVE_CAN_SCALARS = frozenset(CAN_WIRE_KEY)
@@ -36,6 +40,7 @@ LIMITS = {
     'cell_delta_mv': (0.0, 5000.0),
     'coolant_inlet_c': (-50.0, 130.0),  # Legacy wire key for temperature A.
     COOLANT_TEMP_B_FIELD: (0.0, 127.0),
+    DRIVE_COOLING_TEMP_FIELD: (0.1, 51.0),
     'thermal_power_kw': (0.0, 100.0),
     # Raw unsigned encodings, with the all-ones value withheld.
     'compressor_rpm_est': (0, 65534),
@@ -181,7 +186,9 @@ def panel_from_wire(record, elapsed_s=0.0):
     if status not in ('waiting', 'profile_required', 'receiving'):
         status = 'waiting'
     if accepted:
-        status = 'unverified' if any(name in pending or name == COOLANT_TEMP_B_FIELD for name, _, _ in accepted) else 'receiving'
+        coolant_estimates = (COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD)
+        status = ('unverified' if any(name in pending or name in coolant_estimates for name, _, _ in accepted)
+                  else 'receiving')
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
     return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at,
@@ -534,13 +541,13 @@ def panel_labels(data, language='en'):
             'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '전력 사용량', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 온도 추정',
-            'charging_power': '배터리 충전 전력',
-            'compressor_est': '컴프레서', 'pack_heater_est': '팩 히터',
+            'drive_cooling': '구동계 냉각 온도(추정)', 'charging_power': '배터리 충전 전력',
+            'compressor_raw': '컴프레서 원시값', 'pack_heater': '팩 히터',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
             'cells': '셀 전압차', 'waiting': '배터리 데이터 수신 대기',
             'profile_required': 'PV5 신호 검증 · 프로필 등록 필요',
             'receiving': '이전 수신값 유지 · 최대 60초' if retained else ('CAN 수신 중' if has_can else '전력 5초 · 기타 60초 유효'), 'idle': '대기', 'cooling': '냉각 중',
-            'unverified': '이전 수신값 유지 · 실차 미검증' if retained else ('관측값 · 실차 미검증' if has_can else 'OBD 관측값 · 실차 미검증'),
+            'unverified': '이전 수신값 유지 · 실차 미검증' if retained else ('일부 항목 실차 미검증' if has_can else 'OBD 관측값 · 실차 미검증'),
             'heating': '가열 중', 'mixed': '냉각·가열 작동',
         }
     if language == 'zh':
@@ -548,25 +555,25 @@ def panel_labels(data, language='en'):
             'title': '电池信息', 'soc': '电池电量', 'can_power': '电池组功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液温度估算',
-            'charging_power': '电池充电功率',
-            'compressor_est': '压缩机', 'pack_heater_est': '电池加热器',
+            'drive_cooling': '驱动系统冷却温度（估算）', 'charging_power': '电池充电功率',
+            'compressor_raw': '压缩机原始值', 'pack_heater': '电池加热器',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
             'cells': '电芯电压差', 'waiting': '等待电池数据',
             'profile_required': '需要验证PV5信号并安装配置',
             'receiving': '保留上次数据 · 最长60秒' if retained else ('正在接收 CAN 数据' if has_can else '功率5秒 · 其他60秒有效'), 'idle': '待机', 'cooling': '冷却中',
-            'unverified': '保留上次数据 · 实车未验证' if retained else ('观测值 · 实车未验证' if has_can else 'OBD观测值 · 实车未验证'),
+            'unverified': '保留上次数据 · 实车未验证' if retained else ('部分数据未经实车验证' if has_can else 'OBD观测值 · 实车未验证'),
             'heating': '加热中', 'mixed': '冷却与加热运行',
         }
     return {
         'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Pack power usage', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant temp. estimates',
-        'charging_power': 'Battery charge power',
-        'compressor_est': 'Compressor', 'pack_heater_est': 'Pack heater',
+        'drive_cooling': 'Drive cooling (est.)', 'charging_power': 'Battery charge power',
+        'compressor_raw': 'Raw compressor', 'pack_heater': 'Pack heater',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',
         'cells': 'Cell voltage spread', 'waiting': 'Waiting for battery data',
         'profile_required': 'PV5 signals need validation and a profile',
         'receiving': 'Last received values held / up to 60 s' if retained else ('CAN data received' if has_can else 'Power expires at 5 s / others 60 s'), 'idle': 'Standby', 'cooling': 'Cooling',
-        'unverified': 'Last received values held / vehicle unverified' if retained else ('Observations · vehicle unverified' if has_can else 'OBD observations · vehicle unverified'),
+        'unverified': 'Last received values held / vehicle unverified' if retained else ('Some fields unverified' if has_can else 'OBD observations · vehicle unverified'),
         'heating': 'Heating', 'mixed': 'Cooling and heating',
     }

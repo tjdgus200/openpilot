@@ -1,4 +1,5 @@
 """Native CAN battery fields and auxiliary-source isolation for PV5 screen 8."""
+from binascii import crc_hqx
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_battery as h
 from hud_protocol import SnapshotBuilder
 from test_hud_can_cells import current_frame, event, frame, sweep, temp_page, voltage_frame
-from openpilot.selfdrive.carrot.cluster.cluster_battery import panel_from_wire, remote_panel
+from openpilot.selfdrive.carrot.cluster.cluster_battery import (
+    DRIVE_COOLING_TEMP_FIELD, panel_from_wire, remote_panel,
+)
 
 
 def compressor_frame(rpm, *, bus=0, dlc=32):
@@ -24,6 +27,14 @@ def pack_heater_frame(deci_kw, *, bus=0, dlc=32):
     data = bytearray(32)
     data[18] = deci_kw
     return frame(bytes(data[:dlc]), address=0x25A, bus=bus)
+
+
+def drive_cooling_frame(raw, *, bus=0, dlc=32, valid_crc=True):
+    data = bytearray(32)
+    data[3:5] = raw.to_bytes(2, 'little')
+    checksum = crc_hqx(data[2:] + b'\x5d\x01', 0) ^ 0x9F5B
+    data[:2] = (checksum if valid_crc else checksum ^ 1).to_bytes(2, 'little')
+    return frame(bytes(data[:dlc]), address=0x15D, bus=bus)
 
 
 class TestNativeBatteryFields(unittest.TestCase):
@@ -261,3 +272,86 @@ class TestNativeBatteryFields(unittest.TestCase):
         panel = remote_panel((500., {'sent': 100.25, 'battery_hud': wire}), 500.)
         self.assertEqual(panel.value('compressor_rpm_est'), 4007)
         self.assertEqual(panel.value('pack_heater_kw_est'), 4.3)
+
+
+    def test_drive_cooling_estimate_keeps_ninth_bit_and_expires_end_to_end(self):
+        heater = pack_heater_frame(23)
+        heater_data = bytearray(heater.dat)
+        heater_data[14] = 19
+        heater.dat = bytes(heater_data)
+        self.feed(event(100., drive_cooling_frame(255), current_frame(0, coolant=22), heater))
+        self.assertEqual(panel_from_wire(self.merge(100.)).value(DRIVE_COOLING_TEMP_FIELD), 25.5)
+        self.feed(event(100.125, drive_cooling_frame(256)))
+        packet = self.merge(100.25)
+        self.assertEqual(packet['can_drive_cooling_estimates'], {
+            DRIVE_COOLING_TEMP_FIELD: {'value': 25.6, 'age_s': .125},
+        })
+        self.assertEqual(set(packet['can_coolant_estimates']), {'coolant_temp_b_c'})
+        self.assertEqual(packet['fields']['coolant_inlet_c']['value'], 22)
+        wire = json.loads(json.dumps({'sent': 100.3125, 'battery_hud': packet}))
+        self.assertEqual(remote_panel((500., wire), 500.3125).value(DRIVE_COOLING_TEMP_FIELD), 25.6)
+        self.assertIsNone(remote_panel((500., wire), 500.375).value(DRIVE_COOLING_TEMP_FIELD))
+        self.assertNotIn('can_drive_cooling_estimates', self.merge(100.75))
+
+    def test_drive_cooling_estimate_rejects_wrong_source_and_malformed_values(self):
+        for source in (2, 0x80, 0x82, 0xc0):
+            self.feed(event(100., drive_cooling_frame(270, bus=source)))
+        self.feed(event(100.0625, drive_cooling_frame(270), valid=False))
+        self.assertNotIn('can_drive_cooling_estimates', self.merge(100.0625))
+        invalid_frames = (
+            drive_cooling_frame(270, dlc=24), drive_cooling_frame(270, valid_crc=False),
+            drive_cooling_frame(0), drive_cooling_frame(511), drive_cooling_frame(0x209),
+        )
+        for bad in invalid_frames:
+            with self.subTest(frame=bad.dat.hex()):
+                self.feed(event(100.125, drive_cooling_frame(270)))
+                self.assertEqual(panel_from_wire(self.merge(100.125)).value(DRIVE_COOLING_TEMP_FIELD), 27.)
+                self.feed(event(100.125, bad))
+                self.assertNotIn('can_drive_cooling_estimates', self.merge(100.125))
+
+    def test_drive_cooling_estimate_requires_pv5_live_battery_screen(self):
+        publisher = self.publisher
+        publisher.vehicle = 'KIA_PV5'
+        builder = SnapshotBuilder.__new__(SnapshotBuilder)
+        builder.battery, builder.battery_retry_at = publisher, 0.
+        settings = {'screen': b'8'}
+        builder.params = NS(get=lambda _: settings['screen'])
+
+        class Source(dict):
+            valid = {'carParams': True}
+
+        builder.sm = Source(carParams=NS(carFingerprint='KIA_PV5', notCar=False))
+        publisher.messaging = NS(recv_one_or_none=lambda *_: next(samples, None))
+        publisher.socket = object()
+        publisher._can_connection = publisher.messaging, publisher.socket
+        samples = iter([event(100.125, drive_cooling_frame(275))])
+        with patch.object(h.time, 'monotonic', return_value=100.25):
+            live = builder.battery_snapshot(100.25)
+            self.assertEqual(panel_from_wire(live).value(DRIVE_COOLING_TEMP_FIELD), 27.5)
+            parked = publisher.parked_can(100.25, clock=lambda: 100.25)
+            self.assertNotIn('can_drive_cooling_estimates', parked)
+            settings['screen'] = b'9'
+            samples = iter([event(100.25, drive_cooling_frame(275), voltage_frame(385), current_frame(125))])
+            power_only = builder.battery_snapshot(100.25)
+            self.assertIsNotNone(panel_from_wire(power_only).value('can_pack_power_kw'))
+            self.assertNotIn('can_drive_cooling_estimates', power_only)
+            self.assertEqual(builder.battery_retry_at, 0.)
+            settings['screen'] = b'8'
+            for fingerprint, not_car in (('KIA_PV5', True), ('KIA_EV6', False)):
+                builder.sm['carParams'] = NS(carFingerprint=fingerprint, notCar=not_car)
+                self.assertNotIn('can_drive_cooling_estimates', builder.battery_snapshot(100.25))
+
+    def test_drive_cooling_estimate_wire_isolated_from_auxiliary_and_bad_data(self):
+        key = 'can_drive_cooling_estimates'
+        packet = h.packet_from_metrics({DRIVE_COOLING_TEMP_FIELD: (28.7, 100.)}, 100.)
+        self.assertEqual(packet['fields'], {})
+        self.assertEqual(panel_from_wire(packet).status, 'unverified')
+        for bucket in ([], {DRIVE_COOLING_TEMP_FIELD: {'value': 28.7, 'age_s': -1.}},
+                       {DRIVE_COOLING_TEMP_FIELD: {'value': True, 'age_s': 0.}},
+                       {DRIVE_COOLING_TEMP_FIELD: {'value': 51.1, 'age_s': 0.}},
+                       {**packet[key], 'unknown': {}}):
+            with self.subTest(bucket=bucket):
+                self.assertIsNone(panel_from_wire({**packet, key: bucket}).value(DRIVE_COOLING_TEMP_FIELD))
+        old_wire = {**packet, 'fields': packet[key], key: {}}
+        self.assertIsNone(panel_from_wire(old_wire).value(DRIVE_COOLING_TEMP_FIELD))
+        self.assertNotIn(DRIVE_COOLING_TEMP_FIELD, h.PRODUCED)
