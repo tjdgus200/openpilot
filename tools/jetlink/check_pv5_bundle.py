@@ -153,7 +153,8 @@ try:
    ui.set_panel_layout(layout)
    for maximum,minimum in ((36.,28.),(0.,-10.),(30.,10.),(9.,5.),(34.,31.),(4.,-10.),(130.,-50.),(None,None)):
     metrics={'soc_percent':(77.,record['sent'])}
-    for key,value in (('max_temp_c',maximum),('min_temp_c',minimum),('coolant_inlet_c',maximum)):
+    for key,value in (('max_temp_c',maximum),('min_temp_c',minimum),('coolant_inlet_c',maximum),
+                      ('coolant_temp_b_c',7. if maximum is not None else None)):
      if value is not None:
       metrics[key]=(value,record['sent'])
     record['battery_hud']=packet_from_metrics(metrics,record['sent'])
@@ -167,9 +168,12 @@ try:
     assert len(values)==3 and all(kwargs.get('anchor')=='center' for _,_,kwargs in values)
     assert values[0][1][3]==battery_temperature_color(maximum)
     assert values[2][1][3]==battery_temperature_color(minimum)
-    coolant=next((text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26))
-    assert coolant[0]==(format(maximum,'.0f')+'°C' if maximum is not None else '--°C')
-    assert coolant[1][3]==battery_temperature_color(maximum) and coolant[2].get('anchor')=='right'
+    coolant=[(text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26)]
+    assert [entry[0] for entry in coolant]==['|',f'A {maximum:.0f}°C' if maximum is not None else 'A --°C',
+                                             'B 7°C' if maximum is not None else 'B --°C']
+    assert coolant[1][1][3]==battery_temperature_color(maximum)
+    assert coolant[2][1][3]==battery_temperature_color(7 if maximum is not None else None)
+    assert all(entry[2].get('anchor')=='right' for entry in coolant[1:])
     boxes=[]
     for text,args,kwargs in values:
      width=ui._measure_text(text,args[2])[0]
@@ -191,7 +195,7 @@ try:
  ui.set_theme_mode('light')
  record['battery_hud']=packet_from_metrics({'soc_percent':(77.,record['sent']),
      'max_temp_c':(36.,record['sent']),'min_temp_c':(28.,record['sent']),
-     'coolant_inlet_c':(9.,record['sent'])},record['sent'])
+     'coolant_inlet_c':(9.,record['sent']),'coolant_temp_b_c':(36.,record['sent'])},record['sent'])
  light_temperature_path=Path(sys.argv[2]).with_name('hud-battery-temperatures-light.png')
  ui.render_to_file(state,light_temperature_path)
  from PIL import Image

@@ -163,6 +163,16 @@ def test_unrelated_can_payload_is_not_copied_and_frame_scan_stays_bounded():
 
 
 
+def test_confirmed_heater_reading_is_independent_of_coolant_status():
+    metrics = {'pack_heater_kw_est': (4.3, 100.)}
+    heater = panel_from_wire(packet_from_metrics(metrics, 100.))
+    assert heater.status == 'receiving' and heater.value('pack_heater_kw_est') == 4.3
+    metrics['coolant_temp_b_c'] = (22., 100.)
+    mixed = panel_from_wire(packet_from_metrics(metrics, 100.))
+    assert mixed.status == 'unverified' and mixed.value('pack_heater_kw_est') == 4.3
+    assert renderer.panel_labels(mixed, 'ko')[mixed.status] == '일부 항목 실차 미검증'
+
+
 def test_thermal_power_does_not_infer_cooling_or_heating():
     decoder = b.PassiveDecoder([signal('thermal_power_kw', signed=False, scale=0.1)])
     decoder.decode_payload(1, 0x612, b'\x62\xab\xcd\x18', 10)
@@ -343,7 +353,7 @@ def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypa
     ui._draw_text = lambda text, *a, **kw: texts.append(text)
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
     ui._draw_battery_panel(standby_state())
-    assert '배터리 종합' in texts and '--%' in texts and '-- · -- kW' in texts
+    assert {'배터리 종합', '--%', '컴프레서 원시값', '--', '팩 히터', '-- kW'} <= set(texts)
     assert not any(word in text for word in ('SOH', '팩 전압', '보조배터리', '전류') for text in texts)
     assert '배터리 데이터 수신 대기' in texts
     calls = []
@@ -383,12 +393,13 @@ def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypat
 
 def test_mode_selection_defaults_and_valid_zero_rendering():
     assert normalize_cluster_screen_mode('battery') == normalize_cluster_screen_mode(8) == 8
-    assert normalize_cluster_screen_mode(10) == normalize_cluster_screen_mode(None) == 8
+    assert normalize_cluster_screen_mode(11) == normalize_cluster_screen_mode(None) == 8
+    assert normalize_cluster_screen_mode('nav-drive') == normalize_cluster_screen_mode(10) == 10
     assert normalize_cluster_screen_mode('yolo') == 9
     assert normalize_cluster_screen_mode('default') == normalize_cluster_screen_mode(b'') == 8
     assert renderer.ClusterUiRenderer().screen_mode == 8
     # Existing numeric choices are not silently changed by the new default.
-    for mode in range(-1, 10):
+    for mode in range(-1, 11):
         assert normalize_cluster_screen_mode(str(mode).encode()) == mode
     data = panel_from_wire(packet_from_metrics({'soc_percent': (0, 10), 'max_temp_c': (0, 10)}, 10))
     state = replace(standby_state(), battery=data)
@@ -410,6 +421,7 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
     metrics = {name: (value, 10) for name, value in (('max_temp_c', maximum), ('min_temp_c', minimum),
                                                   ('coolant_inlet_c', maximum)) if value is not None}
+    metrics['coolant_temp_b_c'] = (7, 10)
     data = panel_from_wire(packet_from_metrics(metrics, 10))
     ui._draw_battery_panel(replace(standby_state(), battery=data))
     temperatures = [(text, args, kw) for text, args, kw in texts if args[1] == 121 and args[2] == 66 and text != '--%']
@@ -418,9 +430,11 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     assert all(kw.get('anchor') == 'center' for _, _, kw in temperatures)
     assert temperatures[0][1][3] == battery_temperature_color(maximum)
     assert temperatures[2][1][3] == battery_temperature_color(minimum)
-    coolant = next((text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26))
-    assert coolant[0] == (f'{maximum}°C' if maximum is not None else '--°C')
-    assert coolant[1][3] == battery_temperature_color(maximum) and coolant[2].get('anchor') == 'right'
+    coolant = [(text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26)]
+    assert [entry[0] for entry in coolant] == ['|', f'A {maximum}°C' if maximum is not None else 'A --°C', 'B 7°C']
+    assert [entry[1][3] for entry in coolant[1:]] == [battery_temperature_color(maximum), battery_temperature_color(7)]
+    assert all(entry[2].get('anchor') == 'right' for entry in coolant[1:])
+    assert coolant[1][1][0] < coolant[0][1][0] < coolant[2][1][0]
     positions = [args[0] for _, args, _ in temperatures]
     assert positions == sorted(positions) and positions[1] - positions[0] == pytest.approx(positions[2] - positions[1])
     panel_x = ui._information_panel_x(renderer.NAVI_LIVE_PANEL_X)

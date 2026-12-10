@@ -1,19 +1,21 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
 PV5 cell voltages, module temperatures, their derived statistics, pack power,
-displayed 0x235 SOC and the owner's raw coolant candidate use receive-only CAN
+displayed 0x235 SOC and coolant temperature estimates use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
 """
+from binascii import crc_hqx
 import json
 from pathlib import Path
 import time
 
 from openpilot.common.pv5_charge_display import (
-    CURRENT_SOC_ADDRESS, MAX_POWER_PAIR_GAP_S, VOLTAGE_ADDRESS, pack_current_deciamps, pack_voltage,
+    CAN_VOLTAGE_RANGE_V, CURRENT_SOC_ADDRESS, MAX_POWER_PAIR_GAP_S, pack_current_deciamps,
 )
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, METRICS, PASSIVE_CAN_SCALARS,
+    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, CAN_WIRE_KEY,
+    COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD, METRICS, PASSIVE_CAN_SCALARS,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
@@ -26,12 +28,13 @@ POWER_INTERVAL_S = 0.5
 # Match the existing v1 remote_panel receipt cache lifetime.
 HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
-SECOND_SOC_ADDRESS = 0x235
+PACK_VOLTAGE_SOC_ADDRESS = 0x235
 COMPRESSOR_ADDRESS = 0x145
 PACK_HEATER_ADDRESS = 0x25A
-BATTERY_BROADCASTS = frozenset((CELL_ADDRESS, VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS, SECOND_SOC_ADDRESS,
-                                COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS))
-POWER_BROADCASTS = frozenset((VOLTAGE_ADDRESS, CURRENT_SOC_ADDRESS))
+DRIVE_COOLING_ADDRESS = 0x15D
+DRIVE_COOLING_CRC_ADDRESS = DRIVE_COOLING_ADDRESS.to_bytes(2, 'little')
+POWER_BROADCASTS = frozenset((PACK_VOLTAGE_SOC_ADDRESS, CURRENT_SOC_ADDRESS))
+BATTERY_BROADCASTS = POWER_BROADCASTS | {CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_COOLING_ADDRESS}
 CAN_COOLANT_MAX_AGE_S = 1.2
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
@@ -56,6 +59,21 @@ SOURCE_LIMITS = {
 # Arrays and charge enums use dedicated decoders. Scalar profiles must not
 # accept them as arbitrary one-byte signals.
 PRODUCED = (METRICS - ARRAYS.keys() - PASSIVE_CAN_SCALARS - {'temp_change_5min_c', 'charge_mode'}) | SOURCE_LIMITS.keys()
+
+
+def prepare_native_can_for_send(report, sent):
+  # Leave the installed HUD's receipt cache window at the original CAN age.
+  elapsed = sent - report['sampled_at']
+  fields = report['fields']
+  expired = {name for name, ttl in NATIVE_FIELD_MAX_AGE_S.items()
+             if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
+  if not expired:
+    return report
+  result = {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
+  pending = [name for name in result.pop('unverified_fields', ()) if name not in expired]
+  if pending:
+    result['unverified_fields'] = pending
+  return result
 
 
 def integer(value, low, high):
@@ -247,6 +265,7 @@ class BatterySweeps:
         self.temp_sample = None
         self.temp_interrupted = False
         self.voltage_sample = None
+        self.current_sample = None
         self.coolant_sample = None
         self.scalar_samples = {}
 
@@ -269,8 +288,18 @@ class BatterySweeps:
                 self._feed_scalar_frame(address, data, stamp)
 
     def _feed_scalar_frame(self, address, data, stamp):
+        if address == DRIVE_COOLING_ADDRESS:
+            # Bus 0, 10 Hz, unsigned little-endian. Reject unexpected bits
+            # outside @24+9 and leave the unverified endpoint codes blank.
+            raw = int.from_bytes(data[3:5], 'little') if len(data) == 32 else 0
+            if (0 < raw < 0x1ff
+                and int.from_bytes(data[:2], 'little') == (crc_hqx(data[2:] + DRIVE_COOLING_CRC_ADDRESS, 0) ^ 0x9F5B)):
+                self.scalar_samples[DRIVE_COOLING_TEMP_FIELD] = raw / 10, stamp
+            else:
+                self.scalar_samples.pop(DRIVE_COOLING_TEMP_FIELD, None)
+            return
         if address in (COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS):
-            # R28/R01: raw compressor speed and tenths of kW are candidate scales.
+            # The compressor is an unscaled count. The confirmed heater scale is 0.1 kW/count.
             # A bad frame clears only its own display, while a received zero is meaningful.
             if address == COMPRESSOR_ADDRESS:
                 name = 'compressor_rpm_est'
@@ -278,6 +307,13 @@ class BatterySweeps:
             else:
                 name = 'pack_heater_kw_est'
                 value = data[18] / 10 if len(data) == 32 else None
+                # PV5 atlas: 0x25A byte 14 matches 0x360 byte 28. Direction
+                # and the high-bit encoding remain unverified.
+                coolant_b = data[14] if len(data) == 32 else None
+                if valid_value(COOLANT_TEMP_B_FIELD, coolant_b):
+                    self.scalar_samples[COOLANT_TEMP_B_FIELD] = coolant_b, stamp
+                else:
+                    self.scalar_samples.pop(COOLANT_TEMP_B_FIELD, None)
             if valid_value(name, value):
                 self.scalar_samples[name] = value, stamp
             else:
@@ -291,32 +327,37 @@ class BatterySweeps:
                 raw = int.from_bytes(data[5:6], 'little', signed=True)
                 if valid_value('coolant_inlet_c', raw):
                     self.coolant_sample = raw, stamp
-        if len(data) != 32:
-            return
-        if address == VOLTAGE_ADDRESS:
-            voltage = pack_voltage(data)
-            if voltage is not None:
-                self.voltage_sample = voltage, stamp
-            else:
-                self.voltage_sample = None
-                self.scalar_samples.pop('can_pack_power_kw', None)
-        elif address == CURRENT_SOC_ADDRESS:
-            if not self.power_only:
+        if address == CURRENT_SOC_ADDRESS:
+            if len(data) == 32 and not self.power_only:
                 self._feed_soc('can_soc_2fa_percent', data[15] * 5, stamp)
             self.scalar_samples.pop('can_pack_power_kw', None)
             current_raw = pack_current_deciamps(data)
-            if self.voltage_sample is None or current_raw is None:
-                return
-            volts, voltage_stamp = self.voltage_sample
-            if voltage_stamp <= stamp <= voltage_stamp + MAX_POWER_PAIR_GAP_S:
-                # Integer product keeps the native 0.1 W resolution. Age from
-                # the older sample keeps both inputs within the freshness limit.
-                self.scalar_samples['can_pack_power_kw'] = volts * current_raw / 10000, voltage_stamp
-        elif address == SECOND_SOC_ADDRESS:
-            fine = data[9] >> 4
-            # Only the high nibble is a fractional SOC count.
-            tenths = data[10] * 5 + fine if fine <= 4 else -1
-            self._feed_soc('can_soc_235_percent', tenths, stamp)
+            self.current_sample = (current_raw, stamp) if current_raw is not None else None
+        elif address == PACK_VOLTAGE_SOC_ADDRESS:
+            decivolts = int.from_bytes(data[13:15], 'little') if len(data) == 32 else 0
+            lo, hi = CAN_VOLTAGE_RANGE_V
+            if lo * 10 <= decivolts <= hi * 10:
+                self.voltage_sample = decivolts, stamp
+            else:
+                self.voltage_sample = None
+                self.scalar_samples.pop('can_pack_power_kw', None)
+            if len(data) == 32 and not self.power_only:
+                fine = data[9] >> 4
+                # Only the high nibble is a fractional SOC count.
+                tenths = data[10] * 5 + fine if fine <= 4 else -1
+                self._feed_soc('can_soc_235_percent', tenths, stamp)
+
+        if self.voltage_sample is None or self.current_sample is None:
+            return
+        decivolts, voltage_stamp = self.voltage_sample
+        deciamps, current_stamp = self.current_sample
+        if abs(voltage_stamp - current_stamp) <= MAX_POWER_PAIR_GAP_S:
+            # These two 5 Hz broadcasts can arrive in either order. Do not
+            # recompute the same current against a later voltage once paired.
+            self.scalar_samples['can_pack_power_kw'] = (
+                decivolts * deciamps / 100000, min(voltage_stamp, current_stamp),
+            )
+            self.current_sample = None
 
     def _feed_soc(self, name, tenths, stamp):
         if 0 <= tenths <= 1000:
@@ -443,10 +484,12 @@ class BatteryPublisher:
                 self.decoder.consume(event, observed_now)
         return clock() if self.sweeps is not None and clock is not None else now
 
-    def _with_can_battery(self, report, now):
+    def _with_can_battery(self, report, now, *, include_drive_cooling=True):
         if self.sweeps is None or self.sweeps.power_only:
             return report
         can_packet = packet_from_metrics(self.sweeps.scalar_samples, now)
+        if not include_drive_cooling:
+            can_packet.pop(CAN_WIRE_KEY[DRIVE_COOLING_TEMP_FIELD], None)
         observed = {}
         for name, sample in (('cell_voltages_v', self.sweeps.cell_sample),
                              ('module_temps_c', self.sweeps.temp_sample)):
@@ -497,20 +540,7 @@ class BatteryPublisher:
     def prepare_for_send(self, report, sent):
         if self.sweeps is None or self.sweeps.power_only:
             return report
-        # The installed v1 renderer can retain a received frame for 0.5s
-        # and uses a longer generic TTL for these fields. Leave that receipt
-        # window available at the original CAN age, including snapshot work.
-        elapsed = sent - report['sampled_at']
-        fields = report['fields']
-        expired = {name for name, ttl in NATIVE_FIELD_MAX_AGE_S.items()
-                   if name in fields and not 0 <= elapsed <= ttl - HUD_RECEIPT_CACHE_S - fields[name]['age_s']}
-        if not expired:
-            return report
-        result = {**report, 'fields': {name: item for name, item in fields.items() if name not in expired}}
-        pending = [name for name in result.pop('unverified_fields', ()) if name not in expired]
-        if pending:
-            result['unverified_fields'] = pending
-        return result
+        return prepare_native_can_for_send(report, sent)
 
     def update(self, vehicle, enabled, now, *, clock=None, receive_cells=False):
         if not enabled:
@@ -578,3 +608,13 @@ class BatteryPublisher:
         now = self._drain_can(now, clock)
         packet = packet_from_metrics(self.sweeps.scalar_samples, now, 'receiving')
         return packet if 'can_estimates' in packet else None
+
+    def parked_can(self, now, *, clock):
+        """Keep the existing passive CAN sweep running with no profile work."""
+        if self.vehicle != 'KIA_PV5' or self.sweeps is None or self.sweeps.power_only:
+            self.close(keep_can=True)
+            self.vehicle = 'KIA_PV5'
+            self.sweeps = BatterySweeps(now)
+        self.decoder = None
+        now = self._drain_can(now, clock)
+        return self._with_can_battery(packet_from_metrics({}, now), now, include_drive_cooling=False)

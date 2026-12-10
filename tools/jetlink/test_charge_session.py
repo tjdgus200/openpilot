@@ -207,12 +207,15 @@ def test_parked_overview_keeps_original_temperature_source(monkeypatch):
   ui = renderer.ClusterUiRenderer(language='en', screen_mode=8)
   ui._charging_dashboard_active = True
   texts = []
-  ui._draw_text = lambda text, *args, **kwargs: texts.append(text)
+  ui._draw_text = lambda text, x, y, *args, **kwargs: texts.append((text, y))
   ui._rounded_rect = lambda *args: None
   ui._ellipsize_text = lambda text, *args: text
   monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *args: None)
   ui._draw_battery_panel(replace(standby_state(), battery=data))
-  assert [t for t in texts if t.endswith('°C') and t != '--°C'] == ['68°C', '60°C', 'Spread 8°C']
+  assert [(text, y) for text, y in texts if y in (121, 169) and text.endswith('°C')] == [
+    ('68°C', 121), ('60°C', 121), ('Spread 8°C', 169),
+  ]
+  assert [text for text, y in texts if y == 273 and text.endswith('°C')] == ['A --°C', 'B --°C']
 
 
 def test_layout8_temperature_text_follows_native_pages_even_when_obd_disagrees(monkeypatch):

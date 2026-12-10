@@ -29,10 +29,11 @@ def frame(data, *, bus=0, address=0x215):
     return NS(src=bus, address=address, dat=data)
 
 
-def voltage_frame(volts, *, bus=0, dlc=32):
+def voltage_frame(volts, *, bus=0, dlc=32, soc=0):
     data = bytearray(dlc)
-    data[16:18] = volts.to_bytes(2, 'little')
-    return frame(bytes(data), bus=bus, address=0x120)
+    data[10] = soc
+    data[13:15] = round(volts * 10).to_bytes(2, 'little')
+    return frame(bytes(data), bus=bus, address=0x235)
 
 
 def current_frame(deciamps, *, soc=100, coolant=-1, bus=0, dlc=32):
@@ -43,8 +44,8 @@ def current_frame(deciamps, *, soc=100, coolant=-1, bus=0, dlc=32):
     return frame(bytes(data[:dlc]), bus=bus, address=0x2FA)
 
 
-def second_soc_frame(soc, *, fine=0, flags=0):
-    data = bytearray(32)
+def second_soc_frame(soc, *, fine=0, flags=0, volts=389):
+    data = bytearray(voltage_frame(volts).dat)
     data[9] = (fine << 4) | flags
     data[10] = soc
     return frame(bytes(data), address=0x235)
@@ -339,7 +340,7 @@ class CellBroadcastTest(unittest.TestCase):
                 report = self.poll(stamp + .006)
                 self.assertNotIn('coolant_inlet_c', report['fields'])
                 self.assertNotIn('unverified_fields', report)
-                self.assertIn('can_pack_power_kw', report['can_estimates'])
+                self.assertEqual('can_pack_power_kw' in report.get('can_estimates', {}), len(bad.dat) == 32)
         self.queue.append(event(100.15, current_frame(12000, coolant=5)))
         report = self.poll(100.16)
         self.assertEqual(report['fields']['coolant_inlet_c']['value'], 5)
@@ -419,7 +420,7 @@ class CellBroadcastTest(unittest.TestCase):
         self.queue.extend((
             event(100.01, voltage_frame(389)),
             event(100.02, current_frame(123, soc=131), second_soc_frame(136)),
-            event(100.03, voltage_frame(400)),
+            event(100.03, voltage_frame(400, soc=136)),
         ))
         packet = self.poll(100.04)
         fields = packet['can_estimates']
@@ -429,12 +430,12 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(fields['can_soc_235_percent']['value'], 68.)
         self.assertNotIn('unverified_fields', packet)
         self.assertFalse(packet['fields'])
-        self.queue.append(event(100.22, voltage_frame(387), current_frame(-121, soc=130)))
+        self.queue.append(event(100.22, voltage_frame(387, soc=136), current_frame(-121, soc=130)))
         packet = self.poll(100.24)
         fields = packet['can_estimates']
         self.assertEqual(fields['can_pack_power_kw']['value'], -4.6827)
         self.assertAlmostEqual(fields['can_pack_power_kw']['age_s'], .02)
-        self.assertAlmostEqual(fields['can_soc_235_percent']['age_s'], .22)
+        self.assertAlmostEqual(fields['can_soc_235_percent']['age_s'], .02)
         remote_wire = json.loads(json.dumps({'sent': 100.25, 'battery_hud': packet}))
         panel = remote_panel((500., remote_wire), 500.02)
         self.assertEqual(panel.value('can_pack_power_kw'), -4.6827)
@@ -445,19 +446,29 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertFalse(self.poll(101.3).get('can_estimates', {}))
         self.assertEqual(len(self.opens), 1)
 
-    def test_passive_power_requires_fresh_preceding_voltage_each_time(self):
+    def test_passive_power_pairs_fresh_sources_in_either_order(self):
         self.poll(100.)
-        self.queue.append(event(100.01, voltage_frame(390), current_frame(10)))
-        self.assertIn('can_pack_power_kw', self.poll(100.02).get('can_estimates', {}))
-        self.queue.append(event(100.20, current_frame(20), voltage_frame(385)))
-        self.assertNotIn('can_pack_power_kw', self.poll(100.21).get('can_estimates', {}))
+        dc_link = bytearray(32)
+        dc_link[16:18] = (420).to_bytes(2, 'little')
+        self.queue.append(event(100.01, frame(bytes(dc_link), address=0x120), current_frame(10)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.02).get('can_estimates', {}))
+        self.queue.append(event(100.04, voltage_frame(389.1)))
+        paired = self.poll(100.05)['can_estimates']['can_pack_power_kw']
+        self.assertEqual(paired['value'], .3891)
+        self.assertAlmostEqual(paired['age_s'], .04)
+        self.queue.append(event(100.2, current_frame(-20), voltage_frame(385.4)))
         self.queue.append(event(100.19, voltage_frame(500)))
-        self.queue.append(event(100.22, current_frame(0)))
-        held = self.poll(100.23).get('can_estimates', {})['can_pack_power_kw']
-        self.assertEqual(held['value'], 0.)
-        self.assertAlmostEqual(held['age_s'], .03)
-        self.assertAlmostEqual(self.poll(100.4).get('can_estimates', {})['can_pack_power_kw']['age_s'], .2)
-        self.assertNotIn('can_pack_power_kw', self.poll(100.71).get('can_estimates', {}))
+        paired = self.poll(100.22)['can_estimates']['can_pack_power_kw']
+        self.assertEqual(paired['value'], -.7708)
+        self.assertAlmostEqual(paired['age_s'], .02)
+        self.queue.append(event(100.35, current_frame(30)))
+        self.queue.append(event(100.46, voltage_frame(400)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.47).get('can_estimates', {}))
+        self.queue.append(event(100.49, current_frame(0)))
+        paired = self.poll(100.50)['can_estimates']['can_pack_power_kw']
+        self.assertEqual(paired['value'], 0.)
+        self.assertAlmostEqual(paired['age_s'], .04)
+        self.assertNotIn('can_pack_power_kw', self.poll(100.97).get('can_estimates', {}))
 
     def test_passive_scalar_rejects_invalid_data_independently_and_resets_admission(self):
         self.poll(100.)
@@ -465,7 +476,7 @@ class CellBroadcastTest(unittest.TestCase):
             event(100.01, voltage_frame(400, bus=2), voltage_frame(400, bus=128)),
             event(100.02, voltage_frame(400, dlc=31), current_frame(12, soc=255), second_soc_frame(201)),
             event(100.03, voltage_frame(400), valid=False),
-            event(100.04, voltage_frame(0xFFFF), current_frame(34, soc=0), second_soc_frame(200)),
+            event(100.04, second_soc_frame(200, volts=6553.5), current_frame(34, soc=0)),
         ))
         fields = self.poll(100.05).get('can_estimates', {})
         self.assertEqual(set(fields), {'can_soc_2fa_percent', 'can_soc_235_percent'})
@@ -474,7 +485,7 @@ class CellBroadcastTest(unittest.TestCase):
         self.queue.append(event(100.06, voltage_frame(400), current_frame(123, soc=200)))
         self.assertIn('can_pack_power_kw', self.poll(100.07).get('can_estimates', {}))
         for invalid_current in (-32768, 32767):
-            self.queue.append(event(self.now + .01, voltage_frame(399),
+            self.queue.append(event(self.now + .01, voltage_frame(399, soc=200),
                                     current_frame(invalid_current, soc=201)))
             fields = self.poll(self.now + .02).get('can_estimates', {})
             self.assertNotIn('can_pack_power_kw', fields)
@@ -484,12 +495,15 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(self.poll(100.12).get('can_estimates', {})['can_pack_power_kw']['value'], -.0399)
         self.queue.append(event(100.13, voltage_frame(0)))
         self.assertNotIn('can_pack_power_kw', self.poll(100.14).get('can_estimates', {}))
-        self.queue.append(event(100.15, second_soc_frame(255)))
+        self.queue.append(event(100.15, current_frame(123), second_soc_frame(255)))
         self.assertNotIn('can_soc_235_percent', self.poll(100.16).get('can_estimates', {}))
+        self.assertIn('can_pack_power_kw', self.poll(100.16)['can_estimates'])
+        self.queue.append(event(100.165, voltage_frame(400, dlc=31)))
+        self.assertNotIn('can_pack_power_kw', self.poll(100.166).get('can_estimates', {}))
         self.assertFalse(self.poll(100.17, admitted=False).get('can_estimates', {}))
         self.queue.append(event(100.18, voltage_frame(400), current_frame(10), second_soc_frame(100)))
         self.assertFalse(self.poll(100.19).get('can_estimates', {}))
-        self.queue.append(event(100.2, current_frame(10), second_soc_frame(100)))
+        self.queue.append(event(100.2, current_frame(10)))
         self.assertNotIn('can_pack_power_kw', self.poll(100.21).get('can_estimates', {}))
         self.assertEqual(len(self.opens), 1)
 
