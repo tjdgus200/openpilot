@@ -62,8 +62,8 @@ def decode_pv5_oem_navi(data, link_class=None):
   if turn is None or distance is None:
     return None
 
-  next_distance = _decode_distance(int.from_bytes(data[20:22], "little"), data[17] >> 4, data[17] & 0xF)
-  return turn, distance, next_distance or 0, data[8]
+  # The second-maneuver bytes have no verified distance encoding. Zero means unknown in CarState.
+  return turn, distance, 0, data[8]
 
 
 def _road_class(pt_parser, timestamp):

@@ -23,13 +23,24 @@ def checked(data, address=TBT_ADDRESS):
   return crc.to_bytes(2, "little") + data[2:]
 
 
-@pytest.mark.parametrize("data,distance,next_distance", [
-  (RECORDED_RIGHT_1200, 1200, 1200),
-  (RECORDED_RIGHT_900, 900, 20),
-  (RECORDED_RIGHT_0, 0, 20),
+@pytest.mark.parametrize("data,distance", [
+  (RECORDED_RIGHT_1200, 1200),
+  (RECORDED_RIGHT_900, 900),
+  (RECORDED_RIGHT_0, 0),
 ])
-def test_recorded_countdown(data, distance, next_distance):
-  assert decode_pv5_oem_navi(data) == (2, distance, next_distance, 0x43)
+def test_recorded_countdown_leaves_next_distance_unknown(data, distance):
+  assert decode_pv5_oem_navi(data) == (2, distance, 0, 0x43)
+
+
+@pytest.mark.parametrize("extra_data", [
+  bytes.fromhex("000000ffff"),
+  bytes.fromhex("12a5c90200"),
+  bytes.fromhex("ffffffffff"),
+])
+def test_unverified_second_maneuver_bytes_do_not_change_first(extra_data):
+  data = bytearray(RECORDED_RIGHT_900)
+  data[17:22] = extra_data
+  assert decode_pv5_oem_navi(checked(bytes(data))) == (2, 900, 0, 0x43)
 
 
 def test_latest_validity_with_same_address_camera_and_replay_clock():
@@ -141,3 +152,4 @@ def test_interface_publishes_only_for_real_pv5(make_state, candidate, not_car, e
   ret = ci.update([(stamp, [(TBT_ADDRESS, RECORDED_RIGHT_900, bus)])])
   assert ret.vehicleNaviTurnValid == expected
   assert ret.vehicleNaviTurnMonoTime == (stamp if expected else 0)
+  assert ret.vehicleNaviTurnNextDistance == 0
