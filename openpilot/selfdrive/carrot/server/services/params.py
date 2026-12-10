@@ -140,8 +140,8 @@ def _read_param_value(params: "Params", name: str, default: Any) -> Any:
       return bool(params.get_bool(name))
 
     if ParamKeyType is not None and t == ParamKeyType.INT:
-      if name == "Pv5ManualBsdVolume":
-        # get_int returns 0 for an unset key, but 0 mutes this chime.
+      if name in ("Pv5ManualBsdVolume", "Pv5LaneChangeChimeVolume"):
+        # get_int returns 0 for an unset key. These chime settings use 0 to mute.
         return int(params.get(name, return_default=True))
       return int(params.get_int(name))
 

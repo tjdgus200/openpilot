@@ -294,6 +294,67 @@ def test_active_maneuver_repeats_with_fresh_frames_and_stops_on_completion(input
   assert tick(chime, inputs, 3_900) == 0
 
 
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('neutral_desire', [False, True])
+def test_lane_change_finishes_before_a_held_signal_can_start_another_cue(inputs, side, neutral_desire):
+  cs, model, _ = inputs
+  chime = LaneChangeChime()
+  blinker = f'{side}Blinker'
+  setattr(cs, blinker, True)
+  meta = model.meta
+  meta.laneChangeState, meta.laneChangeDirection = 'laneChangeStarting', side
+  meta.desire = f'laneChange{side.capitalize()}'
+  state = log.SelfdriveState.new_message(active=True, alertType=ACTIVE_EVENT)
+
+  for ms in range(0, 2_451, 50):
+    if ms == 1_800:
+      meta.laneChangeState = 'laneChangeFinishing'
+    if neutral_desire and ms == 2_200:
+      meta.desire = 'none'
+    assert tick(chime, inputs, ms, state=state) == NS + (ms // 1200) * 1_200_000_000
+
+  # DesireHelper clears direction on entry into preLaneChange, then a held
+  # signal can acquire that direction again without starting another change.
+  meta.laneChangeState, meta.laneChangeDirection, meta.desire = 'preLaneChange', 'none', 'none'
+  assert tick(chime, inputs, 2_500, state=state) == 0
+  meta.laneChangeDirection, meta.laneChangeWaitReason = side, 'steeringTorqueRequired'
+  setattr(meta, f'laneChangeAvailable{side.capitalize()}', True)
+  state.alertType = f'preLaneChange{side.capitalize()}/warning'
+  for ms in range(2_550, 3_901, 50):
+    assert tick(chime, inputs, ms, state=state) == 0
+
+  meta.laneChangeState, meta.desire = 'laneChangeStarting', f'laneChange{side.capitalize()}'
+  state.alertType = ACTIVE_EVENT
+  assert tick(chime, inputs, 3_950, state=state) == NS + 3_950_000_000
+
+
+@pytest.mark.parametrize('cancel', ['warning', 'bsd', 'stale', 'ineligible', 'direction_changed', 'off', 'turn_desire'])
+def test_lane_change_finishing_cancels_when_ongoing_evidence_is_lost(inputs, cancel):
+  cs, model, control = inputs
+  chime = LaneChangeChime()
+  meta = model.meta
+  meta.laneChangeState, meta.laneChangeDirection, meta.desire = 'laneChangeStarting', 'left', 'laneChangeLeft'
+  assert tick(chime, inputs, 0) == NS
+  meta.laneChangeState, meta.desire = 'laneChangeFinishing', 'none'
+  assert tick(chime, inputs, 50) == NS
+
+  if cancel == 'bsd':
+    cs.pv5OemBlindspotLeft = True
+  if cancel == 'ineligible':
+    control.latActive = False
+  if cancel == 'direction_changed':
+    meta.laneChangeDirection = 'right'
+  if cancel == 'off':
+    meta.laneChangeState = 'off'
+  if cancel == 'turn_desire':
+    meta.desire = 'turnLeft'
+  assert tick(chime, inputs, 250 if cancel == 'stale' else 100,
+              stamp_ms=50 if cancel == 'stale' else None, quiet=cancel != 'warning') == 0
+  if cancel in ('stale', 'ineligible'):
+    control.latActive = True
+    assert tick(chime, inputs, 300) == 0
+
+
 @pytest.mark.parametrize('cancel', ['warning', 'bsd', 'stale', 'standstill'])
 def test_turn_cue_stops_during_interruption(inputs, cancel):
   cs, model, _ = inputs
@@ -414,9 +475,13 @@ def test_active_turn_resumes_at_next_pulse_after_alert_without_replaying_old_pul
 
 
 @pytest.mark.parametrize('first_callback_delay_ms', [0, 10, 50])
-def test_active_turn_renders_four_single_dings_with_800_ms_silence(inputs, first_callback_delay_ms):
+@pytest.mark.parametrize('maneuver', ['turn', 'lane'])
+def test_active_maneuver_renders_four_single_dings_with_800_ms_silence(inputs, first_callback_delay_ms, maneuver):
   _, model, _ = inputs
-  model.meta.desire = 'turnRight'
+  model.meta.desire = 'turnRight' if maneuver == 'turn' else 'laneChangeRight'
+  turn_side = 'right' if maneuver == 'turn' else None
+  if maneuver == 'lane':
+    model.meta.laneChangeState, model.meta.laneChangeDirection = 'laneChangeStarting', 'right'
   chime = LaneChangeChime()
   sound = sound_fixture()
   wav = Path(BASEDIR) / 'openpilot/selfdrive/assets/sounds_eng' / sound_list[CHIME_TYPE][0]
@@ -429,10 +494,13 @@ def test_active_turn_renders_four_single_dings_with_800_ms_silence(inputs, first
   edges_ms = []
 
   for ms in range(0, 5_100, 50):
+    if ms == 1_800 and maneuver == 'lane':
+      model.meta.laneChangeState = 'laneChangeFinishing'
     if ms == 4_050:
-      model.meta.desire = 'none'
+      model.meta.laneChangeState, model.meta.desire = 'off', 'none'
+      turn_side = None
     now = NS + ms * 1_000_000
-    state.pv5LaneChangeChimeMonoTime = tick(chime, inputs, ms, turn_side='right' if ms < 4_050 else None)
+    state.pv5LaneChangeChimeMonoTime = tick(chime, inputs, ms, turn_side=turn_side)
     sound.get_audible_alert(messages)
     sound.update_lane_change_audio(messages, now)
     if state.pv5LaneChangeChimeMonoTime == now:

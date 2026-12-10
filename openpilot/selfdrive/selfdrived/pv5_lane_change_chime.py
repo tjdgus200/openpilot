@@ -110,6 +110,7 @@ class LaneChangeChime:
     self.candidate_since = 0
     self.candidate_frames = 0
     self.active_side = None
+    self.explicit_lane_side = None
     self.held_side = None
     self.idle_since = 0
     self.started = 0
@@ -125,7 +126,7 @@ class LaneChangeChime:
     if not (valid and 0 < stamp <= now and now - stamp <= FRAME_GAP_NS and stamp >= self.last_stamp
             and control.latActive and car.canValid and not car.canTimeout and car.gearShifter == 'drive'
             and not (car.leftBlinker and car.rightBlinker)):
-      self.candidate = self.active_side = None
+      self.candidate = self.active_side = self.explicit_lane_side = None
       if self.held_side is not None and now >= self.next_pulse:
         self.next_pulse = now + REPEAT_NS
       self.cancel_audio()
@@ -137,15 +138,26 @@ class LaneChangeChime:
     desire = str(meta.desire)
     lane_request = (direction, desire) in (('left', 'laneChangeLeft'), ('right', 'laneChangeRight'))
     committed = phase == 'laneChangeStarting' and lane_request
-    pre = phase == 'preLaneChange' and clear_manual_wait(meta, car, direction)
     explicit_turn = (phase == 'off' and (turn_side, desire) in (('left', 'turnLeft'), ('right', 'turnRight'))
                      and math.isfinite(car.vEgo) and car.vEgo >= 1 / 3.6)
 
     fresh_frame = stamp != self.last_stamp
+    if fresh_frame and stamp - self.last_stamp > FRAME_GAP_NS:
+      self.candidate = self.explicit_lane_side = None
+      self.cancel_audio()
+
+    finishing = phase == 'laneChangeFinishing' and (lane_request or
+                                                   (desire == 'none' and self.explicit_lane_side == direction))
     if fresh_frame:
-      if stamp - self.last_stamp > FRAME_GAP_NS:
-        self.candidate = None
-        self.cancel_audio()
+      if committed or finishing:
+        self.explicit_lane_side = direction
+      elif phase != 'preLaneChange' or not (car.leftBlinker if self.explicit_lane_side == 'left' else car.rightBlinker):
+        self.explicit_lane_side = None
+
+    # A held signal can enter preLaneChange again as soon as the change ends.
+    # Keep the cue off until another change starts or the driver makes a new request.
+    pre = phase == 'preLaneChange' and direction != self.explicit_lane_side and clear_manual_wait(meta, car, direction)
+    if fresh_frame:
       self.last_stamp = stamp
       prediction = None
       if phase == 'off' and desire == 'none':
@@ -163,7 +175,7 @@ class LaneChangeChime:
         self.candidate_since, self.candidate_frames = stamp, 0
       self.candidate_frames += bool(prediction)
       confirmed = prediction and self.candidate_frames >= 4 and stamp - self.candidate_since >= PREDICTION_CONFIRM_NS
-      if committed or pre or phase == 'laneChangeFinishing' and lane_request:
+      if committed or finishing or pre:
         self.active_side = direction
       elif explicit_turn:
         self.active_side = turn_side

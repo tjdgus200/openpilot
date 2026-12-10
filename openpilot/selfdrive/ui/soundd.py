@@ -9,7 +9,7 @@ from openpilot.cereal import car, log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning, wheel_slip_audio_state
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, oem_ldw_alert_fresh, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
 )
@@ -95,6 +95,14 @@ def _param_string(value) -> str:
   if isinstance(value, (bytes, bytearray, memoryview)):
     return bytes(value).decode("utf-8", errors="replace")
   return str(value or "")
+
+
+def read_pv5_chime_gain(params: Params, key: str, fallback: int) -> float:
+  try:
+    percentage = int(params.get(key, return_default=True))
+  except (TypeError, ValueError, OverflowError, UnknownKeyName):
+    percentage = fallback
+  return max(0, min(200, percentage)) / 100.0
 
 def read_sound_language_setting(params: Params) -> str:
   sound_lang = _param_string(params.get("SoundLanguageSetting", return_default=True)).strip()
@@ -193,6 +201,7 @@ def linear_resample(samples, original_rate, new_rate):
 
 class Soundd:
   _frames_to_next_ding = 0
+  lane_change_chime_gain = MAX_VOLUME
   manual_bsd_type = 'pv5ManualBsd'
   wheel_slip_type = 'pv5WheelSlip'
   current_alert_critical = False
@@ -305,11 +314,8 @@ class Soundd:
 
     self.manual_bsd.enabled = bool(self.params.get('Pv5ManualBsdSound', return_default=True))
     if self.manual_bsd.enabled:
-      try:
-        percentage = int(self.params.get('Pv5ManualBsdVolume', return_default=True))
-      except (TypeError, ValueError, OverflowError):
-        percentage = 0
-      self.manual_bsd.gain = max(0, min(100, percentage)) / 100.0
+      self.manual_bsd.gain = read_pv5_chime_gain(self.params, 'Pv5ManualBsdVolume', fallback=0)
+    self.lane_change_chime_gain = read_pv5_chime_gain(self.params, 'Pv5LaneChangeChimeVolume', fallback=100)
     lang = read_sound_language_setting(self.params)
     if lang == self.lang or self.current_alert == CHIME_TYPE:
       return
@@ -365,8 +371,16 @@ class Soundd:
     if critical:
       return ret * critical_gains.get(alert, MAX_VOLUME)
     if alert_type == self.manual_bsd_type:
-      return ret * volume * self.manual_bsd.gain
-    return ret * dm_warning_volume(alert, alert_type, volume)
+      gain = self.manual_bsd.gain
+    elif alert == CHIME_TYPE:
+      gain = self.lane_change_chime_gain
+    else:
+      return ret * dm_warning_volume(alert, alert_type, volume)
+    ret *= volume
+    ret *= gain
+    if gain > MAX_VOLUME:
+      np.clip(ret, -1.0, 1.0, out=ret)
+    return ret
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -527,7 +541,8 @@ class Soundd:
     self._lane_change_chime_start = start
     if self._frames_to_next_ding > SAMPLE_RATE * CHIME_WINDOW_NS // 1_000_000_000:
       return  # Drop an overlapping request instead of queuing a late cue.
-    if (CHIME_TYPE in self.loaded_sounds and can_play_lane_change_chime(state, allow_wait=True) and state.alertSound.raw == AudibleAlert.none
+    if (self.lane_change_chime_gain > 0 and CHIME_TYPE in self.loaded_sounds
+        and can_play_lane_change_chime(state, allow_wait=True) and state.alertSound.raw == AudibleAlert.none
         and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE) and not self.manual_bsd.eligible):
       # A late audio callback may still own the previous pulse when the next one is due.
       self.update_alert(CHIME_TYPE, CHIME_TYPE, restart=True)

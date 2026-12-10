@@ -25,6 +25,10 @@ ASSETS = ROOT / 'openpilot/selfdrive/assets/sounds_pv5_official'
 A = car.CarControl.HUDControl.AudibleAlert
 
 
+class UnknownKeyName(Exception):
+  pass
+
+
 def production_class(text=None):
   source = ast.parse(text or (ROOT / 'openpilot/selfdrive/ui/soundd.py').read_text(encoding='utf-8'))
   scope = {
@@ -47,6 +51,7 @@ def production_class(text=None):
     'oem_ldw_bsd_critical_fresh': oem_ldw_bsd_critical_fresh,
     'time': NS(monotonic=lambda: 100.0),
     'Params': lambda: NS(get_int=lambda *_: 100),
+    'UnknownKeyName': UnknownKeyName,
     'cloudlog': NS(error=lambda *_: None, exception=lambda *_: None),
     'load_official_sound_pack': load_official_sound_pack,
     'wheel_slip_audio_state': wheel_slip_audio_state,
@@ -438,6 +443,49 @@ def test_turn_signal_warning_uses_native_default_and_honors_saved_off(saved, exp
   sound.update_language()
   assert sound.manual_bsd.enabled is expected
   assert sound.manual_bsd.gain == (0.0 if expected else 0.5)
+
+
+@pytest.mark.parametrize('volume', [0, 10, 50, 100, 150, 200, 201, -1])
+@pytest.mark.parametrize('cue', ['ding', 'bsd'])
+def test_pv5_chime_gain_applies_only_to_its_pcm_and_bounds_boost(volume, cue):
+  sound = production_class()()
+  sound.manual_bsd = ManualBsd()
+  sound.lang = 'ko'
+  sound.next_language_check_time = 0.0
+  sound.current_alert, sound.current_alert_type = A.none, ''
+  sound.current_sound_frame, sound.current_volume = 0, 0.75
+  samples = np.array([-0.9, -0.25, 0.25, 0.9], dtype=np.float32)
+  sound.loaded_sounds = {A.prompt: samples, CHIME_TYPE: samples}
+  settings = {
+    'Pv5ManualBsdSound': True, 'SoundLanguageSetting': 'ko',
+    'Pv5ManualBsdVolume': volume if cue == 'bsd' else 50,
+    'Pv5LaneChangeChimeVolume': volume if cue == 'ding' else 100,
+  }
+  sound.params = NS(get=lambda key, *, return_default: settings[key])
+  sound.update_language()
+  expected_gain = min(200, max(0, volume)) / 100.0
+  assert sound.manual_bsd.gain == (expected_gain if cue == 'bsd' else 0.5)
+  assert sound.lane_change_chime_gain == (expected_gain if cue == 'ding' else 1.0)
+
+  if cue == 'ding':
+    sound.update_alert(CHIME_TYPE, CHIME_TYPE)
+  else:
+    sound.update_alert(A.prompt, sound.manual_bsd_type)
+  expected = np.clip(samples * 0.75 * expected_gain, -1, 1)
+  np.testing.assert_array_equal(sound.get_sound_data(len(samples)), expected)
+
+  sound.update_alert(A.prompt, 'generic/warning')
+  np.testing.assert_array_equal(sound.get_sound_data(len(samples)), samples * 0.75)
+
+
+def test_ding_gain_uses_original_level_with_a_stale_native_registry():
+  cls = production_class()
+  read_gain = cls.update_language.__globals__['read_pv5_chime_gain']
+
+  def get(key, *, return_default):
+    raise UnknownKeyName(key)
+
+  assert read_gain(NS(get=get), 'Pv5LaneChangeChimeVolume', fallback=100) == 1.0
 
 
 @pytest.mark.parametrize('kind', ['missing', 'invalid_header', 'wrong_duration', 'truncated'])

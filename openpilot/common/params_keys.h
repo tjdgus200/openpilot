@@ -373,6 +373,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Pv5SccDecelAssist", {PERSISTENT, BOOL, "0"}},
     {"Pv5ManualBsdSound", {PERSISTENT, BOOL, "1"}},
     {"Pv5ManualBsdVolume", {PERSISTENT, INT, "50"}},
+    {"Pv5LaneChangeChimeVolume", {PERSISTENT, INT, "100"}},
     {"Pv5CcncClusterDisplay", {PERSISTENT, INT, "0"}},
     {"Pv5CommaDrivingView", {PERSISTENT, INT, "0"}},
     {"Pv5StockRouteGuidance", {PERSISTENT, BOOL, "0"}},

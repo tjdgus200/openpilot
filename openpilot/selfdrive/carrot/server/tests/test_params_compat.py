@@ -141,6 +141,44 @@ def test_dashcam_screen_off_toggle_persists_with_stale_native_registry(tmp_path,
     assert params_service._read_param_value(stale_params, key, setting["default"]) == int(enabled)
 
 
+@pytest.mark.parametrize(("key", "default"), [("Pv5ManualBsdVolume", 50), ("Pv5LaneChangeChimeVolume", 100)])
+def test_pv5_chime_volume_settings_keep_native_defaults_and_save_200(monkeypatch, key, default):
+  root = Path(__file__).resolve().parents[3]
+  catalog = json.loads((root / "carrot_settings.json").read_text(encoding="utf-8"))
+  setting = next(item for item in catalog["params"] if item["name"] == key)
+  pv5 = next(category for category in catalog["menu"] if category["id"] == "PV5")
+  assert any(key in group["params"] for group in pv5["groups"])
+  assert (setting["min"], setting["max"], setting["default"]) == (0, 200, default)
+  native = (root.parent / "common/params_keys.h").read_text(encoding="utf-8")
+  assert f'{{"{key}", {{PERSISTENT, INT, "{default}"}}}}' in native
+  saved = {}
+  int_type = object()
+
+  class RegisteredParams:
+    def get_type(self, name):
+      assert name == key
+      return int_type
+
+    def get(self, name, *, return_default=False):
+      return saved.get(name, default if return_default else None)
+
+    def get_int(self, name):
+      return saved.get(name, 0)
+
+    def put_int(self, name, value):
+      saved[name] = value
+
+  params = RegisteredParams()
+  monkeypatch.setattr(params_service, "HAS_PARAMS", True)
+  monkeypatch.setattr(params_service, "Params", lambda: params)
+  monkeypatch.setattr(params_service, "ParamKeyType", type("ParamKeyType", (), {"BOOL": object(), "INT": int_type}))
+
+  assert params_service._read_param_value(params, key, 0) == default
+  for requested, expected in [(-1, 0), (0, 0), (50, 50), (100, 100), (150, 150), (200, 200), (201, 200)]:
+    params_service.set_param_value(key, params_service.clamp_numeric(requested, setting), setting)
+    assert params_service._read_param_value(params, key, default) == expected
+
+
 def test_unregistered_fallback_rejects_names_outside_settings(tmp_path, monkeypatch):
   stale_params = StaleParams(tmp_path)
   monkeypatch.setattr(params_service, "HAS_PARAMS", True)
