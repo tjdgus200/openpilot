@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-aux-light-speed-2-20261209-36fd5f92-f41b79",
-  "source_commit": "36fd5f920f0a99cc58325d9ae4b1f57a5bf8b753",
+  "profile": "jetson-pv5-hud-atlas-light-speed-2-20261210-f708b8f4-da5d57",
+  "source_commit": "f708b8f4ad4f4a422399743682a63a8e5c9b1936",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-aux-light-speed-2-20261209-36fd5f92-f41b79/host.tar.gz",
-    "size": 70348482,
-    "sha256": "f41b791a9dba7b15183d1166fa9779268cd049775a421edfd21db470e0a7e6e8"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-atlas-light-speed-2-20261210-f708b8f4-da5d57/host.tar.gz",
+    "size": 70385857,
+    "sha256": "da5d5798871dc47d77e7ac518695c307122e621f6de198d43ee6642064330cde"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",

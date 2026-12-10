@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-aux-light-speed-20261209-2c267129-c6414e",
-  "source_commit": "2c267129ac6ca8c15022f0e39266a47158183210",
+  "profile": "jetson-pv5-hud-atlas-light-speed-20261210-cafc67fe-b47828",
+  "source_commit": "cafc67feebf45bd2d913672baa38011cff5fed85",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-aux-light-speed-20261209-2c267129-c6414e/host.tar.gz",
-    "size": 70348507,
-    "sha256": "c6414e71396d4f2e65eef94171d6b447a1852030ea606cdaa9e24c9bc1105b24"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-atlas-light-speed-20261210-cafc67fe-b47828/host.tar.gz",
+    "size": 70385854,
+    "sha256": "b478287c04d291cddfff8ed94d90f861276f7c40406fbc139121b83a1c785cca"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
