@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-atlas-n16-20261210-1044245f-fbbc36",
-  "source_commit": "1044245f115bbce05f4607e0e41ac532fb64610e",
+  "profile": "jetson-pv5-hud-regen-n16-20261211-e07dc906-32b388",
+  "source_commit": "e07dc906508cf3838e3cceb6cbc96b85f8a09bb9",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-atlas-n16-20261210-1044245f-fbbc36/host.tar.gz",
-    "size": 70386061,
-    "sha256": "fbbc3685d8a675bf2b4e34271e702ba58f1499062b999478f86179367cecc6f4"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-regen-n16-20261211-e07dc906-32b388/host.tar.gz",
+    "size": 70396646,
+    "sha256": "32b388a1304c4bacb13059c1afd3f13470cf70198b380db53b33c9e4e1d2008a"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

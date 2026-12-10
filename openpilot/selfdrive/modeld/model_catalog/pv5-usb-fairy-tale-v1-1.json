@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-atlas-fairy-tale-v1-1-20261210-6db63bb2-eca4a6",
-  "source_commit": "6db63bb253d838ca2f2571242716c7877f8f707b",
+  "profile": "jetson-pv5-hud-regen-fairy-tale-v1-1-20261211-0aab9dd2-482d28",
+  "source_commit": "0aab9dd273efb81a38eb1ad06d007a577d8a0af3",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-atlas-fairy-tale-v1-1-20261210-6db63bb2-eca4a6/host.tar.gz",
-    "size": 70385852,
-    "sha256": "eca4a6e0bc676b95779e94369933947626013af93d1ff9e0c77105b725224958"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-regen-fairy-tale-v1-1-20261211-0aab9dd2-482d28/host.tar.gz",
+    "size": 70396282,
+    "sha256": "482d2839034693d7b737a4f88633f48af9ee04789c33caf00bdb34269f9416a2"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",
