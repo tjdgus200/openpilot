@@ -1,12 +1,34 @@
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
-  const ko = (localStorage.getItem("language") || navigator.language || "ko").startsWith("ko");
+  const language = (localStorage.getItem("language") || navigator.language || "ko").split("-")[0];
+  const ko = language === "ko";
   const tr = (k, e) => ko ? k : e;
   $("title").textContent = tr("Carrot 내비게이션", "Carrot Navigation");
   $("searchTitle").textContent = tr("목적지 검색", "Find a destination");
   $("search").textContent = tr("검색", "Search");
   $("clear").textContent = tr("Mapbox 목적지 취소", "Clear Mapbox destination");
+  const billing = {
+    ko: {
+      billingTitle: "Mapbox 사용료 안내",
+      billingUsage: "Mapbox로 목적지를 검색하거나 경로를 계산할 때, 또는 Mapbox로 지도 타일을 불러올 때 사용료가 발생할 수 있습니다.",
+      billingSources: "순정 내비와 휴대전화 내비의 안내 수신, PV5 오프라인 도로 지도 파일 사용에는 Mapbox 요청이 필요하지 않습니다. 안내 출처와 배경 지도 출처는 별개이며, Mapbox 키가 설정되어 있으면 경로 지도에 Mapbox 타일을 사용할 수 있습니다.",
+      billingPricing: "Mapbox 공식 요금 보기",
+    },
+    en: {
+      billingTitle: "Mapbox usage may incur charges",
+      billingUsage: "Searching for a destination, calculating a route or loading map tiles through Mapbox may incur charges.",
+      billingSources: "Receiving built-in or phone navigation guidance and using the PV5 offline road map file do not require Mapbox requests. The background map has a separate source and may use Mapbox tiles when a Mapbox key is configured.",
+      billingPricing: "View official Mapbox pricing",
+    },
+    zh: {
+      billingTitle: "使用 Mapbox 可能产生费用",
+      billingUsage: "通过 Mapbox 搜索目的地、计算路线或加载地图瓦片可能产生费用。",
+      billingSources: "接收原车或手机导航的引导信息，以及使用 PV5 离线道路地图文件，均无需请求 Mapbox。底图来源与导航引导来源相互独立，配置 Mapbox 密钥后，路线地图可使用 Mapbox 瓦片。",
+      billingPricing: "查看 Mapbox 官方定价",
+    },
+  };
+  for (const [id, label] of Object.entries(ko ? billing.ko : language === "zh" ? billing.zh : billing.en)) $(id).textContent = label;
   $("note").textContent = tr("키 등록 후 목적지를 검색하고 선택하세요. 선택한 위치는 현재 주행 세션에만 사용되며, 주행이 끝나거나 장치가 재시작되면 지워집니다. 경로 지도는 주행 화면이 켜져 있고 현재 위치와 안내 경로가 있을 때 표시됩니다. 외부 내비 안내가 우선이며, 연결이 끝나면 현재 주행의 Mapbox 목적지를 사용합니다.", "After saving your Public key, search for and select a destination. The selected place is used only for the current drive and is cleared when the drive ends or the device restarts. The route map needs the driving screen, a current position and route guidance. External navigation takes priority; the current drive's Mapbox destination resumes after it disconnects.");
   async function api(path, options) {
     const response = await fetch(`/api/navigation/${path}`, {...options, cache:"no-store"});

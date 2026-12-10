@@ -136,6 +136,104 @@ def prepare_git_pull(repo_dir: str) -> tuple[int, str, str]:
     return 1, output + "\n" + str(exc), ""
 
 
+def _branch_git(repo_dir: str, *args: str, allowed: tuple[int, ...] = (0,), timeout: int = 30) -> subprocess.CompletedProcess:
+  try:
+    result = subprocess.run(
+      ["git", *args], cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+      timeout=timeout, **child_lock_kwargs(),
+    )
+  except (OSError, subprocess.TimeoutExpired) as exc:
+    raise GitConfigError(str(exc)) from exc
+  if result.returncode not in allowed:
+    raise GitConfigError((result.stderr or result.stdout).strip() or f"git {args[0]} failed ({result.returncode})")
+  return result
+
+
+def _is_shallow(repo_dir: str) -> bool:
+  return _branch_git(repo_dir, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+
+
+def shallow_branch_refs(repo_dir: str) -> tuple[str, str, list[str]] | None:
+  """Read advertised branch names without fetching or modifying a shallow checkout."""
+  if not _is_shallow(repo_dir):
+    return None
+
+  local = _branch_git(repo_dir, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").stdout
+  remotes = _branch_git(repo_dir, "remote").stdout.split()
+  remote_refs = []
+  for remote in remotes:
+    heads = _branch_git(repo_dir, "ls-remote", "--heads", "--", remote).stdout
+    for line in heads.splitlines():
+      _, sep, ref = line.partition("\t")
+      if sep and ref.startswith("refs/heads/"):
+        remote_refs.append(f"{remote}/{ref.removeprefix('refs/heads/')}")
+  return local, "\n".join(remote_refs), remotes
+
+
+def _map_branch_ref(pattern: str, ref: str) -> str | None:
+  prefix, star, suffix = pattern.partition("*")
+  if not star:
+    return "" if ref == pattern else None
+  if len(ref) >= len(prefix) + len(suffix) and ref.startswith(prefix) and ref.endswith(suffix):
+    return ref[len(prefix):len(ref) - len(suffix)]
+  return None
+
+
+def switch_shallow_branch(repo_dir: str, *, kind: str, branch: str, name: str, remote: str) -> tuple[str, str] | None:
+  """Switch a picker selection using only its branch, returning (branch, Git output).
+
+  None retains the existing checkout path for full clones and legacy clients.
+  """
+  if kind not in ("local", "remote") or not _is_shallow(repo_dir):
+    return None
+
+  name = (name or branch) if kind == "local" else name
+  source = f"refs/heads/{name}"
+  if not name or name.startswith("-"):
+    raise GitConfigError("Invalid branch name")
+  _branch_git(repo_dir, "check-ref-format", source)
+  if kind == "remote" and remote not in _branch_git(repo_dir, "remote").stdout.split():
+    raise GitConfigError(f"Unknown remote: {remote}")
+
+  # Selecting an existing local branch preserves its configured upstream.
+  local = _branch_git(repo_dir, "show-ref", "--verify", "--quiet", source, allowed=(0, 1))
+  if kind == "local" or local.returncode == 0:
+    result = _branch_git(repo_dir, "switch", "--no-guess", name, timeout=120)
+    return name, (result.stdout + result.stderr).strip()
+
+  tracking = f"refs/remotes/{remote}/{name}"
+  key = f"remote.{remote}.fetch"
+  specs = _branch_git(repo_dir, "config", "--get-all", key, allowed=(0, 1)).stdout.splitlines()
+  mapped = False
+  for spec in specs:
+    if spec.startswith("^"):
+      if _map_branch_ref(spec[1:], source) is not None:
+        raise GitConfigError(f"{source} is excluded by the fetch configuration for {remote}")
+      continue
+    pattern, _, destination = spec.removeprefix("+").partition(":")
+    wildcard = _map_branch_ref(pattern, source)
+    if wildcard is not None and destination:
+      if destination.replace("*", wildcard) != tracking:
+        raise GitConfigError(f"{source} uses a custom tracking ref for {remote}")
+      mapped = True
+
+  # An explicit refspec and empty refmap cannot pick up unrelated configured refs.
+  # Keep the selected branch's ancestry so existing shallow boundaries stay intact.
+  refspec = f"+{source}:{tracking}"
+  fetched = _branch_git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", remote, refspec, timeout=180)
+  # A normal depth-1 single-branch clone needs this mapping for Git to resolve the
+  # new upstream. Keep the original mapping and extend it only for this selection.
+  if not mapped:
+    _branch_git(repo_dir, "config", "--local", "--add", key, refspec)
+  try:
+    switched = _branch_git(repo_dir, "switch", "-c", name, "--track", tracking, timeout=120)
+  except GitConfigError:
+    if not mapped:
+      _branch_git(repo_dir, "config", "--local", "--fixed-value", "--unset-all", key, refspec)
+    raise
+  return name, (fetched.stdout + fetched.stderr + switched.stdout + switched.stderr).strip()
+
+
 def main() -> int:
   """Recovery terminal entry point; caller holds the repository lock."""
   import os

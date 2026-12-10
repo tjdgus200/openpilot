@@ -32,7 +32,7 @@ from openpilot.system.hardware import HARDWARE
 
 from ...config import PARAMS_BACKUP_PATH
 from ...services.auto_update import clear_recovered_git_ref_error
-from ...services.git_config import prepare_git_pull, repair_git_config
+from ...services.git_config import GitConfigError, prepare_git_pull, repair_git_config, shallow_branch_refs, switch_shallow_branch
 from ...services.git_state import did_git_pull_update, write_git_pull_time
 from ...services.git_status import clear_git_status_cache
 from ...services.params import HAS_PARAMS, Params, ParamKeyType, get_all_param_values_for_backup
@@ -275,7 +275,8 @@ async def run_tool_job(job: Dict[str, Any]) -> None:
     return await _run_tool_job(job)
   try:
     with repo_lock():
-      await prepare_repo("/data/openpilot")
+      if normalize_action(job.get("action")) != "git_branch_list":
+        await prepare_repo("/data/openpilot")
       return await _run_tool_job(job)
   except (RepoBusyError, OSError, RuntimeError) as exc:
     busy = isinstance(exc, RepoBusyError)
@@ -378,6 +379,21 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
         )
         return
 
+      jobs.progress(job, message=f"switch {branch or item_name}", current=1, total=2)
+      try:
+        selected = await run_locked_thread(switch_shallow_branch, repo_dir, kind=kind, branch=branch, name=item_name, remote=item_remote)
+      except GitConfigError as exc:
+        jobs.append(job, str(exc))
+        jobs.finish(job, ok=False, result=jobs.result_from_log(job, 1))
+        return
+      if selected is not None:
+        summary_branch, output = selected
+        jobs.append(job, output)
+        jobs.finish(job, ok=True, result=jobs.result_from_log(
+          job, 0, summary_key="git_result_checkout_done", summary_vars={"branch": summary_branch},
+        ))
+        return
+
       jobs.progress(job, message="fetch --all --prune", current=1, total=2)
       rc_fetch = await jobs.stream_exec(job, ["git", "fetch", "--all", "--prune"], cwd=repo_dir, timeout=180)
       if rc_fetch != 0:
@@ -453,23 +469,37 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
       return
 
     if action == "git_branch_list":
-      jobs.progress(job, message="fetch --all --prune", current=1, total=2)
-      rc_fetch = await jobs.stream_exec(job, ["git", "fetch", "--all", "--prune"], cwd=repo_dir, timeout=180)
-      if rc_fetch != 0:
-        jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc_fetch))
+      jobs.progress(job, message="listing branches", current=1, total=2)
+      try:
+        shallow_refs = await run_locked_thread(shallow_branch_refs, repo_dir)
+      except GitConfigError as exc:
+        jobs.append(job, str(exc))
+        jobs.finish(job, ok=False, result=jobs.result_from_log(job, 1))
         return
+      if shallow_refs is not None:
+        local_refs_out, remote_refs_out, remotes = shallow_refs
+        rc_local = rc_remote = 0
+      else:
+        await prepare_repo(repo_dir)
+        jobs.progress(job, message="fetch --all --prune", current=1, total=2)
+        rc_fetch = await jobs.stream_exec(job, ["git", "fetch", "--all", "--prune"], cwd=repo_dir, timeout=180)
+        if rc_fetch != 0:
+          jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc_fetch))
+          return
 
-      jobs.progress(job, message="git refs", current=2, total=2)
-      rc_local, local_refs_out = await jobs.capture_exec(
-        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
-        cwd=repo_dir,
-        timeout=30,
-      )
-      rc_remote, remote_refs_out = await jobs.capture_exec(
-        ["git", "for-each-ref", "--format=%(refname:short)", "refs/remotes"],
-        cwd=repo_dir,
-        timeout=30,
-      )
+        jobs.progress(job, message="git refs", current=2, total=2)
+        rc_local, local_refs_out = await jobs.capture_exec(
+          ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+          cwd=repo_dir,
+          timeout=30,
+        )
+        rc_remote, remote_refs_out = await jobs.capture_exec(
+          ["git", "for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+          cwd=repo_dir,
+          timeout=30,
+        )
+        rc_remotes, remotes_out = await jobs.capture_exec(["git", "remote"], cwd=repo_dir, timeout=15)
+        remotes = remotes_out.split() if rc_remotes == 0 else ["origin"]
       if local_refs_out or remote_refs_out:
         jobs.append(job, "\n$ git refs\n")
         if local_refs_out:
@@ -489,8 +519,6 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
         current_branch = ""
       current_branch = (current_branch or "").strip()
 
-      rc_remotes, remotes_out = await jobs.capture_exec(["git", "remote"], cwd=repo_dir, timeout=15)
-      remotes = remotes_out.split() if rc_remotes == 0 else ["origin"]
       rc_remote_urls, remote_urls_out = await jobs.capture_exec(["git", "remote", "-v"], cwd=repo_dir, timeout=15)
       remote_urls = jobs.parse_remote_urls(remote_urls_out) if rc_remote_urls == 0 else {}
       branch_items = jobs.build_branch_items(local_refs_out, remote_refs_out, remotes)
@@ -881,7 +909,8 @@ async def dispatch_sync(request: web.Request, body: Dict[str, Any]) -> web.Respo
     return await _dispatch_sync(request, body)
   try:
     with repo_lock():
-      await prepare_repo("/data/openpilot")
+      if normalize_action(body.get("action")) != "git_branch_list":
+        await prepare_repo("/data/openpilot")
       return await _dispatch_sync(request, body)
   except (RepoBusyError, OSError, RuntimeError) as exc:
     return web.json_response({"ok": False, "error": str(exc), "error_code": "GIT_BUSY" if isinstance(exc, RepoBusyError) else "GIT_PRECHECK_FAILED"}, status=409)
@@ -955,6 +984,15 @@ async def _dispatch_sync(request: web.Request, body: Dict[str, Any]) -> web.Resp
       if not branch and not item_name:
         return web.json_response({"ok": False, "error": "missing branch"}, status=400)
 
+      try:
+        selected = await run_locked_thread(switch_shallow_branch, REPO_DIR, kind=kind, branch=branch, name=item_name, remote=item_remote)
+      except GitConfigError as exc:
+        return web.json_response({"ok": False, "rc": 1, "out": str(exc)})
+      if selected is not None:
+        summary_branch, output = selected
+        return web.json_response({"ok": True, "rc": 0, "out": output, "summary_key": "git_result_checkout_done",
+                                  "summary_vars": {"branch": summary_branch}, "empty_output": not output})
+
       rc_fetch, out_fetch = run(["git", "fetch", "--all", "--prune"], cwd=REPO_DIR)
       if rc_fetch != 0:
         return web.json_response({"ok": False, "rc": rc_fetch, "out": out_fetch})
@@ -1013,27 +1051,35 @@ async def _dispatch_sync(request: web.Request, body: Dict[str, Any]) -> web.Resp
         return web.json_response({"ok": False, "error": str(e)}, status=500)
 
     if action == "git_branch_list":
-      rc0, out0 = run(["git", "fetch", "--all", "--prune"], cwd=REPO_DIR)
-      if rc0 != 0:
-        return web.json_response({"ok": False, "rc": rc0, "out": out0})
+      try:
+        shallow_refs = await run_locked_thread(shallow_branch_refs, REPO_DIR)
+      except GitConfigError as exc:
+        return web.json_response({"ok": False, "rc": 1, "out": str(exc)})
+      out0 = ""
+      if shallow_refs is not None:
+        out_local, out_remote, remotes = shallow_refs
+      else:
+        await prepare_repo(REPO_DIR)
+        rc0, out0 = run(["git", "fetch", "--all", "--prune"], cwd=REPO_DIR)
+        if rc0 != 0:
+          return web.json_response({"ok": False, "rc": rc0, "out": out0})
 
-      rc_local, out_local = run(
-        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
-        cwd=REPO_DIR
-      )
-      rc_remote, out_remote = run(
-        ["git", "for-each-ref", "--format=%(refname:short)", "refs/remotes"],
-        cwd=REPO_DIR
-      )
-      if rc_local != 0 or rc_remote != 0:
-        merged = (out0 + "\n\n" + out_local + "\n" + out_remote).strip()
-        return web.json_response({"ok": False, "rc": rc_local if rc_local != 0 else rc_remote, "out": merged})
+        rc_local, out_local = run(
+          ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+          cwd=REPO_DIR
+        )
+        rc_remote, out_remote = run(
+          ["git", "for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+          cwd=REPO_DIR
+        )
+        if rc_local != 0 or rc_remote != 0:
+          merged = (out0 + "\n\n" + out_local + "\n" + out_remote).strip()
+          return web.json_response({"ok": False, "rc": rc_local if rc_local != 0 else rc_remote, "out": merged})
+        rc_remotes, out_remotes = run(["git", "remote"], cwd=REPO_DIR)
+        remotes = out_remotes.split() if rc_remotes == 0 else ["origin"]
 
       rc_current, out_current = run(["git", "branch", "--show-current"], cwd=REPO_DIR)
       current_branch = out_current.strip() if rc_current == 0 else ""
-
-      rc_remotes, out_remotes = run(["git", "remote"], cwd=REPO_DIR)
-      remotes = out_remotes.split() if rc_remotes == 0 else ["origin"]
       rc_remote_urls, out_remote_urls = run(["git", "remote", "-v"], cwd=REPO_DIR)
       remote_urls = jobs.parse_remote_urls(out_remote_urls) if rc_remote_urls == 0 else {}
       branch_items = jobs.build_branch_items(out_local, out_remote, remotes)

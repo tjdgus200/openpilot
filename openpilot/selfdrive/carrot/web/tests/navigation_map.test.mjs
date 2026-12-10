@@ -82,3 +82,41 @@ test("network failure displays a localized connection message", async () => {
   assert.equal(p.element("mapStatus").hidden, false);
   assert.match(p.element("mapStatus").textContent, /차량과의 연결/);
 });
+
+test("Mapbox charge notice distinguishes paid requests from independent offline and OEM/phone guidance", async () => {
+  const html = await readFile(new URL("../navigation.html", import.meta.url), "utf8");
+  assert.match(html, /id="billingPricing" href="https:\/\/www\.mapbox\.com\/pricing".*rel="noopener noreferrer"/);
+  assert.ok(html.indexOf('id="billingTitle"') < html.indexOf('id="form"'));
+
+  const response = { status: 200, reason: "route" };
+  const en = await page([response], "en");
+  assert.match(en.element("billingUsage").textContent, /destination, calculating a route or loading map tiles.*may incur charges/);
+  assert.match(en.element("billingSources").textContent, /built-in or phone navigation guidance.*PV5 offline road map file.*may use Mapbox tiles/);
+  const ko = await page([response], "ko-KR");
+  assert.match(ko.element("billingSources").textContent, /순정 내비와 휴대전화 내비.*PV5 오프라인 도로 지도/);
+  const zh = await page([response], "zh-CN");
+  assert.match(zh.element("billingPricing").textContent, /Mapbox 官方定价/);
+});
+
+test("Mapbox key setup places the same localized notice before credentials", async () => {
+  const settings = await readFile(new URL("../js/pages/setting_mapbox_tokens.js", import.meta.url), "utf8");
+  const notice = settings.match(/<aside class="mapbox-token-card__billing">[\s\S]*?<\/aside>/)?.[0];
+  assert.ok(notice);
+  assert.ok(settings.indexOf(notice) < settings.indexOf('class="mapbox-token-list"'));
+  assert.match(notice, /href="https:\/\/www\.mapbox\.com\/pricing".*rel="noopener noreferrer"/);
+
+  for (const language of ["en", "ko", "zh"]) {
+    const dictionary = await readFile(new URL(`../js/translations/${language}.js`, import.meta.url), "utf8");
+    let strings;
+    vm.runInNewContext(dictionary, {
+      window: { CarrotTranslations: { register: (locale, data) => { strings = data.strings; } } },
+    });
+    const p = await page([{ status: 200, reason: "route" }], language);
+    for (const field of ["title", "usage", "sources", "pricing"]) {
+      const key = `mapbox_billing_${field}`;
+      assert.ok(notice.includes(key));
+      const id = "billing" + field[0].toUpperCase() + field.slice(1);
+      assert.equal(strings[key], p.element(id).textContent);
+    }
+  }
+});

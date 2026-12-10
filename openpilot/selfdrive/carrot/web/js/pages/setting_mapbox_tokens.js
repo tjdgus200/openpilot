@@ -102,6 +102,12 @@
         <div class="mapbox-token-card__title">${escapeHtmlLocal(text("mapbox_token_title", "Mapbox 키"))}</div>
         <div class="mapbox-token-card__status" data-role="summary-status">${escapeHtmlLocal(summaryStatus())}</div>
       </div>
+      <aside class="mapbox-token-card__billing">
+        <strong>${escapeHtmlLocal(text("mapbox_billing_title", "Mapbox 사용료 안내"))}</strong>
+        <p>${escapeHtmlLocal(text("mapbox_billing_usage", "Mapbox로 목적지를 검색하거나 경로를 계산할 때, 또는 Mapbox로 지도 타일을 불러올 때 사용료가 발생할 수 있습니다."))}</p>
+        <p>${escapeHtmlLocal(text("mapbox_billing_sources", "순정 내비와 휴대전화 내비의 안내 수신, PV5 오프라인 도로 지도 파일 사용에는 Mapbox 요청이 필요하지 않습니다. 안내 출처와 배경 지도 출처는 별개이며, Mapbox 키가 설정되어 있으면 경로 지도에 Mapbox 타일을 사용할 수 있습니다."))}</p>
+        <a href="https://www.mapbox.com/pricing" target="_blank" rel="noopener noreferrer">${escapeHtmlLocal(text("mapbox_billing_pricing", "Mapbox 공식 요금 보기"))}</a>
+      </aside>
       <div class="mapbox-token-list">
         ${TOKEN_TYPES.map((type) => `
           <div class="mapbox-token-field" data-mapbox-token-type="${escapeHtmlLocal(type.key)}">

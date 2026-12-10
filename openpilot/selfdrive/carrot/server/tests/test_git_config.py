@@ -500,3 +500,80 @@ def test_pull_refuses_divergence_without_merging_other_history(web_dispatcher, a
   result = dispatch(dispatcher, api, "git_pull")
   assert not result["ok"], result
   assert git(device, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("api", ["job", "sync"])
+@pytest.mark.parametrize("wildcard", [False, True])
+def test_shallow_picker_lists_heads_and_fetches_only_selected_branch(web_dispatcher, api, wildcard):
+  dispatcher, device, commands = web_dispatcher
+  seed = device.parent / "seed"
+  remote = device.parent / "origin.git"
+  selected = "models/second"
+  other = "models/other"
+  for branch in (selected, other):
+    git(seed, "switch", "-c", branch, "carrot-wip")
+    (seed / "version.txt").write_text(branch)
+    git(seed, "commit", "-qam", branch)
+    git(seed, "push", str(remote), branch)
+  # A tag with the same name as the selected branch must not be downloaded.
+  git(seed, "tag", selected, other)
+  git(seed, "push", str(remote), f"refs/tags/{selected}")
+  git(device, "remote", "add", "fork", remote.as_uri())
+  if wildcard:
+    git(device, "remote", "set-branches", "origin", "*")
+
+  def missing(branch):
+    oid = git(seed, "rev-parse", f"refs/heads/{branch}")
+    return git(device, "cat-file", "-e", oid, check=False).returncode != 0
+
+  assert git(device, "rev-parse", "--is-shallow-repository") == "true"
+  git_dir = device / ".git"
+  config_before = (git_dir / "config").read_bytes()
+  shallow_before = (git_dir / "shallow").read_bytes()
+  refs_before = git(device, "show-ref")
+  objects_before = git(device, "count-objects", "-v")
+  lock = git_dir / "index.lock"
+  lock.write_bytes(b"existing index lock")
+  listed = dispatch(dispatcher, api, "git_branch_list")
+  assert listed["ok"], listed
+  assert listed["current_branch"] == "carrot-wip"
+  assert sorted(listed["branches"]) == sorted([
+    "carrot-wip", "origin/carrot-wip", "fork/carrot-wip",
+    f"origin/{selected}", f"origin/{other}", f"fork/{selected}", f"fork/{other}",
+  ])
+  assert listed["remote_urls"] == dict.fromkeys(("origin", "fork"), remote.as_uri())
+  assert (git_dir / "config").read_bytes() == config_before
+  assert (git_dir / "shallow").read_bytes() == shallow_before
+  assert git(device, "show-ref") == refs_before
+  assert git(device, "count-objects", "-v") == objects_before
+  assert missing(selected) and missing(other) and missing("carrot-wip")
+  assert lock.read_bytes() == b"existing index lock"
+  assert all(argv[1] in ("rev-parse", "for-each-ref", "remote", "ls-remote", "branch") for argv in commands)
+  lock.unlink()
+
+  git(seed, "switch", selected)
+  (seed / "version.txt").write_text("selected updated since listing")
+  git(seed, "commit", "-qam", "update selected")
+  git(seed, "push", str(remote), f"refs/heads/{selected}")
+  choice = next(item for item in listed["branch_items"] if item["ref"] == f"origin/{selected}")
+  switched = dispatch(dispatcher, api, "git_checkout", branch=choice["ref"], **{
+    key: choice[key] for key in ("kind", "remote", "name")
+  })
+  assert switched["ok"], switched
+  assert git(device, "branch", "--show-current") == selected
+  assert git(device, "rev-parse", "HEAD") == git(seed, "rev-parse", f"refs/heads/{selected}")
+  assert git(device, "rev-parse", "--abbrev-ref", "@{upstream}") == f"origin/{selected}"
+  assert git(device, "config", "branch.carrot-wip.remote") == "origin"
+  assert git(device, "config", "branch.carrot-wip.merge") == "refs/heads/carrot-wip"
+  assert (git_dir / "shallow").read_bytes() == shallow_before
+  assert missing(other)
+  assert git(device, "for-each-ref", "--format=%(refname)", "refs/tags") == ""
+  assert [argv[-1] for argv in commands if argv[1] == "fetch"] == [f"+refs/heads/{selected}:refs/remotes/origin/{selected}"]
+
+  config_selected = (git_dir / "config").read_bytes()
+  local = dispatch(dispatcher, api, "git_checkout", kind="local", branch="carrot-wip", name="carrot-wip")
+  assert local["ok"], local
+  assert git(device, "branch", "--show-current") == "carrot-wip"
+  assert git(device, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/carrot-wip"
+  assert (git_dir / "config").read_bytes() == config_selected
+  assert missing(other)

@@ -111,7 +111,7 @@
       "kind": "bundle",
       "source": "src/entries/settings.css",
       "path": "css/generated/settings.css",
-      "hash": "2040759bff151dbca8fa1c6cf202050614f0e2f31c2a5477c8228b8fb02f6bf7"
+      "hash": "523dfd3a3555b79998f1fdd5c6bc2f72aba4b52659e31c471b933b4e985c18e8"
     },
     {
       "id": "tools.styles",
