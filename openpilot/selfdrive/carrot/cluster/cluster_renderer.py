@@ -27,7 +27,7 @@ from openpilot.selfdrive.carrot.deceleration_source import navigation_status_pre
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_battery import (
-    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, battery_temperature_color, cell_voltage_profile,
+    PV5_CAN_SOC_FIELD, BatteryPanelData, ChargeHistory, HeatmapLabels, COOLANT_TEMP_B_FIELD, battery_temperature_color, cell_voltage_profile,
     format_module_temperature, format_pack_power_kw, format_soc_percent, module_temperature_profile, panel_labels,
 )
 
@@ -5190,7 +5190,7 @@ class ClusterUiRenderer:
         power_text = f'{format_pack_power_kw(power)} kW'
         rows = (
             (power_label, power_text),
-            (labels['coolant'], number('coolant_inlet_c', suffix='°C')),
+            (labels['coolant'], None),
         )
         if stationary:
             rows += (('BMS ' + labels['cells'], number('cell_delta_mv', suffix=' mV')),)
@@ -5201,13 +5201,17 @@ class ClusterUiRenderer:
             rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1.0, rl_color(theme.faint))
             # Reserve a fixed right column so English/Korean labels cannot overlap values.
             self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
-            color = (80, 235, 140) if index == 0 and power is not None and value.startswith('-') else theme.text
             if index == 1:
-                color = battery_temperature_color(data.value('coolant_inlet_c'))
+                split = right - width * 0.15
                 if not theme.is_dark:
-                    # Match the temperature columns' contrast for white/light-blue values.
-                    self._rounded_rect(right - width * 0.25 - 6, y - row_height * .5, width * 0.25 + 12, row_height,
+                    self._rounded_rect(right - width * 0.31 - 6, y - row_height * .5, width * 0.31 + 12, row_height,
                                        6, (18, 23, 29), (18, 23, 29), 0)
+                self._draw_text('|', split, y, 26, (155, 160, 165), anchor='center')
+                for channel, key, end in (('A', 'coolant_inlet_c', split - 12), ('B', COOLANT_TEMP_B_FIELD, right)):
+                    value = f"{channel} {number(key, suffix='°C')}"
+                    self._draw_text(value, end, y, 26, battery_temperature_color(data.value(key)), anchor='right')
+                continue
+            color = (80, 235, 140) if index == 0 and power is not None and value.startswith('-') else theme.text
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
 
         self._draw_thermal_estimates(data, labels, left, right, 327 if stationary else 261, divider,

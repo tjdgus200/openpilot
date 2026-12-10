@@ -411,6 +411,7 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     monkeypatch.setattr(renderer.rl, 'draw_line_ex', lambda *a: None)
     metrics = {name: (value, 10) for name, value in (('max_temp_c', maximum), ('min_temp_c', minimum),
                                                   ('coolant_inlet_c', maximum)) if value is not None}
+    metrics['coolant_temp_b_c'] = (7, 10)
     data = panel_from_wire(packet_from_metrics(metrics, 10))
     ui._draw_battery_panel(replace(standby_state(), battery=data))
     temperatures = [(text, args, kw) for text, args, kw in texts if args[1] == 121 and args[2] == 66 and text != '--%']
@@ -419,9 +420,11 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     assert all(kw.get('anchor') == 'center' for _, _, kw in temperatures)
     assert temperatures[0][1][3] == battery_temperature_color(maximum)
     assert temperatures[2][1][3] == battery_temperature_color(minimum)
-    coolant = next((text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26))
-    assert coolant[0] == (f'{maximum}°C' if maximum is not None else '--°C')
-    assert coolant[1][3] == battery_temperature_color(maximum) and coolant[2].get('anchor') == 'right'
+    coolant = [(text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26)]
+    assert [entry[0] for entry in coolant] == ['|', f'A {maximum}°C' if maximum is not None else 'A --°C', 'B 7°C']
+    assert [entry[1][3] for entry in coolant[1:]] == [battery_temperature_color(maximum), battery_temperature_color(7)]
+    assert all(entry[2].get('anchor') == 'right' for entry in coolant[1:])
+    assert coolant[1][1][0] < coolant[0][1][0] < coolant[2][1][0]
     positions = [args[0] for _, args, _ in temperatures]
     assert positions == sorted(positions) and positions[1] - positions[0] == pytest.approx(positions[2] - positions[1])
     panel_x = ui._information_panel_x(renderer.NAVI_LIVE_PANEL_X)

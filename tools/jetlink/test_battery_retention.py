@@ -7,7 +7,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools/jetlink'), str(ROOT / 'openpilot/selfdrive/carrot/cluster')]
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, METRICS, PASSIVE_CAN_SCALARS, field_max_age_s, packet_from_metrics, panel_from_wire, remote_panel,
+    ARRAYS, CAN_WIRE_KEY, METRICS, PASSIVE_CAN_SCALARS, field_max_age_s, packet_from_metrics, panel_from_wire, remote_panel,
 )
 
 
@@ -22,9 +22,7 @@ def test_every_metric_expires_at_its_source_specific_deadline(name):
     ttl = .5 if name in PASSIVE_CAN_SCALARS else 5. if name == 'pack_power_kw' else 60.
     assert field_max_age_s(name) == ttl
     packet = packet_from_metrics({name: (value, 100.)}, 100.)
-    bucket = 'can_estimates' if name in PASSIVE_CAN_SCALARS else 'fields'
-    if name in CAN_THERMAL_ESTIMATES:
-        bucket = 'can_thermal_estimates'
+    bucket = CAN_WIRE_KEY.get(name, 'fields')
     assert name in packet_from_metrics({name: (value, 100.)}, 100. + ttl)[bucket]
     assert name not in packet_from_metrics({name: (value, 100.)}, 100. + ttl + .01).get(bucket, {})
     assert panel_from_wire(packet, ttl).value(name) is not None

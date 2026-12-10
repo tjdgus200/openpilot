@@ -14,7 +14,12 @@ CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235')
 CAN_POWER_SOC_ESTIMATES = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 CAN_THERMAL_ESTIMATES = frozenset(('compressor_rpm_est', 'pack_heater_kw_est'))
 # An older HUD bounds can_estimates to the original three power/SOC fields.
-CAN_WIRE_GROUPS = {'can_estimates': CAN_POWER_SOC_ESTIMATES, 'can_thermal_estimates': CAN_THERMAL_ESTIMATES}
+COOLANT_TEMP_B_FIELD = 'coolant_temp_b_c'
+CAN_WIRE_GROUPS = {
+    'can_estimates': CAN_POWER_SOC_ESTIMATES,
+    'can_thermal_estimates': CAN_THERMAL_ESTIMATES,
+    'can_coolant_estimates': frozenset((COOLANT_TEMP_B_FIELD,)),
+}
 CAN_WIRE_KEY = {name: key for key, names in CAN_WIRE_GROUPS.items() for name in names}
 PASSIVE_CAN_SCALARS = frozenset(CAN_WIRE_KEY)
 THERMAL_MODES = frozenset(('idle', 'cooling', 'heating', 'mixed'))
@@ -29,7 +34,8 @@ LIMITS = {
     'can_pack_power_kw': (-500.0, 500.0),
     **{name: (0.0, 100.0) for name, _ in CAN_SOC_FIELDS},
     'cell_delta_mv': (0.0, 5000.0),
-    'coolant_inlet_c': (-50.0, 130.0),
+    'coolant_inlet_c': (-50.0, 130.0),  # Legacy wire key for temperature A.
+    COOLANT_TEMP_B_FIELD: (0.0, 127.0),
     'thermal_power_kw': (0.0, 100.0),
     # Raw unsigned encodings, with the all-ones value withheld.
     'compressor_rpm_est': (0, 65534),
@@ -175,7 +181,7 @@ def panel_from_wire(record, elapsed_s=0.0):
     if status not in ('waiting', 'profile_required', 'receiving'):
         status = 'waiting'
     if accepted:
-        status = 'unverified' if any(name in pending for name, _, _ in accepted) else 'receiving'
+        status = 'unverified' if any(name in pending or name == COOLANT_TEMP_B_FIELD for name, _, _ in accepted) else 'receiving'
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
     return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at,
@@ -527,7 +533,7 @@ def panel_labels(data, language='en'):
         return {
             'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '전력 사용량', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
-            'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 입구',
+            'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 온도 추정',
             'charging_power': '배터리 충전 전력',
             'compressor_est': '컴프레서', 'pack_heater_est': '팩 히터',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
@@ -541,7 +547,7 @@ def panel_labels(data, language='en'):
         return {
             'title': '电池信息', 'soc': '电池电量', 'can_power': '电池组功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
-            'regeneration': '总回收功率', 'coolant': '电池冷却液入口',
+            'regeneration': '总回收功率', 'coolant': '电池冷却液温度估算',
             'charging_power': '电池充电功率',
             'compressor_est': '压缩机', 'pack_heater_est': '电池加热器',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
@@ -554,7 +560,7 @@ def panel_labels(data, language='en'):
     return {
         'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Pack power usage', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
-        'regeneration': 'Total regeneration', 'coolant': 'Battery coolant inlet',
+        'regeneration': 'Total regeneration', 'coolant': 'Battery coolant temp. estimates',
         'charging_power': 'Battery charge power',
         'compressor_est': 'Compressor', 'pack_heater_est': 'Pack heater',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',

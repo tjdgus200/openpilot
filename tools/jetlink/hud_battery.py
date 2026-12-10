@@ -13,7 +13,8 @@ from openpilot.common.pv5_charge_display import (
     CURRENT_SOC_ADDRESS, MAX_POWER_PAIR_GAP_S, VOLTAGE_ADDRESS, pack_current_deciamps, pack_voltage,
 )
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, METRICS, PASSIVE_CAN_SCALARS,
+    ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS,
+    COOLANT_TEMP_B_FIELD, METRICS, PASSIVE_CAN_SCALARS,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
@@ -293,6 +294,13 @@ class BatterySweeps:
             else:
                 name = 'pack_heater_kw_est'
                 value = data[18] / 10 if len(data) == 32 else None
+                # PV5 atlas: 0x25A byte 14 matches 0x360 byte 28. Direction
+                # and the high-bit encoding remain unverified.
+                coolant_b = data[14] if len(data) == 32 else None
+                if valid_value(COOLANT_TEMP_B_FIELD, coolant_b):
+                    self.scalar_samples[COOLANT_TEMP_B_FIELD] = coolant_b, stamp
+                else:
+                    self.scalar_samples.pop(COOLANT_TEMP_B_FIELD, None)
             if valid_value(name, value):
                 self.scalar_samples[name] = value, stamp
             else:

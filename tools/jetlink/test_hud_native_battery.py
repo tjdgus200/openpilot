@@ -132,6 +132,34 @@ class TestNativeBatteryFields(unittest.TestCase):
         self.assertEqual(set(expired_at_send['unverified_fields']), {'pack_current_a', 'pack_voltage_v'})
         self.assertNotIn('coolant_inlet_c', self.merge(101.21)['fields'])
 
+    def test_coolant_temperature_b_is_independent_and_safe_for_legacy_wire(self):
+        def coolant_b(raw, bus=0, dlc=32):
+            payload = bytearray(dlc)
+            payload[14], payload[18] = raw, 43
+            return NS(address=0x25A, src=bus, dat=bytes(payload))
+
+        self.feed(event(100., coolant_b(21, bus=2), coolant_b(21, dlc=24),
+                        current_frame(0, coolant=22)))
+        legacy = self.merge(100.125)
+        self.assertNotIn('can_coolant_estimates', legacy)
+        self.feed(event(100.125, coolant_b(0)))
+        paired = self.merge(100.25)
+        self.assertEqual(paired['fields'], legacy['fields'] | {
+            'coolant_inlet_c': {'value': 22, 'age_s': .25, 'source': 'can'},
+        } | {name: paired['fields'][name] for name in ('pack_voltage_v', 'pack_current_a')})
+        self.assertEqual(paired['unverified_fields'], legacy['unverified_fields'])
+        self.assertEqual(paired['can_coolant_estimates'], {'coolant_temp_b_c': {'value': 0, 'age_s': .125}})
+        record = {'sent': 100.3125, 'battery_hud': paired}
+        panel = remote_panel((500., record), 500.3125)
+        self.assertEqual((panel.value('coolant_inlet_c'), panel.value('coolant_temp_b_c')), (22, 0))
+        self.assertEqual(panel.status, 'unverified')
+        self.assertIsNone(remote_panel((500., record), 500.375).value('coolant_temp_b_c'))
+        self.feed(event(100.375, coolant_b(255)))
+        rejected = self.merge(100.5)
+        self.assertNotIn('can_coolant_estimates', rejected)
+        self.assertEqual(rejected['fields']['coolant_inlet_c']['value'], 22)
+        self.assertEqual(rejected['can_thermal_estimates']['pack_heater_kw_est']['value'], 4.3)
+
     def test_parked_can_preserves_passive_sweep_and_drops_auxiliary_report(self):
         publisher = self.publisher
         publisher.vehicle = 'KIA_PV5'
