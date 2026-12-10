@@ -84,6 +84,7 @@ class Pv5QuickSettings:
     }
     self._atc = TimedSnapshotCache((0, _DEFAULT_ATC_MODE), self._read_atc)
     self._pressed = None
+    self._pressed_atc_enable = False
     self.visible = False
 
   def _read_switch(self, key):
@@ -106,7 +107,7 @@ class Pv5QuickSettings:
   def open(self, now):
     self.cancel_press()
     self.visible = True
-    self._refresh(now)
+    self._refresh(now, force=True)
 
   def close(self):
     self.visible = False
@@ -114,25 +115,29 @@ class Pv5QuickSettings:
 
   def cancel_press(self):
     self._pressed = None
+    self._pressed_atc_enable = False
 
-  def _refresh(self, now):
+  def _refresh(self, now, *, force=False):
     for cache in self._switches.values():
-      cache.refresh(now)
-    self._atc.refresh(now)
+      cache.refresh(now, force=force)
+    self._atc.refresh(now, force=force)
 
   def press(self, rect, point):
     if self.visible:
       self._pressed = _hit(rect, point)
+      if self._pressed == ATC_KEY:
+        self._pressed_atc_enable = self._atc.value[0] == 0
 
   def release(self, rect, point, now):
     pressed = self._pressed
+    atc_enable = self._pressed_atc_enable
     self.cancel_press()
     if not self.visible or pressed is None or pressed != _hit(rect, point):
       return
     if pressed is _OUTSIDE or pressed == _CLOSE:
       self.close()
     elif pressed == ATC_KEY:
-      self._toggle_atc(now)
+      self._set_atc_enabled(atc_enable, now)
     elif pressed in self._switches:
       self._toggle(pressed, now)
     else:
@@ -150,19 +155,25 @@ class Pv5QuickSettings:
       return
     cache.store_pending(enabled, now)
 
-  def _toggle_atc(self, now):
+  def _set_atc_enabled(self, enabled, now):
     try:
       if self._atc.has_pending_write:
         self._atc.refresh(now)
-      # Read again at the tap so an intervening web edit is preserved on OFF.
-      mode, last_mode = self._atc.value if self._atc.has_pending_write else self._read_atc()
+      if self._atc.has_pending_write:
+        mode, last_mode = self._atc.value
+      else:
+        # Use the latest saved mode without changing the intent captured at press.
+        mode, last_mode = self._read_atc()
+        self._atc.store_observed((mode, last_mode), now)
       if mode == _LEGACY_ATC_MODE:
         # Leave the existing manager migration to preserve its right-lane add-on.
         return
-      if mode and mode != last_mode:
+      if bool(mode) == enabled:
+        return
+      if not enabled and mode != last_mode:
         self._params.put_int_nonblocking(ATC_LAST_MODE_KEY, mode)
         last_mode = mode
-      mode = 0 if mode else last_mode
+      mode = last_mode if enabled else 0
       self._params.put_int_nonblocking(ATC_KEY, mode)
     except Exception:
       return

@@ -136,16 +136,96 @@ def test_atc_rapid_disable_and_restore_preserves_active_mode(atc_settings):
   assert atc_writes(params) == [0, 3]
 
 
-def test_atc_observes_web_mode_change_before_touch(atc_settings):
+@pytest.mark.parametrize(('displayed', 'web_mode'), ((0, 2), (3, 0)))
+def test_atc_tap_is_idempotent_when_web_already_matches_intent(atc_settings, displayed, web_mode):
+  panel, _, params, rect, values = atc_settings
+  values[ATC] = displayed
+  panel.open(100)
+  values[ATC] = web_mode
+  tap(panel, rect, center(_controls(rect)[ATC]))
+  assert panel._atc.value[0] == web_mode
+  assert not panel._atc.has_pending_write
+  params.put_int_nonblocking.assert_not_called()
+
+
+@pytest.mark.parametrize(('displayed', 'web_mode'), ((0, 2), (3, 0)))
+def test_atc_keeps_pressed_intent_when_refreshed_before_release(atc_settings, displayed, web_mode):
+  panel, _, params, rect, values = atc_settings
+  values[ATC] = displayed
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  panel.press(rect, target)
+  values[ATC] = web_mode
+  panel._refresh(100.5)
+  assert panel._atc.value[0] == web_mode
+  panel.release(rect, target, 100.6)
+  params.put_int_nonblocking.assert_not_called()
+
+
+def test_atc_disable_saves_latest_nonzero_web_mode(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  values[ATC] = 1
+  target = center(_controls(rect)[ATC])
+  panel.open(100)
+  values[ATC] = 3
+  params.put_int_nonblocking.side_effect = values.__setitem__
+  tap(panel, rect, target)
+  assert params.put_int_nonblocking.call_args_list == [call(ATC_LAST_MODE, 3), call(ATC, 0)]
+  tap(panel, rect, target, 100.2)
+  assert atc_writes(params) == [0, 3]
+
+
+def test_atc_enable_uses_latest_saved_web_mode(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  panel.open(100)
+  values[ATC_LAST_MODE] = 2
+  tap(panel, rect, center(_controls(rect)[ATC]))
+  params.put_int_nonblocking.assert_called_once_with(ATC, 2)
+
+
+def test_reopen_refreshes_panel_state_before_cache_deadline(atc_settings):
+  panel, _, params, rect, values = atc_settings
+  panel.open(100)
+  panel.close()
+  values.update({ATC: 2, 'Pv5N16Noo': False, 'ShowCameraWithCluster': 1})
+  params.get_bool.return_value = True
+  panel.open(100.1)
+  assert panel._atc.value[0] == 2
+  assert {key: cache.value for key, cache in panel._switches.items()} == {
+    'Pv5N16Noo': False, 'Pv5ModelNavMapPreview': True, 'ShowCameraWithCluster': True,
+  }
+  tap(panel, rect, center(_controls(rect)[ATC]), 100.2)
+  assert atc_writes(params) == [0]
+
+
+def test_reopen_keeps_pending_atc_and_switch_until_acknowledged(atc_settings):
   panel, _, params, rect, values = atc_settings
   target = center(_controls(rect)[ATC])
   panel.open(100)
-  values[ATC] = 2
-  params.put_int_nonblocking.side_effect = values.__setitem__
   tap(panel, rect, target)
-  assert values[ATC_LAST_MODE] == 2
-  tap(panel, rect, target, 100.2)
-  assert atc_writes(params) == [0, 2]
+  tap(panel, rect, center(_controls(rect)['Pv5N16Noo']), 100.1)
+  panel.close()
+  params.reset_mock()
+
+  panel.open(100.2)
+  params.get.assert_any_call(ATC, return_default=True)
+  params.get.assert_any_call('Pv5N16Noo', return_default=True)
+  assert panel._atc.value[0] == 1
+  assert panel._atc.has_pending_write
+  assert not panel._switches['Pv5N16Noo'].value
+  assert panel._switches['Pv5N16Noo'].has_pending_write
+  panel.close()
+
+  values.update({ATC: 1, 'Pv5N16Noo': False})
+  panel.open(100.3)
+  assert not panel._atc.has_pending_write
+  assert not panel._switches['Pv5N16Noo'].has_pending_write
+  panel.close()
+
+  values[ATC] = 2
+  panel.open(100.4)
+  assert panel._atc.value[0] == 2
+  params.put_int_nonblocking.assert_not_called()
 
 
 @pytest.mark.parametrize('view', DISPLAY_VIEWS)

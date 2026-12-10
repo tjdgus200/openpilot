@@ -72,6 +72,7 @@ def engine(language='ko'):
   cls = production_class()
   sound = cls()
   sound.lang = language
+  sound.engage_gain = sound._startup_engage_gain = 0.10
   sound.manual_bsd = ManualBsd()
   sound._wheel_slip_episode = 0
   sound.current_alert, sound.current_alert_type = A.none, ''
@@ -178,6 +179,91 @@ def test_actual_new_one_shot_finishes_once(name):
   assert not np.any(sound.get_sound_data(length))
   sound.update_alert(A.none)
   assert sound.current_alert == A.none
+
+
+@pytest.mark.parametrize('official', [False, True])
+@pytest.mark.parametrize('alert', [A.engage, A.disengage, A.reverseGear])
+def test_engage_gain_poll_latches_for_next_play(monkeypatch, official, alert):
+  sound = engine()
+  sound.pv5_pack_ready = official
+  sound.update_sound_profile(ProfileSM())
+  assert sound.pv5_profile is official
+  sound.current_volume = 0.75
+  clips = sound.active_sound_pack
+  pcm = clips[0][alert]
+  frame = len(pcm) // 2
+  now, setting = 100.0, None
+  reads = []
+
+  def get(key, *, return_default=False):
+    if key == 'SoundVolumeAdjustEngage':
+      assert return_default
+      reads.append(now)
+      return setting
+    return {'SoundLanguageSetting': sound.lang, 'Pv5ManualBsdSound': False, 'Pv5LaneChangeChimeVolume': 100}[key]
+
+  sound.params = NS(get=get)
+  sound.next_language_check_time = 0.0
+  monkeypatch.setattr(sound.update_language.__globals__['time'], 'monotonic', lambda: now)
+  monkeypatch.setattr(wave, 'open', lambda *_a, **_k: pytest.fail('Gain change attempted WAV I/O'))
+
+  sound.update_language()
+  sound.update_alert(alert)
+  original = pcm * 0.10 * sound.current_volume
+  np.testing.assert_array_equal(sound.get_sound_data(frame), original[:frame])
+
+  setting, now = 0, 100.5
+  sound.update_language()
+  assert reads == [100.0]
+  now = 101.0
+  sound.update_language()
+  assert reads == [100.0, 101.0]
+  sound.update_alert(alert)  # Repeated publication does not restart the clip.
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm) - frame), original[frame:])
+
+  sound.update_alert(A.none)
+  sound.update_alert(alert)
+  np.testing.assert_array_equal(sound.get_sound_data(frame), np.zeros(frame))
+  setting, now = 70, 102.0
+  sound.update_language()
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm) - frame), np.zeros(len(pcm) - frame))
+
+  sound.update_alert(A.none)
+  sound.update_alert(alert)
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm)), pcm * 0.70 * sound.current_volume)
+  sound.update_alert(A.engage2)
+  other_pcm = clips[0][A.engage2]
+  np.testing.assert_array_equal(sound.get_sound_data(len(other_pcm)), other_pcm * sound.current_volume)
+  assert sound.active_sound_pack is clips
+
+
+@pytest.mark.parametrize('profile', [ProfileSM('', False), ProfileSM(not_car=True), ProfileSM('OTHER')])
+@pytest.mark.parametrize('startup', [0.0, 0.35])
+def test_non_pv5_keeps_startup_gain_for_normal_and_critical_engage(profile, startup):
+  sound = production_class()()
+  sound.manual_bsd = ManualBsd()
+  sound.lang = 'ko'
+  sound.next_language_check_time = 0.0
+  sound.engage_gain = sound._startup_engage_gain = startup
+  sound.current_alert, sound.current_alert_type = A.none, ''
+  sound.current_sound_frame, sound.current_volume = 0, 0.75
+  sound.pv5_profile, sound.pv5_pack_ready = False, True
+  pcm = np.array([-0.5, 0.25], dtype=np.float32)
+  sound.loaded_sounds = {A.engage: pcm}
+  sound.critical_gains = {A.engage: 1.0 / np.max(np.abs(pcm))}
+
+  def get(key, *, return_default=False):
+    assert key != 'SoundVolumeAdjustEngage'
+    return {'SoundLanguageSetting': sound.lang, 'Pv5ManualBsdSound': False, 'Pv5LaneChangeChimeVolume': 100}[key]
+
+  sound.params = NS(get=get)
+  sound.update_sound_profile(profile)
+  sound.update_language()
+  sound.update_alert(A.engage)
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm)), pcm * startup * sound.current_volume)
+  sound.update_alert(A.engage, critical=True)
+  expected = pcm / np.max(np.abs(pcm)) if startup else np.zeros_like(pcm)
+  np.testing.assert_array_equal(sound.get_sound_data(len(pcm)), expected)
 
 
 @pytest.mark.parametrize('name', ['promptRepeat', 'promptDistracted', 'warningSoft', 'warningImmediate'])
@@ -458,7 +544,7 @@ def test_pv5_chime_gain_applies_only_to_its_pcm_and_bounds_boost(master, volume,
   samples = np.array([-0.9, -0.25, 0.25, 0.9], dtype=np.float32)
   sound.loaded_sounds = {A.prompt: samples, CHIME_TYPE: samples}
   settings = {
-    'Pv5ManualBsdSound': True, 'SoundLanguageSetting': 'ko',
+    'Pv5ManualBsdSound': True, 'SoundLanguageSetting': 'ko', 'SoundVolumeAdjustEngage': 10,
     'Pv5ManualBsdVolume': volume if cue == 'bsd' else 50,
     'Pv5LaneChangeChimeVolume': volume if cue == 'ding' else 100,
   }

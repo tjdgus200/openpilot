@@ -45,8 +45,8 @@ ButtonType = car.CarState.ButtonEvent.Type
 
 sound_list: dict[int | str, tuple[str, int | None, float]] = {
   # AudibleAlert, file name, play count (none for infinite)
-  AudibleAlert.engage: ("engage.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
-  AudibleAlert.disengage: ("disengage.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
+  AudibleAlert.engage: ("engage.wav", 1, MAX_VOLUME),
+  AudibleAlert.disengage: ("disengage.wav", 1, MAX_VOLUME),
   AudibleAlert.refuse: ("refuse.wav", 1, MAX_VOLUME),
 
   AudibleAlert.prompt: ("prompt.wav", 1, MAX_VOLUME),
@@ -71,7 +71,7 @@ sound_list: dict[int | str, tuple[str, int | None, float]] = {
   AudibleAlert.disengage2:  ("audio_disengage.wav", None, MAX_VOLUME),
   AudibleAlert.speedDown:  ("audio_speed_down.wav", None, MAX_VOLUME),
   AudibleAlert.audioTurn: ("audio_turn.wav", None, MAX_VOLUME),
-  AudibleAlert.reverseGear: ("reverse_gear.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
+  AudibleAlert.reverseGear: ("reverse_gear.wav", 1, MAX_VOLUME),
   AudibleAlert.audio1: ("audio_1.wav", None, MAX_VOLUME),
   AudibleAlert.audio2: ("audio_2.wav", None, MAX_VOLUME),
   AudibleAlert.audio3: ("audio_3.wav", None, MAX_VOLUME),
@@ -87,8 +87,8 @@ sound_list: dict[int | str, tuple[str, int | None, float]] = {
 }
 if HARDWARE.get_device_type() == "tizi":
   sound_list.update({
-    AudibleAlert.engage: ("engage_tizi.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
-    AudibleAlert.disengage: ("disengage_tizi.wav", 1, float(Params().get_int("SoundVolumeAdjustEngage"))/100.),
+    AudibleAlert.engage: ("engage_tizi.wav", 1, MAX_VOLUME),
+    AudibleAlert.disengage: ("disengage_tizi.wav", 1, MAX_VOLUME),
   })
 
 def _param_string(value) -> str:
@@ -201,6 +201,8 @@ def linear_resample(samples, original_rate, new_rate):
 
 class Soundd:
   _frames_to_next_ding = 0
+  _pv5_live_engage_gain = False
+  _engage_gain_alerts = frozenset((AudibleAlert.engage, AudibleAlert.disengage, AudibleAlert.reverseGear))
   lane_change_chime_gain = MAX_VOLUME
   manual_bsd_type = 'pv5ManualBsd'
   wheel_slip_type = 'pv5WheelSlip'
@@ -217,6 +219,8 @@ class Soundd:
     self._oem_ldw_bsd_until = 0
     self._lane_change_chime_start = 0
     self.soundVolumeAdjust = 1.0
+    self._startup_engage_gain = self.params.get_int('SoundVolumeAdjustEngage') / 100.0
+    self.engage_gain = self._startup_engage_gain
     self.carrot_count_down = 0
 
     self.lang = read_sound_language_setting(self.params)
@@ -295,11 +299,11 @@ class Soundd:
   def update_sound_profile(self, sm) -> None:
     # carParams is already subscribed for steering notices. No file reads or
     # reloading on this path; switch preloaded dictionaries only between sounds.
+    cp = sm['carParams']
+    self._pv5_live_engage_gain = sm.valid.get('carParams', False) and cp.carFingerprint == 'KIA_PV5' and not cp.notCar
     if self.current_alert != AudibleAlert.none:
       return
-    cp = sm['carParams']
-    wanted = (sm.valid.get('carParams', False) and cp.carFingerprint == 'KIA_PV5'
-              and not cp.notCar and self.pv5_pack_ready)
+    wanted = self._pv5_live_engage_gain and self.pv5_pack_ready
     if wanted != self.pv5_profile:
       self.pv5_profile = wanted
       self.loaded_sounds, self.critical_gains = ((self.pv5_sounds, self.pv5_gains) if wanted
@@ -315,6 +319,8 @@ class Soundd:
     self.manual_bsd.enabled = bool(self.params.get('Pv5ManualBsdSound', return_default=True))
     if self.manual_bsd.enabled:
       self.manual_bsd.gain = read_pv5_chime_gain(self.params, 'Pv5ManualBsdVolume', fallback=0)
+    if self._pv5_live_engage_gain:
+      self.engage_gain = read_pv5_chime_gain(self.params, 'SoundVolumeAdjustEngage', fallback=10)
     self.lane_change_chime_gain = read_pv5_chime_gain(self.params, 'Pv5LaneChangeChimeVolume', fallback=100)
     lang = read_sound_language_setting(self.params)
     if lang == self.lang or self.current_alert == CHIME_TYPE:
@@ -334,6 +340,8 @@ class Soundd:
       self._frames_to_next_ding = max(0, prior_interval - frames)
     alert, alert_type, volume = self.current_alert, self.current_alert_type, self.current_volume
     critical = self.current_alert_critical
+    engage_cue = alert in self._engage_gain_alerts
+    engage_gain = self._current_engage_gain if engage_cue else None
     # Snapshot samples and gains together so a completed tone's callback tail
     # cannot observe the next profile's gain during a main-thread switch.
     pack = getattr(self, 'active_sound_pack', None)
@@ -369,12 +377,20 @@ class Soundd:
           loops += 1
 
     if critical:
-      return ret * critical_gains.get(alert, MAX_VOLUME)
+      gain = critical_gains.get(alert, MAX_VOLUME)
+      if engage_cue:
+        # Preserve normalization after the startup scale, including muted PCM.
+        ret *= self._startup_engage_gain
+        scale = abs(self._startup_engage_gain)
+        gain = gain / scale if 0.0 < scale < gain else MAX_VOLUME
+      return ret * gain
     if alert_type == self.manual_bsd_type:
       gain = self.manual_bsd.gain
     elif alert == CHIME_TYPE:
       gain = self.lane_change_chime_gain
     else:
+      if engage_gain is not None:
+        ret *= engage_gain
       return ret * dm_warning_volume(alert, alert_type, volume)
     ret *= volume
     ret *= gain
@@ -406,6 +422,9 @@ class Soundd:
 
     if ((self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once))
         or (new_alert != AudibleAlert.none and (restart or critical and not self.current_alert_critical))):
+      if new_alert in self._engage_gain_alerts:
+        # Settings edits apply to the next play, including when this one is muted.
+        self._current_engage_gain = self.engage_gain if self._pv5_live_engage_gain else self._startup_engage_gain
       self.current_alert = new_alert
       self.current_sound_frame = 0
       self.current_alert_type = alert_type
@@ -573,8 +592,8 @@ class Soundd:
       print(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
       while True:
         sm.update(0)
-        self.update_language()
         self.update_sound_profile(sm)
+        self.update_language()
 
         if sm.updated['soundPressure'] and self.current_alert == AudibleAlert.none: # only update volume filter when not playing alert
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)

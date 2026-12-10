@@ -37,8 +37,8 @@ class TimedSnapshotCache(Generic[T]):
   def has_pending_write(self) -> bool:
     return self._pending_write is not _NO_PENDING_WRITE
 
-  def refresh(self, now: float) -> T:
-    if now < self._next_refresh_time:
+  def refresh(self, now: float, *, force: bool = False) -> T:
+    if not force and now < self._next_refresh_time:
       return self._value
 
     try:
@@ -51,18 +51,22 @@ class TimedSnapshotCache(Generic[T]):
       self._next_refresh_time = now + retry_delay
       return self._value
 
-    self._read_failures = 0
     if self._pending_write is not _NO_PENDING_WRITE:
       if value != self._pending_write and now < self._pending_write_deadline:
         # A nonblocking write has not reached the Params file yet. Keep the
         # local source of truth and check for acknowledgement on the next TTL.
+        self._read_failures = 0
         self._next_refresh_time = now + self._interval
         return self._value
-      self._pending_write = _NO_PENDING_WRITE
+    self.store_observed(value, now)
+    return value
 
+  def store_observed(self, value: T, now: float) -> None:
+    """Accept a storage snapshot when there is no outstanding local write."""
+    self._pending_write = _NO_PENDING_WRITE
+    self._read_failures = 0
     self._value = value
     self._next_refresh_time = now + self._interval
-    return value
 
   def store_pending(self, value: T, now: float) -> None:
     """Keep a nonblocking write authoritative until observed or its timeout."""
