@@ -152,3 +152,17 @@ def test_external_navigation_retains_session_destination_and_resumes(engine, mon
   engine.update()
   assert calls == [Coordinate(38., 128.)]
   assert engine.temporary_values['NavDestinationTemporary'] == destination
+
+
+@pytest.mark.parametrize('pv5', [False, True])
+def test_refresh_token_strips_whitespace_and_ignores_blank_env(engine, monkeypatch, pv5):
+  from openpilot.cereal import car
+  engine, values, _ = engine
+  values['CarParams'] = car.CarParams.new_message(brand='hyundai', carFingerprint='KIA_PV5' if pv5 else 'OTHER').to_bytes()
+  monkeypatch.setenv('MAPBOX_TOKEN', '   \n')
+  values['MapboxPublicKey'] = '  pk.trimmed-token \n'
+  engine.refresh_token()
+  assert engine.mapbox_token == ('pk.trimmed-token' if pv5 else '   \n')
+  monkeypatch.setenv('MAPBOX_TOKEN', ' pk.env-token\t')
+  engine.refresh_token()
+  assert engine.mapbox_token == ('pk.env-token' if pv5 else ' pk.env-token\t')

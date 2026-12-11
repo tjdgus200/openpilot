@@ -22,6 +22,20 @@ def render_interval(cpu_seconds):
   return max(.1, cpu_seconds * 10)
 
 
+def map_provider_settings(params, demand, vehicle_claimed):
+  from openpilot.selfdrive.navigation.mapbox_tiles import mapbox_access_token, raw_mapbox_token
+  raw = raw_mapbox_token(params)
+  revision = local_revision(PV5_BASEMAP_PATH) if demand and not raw else None
+  needs_identity = vehicle_claimed or revision is not None or (demand and bool(raw))
+  pv5 = needs_identity and is_pv5(params.get('CarParams'))
+  token = mapbox_access_token(params, pv5=pv5, raw=raw)
+  if pv5 and demand and raw and not token:
+    revision = local_revision(PV5_BASEMAP_PATH)
+  if not pv5:
+    revision = None
+  return token, revision, pv5
+
+
 def map_demand(params, *, now):
   # Missing state from older modeld retains the old conservative eGPU demand.
   # The flag describes the LOADED model, never a next-boot model selection.
@@ -85,14 +99,9 @@ def main():
       # Navigation without usable position/instruction immediately publishes black.
       if now >= demand_checked:
         demand, preview_demand = map_demand(params, now=now)
-        token = os.environ.get('MAPBOX_TOKEN') or params.get('MapboxPublicKey') or ''
-        if isinstance(token, bytes):
-          token = token.decode('utf-8')
-        revision = local_revision(PV5_BASEMAP_PATH) if demand and not token else None
-        pv5 = (revision is not None or vehicle_claimed) and is_pv5(params.get('CarParams'))
-        if revision is not None and not pv5:
-          revision = None
-        if token != mapbox_token or revision != basemap_revision or (archive is not None and now - archive_created >= 3600):
+        token, revision, current_pv5 = map_provider_settings(params, demand, vehicle_claimed)
+        if (token != mapbox_token or revision != basemap_revision or (token and current_pv5 != pv5) or
+            (archive is not None and now - archive_created >= 3600)):
           if archive is not None:
             archive.close()
           archive = renderer = None
@@ -101,6 +110,7 @@ def main():
           mapbox_token = token
           basemap_revision = revision
           tile_reason = 'tiles' if revision is None else 'local_tiles'
+        pv5 = current_pv5
         demand_checked = now + 1.
       use_vehicle_route = vehicle_paired and pv5 and not position.held and sm.valid['navRoute']
       if vehicle_claimed:
@@ -122,7 +132,7 @@ def main():
             reason = tile_reason
             if renderer is None:
               if mapbox_token:
-                archive = MapboxTiles(mapbox_token)
+                archive = MapboxTiles(mapbox_token, pv5=pv5)
               elif basemap_revision is not None:
                 archive = open_local_basemap(PV5_BASEMAP_PATH, basemap_revision)
               else:

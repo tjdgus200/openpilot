@@ -203,7 +203,7 @@ def closest_point_on_segment(p1, p2, current_position):
 
 
 # Get path after a certain distance from the current position
-def get_path_after_distance(start_index, coordinates, current_position, distance_m):
+def get_path_after_distance(start_index, coordinates, current_position, distance_m, *, clip_first_segment=False):
     total_distance = 0
     path_after_distance = []
     closest_index = -1
@@ -231,9 +231,17 @@ def get_path_after_distance(start_index, coordinates, current_position, distance
     if closest_index != -1:
         path_after_distance.append(closest_point)
 
-        path_after_distance.append(coordinates[closest_index + 1])
         total_distance = haversine(closest_point[0], closest_point[1], coordinates[closest_index + 1][0],
                                    coordinates[closest_index + 1][1])
+
+        endpoint = coordinates[closest_index + 1]
+        if clip_first_segment and total_distance > distance_m > 0:
+            # The horizon ends on this segment. Continuing to the next segment
+            # would extrapolate backwards from its start with a negative ratio.
+            ratio = distance_m / total_distance
+            path_after_distance.append(tuple(a + ratio * (b - a) for a, b in zip(closest_point, endpoint)))
+            return path_after_distance, start_index, closest_point
+        path_after_distance.append(endpoint)
 
         # Traverse the path forward from the next point
         for i in range(closest_index + 1, len(coordinates) - 1):
@@ -419,7 +427,7 @@ class CarrotMan:
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""
         vturn_speed = self.carrot_curve_speed(self.sm)
-        coords, distances, route_speed = self.carrot_navi_route()
+        coords, distances, route_speed = self.carrot_navi_route(pv5=pv5)
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
@@ -533,7 +541,7 @@ class CarrotMan:
       self.send_routes([{'latitude': lat, 'longitude': lon} for lat, lon in self.route_source.selected[1]], selected=True)
     return mapbox_guidance
 
-  def carrot_navi_route(self):
+  def carrot_navi_route(self, *, pv5=False):
 
     is_onroad = self.params.get_bool("IsOnroad")
     if not is_onroad or not self.navi_points_active or not SHAPELY_AVAILABLE or (self.carrot_serv.active_carrot <= 1 and not self.navd_active):
@@ -547,7 +555,8 @@ class CarrotMan:
 
     distance_interval = 10.0
     out_speed = 300
-    path, self.navi_points_start_index, start_point = get_path_after_distance(self.navi_points_start_index, self.navi_points, current_position, 300)
+    path, self.navi_points_start_index, start_point = get_path_after_distance(
+      self.navi_points_start_index, self.navi_points, current_position, 300, clip_first_segment=pv5)
     relative_coords = []
     if path:
         #relative_coords = gps_to_relative_xy(path, current_position, heading_deg)

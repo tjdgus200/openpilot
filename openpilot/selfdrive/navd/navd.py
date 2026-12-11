@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import math
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,6 +18,8 @@ from openpilot.selfdrive.navd.helpers import (Coordinate, coordinate_from_param,
                                     parse_banner_instructions)
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import ParkedPosition
+from openpilot.selfdrive.navigation.local_tiles import is_pv5
+from openpilot.selfdrive.navigation.mapbox_tiles import mapbox_access_token, raw_mapbox_token
 
 
 REROUTE_DISTANCE = 25
@@ -93,9 +94,8 @@ class RouteEngine:
     return coordinate_from_param('NavDestination', self.params)
 
   def refresh_token(self):
-    token = os.environ.get("MAPBOX_TOKEN") or self.params.get("MapboxPublicKey") or ""
-    if isinstance(token, bytes):
-      token = token.decode('utf-8')
+    raw = raw_mapbox_token(self.params)
+    token = mapbox_access_token(self.params, pv5=bool(raw) and is_pv5(self.params.get('CarParams')), raw=raw)
     if token != self.mapbox_token:
       self.mapbox_token = token
       self.clear_route()

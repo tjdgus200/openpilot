@@ -122,10 +122,11 @@ def test_model_transitions_publish_loaded_layout_before_activation():
 @pytest.mark.parametrize('nav,preview,provider', [
   (False, False, 'remote'), (True, False, 'remote'), (False, True, 'remote'),
   (True, True, 'local'), (True, True, 'corrupt'), (True, True, 'replaced'),
+  (True, True, 'blank_local'), (True, True, 'blank_env_saved'),
   (True, True, 'mapbox'), (True, True, 'other_car'), (True, True, 'unprovisioned'),
   (True, True, 'access_denied'), (True, False, 'vehicle'), (True, False, 'vehicle_other_car'),
 ])
-def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path, nav, preview, provider):
+def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path, monkeypatch, nav, preview, provider):
   from openpilot.cereal import car
 
   # Run the production loop body with bounded synthetic transports/clock. No
@@ -197,7 +198,8 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     if provider == 'access_denied':
       raise OfficialTilesAccessDenied
 
-  def open_mapbox(token):
+  def open_mapbox(token, *, pv5):
+    assert pv5
     assert token == 'fixture public token'
     opened.append('mapbox')
     return NS(close=lambda: None)
@@ -206,7 +208,10 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     opened.append('local')
     return mapsd.open_local_basemap(path, revision)
 
-  token = 'fixture public token' if provider == 'mapbox' else ''
+  monkeypatch.delenv('MAPBOX_TOKEN', raising=False)
+  if provider in ('blank_local', 'blank_env_saved'):
+    monkeypatch.setenv('MAPBOX_TOKEN', ' \t')
+  token = {'mapbox': 'fixture public token', 'blank_env_saved': '  fixture public token\n', 'blank_local': '  '}.get(provider, '')
   fingerprint = 'KIA_EV6' if provider in ('other_car', 'vehicle_other_car') else 'KIA_PV5'
   car_params = car.CarParams.new_message(brand='hyundai', carFingerprint=fingerprint).to_bytes()
 
@@ -218,6 +223,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     encoded.append(clock[0])
     reasons.append(reason)
 
+  monkeypatch.setattr(mapsd, 'PV5_BASEMAP_PATH', basemap)
   namespace = dict(vars(mapsd))
   namespace.update(
     os=NS(environ={}), time=NS(monotonic=lambda: clock[0], process_time=lambda: 0.),
@@ -229,7 +235,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     ParkedPosition=lambda: NS(update=lambda _: NS(longitude=0., latitude=.001, speed=0., time=clock[0]), held=False),
     PMTiles=lambda _: NS(close=lambda: None), RemoteTiles=open_remote, MapboxTiles=open_mapbox,
     OfficialTilesAccessDenied=OfficialTilesAccessDenied,
-    MapRenderer=renderer.MapRenderer if provider in ('local', 'corrupt', 'replaced') else Renderer,
+    MapRenderer=renderer.MapRenderer if provider in ('local', 'blank_local', 'corrupt', 'replaced') else Renderer,
     VehicleNaviRouteSynthesizer=lambda: NS(reset=lambda: None, synthesize=lambda *args: (np.zeros((2, 2)), (0., 0., 0.))),
     PV5_BASEMAP_PATH=basemap, open_local_basemap=open_local,
     write_preview=write_preview,
@@ -249,7 +255,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
       assert all(args[-2] == 0 and args[1] == bytes(65536) for args in sent)
     return
 
-  if provider in ('local', 'corrupt', 'replaced'):
+  if provider in ('local', 'blank_local', 'corrupt', 'replaced'):
     assert opened == ['local'] * (2 if provider == 'replaced' else 1)
   elif provider == 'access_denied':
     assert opened == ['remote']
@@ -262,13 +268,13 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
   assert all(b - a >= .5 - 1e-9 for a, b in zip(encoded, encoded[1:], strict=False))
   assert all(args[-2] == 1 and args[-1] <= int(clock[0] * 1e9) for args in sent)
   assert sent[-1][1] == bytes(65536)  # instruction loss always publishes black
-  if provider in ('local', 'replaced'):
+  if provider in ('local', 'blank_local', 'replaced'):
     assert any(0 < args[1].count(b'\x00') < 65536 for args in sent)
   elif provider in ('corrupt', 'access_denied'):
     assert all(args[1] == bytes(65536) for args in sent)
   elif nav:
     assert any(args[1] == bytes([128]) * 65536 for args in sent)
   assert len(warnings) == int(provider in ('corrupt', 'replaced', 'access_denied'))
-  assert ('CarParams' in param_reads) == (basemap.exists() and not token)
+  assert ('CarParams' in param_reads) == (basemap.exists() or bool(token))
   if provider == 'replaced':
     assert all(args[1] == bytes(65536) for args in sent if args[-1] >= 11_000_000_000)
