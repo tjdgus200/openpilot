@@ -2916,6 +2916,10 @@ async function renderItems(group, options = {}) {
           refreshSettingHistory();
         }
       } catch (e) {
+        if (toggleInput) {
+          const committed = val.dataset.committedValue;
+          syncSettingControlState(el, committed === "true" || Number(committed) === 1 ? 1 : 0);
+        }
         showAppToast((UI_STRINGS[LANG].set_failed || "set failed: ") + e.message, { tone: "error" });
       }
     }
