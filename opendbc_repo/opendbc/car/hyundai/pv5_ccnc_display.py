@@ -3,6 +3,7 @@
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
 PLAN_MAX_AGE_NS = 200_000_000
+_COLLISION_CHIME_MAX_AGE_NS = 150_000_000
 _RED_CONFIRM_NS = 300_000_000
 _GREEN_TIME_NS = 2_000_000_000
 _MAX_DISPLAY_GAP_NS = 200_000_000
@@ -32,6 +33,15 @@ class Pv5CcncDisplay:
     self._observed_red_since = None
     self._red_confirmed = False
     self._green_until = 0
+    self._last_collision_chime_ns = 0
+
+  def take_collision_chime(self, stamp: int, now_ns: int) -> bool:
+    if not self._last_collision_chime_ns < stamp <= now_ns:
+      return False
+    # Burn an edge on the first 20 Hz slot, including when the packet cannot
+    # carry it. A repeated request must not sound after an OEM warning clears.
+    self._last_collision_chime_ns = stamp
+    return now_ns - stamp <= _COLLISION_CHIME_MAX_AGE_NS
 
   def configure(self, params):
     self.show_assist = params.get_int("Pv5CcncClusterDisplay") == 1

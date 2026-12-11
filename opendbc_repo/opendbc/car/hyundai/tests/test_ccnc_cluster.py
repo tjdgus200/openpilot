@@ -150,24 +150,29 @@ def stock_lane_sender(monkeypatch, stock_lanes):
     paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
     out=structs.CarState(canValid=True), modelV2=log.ModelDataV2.new_message(),
   )
-  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD, carFingerprint=CAR.KIA_PV5, notCar=False)
+  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD, carFingerprint=CAR.KIA_PV5,
+                       notCar=False, openpilotLongitudinalControl=True, brand='hyundai')
   control = structs.CarControl(enabled=True, latActive=True)
   control.hudControl.leftLaneVisible = control.hudControl.rightLaneVisible = True
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
 
-  def send(when, frame=5, *, warnings=(False, False), paddle_mode=0):
+  def messages(when, frame=5, *, warnings=(False, False), paddle_mode=0, display=None, selected_packer=packer):
     original = stock.copy()
-    (addr, data, bus), = hyundaicanfd.create_ccnc_messages(
-      cp, packer, SimpleNamespace(ECAN=0, CAM=2), frame, control, state, control.hudControl,
-      0, *warnings, 0, False, 0, paddle_mode, now_ns=when)
-    assert (addr, bus) == (0x161, 0)
+    packets = hyundaicanfd.create_ccnc_messages(
+      cp, selected_packer, SimpleNamespace(ECAN=0, CAM=2), frame, control, state, control.hudControl,
+      0, *warnings, 0, False, 0, paddle_mode, now_ns=when, pv5_display=display)
     assert stock == original
+    return packets
+
+  def send(when, frame=5, **settings):
+    (addr, data, bus), = messages(when, frame, **settings)
+    assert (addr, bus) == (0x161, 0)
     values = {key: get_raw_value(data, sig) for key, sig in definition.sigs.items()}
     assert values['CHECKSUM'] == hyundaicanfd.hkg_can_fd_checksum(addr, None, bytearray(data))
     return values
 
-  return SimpleNamespace(state=state, control=control, cp=cp, send=send)
+  return SimpleNamespace(state=state, control=control, cp=cp, send=send, messages=messages)
 
 
 @pytest.mark.parametrize('fingerprint,not_car,preserve_stock', (
@@ -738,3 +743,119 @@ def test_pv5_hdp_shows_selected_gap_in_existing_frame(monkeypatch, bars, expecte
   hud.visualAlert = "fcw"
   assert frame(13, display)["BACKGROUND"] == 1
   assert stock == original
+
+
+
+@pytest.mark.parametrize('stock_popup', ({'ALERTS_1': 2}, {'ALERTS_1': 11}, {'ALERTS_2': 7}, {'ALERTS_2': 14}))
+def test_pv5_collision_chime_changes_one_signal_in_one_host_packet(stock_lanes, stock_lane_sender, stock_popup):
+  parser, stamp, packet = stock_lanes.parser, stock_lanes.stamp, stock_lanes.packet
+  sender, display = stock_lane_sender, Pv5CcncDisplay()
+  parser.update([(stamp, [packet(ALERTS_3=1, **stock_popup)])])
+  (baseline_addr, baseline_payload, baseline_bus), = sender.messages(
+    stamp, selected_packer=CANPacker('hyundai_canfd_generated'))
+  hud = sender.control.hudControl
+  hud.pv5CollisionChimeMonoTime = stamp
+  assert sender.messages(stamp, frame=4, display=display) == []
+  (address, payload, bus), = sender.messages(stamp, display=display)
+  assert (address, bus) == (baseline_addr, baseline_bus) == (0x161, 0)
+  assert payload[2:21] == baseline_payload[2:21] and payload[22:] == baseline_payload[22:]
+  assert payload[21] ^ baseline_payload[21] == 5
+  assert int.from_bytes(payload[:2], 'little') == hyundaicanfd.hkg_can_fd_checksum(address, None, payload)
+  assert CANDefine('hyundai_canfd_generated').dv['ADRV_0x161']['SOUNDS_3'][5] == 'SINGLE_CHIME'
+
+  for i, should_chime in enumerate((False, False, True, False), start=1):
+    now = stamp + i * 50_000_000
+    parser.update([(now, [packet(counter=i + 1)])])
+    if i == 2:
+      hud.pv5CollisionChimeMonoTime = 0
+    elif i == 3:
+      hud.pv5CollisionChimeMonoTime = now
+    values = sender.send(now, 5 * (i + 1), display=display)
+    assert values['COUNTER'] == i + 2
+    assert values['SOUNDS_3'] == (5 if should_chime else 0)
+
+
+@pytest.mark.parametrize('stock,dm,expected_sound', (
+  ({'SOUNDS_1': 3}, 0, {}),
+  ({'SOUNDS_2': 2}, 0, {}),
+  ({'SOUNDS_3': 3}, 0, {'SOUNDS_3': 3}),
+  ({'SOUNDS_4': 2, 'ALERTS_1': 2}, 0, {'SOUNDS_4': 2}),
+  ({'SOUNDS_3': 5, 'ALERTS_1': 2}, 0, {'SOUNDS_3': 5}),
+  ({'ALERTS_1': 11, 'SOUNDS_2': 2}, 0, {'SOUNDS_2': 2}),
+  ({'ALERTS_2': 10}, 0, {}),
+  ({'ALERTS_2': 9}, 0, {}),
+  ({'ALERTS_3': 26}, 0, {}),
+  ({}, 1, {}),
+  ({}, 3, {'SOUNDS_2': 3}),
+))
+def test_pv5_collision_chime_yields_to_raw_or_final_oem_and_dm(stock_lanes, stock_lane_sender, stock, dm, expected_sound):
+  parser, stamp, packet = stock_lanes.parser, stock_lanes.stamp, stock_lanes.packet
+  sender, display = stock_lane_sender, Pv5CcncDisplay()
+  parser.update([(stamp, [packet(**stock)])])
+  hud = sender.control.hudControl
+  hud.pv5CollisionChimeMonoTime = stamp
+  hud.driverMonitoringAlert = dm
+  values = sender.send(stamp, display=display)
+  assert {k: values[k] for k in ('SOUNDS_1', 'SOUNDS_2', 'SOUNDS_3', 'SOUNDS_4') if values[k]} == expected_sound
+  if dm:
+    assert values['ALERTS_2'] == (2 if dm == 3 else 1)
+
+  now = stamp + 50_000_000
+  parser.update([(now, [packet(counter=2)])])
+  hud.driverMonitoringAlert = 0
+  assert sender.send(now, frame=10, display=display)['SOUNDS_3'] == 0
+
+
+@pytest.mark.parametrize('qualification', ('missing', 'old', 'bad_crc', 'invalid_can', 'timeout',
+                                            'copied_template', 'old_request', 'future_request'))
+def test_pv5_collision_chime_needs_healthy_original_template_and_fresh_edge(stock_lanes, stock_lane_sender, qualification):
+  parser, stamp, packet = stock_lanes.parser, stock_lanes.stamp, stock_lanes.packet
+  sender, display = stock_lane_sender, Pv5CcncDisplay()
+  now = stamp + (250_000_001 if qualification == 'old' else 0)
+  parser.update([(stamp, [packet()])])
+  state = sender.state
+  original = state.adrv_0x161
+  if qualification == 'missing':
+    state.adrv_0x161 = None
+  elif qualification == 'copied_template':
+    state.adrv_0x161 = original.copy()
+  elif qualification == 'bad_crc':
+    address, data, bus = packet(counter=2)
+    parser.update([(now, [(address, bytes([data[0] ^ 1]) + data[1:], bus)])])
+  state.out.canValid = qualification != 'invalid_can'
+  state.out.canTimeout = qualification == 'timeout'
+  hud = sender.control.hudControl
+  hud.pv5CollisionChimeMonoTime = now + {'old_request': -150_000_001, 'future_request': 1}.get(qualification, 0)
+  if qualification == 'missing':
+    assert sender.messages(now, display=display) == []
+  else:
+    assert sender.send(now, display=display)['SOUNDS_3'] == 0
+
+  if qualification != 'future_request':
+    now += 50_000_000
+    parser.update([(now, [packet(counter=2)])])
+    state.adrv_0x161 = original
+    state.out.canValid, state.out.canTimeout = True, False
+    assert sender.send(now, frame=10, display=display)['SOUNDS_3'] == 0
+
+
+@pytest.mark.parametrize('scope', ('simulated', 'ev9', 'foreign_brand', 'stock_long', 'without_canfd', 'without_display'))
+def test_pv5_collision_chime_leaves_unsupported_clusters_unchanged(stock_lanes, stock_lane_sender, scope):
+  sender, display = stock_lane_sender, Pv5CcncDisplay()
+  stamp = stock_lanes.stamp
+  stock_lanes.parser.update([(stamp, [stock_lanes.packet()])])
+  if scope == 'simulated':
+    sender.cp.notCar = True
+  elif scope == 'ev9':
+    sender.cp.carFingerprint = CAR.KIA_EV9
+  elif scope == 'foreign_brand':
+    sender.cp.brand = 'mock'
+  elif scope == 'stock_long':
+    sender.cp.openpilotLongitudinalControl = False
+  elif scope == 'without_canfd':
+    sender.cp.flags = HyundaiFlags.CAMERA_SCC
+  else:
+    display = None
+  baseline = sender.messages(stamp, selected_packer=CANPacker('hyundai_canfd_generated'))
+  sender.control.hudControl.pv5CollisionChimeMonoTime = stamp
+  assert sender.messages(stamp, display=display) == baseline

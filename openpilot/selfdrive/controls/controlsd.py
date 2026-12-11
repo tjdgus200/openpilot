@@ -30,6 +30,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
 from openpilot.selfdrive.controls.lib.pv5_lane_boundary import Pv5LaneBoundary
+from openpilot.selfdrive.controls.lib.pv5_collision_chime import CollisionChimeRequest
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -62,6 +63,7 @@ class Controls:
   pv5_lane_center = None
   pv5_steering_resume = None
   pv5_scc_supported = False
+  pv5_collision_chime = None
 
   def __init__(self) -> None:
     self.params = Params()
@@ -71,6 +73,8 @@ class Controls:
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
     self.pv5_scc_supported = scc_decel_eligible(self.CP)
+    if self.pv5_scc_supported and not self.CP.passive:
+      self.pv5_collision_chime = CollisionChimeRequest()
     self.pv5_ccnc_display = pv5_ccnc_supported(self.CP)
     self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
     self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
@@ -547,6 +551,12 @@ class Controls:
 
     # carControl
     cc_send = messaging.new_message('carControl')
+    if self.pv5_collision_chime is not None:
+      hudControl.pv5CollisionChimeMonoTime = self.pv5_collision_chime.update(
+        self.sm['selfdriveState'], self.sm.logMonoTime['selfdriveState'], cc_send.logMonoTime,
+        valid=CS.canValid and not CS.canTimeout and self.sm.all_checks(['selfdriveState']),
+        dm_active=bool(hudControl.driverMonitoringAlert),
+      )
     cc_send.valid = CS.canValid
     cc_send.carControl = CC
     self.pm.send('carControl', cc_send)

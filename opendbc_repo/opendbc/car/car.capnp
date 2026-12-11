@@ -638,6 +638,7 @@ struct CarControl {
     pv5CcncTargetDistance @27 :Float32; # planner gap in meters, zero if unavailable
     pv5CcncLaneHighlight @28 :UInt8; # OEM display state, zero keeps the existing lane highlight
     pv5CcncLaneMonoTime @29 :UInt64; # originating lateral plan time, zero if invalid
+    pv5CollisionChimeMonoTime @30 :UInt64; # selected collision sound edge for the cluster, zero when absent
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;

@@ -10,7 +10,7 @@ from opendbc.car.hyundai.lane_line_time import boot_time_ns, stock_camera_templa
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
-from opendbc.car.hyundai.pv5_ccnc_display import PLAN_MAX_AGE_NS
+from opendbc.car.hyundai.pv5_ccnc_display import PLAN_MAX_AGE_NS, supported as pv5_ccnc_supported
 from openpilot.common.params import Params
 from openpilot.common.filter_simple import FirstOrderFilter
 from opendbc.car.common.conversions import Conversions as CV
@@ -397,6 +397,20 @@ def _apply_driver_monitoring_alert(values, hud_control, stock):
     values["ALERTS_2"] = 2 if level == 3 else 1
     if level == 3 and all(values[f"SOUNDS_{i}"] == 0 for i in range(1, 5)):
       values["SOUNDS_2"] = 3
+
+
+def _apply_pv5_collision_chime(values, stock, hud_control):
+  if hud_control.driverMonitoringAlert or any(
+    stock[key] or values[key] for key in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4")
+  ):
+    return
+  # Defer to independent OEM driver-attention/takeover popups. A silent
+  # factory collision/AEB popup can carry the supplemental request unchanged.
+  attention_or_takeover = (stock["ALERTS_2"] in (1, 2, 5, 8, 9, 10, 11, 12, 13, 16, 21)
+                           or stock["ALERTS_3"] == 26 or stock["ALERTS_4"] == 211
+                           or 22 <= stock["ALERTS_4"] <= 25 or stock["ALERTS_5"] == 1)
+  if not attention_or_takeover:
+    values["SOUNDS_3"] = 5  # ADRV_0x161 DBC: SINGLE CHIME.
 
 
 def create_lfa_icon_non_camera_scc(packer, CS, CAN, CC):
@@ -1097,6 +1111,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
       pv5_cluster = getattr(CP, "carFingerprint", None) == CAR.KIA_PV5
       real_pv5 = pv5_cluster and not getattr(CP, "notCar", False)
       lane_now = (now_ns if _REPLAY else boot_time_ns()) if real_pv5 else None
+      chime_stamp = getattr(hud_control, "pv5CollisionChimeMonoTime", 0)
+      collision_chime = (real_pv5 and pv5_display is not None and chime_stamp and pv5_ccnc_supported(CP)
+                         and pv5_display.take_collision_chime(chime_stamp, now_ns))
       if CS.adrv_0x161 is not None:
         main_enabled = CS.out.cruiseState.available
         cruise_enabled = CC.enabled
@@ -1201,7 +1218,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
         trailer_lane_change_blocked = CS.trailer_connected
         if real_pv5:
-          if not _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now, 0x161, CS.adrv_0x161):
+          stock_161_fresh = _pv5_stock_cluster_lanes_fresh(CS, CAN.CAM, lane_now, 0x161, CS.adrv_0x161)
+          if not stock_161_fresh:
             values["LANELINE_LEFT"] = values["LANELINE_RIGHT"] = 0
             values["LANELINE_LEFT_POSITION"] = values["LANELINE_RIGHT_POSITION"] = 0
             values["LANELINE_CURVATURE"] = values["LANELINE_CURVATURE_DIRECTION"] = 0
@@ -1250,6 +1268,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           values["LANE_RIGHT"] = 0 if trailer_lane_change_blocked else 1 if desire in (2, 4) else 0
 
         _apply_driver_monitoring_alert(values, hud_control, CS.adrv_0x161)
+        if collision_chime and stock_161_fresh:
+          _apply_pv5_collision_chime(values, CS.adrv_0x161, hud_control)
         ret.append(packer.make_can_msg("ADRV_0x161", CAN.ECAN, values, rx_counter = rx_counter))
 
       if CS.adrv_0x200 is not None:
