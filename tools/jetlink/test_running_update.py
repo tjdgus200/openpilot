@@ -134,6 +134,43 @@ def test_rejected_recent_host_inference_retries_without_new_probe_inference(resi
   assert any(report['host_update']['state'] == 'handoff_rejected' for report in r.reports)
 
 
+def test_accepted_request_cooldown_survives_rediscovering_same_runtime(resident):
+  r = resident
+  guard = comma.ResidentRetry()
+  wall = r.now[0]
+  stages, accepted = [], []
+  # The same old runtime repeatedly answers HELLO after an accepted request.
+  # Keep STATE_REQ / provisioning running during the cooldown without engine work.
+  for offset in (0, 8, 16, 24, 32):
+    r.now[0] = wall + offset
+    try:
+      comma.wait_for_running_update(r.client, r.peer, NS(), lambda: r.now[0] < wall + offset + 2.,
+                                    lambda *a, **kw: stages.append(kw['host_update']['state']),
+                                    sleep=r.run.keywords['sleep'], resident_retry=guard)
+    except startup.RuntimeHandoff as exc:
+      accepted.append(offset)
+      assert exc.stage == 'park-handoff-requested'
+    except ConnectionError as exc:
+      assert 'disconnected' in str(exc)
+  assert accepted == [0, 24] and sum(isinstance(call, tuple) for call in r.calls) == 2
+  assert 'handoff_pending' in stages and 'state' in r.calls
+  assert r.client.spec is None
+
+
+def test_cooldown_never_blocks_another_installed_runtime_or_new_pin(resident):
+  r = resident
+  guard = comma.ResidentRetry()
+  guard.accepted(r.peer, r.value, r.now[0])
+  changed_peer = dict(r.peer, carrot_source_commit='e' * 40)
+  changed_pin = dict(r.value, source_commit='f' * 40)
+  assert guard.pending(r.peer, r.value, r.now[0])
+  assert not guard.pending(changed_peer, r.value, r.now[0])
+  assert not guard.pending(r.peer, changed_pin, r.now[0])
+  assert not guard.pending(r.peer, r.value, r.now[0] + comma.RESIDENT_RETRY_SECONDS)
+  assert not guard.pending(r.peer, r.value, r.now[0] - 1.)
+  assert not comma.ResidentRetry().pending(r.peer, r.value, r.now[0])  # Physical detach.
+
+
 def test_legacy_park_handoff_does_not_require_internal_capability(resident, monkeypatch):
   r = resident
   r.peer[maintenance.CAPABILITY] = False

@@ -7,6 +7,22 @@ from openpilot.selfdrive.modeld.jetlink.update_permission import Permission, par
 
 CAPABILITY = 'carrot_park_update_v1'
 REQUEST, RESPONSE = 0x4015, 0x4016
+RESIDENT_RETRY_SECONDS = 20.
+
+
+class ResidentRetry:
+  """Keep the accepted request's cooldown across USB endpoint re-enumeration."""
+  def __init__(self):
+    self.selection = None
+    self.accepted_at = 0.
+
+  def pending(self, peer, manifest, now):
+    return (self.selection == (peer.get('carrot_source_commit'), manifest['source_commit'])
+            and 0 <= now - self.accepted_at < RESIDENT_RETRY_SECONDS)
+
+  def accepted(self, peer, manifest, now):
+    self.selection = (peer.get('carrot_source_commit'), manifest['source_commit'])
+    self.accepted_at = now
 
 
 class ParkPermission(Permission):
@@ -43,12 +59,13 @@ class GatePermission(ParkPermission):
 
 
 class Watcher:
-  def __init__(self, peer, params, clock=time.monotonic, permission=None):
+  def __init__(self, peer, params, clock=time.monotonic, permission=None, resident_retry=None):
     self.peer, self.clock = peer, clock
     self.enabled = peer.get('carrot_host') == 'jetson' and peer.get(CAPABILITY) is True
     self.permission = permission or ParkPermission(params, clock=clock)
     from openpilot.common.jetlink_maintenance import CAPABILITY as INTERNAL_CAPABILITY
     self.internal = peer.get(INTERNAL_CAPABILITY) is True
+    self.resident_retry = resident_retry if resident_retry is not None else ResidentRetry()
     self.next_poll = self.next_manifest = self.next_attempt = 0.
 
   def changed_manifest(self, spec):
@@ -72,6 +89,8 @@ class Watcher:
     manifest = self.changed_manifest(client.spec if spec is None else spec)
     if manifest is None:
       return
+    if self.resident_retry.pending(self.peer, manifest, self.clock()):
+      return
     proof = None
     if self.internal:
       from openpilot.common.jetlink_maintenance import lease
@@ -87,7 +106,8 @@ class Watcher:
       raise ValueError('Oversized Park update acknowledgement')
     reply = json.loads(bytes(message.payload))
     if reply == {'accepted': True}:
-      raise RuntimeHandoff('Park update requested; reconnecting to empty boot gate')
+      self.resident_retry.accepted(self.peer, manifest, self.clock())
+      raise RuntimeHandoff('Park update request accepted; checking for the empty boot gate', stage='park-handoff-requested')
     if reply == {'accepted': False}:
       return False
 
@@ -109,7 +129,7 @@ def requires_jetson_reboot(peer, manifest):
   return False
 
 
-def wait_for_running_update(client, peer, params, connected, publish, *, wifi=None, sleep=time.sleep):
+def wait_for_running_update(client, peer, params, connected, publish, *, wifi=None, sleep=time.sleep, resident_retry=None):
   """Reconcile a resident PV5 runtime before ENGINE_REQ or synthetic warmup.
 
   After only the comma reboots, HELLO can reach the old running server instead
@@ -118,7 +138,7 @@ def wait_for_running_update(client, peer, params, connected, publish, *, wifi=No
   The expected spec only selects a pin; the host still checks its own model,
   package trust, ownership proof and service retirement before any install.
   """
-  watcher = Watcher(peer, params)
+  watcher = Watcher(peer, params, resident_retry=resident_retry)
   if not watcher.enabled:
     return
   from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
@@ -130,7 +150,8 @@ def wait_for_running_update(client, peer, params, connected, publish, *, wifi=No
   while connected():
     if not needs_reboot and watcher.tick(client, spec=JETSON_SPEC) is False:
       state = 'handoff_rejected'
-    publish('updating', peer=peer, host_update={'state': state, 'fraction': None})
+    pending = not needs_reboot and watcher.resident_retry.pending(peer, manifest, watcher.clock())
+    publish('updating', peer=peer, host_update={'state': 'handoff_pending' if pending else state, 'fraction': None})
     if wifi is not None:
       wifi.send(client)
     client.state()

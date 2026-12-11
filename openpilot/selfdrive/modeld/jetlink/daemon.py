@@ -397,7 +397,7 @@ def serve_parked_display(client, peer, requested, params):
     raise LinkError('Jetson disconnected during parked display')
 
 
-def serve_local(listener, client, peer, wifi=None, parked_telemetry=None):
+def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, resident_retry=None):
   from blink_protocol import Sender as BlinkerSender
   publisher = display_publisher(client, peer, Publisher)
   phase = PhasePublisher()
@@ -417,7 +417,7 @@ def serve_local(listener, client, peer, wifi=None, parked_telemetry=None):
 
   try:
     _serve_local(listener, client, peer, publisher, phase, wifi, parked_telemetry=parked_telemetry,
-                 set_parked=set_parked)
+                 set_parked=set_parked, resident_retry=resident_retry)
   finally:
     if blinker is not None:
       blinker.close()
@@ -443,7 +443,8 @@ def jetson_nav_preview(spec, params, peer):
   return None
 
 
-def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None, parked_telemetry=None, set_parked=None):
+def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None, parked_telemetry=None, set_parked=None,
+                 *, resident_retry=None):
   from openpilot.common.params import Params
   from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
   from openpilot.common.swaglog import cloudlog
@@ -452,7 +453,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
   from tools.jetlink.model_library import Client as ModelLibrary  # noqa: TID251 -- shared standalone host protocol
   library = ModelLibrary(peer)
   from openpilot.selfdrive.modeld.jetlink.park_update import Watcher as ParkUpdateWatcher
-  park_update = ParkUpdateWatcher(peer, params)
+  park_update = ParkUpdateWatcher(peer, params, resident_retry=resident_retry)
   last_status = 0.
   last_ping = time.monotonic()
   telemetry_updated = 0.
@@ -822,6 +823,8 @@ def main():
   tcp_seen = False
   mobile_unavailable = False
   startup = ConnectionStartup()
+  from openpilot.selfdrive.modeld.jetlink.park_update import ResidentRetry, wait_for_running_update
+  resident_retry = ResidentRetry()
   usb_power = UsbInputPower()
   parked_telemetry = parked_telemetry_reader()
   try:
@@ -849,6 +852,8 @@ def main():
         time.sleep(1)  # Keep status fresh while ownership is rechecked every 5s.
         continue
       if SESSION_DETACHED or not host_attached():
+        if not _role_attached():
+          resident_retry = ResidentRetry()
         from openpilot.common.params import Params
         road_params = Params()
         startup.absent(offroad=road_params.get_bool('IsOffroad'), onroad=road_params.get_bool('IsOnroad'))
@@ -964,8 +969,7 @@ def main():
           # fetch its first model. This is outside every model frame deadline.
           wifi.send(client, initial=True)
         wait_for_boot_update(client, peer, wifi, host_attached, publish)
-        from openpilot.selfdrive.modeld.jetlink.park_update import wait_for_running_update
-        wait_for_running_update(client, peer, params, host_attached, publish, wifi=wifi)
+        wait_for_running_update(client, peer, params, host_attached, publish, wifi=wifi, resident_retry=resident_retry)
         publish('loading', peer=peer)
         from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
         from openpilot.selfdrive.modeld.jetlink.update_permission import Permission, wait_for_permission
@@ -1026,12 +1030,12 @@ def main():
           from openpilot.common.jetlink_maintenance import lease
           lease().release()
         if is_jetson(peer):
-          serve_local(listener, client, peer, wifi, parked_telemetry)
+          serve_local(listener, client, peer, wifi, parked_telemetry, resident_retry=resident_retry)
         else:
           serve_local(listener, client, peer, wifi)
       except RuntimeHandoff as exc:
         log.info('%s', exc)
-        publish('connecting', peer=peer, preparation={'stage': 'runtime-handoff'})
+        publish('connecting', peer=peer, preparation={'stage': exc.stage})
       except BootReceiverRequired as exc:
         log.info('%s', exc)
         publish('updating', peer=peer, host_update={'state': 'receiver_required'})

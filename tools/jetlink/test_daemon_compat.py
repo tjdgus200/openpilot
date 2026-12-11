@@ -96,7 +96,7 @@ def test_warm_usb_session_keeps_hud_and_defers_local_model_connections(monkeypat
   client = SimpleNamespace(spec=link.SPEC, last_state=None, state=lambda: {'loaded': link.SPEC.sha256})
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(Params=SimpleNamespace))
   monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', SimpleNamespace(cloudlog=SimpleNamespace(event=object())))
-  monkeypatch.setattr(park_update, 'Watcher', lambda *a: SimpleNamespace(tick=lambda _: calls.append('update')))
+  monkeypatch.setattr(park_update, 'Watcher', lambda *a, **kw: SimpleNamespace(tick=lambda _: calls.append('update')))
   monkeypatch.setattr(model_library, 'Client', lambda *a: SimpleNamespace(idle=lambda *a: calls.append('library')))
   monkeypatch.setattr(daemon, 'update_affinity', lambda: None)
   monkeypatch.setattr(daemon, 'publish', lambda state, **fields: calls.append(state))
@@ -247,7 +247,7 @@ def test_phone_checks_data_role_not_power_role(tmp_path, monkeypatch, mode):
   ('auto', 'usb-unsafe'), ('auto', 'brief-detach'),
   ('auto', 'usb-late'), ('auto', 'ncm-cleanup-unsafe'),
   ('auto', 'power-fail'), ('usb', 'power-fail'),
-  ('usb', 'resident-update'),
+  ('usb', 'resident-update'), ('usb', 'resident-update-detach'),
 ])
 def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch, mode, scenario):
   calls = []
@@ -273,6 +273,7 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   monkeypatch.setattr(daemon, 'TRANSPORT_MODE', 'usb')
   monkeypatch.setattr(daemon, 'update_affinity', lambda: None)
   monkeypatch.setattr(daemon, 'host_attached', lambda: attached[0])
+  monkeypatch.setattr(daemon, '_role_attached', lambda: attached[0])
   monkeypatch.setattr(daemon, 'publish', lambda state, **kw: reports.append((state, kw)))
   def sleep(delay):
     assert scenario != 'stop', 'must not rebind while waiting for the phone dial'
@@ -338,10 +339,13 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
         phone if mode in ('auto', 'ios') else owner)
       assert transport is expected
       assert transport.protocol_version == (2 if transport is owner and calls.count('hello') == 1
-                                            and scenario != 'resident-update' else 3)
+                                            and not scenario.startswith('resident-update') else 3)
       self.t = transport
     def hello(self, timeout=None):
       calls.append('hello')
+      if scenario.startswith('resident-update'):
+        from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
+        return {'protocol': 3, 'backend': 'trt', 'device': 'orin', 'carrot_host': 'jetson', 'loaded': JETSON_SPEC.sha256}
       if self.t is owner and mode == 'auto':
         assert timeout == (None if scenario == 'ncm-unavailable' else 3.)
         if (scenario in ('usb-fail', 'usb-pinned', 'usb-exhausted', 'usb-unsafe') or
@@ -363,24 +367,33 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   monkeypatch.setattr(daemon, 'JetlinkClient', Client)
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(
     Params=lambda: SimpleNamespace(get_bool=lambda key: key == 'IsOffroad')))
-  if scenario == 'resident-update':
+  resident_guards = []
+  if scenario.startswith('resident-update'):
     from openpilot.selfdrive.modeld.jetlink import park_update, startup
     def reconcile(*a, **kw):
       assert 'prepare' not in calls
+      resident_guards.append(kw['resident_retry'])
       if 'handoff' not in calls:
         calls.append('handoff')
-        raise startup.RuntimeHandoff('Resident old Jetson accepted the update gate')
+        if scenario == 'resident-update-detach':
+          attached[0] = False
+        raise startup.RuntimeHandoff('Resident old Jetson accepted the update gate', stage='park-handoff-requested')
     monkeypatch.setattr(park_update, 'wait_for_running_update', reconcile)
   def prepare(client, peer, offroad, connected, progress, **kw):
     expected = 'usb' if scenario in ('usb-success', 'usb-v2', 'usb-late', 'ncm-unavailable') else ('ios' if mode == 'auto' else mode)
     assert kw['mode'] == expected and offroad() and connected()
-    if scenario == 'resident-update':
+    if scenario.startswith('resident-update'):
       if calls.count('hello') != 2 or 'handoff' not in calls:
         pytest.fail('Engine preparation reached before resident-runtime update handoff')
     calls.append('prepare')
   monkeypatch.setattr(daemon, 'prepare', prepare)
-  def serve(*a):
+  def serve(*a, **kwargs):
     calls.append('serve')
+    if scenario.startswith('resident-update'):
+      if len(resident_guards) != 2 or kwargs['resident_retry'] is not resident_guards[1]:
+        pytest.fail('Connected Jetson must reuse the latest resident retry guard')
+      if (resident_guards[0] is resident_guards[1]) != (scenario == 'resident-update'):
+        pytest.fail('Only a physical detach should replace the resident retry guard')
     if scenario in ('retry', 'detach', 'unsafe', 'brief-detach') and calls.count('serve') == 1:
       if scenario == 'detach':
         attached[0] = False
@@ -435,7 +448,9 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
     assert calls.count(('setup', 'auto')) == starts
     assert 'teardown' not in calls
     return
-  assert calls.count('owner.close') == (2 if scenario in ('detach', 'brief-detach', 'resident-update') else 1)
+  assert calls.count('owner.close') == (2 if scenario in ('detach', 'brief-detach', 'resident-update', 'resident-update-detach') else 1)
+  if scenario.startswith('resident-update'):
+    assert any(report.get('preparation') == {'stage': 'park-handoff-requested'} for _, report in reports)
   assert calls.index('hello') < calls.index('prepare')
   if mode in ('auto', 'ios'):
     assert calls.count('cable.accept') == {'stop': 2, 'retry': 3, 'detach': 4, 'brief-detach': 4, 'unsafe': 2}[scenario]

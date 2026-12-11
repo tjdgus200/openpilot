@@ -11,7 +11,11 @@ FAILURE_STAGES = ('checking_usb', 'checking_files', 'downloading', 'transferring
 
 
 class RuntimeHandoff(ConnectionError):
-  """The boot gate deliberately handed its transport to the selected runtime."""
+  """Reconnect after a boot-gate completion or an accepted retirement request."""
+
+  def __init__(self, message, *, stage='runtime-handoff'):
+    super().__init__(message)
+    self.stage = stage
 
 
 class BootReceiverRequired(ValueError):

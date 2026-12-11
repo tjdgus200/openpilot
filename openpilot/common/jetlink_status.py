@@ -50,6 +50,8 @@ def update_badge(value):
     return 'Jetson 모델 변경 · 젯슨 재부팅 필요', 'loading'
   if state == 'handoff_rejected':
     return 'Jetson 업데이트 전환 거부 · 재시도 대기', 'error'
+  if state == 'handoff_pending':
+    return 'Jetson 업데이트 전환 확인 중', 'loading'
   if state == 'waiting_comma_reboot':
     return 'Jetson 업데이트 완료 · 콤마 재부팅 대기', 'loading'
   if state == 'verifying':
@@ -162,7 +164,8 @@ def preparation_text(link, model):
   phase = preparation.get('stage') if isinstance(preparation, dict) else None
   if link.get('state') == 'connecting':
     return {'usb-setup': 'USB 연결 준비 중', 'network-setup': 'USB 통신 준비 중',
-            'runtime-handoff': '실행 프로그램 시작 중', 'waiting-host': '응답 대기 중',
+            'runtime-handoff': '실행 프로그램 시작 중', 'park-handoff-requested': '젯슨 업데이트 전환 확인 중',
+            'waiting-host': '응답 대기 중',
             'usb-probe': '응답 확인 중', 'transport-selection': '연결 장치 확인 중'}.get(phase, '연결 대기')
   if link.get('state') == 'loading':
     if phase == 'waiting':
