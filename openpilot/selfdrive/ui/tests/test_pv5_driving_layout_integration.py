@@ -821,11 +821,13 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
     assert content.x <= label_x <= content.x + content.width / 2 + 90 * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
-  voltage_labels = [label for label in labels if label[0] in ('차량 12V', '13.9 V')]
-  assert len(voltage_labels) == 2
-  for _, label_x, _, size, _ in voltage_labels:
-    assert clock_hit.x + 921 * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale
-    assert 18 * scale < size < 37 * scale
+  assert '차량 12V' not in texts
+  voltage_label, = (label for label in labels if label[0] == '13.9 V')
+  _, voltage_x, voltage_y, voltage_size, voltage_align = voltage_label
+  assert clock_hit.x + 921 * scale < voltage_x < clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale
+  assert voltage_y == pytest.approx(content.y + 53 * scale)
+  assert voltage_size == pytest.approx(35 * scale)
+  assert voltage_align == 'center'
   jetson_labels = [label for label in labels if label[0] in ('젯슨', jetson_caption)]
   assert len(jetson_labels) == 2
   for _, label_x, label_y, *_ in jetson_labels:
@@ -863,9 +865,8 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     layout.view._render(layout.rect)
     assert (posted_speed, content.x + .24 * content.width) not in [(text, x) for text, x, *_ in labels]
     assert ('--', content.x + .24 * content.width) in [(text, x) for text, x, *_ in labels]
-    assert '13.9 V' not in [text for text, *_ in labels]
-    voltage_x = next(x for text, x, *_ in labels if text == '차량 12V')
-    assert ('--', voltage_x) in [(text, x) for text, x, *_ in labels]
+    assert not {'차량 12V', '13.9 V'}.intersection(text for text, *_ in labels)
+    assert ('--', voltage_x, voltage_y, voltage_size, voltage_align) in labels
 
 
 def sample(layout, *, time=100., speed=10., raw_speed=None, gear='drive', standstill=False):

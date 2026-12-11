@@ -270,9 +270,8 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
     layout_label(label, x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
     layout_label(value, x + value_offset * scale, y, 37 * scale, font, color, 'left_center')
 
-  x = clock_box.x + 1118 * scale
-  layout_label('차량 12V', x, y - 15 * scale, 21 * scale, font, MUTED)
-  layout_label(vehicle_voltage, x, y + 15 * scale, 24 * scale, font,
+  x = clock_box.x + 1120 * scale
+  layout_label(vehicle_voltage, x, y, 35 * scale, font,
                HEALTH_UNKNOWN if vehicle_voltage == "--" else INK)
 
   x = clock_box.x + DRIVING_HEADER_JETSON_OFFSET * scale
