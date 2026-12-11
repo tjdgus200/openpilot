@@ -189,7 +189,12 @@ def test_battery_tpms_clears_regen_limit(panel_layout, is_real_pv5):
   tire_rects, tire_text, power_text = [], [], []
   renderer._rounded_rect = lambda x, y, w, h, *_: tire_rects.append((x, y, w, h))
   renderer._draw_text = lambda *args, **_: tire_text.append(args)
-  renderer._draw_text_with_stroke = lambda *args, **_: power_text.append(args)
+  def record_stroked(*args, **kwargs):
+    if kwargs.get("anchor") == "center":
+      tire_text.append(args)
+    else:
+      power_text.append(args)
+  renderer._draw_text_with_stroke = record_stroked
   renderer._measure_text = lambda text, size: (len(text) * size * .6, size)
   state = NS(tpms=NS(fl=28, fr=36, rl=35, rr=None), is_real_pv5=is_real_pv5,
              battery=BatteryPanelData((('can_pack_power_kw', 0., 0.), (PV5_CAN_REGEN_LIMIT_FIELD, 72.85, 0.))),
