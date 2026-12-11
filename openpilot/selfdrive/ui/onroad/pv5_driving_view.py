@@ -156,19 +156,28 @@ def format_pv5_clock(now: time.struct_time) -> str:
   return f"{now.tm_hour % 12 or 12}:{now.tm_min:02d} {'AM' if now.tm_hour < 12 else 'PM'}"
 
 
-def comma_control_status(car_state, car_control, cp, now: float) -> tuple[ControlStatus, ControlStatus]:
+def comma_control_status(car_state, car_control, selfdrive_state, cp, now: float) -> tuple[ControlStatus, ControlStatus]:
   if car_state is None or car_control is None or not car_state.canValid or car_state.canTimeout:
     return ControlStatus.UNKNOWN, ControlStatus.UNKNOWN
   # Legacy active packets still carry positive evidence via latActive.
   lateral = ControlStatus.COMMA if car_control.latActive else LATERAL_INACTIVE_STATUS.get(
     str(getattr(car_control, 'pv5LateralState', 'unknown')), ControlStatus.UNKNOWN,
   )
-  if car_control.longActive:
-    return lateral, ControlStatus.COMMA
   # ACC_REQ on the openpilot-longitudinal path is not the stock SCC mode.
   if getattr(cp, 'openpilotLongitudinalControl', False):
-    paused = car_control.cruiseControl.override
-    return lateral, ControlStatus.PAUSED if paused else ControlStatus.INACTIVE
+    if selfdrive_state is None:
+      return lateral, ControlStatus.UNKNOWN
+    if (not selfdrive_state.enabled or not car_control.enabled or selfdrive_state.parkedDashcamBlocking or
+        getattr(cp, 'passive', False) or car_state.gearShifter != 'drive' or car_state.parkingBrake or car_state.brakeHoldActive):
+      return lateral, ControlStatus.INACTIVE
+    if not selfdrive_state.active:
+      # Re-arming at a stop can explicitly wait for the driver's brake release.
+      pre_enabled = selfdrive_state.state == 'preEnabled' and car_state.standstill and car_state.brakePressed
+      return lateral, ControlStatus.PAUSED if pre_enabled else ControlStatus.INACTIVE
+    # Pedal input can arrive before the longitudinal override event.
+    if car_control.cruiseControl.override or (car_control.longActive and (car_state.gasPressed or car_state.brakePressed)):
+      return lateral, ControlStatus.PAUSED
+    return lateral, ControlStatus.COMMA if car_control.longActive else ControlStatus.INACTIVE
   stamp = car_state.pv5OemCruiseMonoTime
   if stamp > 0 and 0 <= now - stamp * 1e-9 <= CAR_STATE_AGE:
     return lateral, ControlStatus.STOCK if car_state.cruiseState.enabled else ControlStatus.DRIVER

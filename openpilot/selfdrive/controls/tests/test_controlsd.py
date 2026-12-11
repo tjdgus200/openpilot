@@ -120,3 +120,14 @@ def test_lateral_control_remains_available_above_minimum_speed(brand):
 def test_pv5_lateral_display_uses_final_admission_without_changing_control(overrides, expected):
   settings = {"is_pv5": True, "brand": "hyundai", "speed": 10., "stopped": False, "display": True}
   assert run_lateral_gate(**(settings | overrides)) == expected
+
+
+@pytest.mark.parametrize('speed,stopped,lat_enabled,expected', [
+  (0., True, True, ('paused', False, False)),
+  (0., True, False, ('off', False, False)),
+  (0.35, False, True, ('active', True, False)),
+  (0.35, False, False, ('off', False, False)),
+])
+def test_pv5_always_lateral_display_at_zero_without_comma_cruise(speed, stopped, lat_enabled, expected):
+  assert run_lateral_gate(brand='hyundai', is_pv5=True, active=False, always_lateral=True,
+                          speed=speed, stopped=stopped, lat_enabled=lat_enabled, display=True) == expected

@@ -396,7 +396,7 @@ class HudRenderer(Widget):
     can_valid = car_state is not None and car_state.canValid and not car_state.canTimeout
     speed = str(round(self.speed)) if can_valid and math.isfinite(self.speed) else '--'
     unit = 'km/h' if metric else 'mph'
-    lateral, longitudinal = comma_control_status(car_state, car_control, ui_state.CP, now)
+    lateral, longitudinal = comma_control_status(car_state, car_control, selfdrive_state, ui_state.CP, now)
     set_value = None
     if longitudinal == ControlStatus.STOCK:
       stock_kph = car_state.cruiseState.speed * CV.MS_TO_KPH

@@ -665,14 +665,96 @@ def test_bottom_bar_health_handles_missing_sensors_independently(device_health):
 def test_a_bar_uses_fresh_ownership_evidence(layout, openpilot_long, lat_active, lat_state, long_active, override,
                                              stock_enabled, stamp, expected):
   cp = SimpleNamespace(openpilotLongitudinalControl=openpilot_long)
-  state = car.CarState.new_message(canValid=True, pv5OemCruiseMonoTime=stamp)
+  state = car.CarState.new_message(canValid=True, gearShifter='drive', pv5OemCruiseMonoTime=stamp)
   state.cruiseState.enabled = stock_enabled
-  control = car.CarControl.new_message(latActive=lat_active, longActive=long_active, pv5LateralState=lat_state,
-                                       cruiseControl={'override': override})
-  status = layout.driving.comma_control_status(state, control, cp, 100.)
+  control = car.CarControl.new_message(enabled=long_active or override, latActive=lat_active, longActive=long_active,
+                                       pv5LateralState=lat_state, cruiseControl={'override': override})
+  selfdrive = log.SelfdriveState.new_message(active=control.enabled, enabled=control.enabled)
+  status = layout.driving.comma_control_status(state, control, selfdrive, cp, 100.)
   assert tuple(value.name for value in status) == expected
   state.canTimeout = True
-  assert tuple(value.name for value in layout.driving.comma_control_status(state, control, cp, 100.)) == ('UNKNOWN', 'UNKNOWN')
+  assert tuple(value.name for value in layout.driving.comma_control_status(state, control, selfdrive, cp, 100.)) == ('UNKNOWN', 'UNKNOWN')
+
+
+@pytest.mark.parametrize('pedal', ['gasPressed', 'brakePressed'])
+def test_cruise_status_follows_pedal_override_cancel_and_reengagement(layout, pedal):
+  cp = SimpleNamespace(openpilotLongitudinalControl=True)
+  state = car.CarState.new_message(canValid=True, gearShifter='drive', carrotCruise=1)
+  control = car.CarControl.new_message(enabled=True, latActive=True, longActive=True)
+  selfdrive = log.SelfdriveState.new_message(active=True, enabled=True)
+
+  def status():
+    return tuple(value.name for value in layout.driving.comma_control_status(state, control, selfdrive, cp, 100.))
+
+  assert status() == ('COMMA', 'COMMA')
+  setattr(state, pedal, True)
+  assert status() == ('COMMA', 'PAUSED')  # Override/disengage has yet to reach carControl.
+  if pedal == 'gasPressed':
+    control.longActive = False
+    control.cruiseControl.override = True
+    assert status() == ('COMMA', 'PAUSED')
+    setattr(state, pedal, False)
+    assert status() == ('COMMA', 'PAUSED')  # Control still reports override on the first release sample.
+    control.cruiseControl.override = False
+    control.longActive = True
+    assert status() == ('COMMA', 'COMMA')
+    setattr(state, pedal, True)  # Also exercise DisengageOnAccelerator.
+
+  selfdrive.active = selfdrive.enabled = False
+  assert status() == ('COMMA', 'INACTIVE')  # An earlier active carControl does not hide the cancel.
+  setattr(state, pedal, False)
+  state.activateCruise = 1
+  assert status() == ('COMMA', 'INACTIVE')  # A Carrot reengagement request is not an engagement.
+  control.enabled = control.longActive = False
+  selfdrive.active = selfdrive.enabled = True
+  assert status() == ('COMMA', 'INACTIVE')  # Wait for both producers to confirm.
+  control.enabled = control.longActive = True
+  assert status() == ('COMMA', 'COMMA')
+
+
+@pytest.mark.parametrize('openpilot_long,gear,passive,active,blocked,hold,park_brake,ctrl_enabled,long_active,expected', [
+  (True, 'drive', False, False, False, False, False, False, False, 'INACTIVE'),
+  (True, 'drive', False, False, False, False, False, True, True, 'INACTIVE'),  # Lack of confirmed engagement.
+  (True, 'drive', False, True, False, False, False, True, False, 'INACTIVE'),  # Neither request nor override
+  (True, 'park', False, True, False, False, False, True, True, 'INACTIVE'),
+  (True, 'reverse', False, True, False, False, False, True, True, 'INACTIVE'),
+  (True, 'drive', True, True, False, False, False, True, True, 'INACTIVE'),
+  (True, 'drive', False, True, True, False, False, True, True, 'INACTIVE'),
+  (True, 'drive', False, True, False, True, False, True, True, 'INACTIVE'),
+  (True, 'drive', False, True, False, False, True, True, True, 'INACTIVE'),
+  (True, 'drive', False, None, False, False, False, True, True, 'UNKNOWN'),  # Stale selfdriveState.
+  (False, 'drive', False, None, False, False, False, True, False, 'STOCK'),
+  (True, 'drive', False, True, False, False, False, True, True, 'PAUSED'),
+])
+def test_pedals_do_not_report_comma_pause_without_engagement(layout, openpilot_long, gear, passive, active, blocked, hold,
+                                                         park_brake, ctrl_enabled, long_active, expected):
+  cp = SimpleNamespace(openpilotLongitudinalControl=openpilot_long, passive=passive)
+  state = car.CarState.new_message(canValid=True, gearShifter=gear, gasPressed=True, brakePressed=True, brakeHoldActive=hold,
+                                   parkingBrake=park_brake, pv5OemCruiseMonoTime=99_900_000_000)
+  state.cruiseState.enabled = True
+  control = car.CarControl.new_message(enabled=ctrl_enabled, longActive=long_active)
+  selfdrive = None if active is None else log.SelfdriveState.new_message(
+    active=active, enabled=ctrl_enabled, parkedDashcamBlocking=blocked,
+  )
+  _, longitudinal = layout.driving.comma_control_status(state, control, selfdrive, cp, 100.)
+  assert longitudinal.name == expected
+
+
+def test_cruise_pre_enabled_waits_for_the_brake_at_a_stop(layout):
+  cp = SimpleNamespace(openpilotLongitudinalControl=True)
+  state = car.CarState.new_message(canValid=True, gearShifter='drive', standstill=True, brakePressed=True)
+  control = car.CarControl.new_message(enabled=True, longActive=True, pv5LateralState='paused')
+  selfdrive = log.SelfdriveState.new_message(enabled=True, state='preEnabled')
+
+  def cruise():
+    return layout.driving.comma_control_status(state, control, selfdrive, cp, 100.)[1].name
+
+  assert cruise() == 'PAUSED'
+  state.brakePressed = False
+  assert cruise() == 'INACTIVE'
+  selfdrive.state = 'enabled'
+  selfdrive.active = True
+  assert cruise() == 'COMMA'
 
 
 def test_narrow_content_keeps_dm_clear_of_view_selectors(layout):
@@ -759,9 +841,12 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   sm.seen['carrotMan'] = sm.valid['carrotMan'] = sm.alive['carrotMan'] = True
   sm.recv_time['carrotMan'] = 100.0
   lat_state = 'active' if lat else 'paused' if page == 'map' else 'off'
-  sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long, pv5LateralState=lat_state,
-                                               cruiseControl={'override': page == 'road'})
+  # The road view sees the brake CAN sample before carControl can reflect the cancel.
+  sm['carControl'] = car.CarControl.new_message(enabled=long or page == 'road', latActive=lat, longActive=long or page == 'road',
+                                               pv5LateralState=lat_state)
   layout.state.CP.openpilotLongitudinalControl = True
+  sm['selfdriveState'].active = sm['selfdriveState'].enabled = long or page == 'road'
+  sm['carState'].brakePressed = page == 'road'
   sm['carState'].cruiseState.enabled = True
   sm['carState'].vCruiseCluster = 50.
   sm.seen['carControl'] = sm.valid['carControl'] = sm.alive['carControl'] = True
