@@ -649,21 +649,26 @@ def test_bottom_bar_health_handles_missing_sensors_independently(device_health):
   assert rgba(readings[0][1]) == (155, 160, 165, 255)
 
 
-@pytest.mark.parametrize('openpilot_long,lat_active,long_active,stock_enabled,stamp,expected', [
-  (True, True, True, True, 0, ('COMMA', 'COMMA')),
-  (True, True, False, True, 0, ('COMMA', 'INACTIVE')),
-  (True, True, False, True, 99_900_000_000, ('COMMA', 'INACTIVE')),
-  (False, False, False, True, 99_900_000_000, ('INACTIVE', 'STOCK')),
-  (False, True, False, False, 99_900_000_000, ('COMMA', 'DRIVER')),
-  (False, True, False, True, 0, ('COMMA', 'UNKNOWN')),
-  (False, True, False, True, 99_749_000_000, ('COMMA', 'UNKNOWN')),
-  (False, True, False, True, 100_010_000_000, ('COMMA', 'UNKNOWN')),
+@pytest.mark.parametrize('openpilot_long,lat_active,lat_state,long_active,override,stock_enabled,stamp,expected', [
+  (True, True, 'active', True, False, True, 0, ('COMMA', 'COMMA')),
+  (True, True, 'unknown', False, False, True, 0, ('COMMA', 'INACTIVE')),
+  (True, False, 'unknown', False, False, True, 99_900_000_000, ('UNKNOWN', 'INACTIVE')),
+  (True, False, 'paused', True, False, True, 0, ('PAUSED', 'COMMA')),
+  (True, True, 'active', False, True, True, 0, ('COMMA', 'PAUSED')),
+  (True, False, 'active', False, True, True, 0, ('UNKNOWN', 'PAUSED')),
+  (False, False, 'off', False, False, True, 99_900_000_000, ('INACTIVE', 'STOCK')),
+  (False, True, 'active', False, True, False, 99_900_000_000, ('COMMA', 'DRIVER')),
+  (False, True, 'active', False, False, True, 0, ('COMMA', 'UNKNOWN')),
+  (False, True, 'active', False, False, True, 99_749_000_000, ('COMMA', 'UNKNOWN')),
+  (False, True, 'active', False, False, True, 100_010_000_000, ('COMMA', 'UNKNOWN')),
 ])
-def test_a_bar_uses_fresh_ownership_evidence(layout, openpilot_long, lat_active, long_active, stock_enabled, stamp, expected):
+def test_a_bar_uses_fresh_ownership_evidence(layout, openpilot_long, lat_active, lat_state, long_active, override,
+                                             stock_enabled, stamp, expected):
   cp = SimpleNamespace(openpilotLongitudinalControl=openpilot_long)
   state = car.CarState.new_message(canValid=True, pv5OemCruiseMonoTime=stamp)
   state.cruiseState.enabled = stock_enabled
-  control = car.CarControl.new_message(latActive=lat_active, longActive=long_active)
+  control = car.CarControl.new_message(latActive=lat_active, longActive=long_active, pv5LateralState=lat_state,
+                                       cruiseControl={'override': override})
   status = layout.driving.comma_control_status(state, control, cp, 100.)
   assert tuple(value.name for value in status) == expected
   state.canTimeout = True
@@ -753,7 +758,9 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   sm['carrotMan'] = SimpleNamespace(postedSpeedLimitKph=100, postedSpeedLimitMonoTime=99_900_000_000)
   sm.seen['carrotMan'] = sm.valid['carrotMan'] = sm.alive['carrotMan'] = True
   sm.recv_time['carrotMan'] = 100.0
-  sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long)
+  lat_state = 'active' if lat else 'paused' if page == 'map' else 'off'
+  sm['carControl'] = car.CarControl.new_message(latActive=lat, longActive=long, pv5LateralState=lat_state,
+                                               cruiseControl={'override': page == 'road'})
   layout.state.CP.openpilotLongitudinalControl = True
   sm['carState'].cruiseState.enabled = True
   sm['carState'].vCruiseCluster = 50.
@@ -785,8 +792,10 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     assert not {'CPU', 'MEM', '칩', '차량 12V', '13.9 V', '젯슨', '제한속도', '100', '62'}.intersection(texts)
     return
 
-  steering = '상태 미확인' if stale else '콤마 조향 중' if lat else '콤마 꺼짐'
-  cruise = '상태 미확인' if stale else '콤마 크루즈 중' if long else '콤마 꺼짐'
+  steering = '상태 미확인' if stale else '켜짐' if lat else '일시정지' if lat_state == 'paused' else '꺼짐'
+  cruise = '상태 미확인' if stale else '콤마 제어' if long else '일시정지' if page == 'road' else '운전자'
+  wheel_color = driving.MUTED if stale else driving.ACCENT if lat else driving.CONTROL_PAUSED_INK if lat_state == 'paused' else driving.MUTED
+  assert rgba(renderer._exp_button.pv5_wheel_color) == rgba(wheel_color)
   assert {'CPU', 'MEM', '칩', '50%', '79%', '74°C', '조향', '가감속', '설정 속도', steering, cruise}.issubset(texts)
   assert '제한속도' in texts
   posted_speed = '100' if metric else '62'
@@ -834,7 +843,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
     assert label_y == pytest.approx(content.y + 53 * scale)
   for text, fraction, delta_y in (('실제 속도', .032, 65), ('제한속도', .24, 65),
-                                 ('조향', .4125, 78), ('가감속', .6595, 78), ('설정 속도', .886, 77)):
+                                 ('조향', .4125, 71), ('가감속', .6595, 71), ('설정 속도', .886, 77)):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
     assert label_x == pytest.approx(content.x + fraction * content.width)
     assert label_y == pytest.approx(top + delta_y * scale)

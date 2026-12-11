@@ -544,9 +544,17 @@ struct CarControl {
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
+  pv5LateralState @18 :Pv5LateralState; # comma display only, unknown on legacy messages
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
+
+  enum Pv5LateralState {
+    unknown @0;
+    off @1;
+    paused @2;
+    active @3;
+  }
 
   struct Actuators {
     # lateral commands, mutually exclusive

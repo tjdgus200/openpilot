@@ -157,13 +157,14 @@ class Controls:
     model_v2 = self.sm['modelV2']
 
     CC = car.CarControl.new_message()
-    CC.enabled = self.sm['selfdriveState'].enabled
+    selfdrive = self.sm['selfdriveState']
+    CC.enabled = selfdrive.enabled
 
     # carrot
     gear = car.CarState.GearShifter
     driving_gear = CS.gearShifter not in (gear.neutral, gear.park, gear.reverse, gear.unknown)
     # AlwaysLateral does not use selfdrived's NO_ENTRY events.
-    lateral_enabled = (driving_gear and not self.sm['selfdriveState'].parkedDashcamBlocking
+    lateral_enabled = (driving_gear and not selfdrive.parkedDashcamBlocking
                        and self.params.get_bool("AlwaysLateral"))
     #self.soft_hold_active = CS.softHoldActive #car.OnroadEvent.EventName.softHold in [e.name for e in self.sm['onroadEvents']]
 
@@ -171,7 +172,7 @@ class Controls:
     below_min_speed = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, MIN_LATERAL_CONTROL_SPEED)
     # This Tesla engagement change must not relax other brands' speed gates.
     steer_at_standstill = self.CP.brand == "tesla" and self.CP.steerAtStandstill
-    CC.latActive = lateral_control_allowed(self.sm['selfdriveState'].active, lateral_enabled, CS.latEnabled,
+    CC.latActive = lateral_control_allowed(selfdrive.active, lateral_enabled, CS.latEnabled,
                                            CS.steerFaultTemporary, CS.steerFaultPermanent, below_min_speed,
                                            CS.standstill, steer_at_standstill)
     CC.latActive = self.carrot_controls.lat_suspend_control(CS, CC.latActive)
@@ -180,11 +181,24 @@ class Controls:
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
     # AlwaysLateral must also stop while manager drains workers for this reboot.
+    reboot_pending = False
     if self.params.get_bool("ImpactDashcamReboot"):
+      reboot_pending = True
       CC.enabled = CC.latActive = CC.longActive = False
 
     if self.pv5_steering_resume is not None:
       CC.latActive = self.pv5_steering_resume.allow(self.sm, CC.latActive, driving_gear, time.monotonic_ns())
+
+    if self.is_real_pv5 and CS.canValid and not CS.canTimeout:
+      # Publish the finalized lateral request, or explain why an inactive request may resume.
+      if CC.latActive:
+        CC.pv5LateralState = "active"
+      else:
+        requested = (selfdrive.active or lateral_enabled) and CS.latEnabled
+        can_resume = driving_gear and not (
+          self.CP.passive or selfdrive.parkedDashcamBlocking or reboot_pending or CS.steerFaultPermanent
+        )
+        CC.pv5LateralState = "paused" if requested and can_resume else "off"
 
     actuators = CC.actuators
 

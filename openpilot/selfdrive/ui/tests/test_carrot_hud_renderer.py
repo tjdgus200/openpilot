@@ -866,6 +866,29 @@ def test_on_off_control_tiles_use_distinct_fills_and_keep_pulse_in_the_tile(hud_
   assert fills[1] == baseline[1]
 
 
+def test_paused_and_off_steering_tiles_are_distinct(hud_module, monkeypatch):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  status = module.ControlStatus
+  fills, labels, borders = [], [], []
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda _rect, _radius, _segments, fill: fills.append(fill))
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded_lines_ex', lambda *_args: borders.append(_args[-2:]))
+  monkeypatch.setattr(drawing, 'layout_label', lambda text, _x, _y, size, *_args, **_kwargs: labels.append((text, size)))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.PAUSED, status.PAUSED))
+  assert fills == [drawing.CONTROL_PAUSED_BG, drawing.CONTROL_PAUSED_BG]
+  assert labels.count(('일시정지', 72.)) == 2
+  assert ('조향', 46.) in labels and ('가감속', 46.) in labels
+  assert borders == [(4., drawing.CONTROL_PAUSED_BORDER)] * 2
+  fills.clear()
+  labels.clear()
+
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.INACTIVE, status.DRIVER))
+  assert fills == [drawing.CONTROL_OFF_BG, drawing.CONTROL_INACTIVE_BG]
+  assert ('꺼짐', 72.) in labels and ('운전자', 72.) in labels
+
+
 def test_posted_limit_sign_disappears_when_the_data_expires(hud_module, monkeypatch):
   module, _ = hud_module
   drawing = sys.modules[module.render_bottom_bar.__module__]

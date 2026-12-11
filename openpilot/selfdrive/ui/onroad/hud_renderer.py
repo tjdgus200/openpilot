@@ -12,7 +12,7 @@ from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
-  ACCENT, CAR_STATE_AGE, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
+  ACCENT, CAR_STATE_AGE, CONTROL_PAUSED_INK, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
   CommaControlFeedback, CommaHealth, ControlStatus, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
   vehicle_voltage_text,
@@ -445,7 +445,8 @@ class HudRenderer(Widget):
     size = (92 if parked else 68) * scale
     center_x = rect.x + (rect.width - 75 * scale if parked else WHEEL_ANCHOR * rect.width)
     center_y = bottom_bar_y(rect) if parked else rect.y + 53 * scale
-    self._exp_button.pv5_wheel_color = None if parked else ACCENT if lateral == ControlStatus.COMMA else MUTED
+    wheel_color = ACCENT if lateral == ControlStatus.COMMA else CONTROL_PAUSED_INK if lateral == ControlStatus.PAUSED else MUTED
+    self._exp_button.pv5_wheel_color = None if parked else wheel_color
     wheel_rect = rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size)
     route_touch = getattr(self, 'pv5_touch_handler', None)
     visible = self.layout_selector_visible

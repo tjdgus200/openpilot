@@ -46,11 +46,15 @@ DRIVING_HEADER_JETSON_OFFSET = 1190
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
 CONTROL_ACTIVE_BG = rl.Color(16, 76, 58, 255)
-CONTROL_ACTIVE_BORDER = rl.Color(80, 160, 128, 255)
+CONTROL_ACTIVE_BORDER = rl.Color(100, 193, 150, 255)
 CONTROL_INACTIVE_BG = rl.Color(79, 51, 39, 255)
 CONTROL_INACTIVE_BORDER = rl.Color(143, 97, 74, 255)
 CONTROL_INACTIVE_INK = rl.Color(255, 220, 194, 255)
 CONTROL_IDLE_BG = rl.Color(27, 34, 42, 255)
+CONTROL_OFF_BG = rl.Color(42, 49, 56, 255)
+CONTROL_PAUSED_BG = rl.Color(75, 55, 25, 255)
+CONTROL_PAUSED_BORDER = rl.Color(191, 143, 64, 255)
+CONTROL_PAUSED_INK = rl.Color(255, 205, 116, 255)
 CONTROL_OEM_BG = rl.Color(29, 63, 86, 255)
 CONTROL_OEM_INK = rl.Color(169, 217, 248, 255)
 SET_SPEED_PULSE_BG = rl.Color(25, 57, 52, 255)
@@ -82,11 +86,13 @@ class ControlStatus(IntEnum):
   COMMA = 2
   STOCK = 3
   DRIVER = 4
+  PAUSED = 5
 
 
 CONTROL_TILE_STYLE = {
   ControlStatus.UNKNOWN: (CONTROL_IDLE_BG, DIVIDER, MUTED, '상태 미확인'),
-  ControlStatus.INACTIVE: (CONTROL_INACTIVE_BG, CONTROL_INACTIVE_BORDER, CONTROL_INACTIVE_INK, '콤마 꺼짐'),
+  ControlStatus.INACTIVE: (CONTROL_INACTIVE_BG, CONTROL_INACTIVE_BORDER, CONTROL_INACTIVE_INK, '운전자'),
+  ControlStatus.PAUSED: (CONTROL_PAUSED_BG, CONTROL_PAUSED_BORDER, CONTROL_PAUSED_INK, '일시정지'),
   ControlStatus.COMMA: (CONTROL_ACTIVE_BG, CONTROL_ACTIVE_BORDER, ACCENT, ''),
   ControlStatus.STOCK: (CONTROL_OEM_BG, DIVIDER, CONTROL_OEM_INK, '순정 크루즈'),
   ControlStatus.DRIVER: (CONTROL_INACTIVE_BG, CONTROL_INACTIVE_BORDER, CONTROL_INACTIVE_INK, '운전자'),
@@ -96,7 +102,11 @@ CONTROL_PULSE_BG = {
   ControlStatus.COMMA: rl.Color(24, 105, 79, 255),
   ControlStatus.STOCK: rl.Color(35, 84, 116, 255),
   ControlStatus.DRIVER: rl.Color(114, 68, 49, 255),
+  ControlStatus.PAUSED: rl.Color(103, 74, 29, 255),
 }
+CONTROL_STEERING_OFF_STYLE = (CONTROL_OFF_BG, DIVIDER, INK, '꺼짐')
+CONTROL_STEERING_OFF_PULSE_BG = rl.Color(64, 74, 84, 255)
+LATERAL_INACTIVE_STATUS = {'off': ControlStatus.INACTIVE, 'paused': ControlStatus.PAUSED}
 
 
 class CommaControlFeedback:
@@ -112,7 +122,7 @@ class CommaControlFeedback:
     for i, status in enumerate(statuses):
       previous = self._states[i]
       # Comma and OEM are separate control sources. Driver and inactive are
-      # both unassisted, so changing between those labels does not blink.
+      # unassisted, so changing between unassisted labels does not blink.
       current = status if status in (ControlStatus.COMMA, ControlStatus.STOCK) else ControlStatus.INACTIVE
       if not visible or status == ControlStatus.UNKNOWN:
         current = None
@@ -149,12 +159,16 @@ def format_pv5_clock(now: time.struct_time) -> str:
 def comma_control_status(car_state, car_control, cp, now: float) -> tuple[ControlStatus, ControlStatus]:
   if car_state is None or car_control is None or not car_state.canValid or car_state.canTimeout:
     return ControlStatus.UNKNOWN, ControlStatus.UNKNOWN
-  lateral = ControlStatus.COMMA if car_control.latActive else ControlStatus.INACTIVE
+  # Legacy active packets still carry positive evidence via latActive.
+  lateral = ControlStatus.COMMA if car_control.latActive else LATERAL_INACTIVE_STATUS.get(
+    str(getattr(car_control, 'pv5LateralState', 'unknown')), ControlStatus.UNKNOWN,
+  )
   if car_control.longActive:
     return lateral, ControlStatus.COMMA
   # ACC_REQ on the openpilot-longitudinal path is not the stock SCC mode.
   if getattr(cp, 'openpilotLongitudinalControl', False):
-    return lateral, ControlStatus.INACTIVE
+    paused = car_control.cruiseControl.override
+    return lateral, ControlStatus.PAUSED if paused else ControlStatus.INACTIVE
   stamp = car_state.pv5OemCruiseMonoTime
   if stamp > 0 and 0 <= now - stamp * 1e-9 <= CAR_STATE_AGE:
     return lateral, ControlStatus.STOCK if car_state.cruiseState.enabled else ControlStatus.DRIVER
@@ -286,15 +300,17 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
     layout_label(nav_input_labels[1], x + 18 * scale, y + 14 * scale, 24 * scale, font, MUTED, 'left_center')
 
 
-def _render_control_tile(rect, title: str, status: ControlStatus, active_label: str, scale: float, font, pulse: bool):
-  background, border, color, label = CONTROL_TILE_STYLE[status]
+def _render_control_tile(rect, title: str, status: ControlStatus, scale: float, font, pulse: bool, *, steering: bool):
+  steering_off = steering and status == ControlStatus.INACTIVE
+  background, border, color, label = CONTROL_STEERING_OFF_STYLE if steering_off else CONTROL_TILE_STYLE[status]
   if pulse and status != ControlStatus.UNKNOWN:
-    background, border = CONTROL_PULSE_BG[status], color
+    background, border = CONTROL_STEERING_OFF_PULSE_BG if steering_off else CONTROL_PULSE_BG[status], color
   rl.draw_rectangle_rounded(rect, .26, 8, background)
-  rl.draw_rectangle_rounded_lines_ex(rect, .26, 8, 2 * scale, border)
+  border_width = 2 if status == ControlStatus.UNKNOWN else 4
+  rl.draw_rectangle_rounded_lines_ex(rect, .26, 8, border_width * scale, border)
   x = rect.x + rect.width / 2
-  layout_label(title, x, rect.y + 52 * scale, 42 * scale, font, MUTED)
-  layout_label(label or active_label, x, rect.y + 117 * scale, 64 * scale, font, color)
+  layout_label(title, x, rect.y + 45 * scale, 46 * scale, font, MUTED)
+  layout_label(label or ('켜짐' if steering else '콤마 제어'), x, rect.y + 126 * scale, 72 * scale, font, color)
 
 
 def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control_status: tuple[ControlStatus, ControlStatus], *,
@@ -328,10 +344,9 @@ def render_bottom_bar(rect, font, speed: str, unit: str, set_speed: str, control
     limit_size = 45 if posted_limit >= 100 else 61
     layout_label(str(posted_limit), limit_x, limit_y, limit_size * scale, font, POSTED_LIMIT_INK)
 
-  active_labels = ('콤마 조향 중', '콤마 크루즈 중')
-  for fraction, title, status, label, pulse in zip((.295, .542), ('조향', '가감속'), control_status, active_labels, control_pulse, strict=True):
+  for i, (fraction, title, status, pulse) in enumerate(zip((.295, .542), ('조향', '가감속'), control_status, control_pulse, strict=True)):
     tile = rl.Rectangle(rect.x + fraction * rect.width, top + 26 * scale, .235 * rect.width, height - 52 * scale)
-    _render_control_tile(tile, title, status, label, scale, font, pulse)
+    _render_control_tile(tile, title, status, scale, font, pulse, steering=i == 0)
 
   set_x = rect.x + .886 * rect.width
   if set_speed != '--' and set_speed_scale > 1.02:
