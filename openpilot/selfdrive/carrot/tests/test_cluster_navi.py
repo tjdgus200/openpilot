@@ -956,7 +956,7 @@ def test_default_and_road_camera_share_fixed_tpms_status(monkeypatch, camera_vie
   monkeypatch.setattr(
     ClusterUiRenderer,
     "_draw_compact_tpms_value",
-    lambda self, pressure, center_x, center_y: badges.append((pressure, center_x, center_y)),
+    lambda self, pressure, center_x, center_y, *, is_pv5: badges.append((pressure, center_x, center_y)),
   )
   monkeypatch.setattr("cluster_renderer.rl.draw_line_ex", lambda *args, **kwargs: None)
   tpms = TpmsInfo(fl=35.0, fr=34.0, rl=33.0, rr=32.0)
@@ -1027,7 +1027,7 @@ def test_tpms_status_draws_loaded_toy_car_texture_once(monkeypatch):
   monkeypatch.setattr(
     ClusterUiRenderer,
     "_draw_compact_tpms_value",
-    lambda self, pressure, center_x, center_y: badges.append((pressure, center_x, center_y)),
+    lambda self, pressure, center_x, center_y, *, is_pv5: badges.append((pressure, center_x, center_y)),
   )
 
   renderer._draw_tpms_status(SimpleNamespace(tpms=TpmsInfo(fl=35.0, fr=34.0, rl=33.0, rr=32.0)))

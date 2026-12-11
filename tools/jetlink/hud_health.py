@@ -18,6 +18,7 @@ from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEB
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import format_trip_distance
 from cluster_models import TripReportState
+from cluster_nav_drive import pv5_tire_reading
 from cluster_radar_roles import CUT_IN_AGE_NS, RADAR_AGE_NS
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
                               TOP_STATUS_CENTER_Y,
@@ -291,13 +292,28 @@ class HealthRenderer(ClusterUiRenderer):
     # The module grid ends at 177 and the cell voltage chart starts below this row.
     x = self._driving_panel_offset_design_x() + 24
     ko = self.language == 'ko'
-    def pressure(value):
-      return '--' if value is None else f'{value:.0f}'
     data = state.tpms
-    tires = (f"{'앞' if ko else 'Front L/R'} {pressure(data.fl)} / {pressure(data.fr)}"
-             f"    {'뒤' if ko else 'Rear L/R'} {pressure(data.rl)} / {pressure(data.rr)} psi")
-    self._draw_text(('P   타이어 좌/우    ' if ko else 'P   TPMS    ') + tires,
-                    x, 188, 17, self._current_theme().text)
+    theme = self._current_theme()
+    if getattr(state, 'is_real_pv5', False):
+      prefix = 'P   타이어 좌/우    앞 ' if ko else 'P   TPMS    Front L/R '
+      rear = '    뒤 ' if ko else '    Rear L/R '
+      cursor = x
+      pieces = ((prefix, None), ('', data.fl), (' / ', None), ('', data.fr), (rear, None),
+                ('', data.rl), (' / ', None), ('', data.rr), (' psi', None))
+      for label, value in pieces:
+        text, ink = (label, theme.text) if label else pv5_tire_reading(value, theme.muted)
+        if not label and text != '--' and not theme.is_dark:
+          self._draw_text_with_stroke(text, cursor, 188, 17, ink, (0, 0, 0), 1)
+        else:
+          self._draw_text(text, cursor, 188, 17, ink)
+        cursor += self._measure_text(text, 17)[0]
+    else:
+      def pressure(value):
+        return '--' if value is None else f'{value:.0f}'
+      tires = (f"{'앞' if ko else 'Front L/R'} {pressure(data.fl)} / {pressure(data.fr)}"
+               f"    {'뒤' if ko else 'Rear L/R'} {pressure(data.rl)} / {pressure(data.rr)} psi")
+      self._draw_text(('P   타이어 좌/우    ' if ko else 'P   TPMS    ') + tires,
+                      x, 188, 17, theme.text)
     report = state.trip_report
     if report is not None and math.isfinite(report.distance_m) and report.distance_m >= 0:
       trip = ('주행거리  ' if ko else 'Trip  ') + format_trip_distance(report.distance_m, self.is_metric)

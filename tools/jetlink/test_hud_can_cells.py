@@ -209,7 +209,7 @@ class CellBroadcastTest(unittest.TestCase):
         report = self.poll(101.1)
         self.assertEqual(report['fields']['coolant_inlet_c']['value'], 24)
         self.assertEqual(report['fields']['coolant_inlet_c']['source'], 'can')
-        self.assertEqual(report['unverified_fields'], ['coolant_inlet_c'])
+        self.assertNotIn('coolant_inlet_c', report.get('unverified_fields', ()))
         report = self.poll(102.6)
         self.assertNotIn('cell_voltages_v', report['fields'])
         self.assertNotIn('cell_delta_mv', report['fields'])
@@ -324,7 +324,7 @@ class CellBroadcastTest(unittest.TestCase):
         self.assertEqual(packet['can_estimates']['can_pack_power_kw']['value'], 4.7847)
         self.assertEqual(packet['can_estimates']['can_soc_235_percent']['value'], 68.)
         self.assertEqual(remote_panel((150., {'sent': 100.04, 'battery_hud': packet}), 150.).status,
-                         'unverified')
+                         'receiving')
         self.queue.extend((event(100.05, current_frame(0, coolant=28, bus=1)),
                            event(100.06, current_frame(0, coolant=29, bus=128)),
                            event(100.07, current_frame(0, coolant=30), valid=False),

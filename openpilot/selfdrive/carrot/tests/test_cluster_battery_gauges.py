@@ -82,6 +82,23 @@ def test_battery_uses_only_consented_fresh_single_state_camera_signal(monkeypatc
         lamp.assert_not_called()
 
 
+@pytest.mark.parametrize(("psi", "text", "color"), [
+    (30.9, "31", cluster_nav_drive.PV5_TIRE_RED),
+    (31., "31", cluster_nav_drive.PV5_TIRE_AMBER),
+    (39., "39", cluster_nav_drive.PV5_TIRE_AMBER),
+    (39.6, "40", cluster_nav_drive.PV5_TIRE_WHITE),
+    (41., "41", cluster_nav_drive.PV5_TIRE_WHITE),
+    (42., "42", cluster_nav_drive.PV5_TIRE_WHITE),
+    (48., "48", cluster_nav_drive.PV5_TIRE_WHITE),
+    (48.6, "49", cluster_nav_drive.PV5_TIRE_AMBER),
+    (None, "--", DARK_CLUSTER_THEME.muted),
+    (0, "--", DARK_CLUSTER_THEME.muted),
+    (float("nan"), "--", DARK_CLUSTER_THEME.muted),
+])
+def test_pv5_tire_display_bands(psi, text, color):
+    assert cluster_nav_drive.pv5_tire_reading(psi, DARK_CLUSTER_THEME.muted) == (text, color)
+
+
 def test_shared_tire_pressures_have_outside_numbers_and_suppress_missing_values():
     renderer = _drawing_renderer()
     cluster_nav_drive.draw_tire_pressures(renderer, TpmsInfo(36., 30., 35., None), DARK_CLUSTER_THEME, x=900, y=404, scale=.87)

@@ -131,6 +131,7 @@ class BatteryPanelData:
     can_module_temps_sampled_at: float | None = None
     pack_power_sampled_at: float | None = None
     can_cell_voltages_v: tuple[float, ...] | None = None
+    coolant_inlet_from_can: bool = False
 
     def value(self, name):
         return next((value for key, value, _ in self.fields if key == name), None)
@@ -159,6 +160,7 @@ def panel_from_wire(record, elapsed_s=0.0):
         if isinstance(bucket, dict) and len(bucket) <= len(names):
             groups[key] = bucket
     accepted = []
+    coolant_inlet_from_can = False
     can_module_temps = can_module_temps_sampled_at = pack_power_sampled_at = can_cell_voltages = None
     sampled_at = record.get('sampled_at')
     for name in sorted(METRICS):
@@ -173,6 +175,8 @@ def panel_from_wire(record, elapsed_s=0.0):
         if age <= field_max_age_s(name):
             value = tuple(value) if name in ARRAYS else value
             accepted.append((name, value, age))
+            if name == 'coolant_inlet_c':
+                coolant_inlet_from_can = item.get('source') == 'can'
             if (name == 'cell_voltages_v' and item.get('source') == 'can' and name not in pending
                     and age <= CAN_CELL_VOLTAGES_MAX_AGE_S and None not in value):
                 can_cell_voltages = value
@@ -191,13 +195,16 @@ def panel_from_wire(record, elapsed_s=0.0):
     if status not in ('waiting', 'profile_required', 'receiving'):
         status = 'waiting'
     if accepted:
-        coolant_estimates = (COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD)
-        status = ('unverified' if any(name in pending or name in coolant_estimates for name, _, _ in accepted)
+        pending = set(pending)
+        if coolant_inlet_from_can:
+            # Older senders marked the confirmed passive inlet as unverified.
+            pending.discard('coolant_inlet_c')
+        status = ('unverified' if any(name in pending or name == DRIVE_COOLING_TEMP_FIELD for name, _, _ in accepted)
                   else 'receiving')
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
     return BatteryPanelData(tuple(accepted), status, can_module_temps, can_module_temps_sampled_at,
-                            pack_power_sampled_at, can_cell_voltages)
+                            pack_power_sampled_at, can_cell_voltages, coolant_inlet_from_can)
 
 
 def packet_from_metrics(metrics, now, status='waiting', unverified=()):
@@ -540,12 +547,12 @@ class StationaryBatteryView:
 def panel_labels(data, language='en'):
     """Complete localized labels, shared by the renderer and PC checks."""
     retained = data.oldest_age_s is not None and data.oldest_age_s > MAX_AGE_S
-    has_can = any(name in PASSIVE_CAN_SCALARS for name, _, _ in data.fields)
+    has_can = data.coolant_inlet_from_can or any(name in PASSIVE_CAN_SCALARS or name == COOLANT_TEMP_B_FIELD for name, _, _ in data.fields)
     if language == 'ko':
         return {
             'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '전력 사용량', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
-            'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 온도 추정',
+            'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 온도',
             'drive_cooling': '구동계 냉각 온도(추정)', 'charging_power': '배터리 충전 전력',
             'compressor_raw': '컴프레서 원시값', 'pack_heater': '팩 히터',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
@@ -559,7 +566,7 @@ def panel_labels(data, language='en'):
         return {
             'title': '电池信息', 'soc': '电池电量', 'can_power': '电池组功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
-            'regeneration': '总回收功率', 'coolant': '电池冷却液温度估算',
+            'regeneration': '总回收功率', 'coolant': '电池冷却液温度',
             'drive_cooling': '驱动系统冷却温度（估算）', 'charging_power': '电池充电功率',
             'compressor_raw': '压缩机原始值', 'pack_heater': '电池加热器',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
@@ -572,7 +579,7 @@ def panel_labels(data, language='en'):
     return {
         'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Pack power usage', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
-        'regeneration': 'Total regeneration', 'coolant': 'Battery coolant temp. estimates',
+        'regeneration': 'Total regeneration', 'coolant': 'Battery coolant temp.',
         'drive_cooling': 'Drive cooling (est.)', 'charging_power': 'Battery charge power',
         'compressor_raw': 'Raw compressor', 'pack_heater': 'Pack heater',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',

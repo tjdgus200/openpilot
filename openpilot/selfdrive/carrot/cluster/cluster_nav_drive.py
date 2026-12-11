@@ -150,10 +150,26 @@ def _draw_vehicle_info(renderer, state, current, theme):
     if renderer._cruise_set_visible(state):
         renderer._draw_text(f"SET {renderer._cruise_set_speed_text(state)}", 202, 302, 26,
                             white if state.cruise_display_state != "paused" else muted)
-    draw_tire_pressures(renderer, state.tpms, theme, x=87, y=382)
+    draw_tire_pressures(renderer, state.tpms, theme, x=87, y=382, is_pv5=getattr(state, "is_real_pv5", False))
 
 
-def draw_tire_pressures(renderer, tpms, theme, *, x, y, scale=1.0):
+# Display bands for the PV5's 42 psi cold placard, allowing for pressure rise in use.
+# The existing raw low-pressure threshold stays red. These are HUD colors only.
+PV5_TIRE_WHITE = (255, 255, 255)
+PV5_TIRE_AMBER = (255, 171, 47)
+PV5_TIRE_RED = (255, 91, 91)
+
+
+def pv5_tire_reading(psi, unknown_color):
+    if psi is None or not math.isfinite(psi) or psi <= 0:
+        return "--", unknown_color
+    shown = round(psi)
+    if psi < 31:
+        return str(shown), PV5_TIRE_RED
+    return str(shown), PV5_TIRE_WHITE if 40 <= shown <= 48 else PV5_TIRE_AMBER
+
+
+def draw_tire_pressures(renderer, tpms, theme, *, x, y, scale=1.0, is_pv5=False):
     pressures = (tpms.fl, tpms.fr, tpms.rl, tpms.rr)
     if not any(pressure is not None and math.isfinite(pressure) and pressure > 0 for pressure in pressures):
         return
@@ -164,12 +180,20 @@ def draw_tire_pressures(renderer, tpms, theme, *, x, y, scale=1.0):
         known = pressure is not None and math.isfinite(pressure) and pressure > 0
         low = known and pressure < 31.0
         color = (255, 91, 91) if low else theme.text if known else theme.muted
+        text = str(round(pressure)) if known else "--"
+        if is_pv5:
+            text, color = pv5_tire_reading(pressure, theme.muted)
         renderer._rounded_rect(bar_x, center_y - 18 * scale, 18 * scale, 36 * scale, 10 * scale, theme.faint)
         if known:
             indicator = (255, 91, 91) if low else (45, 201, 91)
+            if is_pv5 and color != PV5_TIRE_WHITE:
+                indicator = color
             renderer._rounded_rect(bar_x, center_y + 11 * scale, 18 * scale, 7 * scale, 5 * scale, indicator)
-        renderer._draw_text(str(round(pressure)) if known else "--", x + 113 * column * scale,
-                            center_y, 28 * scale, color, anchor="center")
+        text_x = x + 113 * column * scale
+        if is_pv5 and known and not theme.is_dark:
+            renderer._draw_text_with_stroke(text, text_x, center_y, 28 * scale, color, (0, 0, 0), 1, anchor="center")
+        else:
+            renderer._draw_text(text, text_x, center_y, 28 * scale, color, anchor="center")
     renderer._draw_text("psi", x + 143 * scale, y + 51 * scale, 18 * scale, theme.muted)
 
 

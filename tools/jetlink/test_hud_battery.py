@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(Path(__file__).parent), str(ROOT / 'openpilot/selfdrive/carrot/cluster')]
 import hud_battery as b
 import hud_protocol
-from cluster_battery import BatteryPanelData, finite_number, packet_from_metrics, panel_from_wire, remote_panel
+from cluster_battery import BatteryPanelData, DRIVE_COOLING_TEMP_FIELD, finite_number, packet_from_metrics, panel_from_wire, remote_panel
 from cluster_battery import battery_temperature_color
 from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, normalize_cluster_screen_mode
 from cluster_live import standby_state
@@ -167,10 +167,38 @@ def test_confirmed_heater_reading_is_independent_of_coolant_status():
     metrics = {'pack_heater_kw_est': (4.3, 100.)}
     heater = panel_from_wire(packet_from_metrics(metrics, 100.))
     assert heater.status == 'receiving' and heater.value('pack_heater_kw_est') == 4.3
-    metrics['coolant_temp_b_c'] = (22., 100.)
+    metrics[DRIVE_COOLING_TEMP_FIELD] = (25.5, 100.)
     mixed = panel_from_wire(packet_from_metrics(metrics, 100.))
     assert mixed.status == 'unverified' and mixed.value('pack_heater_kw_est') == 4.3
     assert renderer.panel_labels(mixed, 'ko')[mixed.status] == '일부 항목 실차 미검증'
+
+
+@pytest.mark.parametrize('has_inlet,has_outlet', [(True, False), (False, True), (True, True)])
+def test_can_coolant_readings_do_not_make_panel_unverified(has_inlet, has_outlet):
+    metrics = {}
+    if has_inlet:
+        metrics['coolant_inlet_c'] = (22., 100.)
+    if has_outlet:
+        metrics['coolant_temp_b_c'] = (0., 100.)
+    legacy_pending = ('coolant_inlet_c',)
+    packet = packet_from_metrics(metrics, 100., unverified=legacy_pending)
+    if has_inlet:
+        packet['fields']['coolant_inlet_c']['source'] = 'can'
+    panel = panel_from_wire(packet)
+    assert panel.status == 'receiving' and renderer.panel_labels(panel, 'en')['receiving'] == 'CAN data received'
+    assert panel.value('coolant_inlet_c') == (22. if has_inlet else None)
+    assert panel.value('coolant_temp_b_c') == (0. if has_outlet else None)
+
+    metrics['pack_voltage_v'] = (388., 100.)
+    pending = packet_from_metrics(metrics, 100., unverified=(*legacy_pending, 'pack_voltage_v'))
+    if has_inlet:
+        pending['fields']['coolant_inlet_c']['source'] = 'can'
+    assert panel_from_wire(pending).status == 'unverified'
+
+
+def test_pending_non_can_coolant_inlet_stays_unverified():
+    packet = packet_from_metrics({'coolant_inlet_c': (22., 100.)}, 100., unverified=('coolant_inlet_c',))
+    assert panel_from_wire(packet).status == 'unverified'
 
 
 def test_thermal_power_does_not_infer_cooling_or_heating():
@@ -431,7 +459,10 @@ def test_temperature_pair_keeps_large_type_and_small_spread_without_fabricating_
     assert temperatures[0][1][3] == battery_temperature_color(maximum)
     assert temperatures[2][1][3] == battery_temperature_color(minimum)
     coolant = [(text, args, kw) for text, args, kw in texts if args[1:3] == (231, 26)]
-    assert [entry[0] for entry in coolant] == ['|', f'A {maximum}°C' if maximum is not None else 'A --°C', 'B 7°C']
+    heading = {'ko': '배터리 냉각수 온도', 'en': 'Battery coolant temp.', 'zh': '电池冷却液温度'}
+    assert any(text == heading[language] and args[1:3] == (231, 20) for text, args, _ in texts)
+    expected_inlet = f'In {maximum}°C' if maximum is not None else 'In --°C'
+    assert [entry[0] for entry in coolant] == ['|', expected_inlet, 'Out 7°C']
     assert [entry[1][3] for entry in coolant[1:]] == [battery_temperature_color(maximum), battery_temperature_color(7)]
     assert all(entry[2].get('anchor') == 'right' for entry in coolant[1:])
     assert coolant[1][1][0] < coolant[0][1][0] < coolant[2][1][0]

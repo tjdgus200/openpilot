@@ -215,7 +215,8 @@ def test_parked_overview_keeps_original_temperature_source(monkeypatch):
   assert [(text, y) for text, y in texts if y in (121, 169) and text.endswith('°C')] == [
     ('68°C', 121), ('60°C', 121), ('Spread 8°C', 169),
   ]
-  assert [text for text, y in texts if y == 273 and text.endswith('°C')] == ['A --°C', 'B --°C']
+  assert ('Battery coolant temp.', 273) in texts
+  assert [text for text, y in texts if y == 273 and text.endswith('°C')] == ['In --°C', 'Out --°C']
 
 
 def test_layout8_temperature_text_follows_native_pages_even_when_obd_disagrees(monkeypatch):

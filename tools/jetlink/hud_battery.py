@@ -1,7 +1,7 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
 PV5 cell voltages, module temperatures, their derived statistics, pack power, BMS regen limit,
-displayed 0x235 SOC and coolant temperature estimates use receive-only CAN
+displayed 0x235 SOC and battery and drive coolant readings use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
 """
@@ -536,10 +536,8 @@ class BatteryPublisher:
             value, stamp = self.sweeps.coolant_sample
             age = now - stamp
             if 0 <= age <= CAN_COOLANT_MAX_AGE_S:
-                # Retain the v1 inlet slot for installed HUDs. This candidate
-                # has no verified sensor location or temperature calibration.
+                # Keep the battery coolant inlet in the existing v1 wire slot.
                 observed['coolant_inlet_c'] = {'value': value, 'age_s': age, 'source': 'can'}
-                pending.add('coolant_inlet_c')
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
                   for name, item in report['fields'].items() if name not in NATIVE_CAN_FIELDS}
         fields.update(observed)

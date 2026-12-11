@@ -119,6 +119,23 @@ def test_park_adds_partial_tpms_and_trip_in_unused_heatmap_row(monkeypatch, layo
     assert calls == ['heatmap']
 
 
+def test_park_colors_each_pv5_pressure(monkeypatch):
+  from cluster_config import DARK_CLUSTER_THEME
+  from cluster_models import TpmsInfo
+  from cluster_nav_drive import PV5_TIRE_AMBER, PV5_TIRE_RED, PV5_TIRE_WHITE
+  renderer = hud.HealthRenderer(screen_mode=8, language='en')
+  renderer._pv5_hud_gear = 'P'
+  monkeypatch.setattr(hud.ClusterUiRenderer, '_draw_charging_detail', lambda *_: None)
+  monkeypatch.setattr(renderer, '_current_theme', lambda: DARK_CLUSTER_THEME)
+  monkeypatch.setattr(renderer, '_measure_text', lambda text, size: (len(text) * 8, size))
+  draws = []
+  monkeypatch.setattr(renderer, '_draw_text', lambda *args: draws.append(args))
+  renderer._draw_charging_detail(NS(is_real_pv5=True, tpms=TpmsInfo(42., 37., 30., None), trip_report=None))
+  assert [(row[0], row[4]) for row in draws[1:8:2]] == [
+    ('42', PV5_TIRE_WHITE), ('37', PV5_TIRE_AMBER), ('30', PV5_TIRE_RED), ('--', DARK_CLUSTER_THEME.muted)]
+  assert all(a[1] < b[1] for a, b in zip(draws, draws[1:]))
+
+
 @pytest.mark.parametrize(('power', 'label', 'color'), [
   (7.934, '7.93', hud.WHITE),
   (4.50, '4.5', hud.WHITE),
@@ -163,6 +180,34 @@ def test_pack_power_and_tpms_order_and_fit(monkeypatch, power, label, color, low
       assert y + size / 2 + stroke < tpms_top
   if len(label) <= 3:
     assert value[3] == hud.SPEED_VALUE_FONT_SIZE
+
+
+@pytest.mark.parametrize('panel_layout', [0, 1])
+@pytest.mark.parametrize('is_real_pv5', [False, True])
+def test_battery_tpms_clears_regen_limit(panel_layout, is_real_pv5):
+  renderer = hud.HealthRenderer(screen_mode=hud.CLUSTER_SCREEN_MODE_BATTERY, panel_layout=panel_layout)
+  tire_rects, tire_text, power_text = [], [], []
+  renderer._rounded_rect = lambda x, y, w, h, *_: tire_rects.append((x, y, w, h))
+  renderer._draw_text = lambda *args, **_: tire_text.append(args)
+  renderer._draw_text_with_stroke = lambda *args, **_: power_text.append(args)
+  renderer._measure_text = lambda text, size: (len(text) * size * .6, size)
+  state = NS(tpms=NS(fl=28, fr=36, rl=35, rr=None), is_real_pv5=is_real_pv5,
+             battery=BatteryPanelData((('can_pack_power_kw', 0., 0.), (PV5_CAN_REGEN_LIMIT_FIELD, 72.85, 0.))),
+             fuel_gauge=None, urea_gauge=None)
+
+  renderer._draw_tpms_status(state)
+
+  front_y = hud.DESIGN_HEIGHT - (205 if is_real_pv5 else 181)
+  rear_y = front_y + 51 * .87
+  assert [args[0] for args in tire_text] == ['28', '36', '35', '--', 'psi']
+  assert [args[2] for args in tire_text] == pytest.approx([front_y] * 2 + [rear_y] * 3)
+  assert min(y for _, y, _, _ in tire_rects) == pytest.approx(front_y - 18 * .87)
+  assert max(y + h for _, y, _, h in tire_rects) == pytest.approx(rear_y + 18 * .87)
+  if is_real_pv5:
+    _, _, regen_y, size, _, _, stroke = power_text[0]
+    assert regen_y - size / 2 - stroke - (rear_y + 18 * .87) >= 10.
+  else:
+    assert [args[0] for args in power_text] == ['0', 'kW']
 
 
 def test_pack_power_shares_battery_panel_snapshot_and_expires(monkeypatch):

@@ -151,10 +151,12 @@ try:
   ui.set_display_preferences(language,True)
   for layout in (0,1):
    ui.set_panel_layout(layout)
-   for maximum,minimum in ((36.,28.),(0.,-10.),(30.,10.),(9.,5.),(34.,31.),(4.,-10.),(130.,-50.),(None,None)):
+   coolant_heading='배터리 냉각수 온도' if language=='ko' else 'Battery coolant temp.'
+   for maximum,minimum,outlet in ((36.,28.,7.),(0.,-10.,None),(30.,10.,7.),(9.,5.,7.),(34.,31.,7.),
+                                  (4.,-10.,7.),(130.,-50.,127.),(None,28.,0.),(None,None,None)):
     metrics={'soc_percent':(77.,record['sent'])}
     for key,value in (('max_temp_c',maximum),('min_temp_c',minimum),('coolant_inlet_c',maximum),
-                      ('coolant_temp_b_c',7. if maximum is not None else None)):
+                      ('coolant_temp_b_c',outlet)):
      if value is not None:
       metrics[key]=(value,record['sent'])
     record['battery_hud']=packet_from_metrics(metrics,record['sent'])
@@ -169,11 +171,20 @@ try:
     assert values[0][1][3]==battery_temperature_color(maximum)
     assert values[2][1][3]==battery_temperature_color(minimum)
     coolant=[(text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26)]
-    assert [entry[0] for entry in coolant]==['|',f'A {maximum:.0f}°C' if maximum is not None else 'A --°C',
-                                             'B 7°C' if maximum is not None else 'B --°C']
+    inlet_text=f'In {maximum:.0f}°C' if maximum is not None else 'In --°C'
+    outlet_text=f'Out {outlet:.0f}°C' if outlet is not None else 'Out --°C'
+    assert [entry[0] for entry in coolant]==['|',inlet_text,outlet_text]
     assert coolant[1][1][3]==battery_temperature_color(maximum)
-    assert coolant[2][1][3]==battery_temperature_color(7 if maximum is not None else None)
+    assert coolant[2][1][3]==battery_temperature_color(outlet)
     assert all(entry[2].get('anchor')=='right' for entry in coolant[1:])
+    coolant_label=next(entry for entry in temperature_texts if entry[0]==coolant_heading and entry[1][1:3]==(231,20))
+    spans=[]
+    for text,args,kwargs in (coolant_label,coolant[1],coolant[0],coolant[2]):
+     width=ui._measure_text(text,args[2],max(1.,args[2]*.02),ui._font_for_text(text))[0]
+     anchor=kwargs.get('anchor')
+     left=args[0]-width if anchor=='right' else args[0]-width/2 if anchor=='center' else args[0]
+     spans.append((left,left+width))
+    assert all(a[1]<b[0] for a,b in zip(spans,spans[1:])), spans
     boxes=[]
     for text,args,kwargs in values:
      width=ui._measure_text(text,args[2])[0]
