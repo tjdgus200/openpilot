@@ -56,4 +56,3 @@ test("a successful switch-on still commits and displays ON", async () => {
   assert.equal(state.val.dataset.committedValue, "1");
   assert.equal(state.errorToasts.length, 0);
 });
-
