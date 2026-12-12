@@ -105,7 +105,7 @@ def test_pairing_and_api(tmp_path):
       assert (await http.get("/api/status", headers={**headers, "Sec-Fetch-Site": "cross-site"})).status == 403
       assert (await http.post("/api/view", headers={**headers, "Origin": "https://elsewhere.invalid"}, json={"camera": "driver"})).status == 403
       assert (await http.post("/api/view", headers=headers, json={"camera": "other"})).status == 400
-      for cam in ("driver", "road"):
+      for cam in ("driver", "road", "wide"):
         response = await http.post("/api/view", headers=headers, json={"camera": cam})
         assert response.status == 200
         token = (await response.json())["view"]

@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const appPath = path.resolve(__dirname, '../static/app.js');
 const source = fs.readFileSync(appPath, 'utf8');
+const environments = [];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, label, timeout = 1200) {
   const start = Date.now();
@@ -29,16 +30,20 @@ function element(id = '') {
 function makeEnv(route) {
   const ids = new Map();
   const get = (id) => { if (!ids.has(id)) ids.set(id, element(id)); return ids.get(id); };
-  const tabsRoot = element('tabs'); const cameras = ['road', 'driver'].map((camera) => { const e = element(camera); e.dataset.camera = camera; return e; });
+  const tabsRoot = element('tabs'); const cameras = ['road', 'wide', 'driver'].map((camera) => { const e = element(camera); e.dataset.camera = camera; return e; });
   const documentListeners = {}; const windowListeners = {};
   const document = {
     hidden: false,
+    fullscreenElement: null,
     getElementById: get,
     querySelector: (selector) => selector === '.tabs' ? tabsRoot : null,
     querySelectorAll: (selector) => selector === '.camera-button' ? cameras : [],
     createElement: (tag) => element(tag),
     addEventListener: (type, fn) => { (documentListeners[type] ||= []).push(fn); }
   };
+  const fullscreenChange = () => { for (const fn of documentListeners.fullscreenchange || []) fn(); };
+  get('panel-live').requestFullscreen = async function() { document.fullscreenElement = this; fullscreenChange(); };
+  document.exitFullscreen = async () => { document.fullscreenElement = null; fullscreenChange(); };
   const calls = []; const beaconCalls = [];
   const fetch = async (url, options = {}) => {
     calls.push({ url: String(url), options });
@@ -54,7 +59,14 @@ function makeEnv(route) {
     setInterval: () => 0, clearInterval: () => {}
   };
   vm.runInNewContext(source, context, { filename: appPath });
-  return { get, cameras, document, documentListeners, windowListeners, calls, beaconCalls };
+  const env = { get, cameras, document, documentListeners, windowListeners, calls, beaconCalls,
+    cleanup() {
+      document.hidden = true;
+      for (const listener of documentListeners.visibilitychange || []) listener();
+      for (const listener of windowListeners.pagehide || []) listener();
+    } };
+  environments.push(env);
+  return env;
 }
 const json = (data, status = 200) => ({ status, ok: status >= 200 && status < 300, json: async () => data });
 const image = () => ({ status: 200, ok: true, blob: async () => new Blob(['fixture-jpeg']) });
@@ -79,6 +91,28 @@ async function testLowPowerFramesAndLostView() {
   await until(() => frameCount >= 3, 'lost-view response', 1500);
   assert.equal(env.get('streamToggle').textContent, '영상 시작', '409 ends the view');
   assert.ok(env.beaconCalls.some((call) => call.url === '/api/stop'), 'stop endpoint receives view close');
+}
+async function testTransientFetchErrorClearsAndRetries() {
+  let count = 0;
+  const env = makeEnv((url) => {
+    if (url === '/api/status') return lowPowerStatus();
+    if (url === '/api/view') return json({ view: 'transient-view' });
+    if (url.startsWith('/api/frame')) {
+      count++;
+      if (count === 1) return image();
+      if (count === 2) return Promise.reject(new Error('temporary network error'));
+      return image();
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+  await until(() => env.get('statusUpdated').textContent === '방금 확인', 'initial status');
+  env.get('streamToggle').click();
+  await until(() => count >= 1, 'first image');
+  await until(() => count >= 2, 'temporary fetch error', 1500);
+  assert.equal(env.get('frame').hidden, true, 'failed request immediately clears previous pixels');
+  await until(() => count >= 3, 'retry after temporary error', 1500);
+  assert.equal(env.get('streamToggle').textContent, '영상 종료', 'transient fetch error keeps authorized view active');
+  assert.equal(env.get('frame').hidden, false, 'retry displays a fresh frame');
 }
 async function testTabChangeAbortsSlowFrame() {
   let releaseFrame; let frameSignal;
@@ -112,23 +146,79 @@ async function testVisibilityChangeAbortsFrame() {
   assert.equal(env.get('frame').hidden, true, 'hidden tab clears frame');
 }
 async function testFrameRequestTimeout() {
+  let requests = 0;
   const env = makeEnv((url, options) => {
     if (url === '/api/status') return lowPowerStatus();
     if (url === '/api/view') return json({ view: 'timeout-view' });
-    if (url.startsWith('/api/frame')) return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+    if (url.startsWith('/api/frame')) { requests++; return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))); }
     throw new Error(`unexpected ${url}`);
   });
   await until(() => env.get('statusUpdated').textContent === '방금 확인', 'initial status');
   env.get('streamToggle').click();
   await until(() => env.calls.some((call) => call.url.startsWith('/api/frame')), 'frame request');
-  await until(() => env.get('streamToggle').textContent === '영상 시작', 'frame timeout stop', 6200);
-  assert.match(env.get('streamStatus').textContent, /끊겼습니다/);
+  await until(() => requests >= 2, 'retry after frame timeout', 6200);
+  assert.equal(env.get('streamToggle').textContent, '영상 종료', 'timeout retries within the existing view');
+  assert.equal(env.get('frame').hidden, true, 'timeout does not retain prior pixels');
+}
+async function testStatusRowsRetainedAsHistoricalOnNetworkError() {
+  let fail = false; let unauthorized = false;
+  const env = makeEnv((url) => {
+    if (url === '/api/status') {
+      if (unauthorized) return json({}, 401);
+      if (fail) return Promise.reject(new Error('offline'));
+      return json({ parked: true, mode: 'low_power', groups: [{ title: '주행 정보', items: [{ label: '속도', value: '0 km/h' }] }] });
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+  await until(() => env.get('statusUpdated').textContent === '방금 확인', 'initial status');
+  env.get('pairing').hidden = true;
+  const rows = env.get('statusGroups').children;
+  assert.equal(rows.length, 1);
+  fail = true; env.get('refreshStatus').click();
+  await until(() => env.get('statusUpdated').textContent.includes('이전 값'), 'historical status marker');
+  assert.equal(env.get('statusGroups').children, rows, 'last known status rows remain visible');
+  assert.equal(env.get('statusGroups').classList.contains('is-historical'), true);
+  assert.match(env.get('modeTitle').textContent, /상태 확인 불가/);
+  unauthorized = true; env.get('refreshStatus').click();
+  await until(() => env.get('pairing').hidden === false, 'unpair response');
+  assert.equal(env.get('statusGroups').children[0].className, 'status-empty', 'true unpair clears retained status rows');
+}
+async function testFullscreenLensSwitchAndExit() {
+  const env = makeEnv((url) => {
+    if (url === '/api/status') return lowPowerStatus();
+    if (url === '/api/view') return json({ view: `view-${env.calls.filter((call) => call.url === '/api/view').length}` });
+    if (url.startsWith('/api/frame')) return image();
+    throw new Error(`unexpected ${url}`);
+  });
+  await until(() => env.get('statusUpdated').textContent === '방금 확인', 'initial status');
+  env.get('streamToggle').click();
+  await until(() => env.get('frame').hidden === false, 'first displayed frame');
+  env.get('fullscreenToggle').click();
+  await until(() => env.document.fullscreenElement === env.get('panel-live'), 'fullscreen entry');
+  assert.equal(env.get('fullscreenToggle').textContent, '전체 화면 종료');
+  env.cameras.find((button) => button.dataset.camera === 'wide').click();
+  await until(() => env.calls.filter((call) => call.url === '/api/view').length === 2, 'wide camera open');
+  const secondView = env.calls.filter((call) => call.url === '/api/view')[1];
+  assert.equal(JSON.parse(secondView.options.body).camera, 'wide');
+  assert.equal(env.document.fullscreenElement, env.get('panel-live'), 'lens switch keeps fullscreen active');
+  await until(() => env.get('frame').hidden === false, 'fresh wide frame');
+  assert.equal(env.get('frame').hidden, false, 'new camera produces a fresh frame');
+  env.get('fullscreenToggle').click();
+  await until(() => env.document.fullscreenElement === null, 'fullscreen exit');
+  assert.equal(env.get('fullscreenToggle').textContent, '전체 화면');
 }
 
 (async () => {
-  await testLowPowerFramesAndLostView();
-  await testTabChangeAbortsSlowFrame();
-  await testVisibilityChangeAbortsFrame();
-  await testFrameRequestTimeout();
-  console.log('PASS: low-power Park, frame warm-up and display, denied view, details tab, background tab, frame timeout.');
+  try {
+    await testLowPowerFramesAndLostView();
+    await testTransientFetchErrorClearsAndRetries();
+    await testTabChangeAbortsSlowFrame();
+    await testVisibilityChangeAbortsFrame();
+    await testFrameRequestTimeout();
+    await testStatusRowsRetainedAsHistoricalOnNetworkError();
+    await testFullscreenLensSwitchAndExit();
+    console.log('PASS: low-power Park, frame warm-up and display, denied view, details tab, background tab, frame timeout.');
+  } finally {
+    environments.forEach((env) => env.cleanup());
+  }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

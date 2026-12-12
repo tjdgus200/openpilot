@@ -72,6 +72,9 @@ class StatusReader:
     self._battery_factory = battery_factory
     self._identity_epoch = None
     self._identity = None
+    self._can_display_identity = None
+    self._can_display_cache = {}
+    self._vehicle_display_cache = {}
 
   def snapshot(self, details=False):
     with self._lock:
@@ -87,30 +90,41 @@ class StatusReader:
         cp = raw.get("car_params")
         # hardwared only asserts pv5ParkOffroad after current CarParams has
         # passed PV5 identity checks. carParams stops publishing when card exits.
+        boot_ns = raw.get("boot_ns", _boot_time_ns())
         if not (_is_pv5(cp) or (cp is None and deep_attested)):
-          return self._unavailable()
+          self._pause_battery()
+          if cp is not None or self._can_display_identity is None:
+            self._clear_can_display_cache()
+            return self._unavailable()
+          groups = _groups(None, None, self._vehicle_display_cache, now)
+          if details:
+            groups.append(_battery_group(None, None, boot_ns, cache=self._can_display_cache,
+                                         vehicle_cache=self._vehicle_display_cache))
+          return {"parked": False, "mode": "unavailable", "groups": groups}
+
+        self._can_display_identity = "KIA_PV5"
         car = _fresh(services, "carState", now, CAR_MAX_AGE_NS)
+        if car is not None and _get(car, "canValid") is True and _get(car, "canTimeout") is False:
+          self._remember_vehicle_fields(car, services["carState"]["log_mono_time"])
         control = _fresh(services, "carControl", now, STATE_MAX_AGE_NS)
         sd = _fresh(services, "selfdriveState", now, STATE_MAX_AGE_NS)
         pandas = _fresh_boot(services, "pandaStates", raw.get("boot_ns", _boot_time_ns()), DEVICE_MAX_AGE_NS)
         ignition = _any(pandas, lambda p: bool(_get(p, "ignitionLine", False) or _get(p, "ignitionCan", False)))
         parked = _park_admitted(device, car, control, sd, ignition)
-        if device is None and car is None:
-          return self._unavailable()
         mode = "unavailable"
         if parked:
           mode = "low_power" if deep_attested else "parked"
         elif device is not None and _get(device, "started", False) and car is not None and _enum(_get(car, "gearShifter")) in ("drive", "reverse", "neutral"):
           mode = "onroad"
+        groups = _groups(device, _fresh(services, "peripheralState", now, DEVICE_MAX_AGE_NS),
+                         self._vehicle_display_cache, now)
         if details and parked:
-          battery_group = self._battery_group(raw, car)
+          groups.append(self._battery_group(raw, None))
         else:
           self._pause_battery()
-          battery_group = None
-        groups = _groups(device, car, _fresh(services, "peripheralState", now, DEVICE_MAX_AGE_NS))
-        if battery_group is not None:
-          groups = [g for g in groups if g["title"] != "배터리·충전"]
-          groups.append(battery_group)
+          if details:
+            groups.append(_battery_group(None, None, boot_ns, cache=self._can_display_cache,
+                                         vehicle_cache=self._vehicle_display_cache))
         return {"parked": bool(parked), "mode": mode, "groups": groups}
       except Exception:
         return self._unavailable()
@@ -158,7 +172,8 @@ class StatusReader:
       source_now = raw.get("boot_ns", _boot_time_ns()) / 1e9
       packet = self._battery.parked_can(source_now, clock=lambda: _boot_time_ns() / 1e9)
       if not isinstance(packet, dict):
-        return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()))
+        return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()), cache=self._can_display_cache,
+                              vehicle_cache=self._vehicle_display_cache)
       sweeps = getattr(self._battery, "sweeps", None)
       def fresh_reading(name):
         sample = getattr(sweeps, name, None)
@@ -169,10 +184,12 @@ class StatusReader:
             return raw_value / 10.0, age
         return None, None
       return _battery_group(packet, car, raw.get("boot_ns", _boot_time_ns()),
-                            *fresh_reading("voltage_sample"), *fresh_reading("current_sample"))
+                            *fresh_reading("voltage_sample"), *fresh_reading("current_sample"),
+                            cache=self._can_display_cache, vehicle_cache=self._vehicle_display_cache)
     except Exception:
       self._pause_battery()
-      return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()))
+      return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()), cache=self._can_display_cache,
+                            vehicle_cache=self._vehicle_display_cache)
 
   def _pause_battery(self):
     # Keep at most one passive CAN subscription per StatusReader. Drop decoder
@@ -183,6 +200,38 @@ class StatusReader:
         self._battery.close(keep_can=True)
       except Exception:
         self._battery = None
+
+  def _clear_can_display_cache(self):
+    self._can_display_cache.clear()
+    self._vehicle_display_cache.clear()
+    self._can_display_identity = None
+
+  def _remember_vehicle_fields(self, car, now):
+    stamp = now / 1e9
+    speed = _number(_get(car, "vEgo"))
+    for name, value in (("gearShifter", _gear_ko(_get(car, "gearShifter"))),
+                        ("speed_kmh", _fmt(speed * 3.6, " km/h") if speed is not None else None),
+                        ("doorOpen", _bool_text(_get(car, "doorOpen"), "열림", "닫힘")),
+                        ("parkingBrake", _bool_text(_get(car, "parkingBrake"), "체결", "해제")),
+                        ("seatbeltUnlatched", _bool_text(_get(car, "seatbeltUnlatched"), "미착용", "착용"))):
+      previous = self._vehicle_display_cache.get(name)
+      if value is not None and value != "" and (previous is None or stamp >= previous[1]):
+        self._vehicle_display_cache[name] = (value, stamp)
+    tpms = _get(car, "tpms")
+    for wheel in ("fl", "fr", "rl", "rr"):
+      pressure = _number(_get(tpms, wheel)) if tpms is not None else None
+      # CarState's absent TPMS parser leaves cereal's numeric defaults at zero.
+      # Existing PV5 cluster rendering treats positive decoded values as psi.
+      if pressure is not None and pressure > 0:
+        key = f"tpms_{wheel}"
+        previous = self._vehicle_display_cache.get(key)
+        if previous is None or stamp >= previous[1]:
+          self._vehicle_display_cache[key] = (pressure, stamp)
+    charge_stamp = _number(_get(car, "pv5ChargeInputMonoTime"))
+    if charge_stamp is not None and charge_stamp > 0:
+      previous = self._vehicle_display_cache.get("charge_input_stamp")
+      if previous is None or charge_stamp >= previous[0]:
+        self._vehicle_display_cache["charge_input_stamp"] = (charge_stamp, stamp)
 
   def close(self):
     """Release owned sockets during service shutdown."""
@@ -206,6 +255,7 @@ class StatusReader:
         except Exception:
           pass
         self._battery = None
+      self._clear_can_display_cache()
 
 
 def _is_pv5(cp):
@@ -250,16 +300,32 @@ def _park_admitted(device, car, control, sd, ignition=False):
   return ignition and _live_park_witness(device, car, control, sd)
 
 
-def _groups(device, car, peripheral):
+def _groups(device, peripheral, vehicle_cache, now_ns):
   groups = []
+  now = now_ns / 1e9
+
   def add(title, **items):
     groups.append({"title": title, "items": [{"label": k, "value": v} for k, v in items.items()]})
-  if car is not None:
-    speed = _number(_get(car, "vEgo"))
-    add("차량", **{"속도": _fmt(speed * 3.6, " km/h") if speed is not None else None,
-                   "변속기": _gear_ko(_get(car, "gearShifter")),
-                   "문": _bool_text(_get(car, "doorOpen"), "열림", "닫힘"),
-                   "안전벨트": _bool_text(_get(car, "seatbeltUnlatched"), "미착용", "착용")})
+
+  def vehicle_row(label, key, suffix=""):
+    entry = vehicle_cache.get(key)
+    if entry is None or entry[1] > now:
+      return {"label": label, "value": None}
+    value, stamp = entry
+    age = now - stamp
+    if age > CAR_MAX_AGE_NS / 1e9:
+      label += f" (최근 값 · 차량 {age:.1f}초 전)"
+    return {"label": label, "value": f"{value:.0f}{suffix}" if suffix else value}
+
+  if vehicle_cache:
+    rows = [vehicle_row(label, key) for label, key in
+            (("속도", "speed_kmh"), ("변속기", "gearShifter"), ("운전석 문", "doorOpen"),
+             ("안전벨트", "seatbeltUnlatched"), ("주차 브레이크", "parkingBrake"))]
+    groups.append({"title": "차량", "items": rows})
+    tires = [vehicle_row(label, "tpms_" + wheel, " psi") for wheel, label in
+             (("fl", "앞 왼쪽"), ("fr", "앞 오른쪽"), ("rl", "뒤 왼쪽"), ("rr", "뒤 오른쪽"))]
+    if any(item["value"] is not None for item in tires):
+      groups.append({"title": "타이어 공기압", "items": tires})
   if peripheral is not None:
     add("차량 전원", **{"전압": _fmt(_get(peripheral, "voltage"), " mV"),
                        "전류": _fmt(_get(peripheral, "current"), " mA")})
@@ -354,40 +420,72 @@ def _packet_item(packet, name):
   return None
 
 
-def _aged_label(label, packet, name):
-  item = _packet_item(packet, name)
-  if item is None:
-    return label + " (수신 대기)", None
-  return f"{label} (CAN {item[1]:.1f}초 전)", item[0]
-
-
-def _battery_group(packet, car, now_boot_ns, voltage_v=None, voltage_age=None, current=None, current_age=None):
+def _battery_group(packet, car, now_boot_ns, voltage_v=None, voltage_age=None, current=None, current_age=None,
+                   cache=None, vehicle_cache=None):
+  cache = cache if isinstance(cache, dict) else {}
+  vehicle_cache = vehicle_cache if isinstance(vehicle_cache, dict) else {}
+  now_s = now_boot_ns / 1e9
+  def cached(name, value, age):
+    if value is not None and _number(value) is not None and _number(age) is not None and age >= 0:
+      stamp = now_s - age
+      previous = cache.get(name)
+      if previous is None or stamp >= previous[1]:
+        cache[name] = (value, stamp)
+    entry = cache.get(name)
+    if entry is None:
+      return None
+    held_value, stamp = entry
+    held_age = now_s - stamp
+    if held_age < 0:
+      cache.pop(name, None)
+      return None
+    return held_value, held_age
   entries = []
-  def add(label, name, suffix="", digits=1):
-    display_label, raw_value = _aged_label(label, packet, name)
+  def append_cached(label, name, suffix="", digits=1, raw_value=None, age=None):
+    item = cached(name, raw_value, age)
+    age_text = (f"최근 값 · CAN {item[1]:.1f}초 전" if item and item[1] > 1.5
+                else f"CAN {item[1]:.1f}초 전" if item else "수신 대기")
+    display_label, raw_value = f"{label} ({age_text})", item[0] if item else None
     entries.append({"label": display_label, "value": _fmt(raw_value, suffix, digits)})
+    return item
+  def add(label, name, suffix="", digits=1):
+    item = _packet_item(packet, name)
+    return append_cached(label, name, suffix, digits, *(item or (None, None)))
   add("배터리 잔량", "can_soc_235_percent", "%")
-  if _packet_item(packet, "can_soc_235_percent") is None:
+  secondary_soc = _packet_item(packet, "can_soc_2fa_percent")
+  secondary_soc = cached("can_soc_2fa_percent", *(secondary_soc or (None, None)))
+  if cached("can_soc_235_percent", None, None) is None or secondary_soc is not None:
     add("배터리 잔량 보조값", "can_soc_2fa_percent", "%")
-  entries.append({"label": f"배터리 전압 (CAN {voltage_age:.1f}초 전)" if voltage_v is not None else "배터리 전압 (수신 대기)",
-                  "value": _fmt(voltage_v, " V", 1)})
-  power = _packet_item(packet, "can_pack_power_kw")
-  entries.append({"label": f"팩 전력 (CAN {power[1]:.1f}초 전)" if power else "팩 전력 (수신 대기)",
-                  "value": _fmt(power[0], " kW", 2) if power else None})
-  entries.append({"label": f"팩 전류 (CAN {current_age:.1f}초 전)" if current is not None else "팩 전류 (수신 대기)",
-                  "value": _fmt(current, " A", 1)})
+  append_cached("배터리 전압", "pack_voltage_v", " V", 1, voltage_v, voltage_age)
+  power_raw = _packet_item(packet, "can_pack_power_kw")
+  append_cached("팩 전력", "can_pack_power_kw", " kW", 2, *(power_raw or (None, None)))
+  append_cached("팩 전류", "pack_current_a", " A", 1, current, current_age)
   add("최고 배터리 온도", "max_temp_c", " °C")
   add("최저 배터리 온도", "min_temp_c", " °C")
   add("냉각수 입구 온도", "coolant_inlet_c", " °C")
   add("배터리 히터 전력", "pack_heater_kw_est", " kW", 2)
-  stamp = _number(_get(car, "pv5ChargeInputMonoTime")) if car is not None else None
-  age = (now_boot_ns - stamp) / 1e9 if stamp is not None and stamp > 0 else None
-  charge_evidence = "입력 감지 중" if age is not None and 0 <= age < 0.5 else None
-  entries.append({"label": f"충전 입력 증거 (차량 {age:.1f}초 전)" if charge_evidence else "충전 입력 증거 (사용 불가)",
-                  "value": charge_evidence})
-  if isinstance(packet, dict):
-    entries.append({"label": "데이터 상태", "value": "수신 중" if any(_packet_item(packet, n) is not None for n in
-                      ("can_soc_235_percent", "can_pack_power_kw", "max_temp_c", "min_temp_c")) else "CAN 데이터 대기"})
-  else:
-    entries.append({"label": "데이터 상태", "value": "CAN 데이터 대기"})
+  add("냉각 컴프레서 원시값", "compressor_rpm_est", "", 0)
+  add("BMS 회생 한도", "can_regen_limit_kw", " kW", 2)
+  add("배터리 냉각수 B (위치 미확인)", "coolant_temp_b_c", " °C", 1)
+  cell_array = _packet_item(packet, "cell_voltages_v")
+  cells = cell_array[0] if cell_array is not None else None
+  valid_cells = isinstance(cells, (tuple, list)) and len(cells) == 108 and all(_number(v) is not None for v in cells)
+  highest, lowest = (max(cells), min(cells)) if valid_cells else (None, None)
+  delta = (highest - lowest) * 1000 if valid_cells else None
+  age = cell_array[1] if valid_cells else None
+  append_cached("셀 최고 전압", "max_cell_v", " V", 3, highest, age)
+  append_cached("셀 최저 전압", "min_cell_v", " V", 3, lowest, age)
+  append_cached("셀 전압차", "cell_delta_mv", " mV", 0, delta, age)
+  charge_stamp = _number(_get(car, "pv5ChargeInputMonoTime")) if car is not None else None
+  previous_charge = vehicle_cache.get("charge_input_stamp")
+  if charge_stamp is not None and charge_stamp > 0 and (previous_charge is None or charge_stamp >= previous_charge[0]):
+    vehicle_cache["charge_input_stamp"] = (charge_stamp, now_s)
+    previous_charge = vehicle_cache["charge_input_stamp"]
+  charge_age = (now_boot_ns - previous_charge[0]) / 1e9 if previous_charge is not None else None
+  charge_text = f"마지막 입력 증거 · 차량 {charge_age:.1f}초 전" if charge_age is not None and charge_age >= 0 else "수신 기록 없음"
+  entries.append({"label": "충전 입력 증거", "value": charge_text})
+  received = any(_packet_item(packet, name) is not None for name in cache)
+  state = "수신 중" if received or valid_cells or voltage_v is not None or current is not None else (
+    "최근 값 보관 중" if cache else "CAN 데이터 대기")
+  entries.append({"label": "데이터 상태", "value": state})
   return {"title": "배터리·충전", "items": entries}

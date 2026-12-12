@@ -83,13 +83,15 @@ class CameraReader:
     self._last_frame = {}
 
   def read(self, camera: str) -> bytes | None:
-    if camera not in ("road", "driver") or not camera_lease_active():
+    if camera not in ("road", "wide", "driver") or not camera_lease_active():
       return None
     try:
       from msgq.visionipc import VisionIpcClient, VisionStreamType
       import numpy as np
       from PIL import Image
-      stream = VisionStreamType.VISION_STREAM_ROAD if camera == "road" else VisionStreamType.VISION_STREAM_DRIVER
+      stream = {"road": VisionStreamType.VISION_STREAM_ROAD,
+                "wide": VisionStreamType.VISION_STREAM_WIDE_ROAD,
+                "driver": VisionStreamType.VISION_STREAM_DRIVER}[camera]
       client = self._clients.get(camera)
       if client is None:
         client = VisionIpcClient(self.vipc_name, stream, True)

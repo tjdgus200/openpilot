@@ -35,6 +35,7 @@
       </div>
       <div class="camera-switch" role="group" aria-label="카메라 선택">
         <button class="camera-button is-active" type="button" data-camera="road" aria-pressed="true">도로</button>
+        <button class="camera-button" type="button" data-camera="wide" aria-pressed="false">광각 전방</button>
         <button class="camera-button" type="button" data-camera="driver" aria-pressed="false">실내</button>
       </div>
       <div class="viewer" id="viewer" aria-label="카메라 영상">
@@ -47,6 +48,7 @@
         <div class="frame-badge" id="frameBadge" hidden><span></span> LIVE</div>
       </div>
       <div class="stream-status" id="streamStatus" role="status" aria-live="polite">영상 연결 전</div>
+      <button class="secondary-button" id="fullscreenToggle" type="button" aria-pressed="false">전체 화면</button>
       <button class="primary-button" id="streamToggle" type="button">영상 시작</button>
       <p class="privacy-note"><span aria-hidden="true">●</span> 영상은 저장하지 않으며 화면을 벗어나면 연결을 종료합니다.</p>
     </section>

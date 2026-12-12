@@ -15,19 +15,28 @@
     const node = $('connection'); node.className = `connection ${kind}`;
     $('connectionText').textContent = label;
   }
+  function clearStatusRows() {
+    const empty = document.createElement('div'); empty.className = 'status-empty'; empty.textContent = '표시할 차량 상태 정보가 없습니다.'; $('statusGroups').replaceChildren(empty);
+  }
   function setPairing(needed) {
     state.paired = !needed;
     $('pairing').hidden = !needed;
     document.querySelector('.tabs').hidden = needed;
     Object.values(panels).forEach((panel) => { panel.hidden = needed || panel.id !== `panel-${state.activeTab}`; });
-    if (needed) stopStream('연결 키를 확인해 주세요.');
+    if (needed) {
+      stopStream('연결 키를 확인해 주세요.'); clearStatusRows();
+      state.lastStatusAt = 0; state.statusParked = false;
+      $('statusUpdated').textContent = '확인 필요'; $('modeTitle').textContent = '연결 필요';
+      $('modeDescription').textContent = '연결 키를 입력해 차량 상태를 다시 확인하세요.'; $('modeCard').className = 'mode-card is-warning';
+    }
   }
   function clearFrame() {
     if (state.frameUrl) URL.revokeObjectURL(state.frameUrl);
     state.frameUrl = null;
     $('frame').removeAttribute('src'); $('frame').hidden = true; $('placeholder').hidden = false; $('frameBadge').hidden = true;
   }
-  function stopStream(message = '영상 연결 전') {
+  function stopStream(message = '영상 연결 전', exitFullscreen = true) {
+    if (exitFullscreen && document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
     state.generation = (state.generation || 0) + 1;
     if (state.openAbort) state.openAbort.abort();
     state.streaming = false;
@@ -99,7 +108,7 @@
         }
       } catch (error) {
         if ((error.name !== 'AbortError' || timedOut) && state.streaming && state.generation === generation) {
-          clearFrame(); $('streamStatus').textContent = '영상 연결이 끊겼습니다.'; $('viewerTitle').textContent = '영상 연결 끊김'; $('viewerMessage').textContent = '연결을 종료한 뒤 다시 시작해 주세요.'; stopStream('영상 연결이 끊겼습니다.'); return;
+          clearFrame(); $('streamStatus').textContent = '연결이 끊겼습니다. 다시 연결을 확인합니다.'; $('viewerTitle').textContent = '카메라 재연결 중'; $('viewerMessage').textContent = '새 화면을 기다리고 있습니다.';
         }
       } finally { clearTimeout(requestTimeout); if (state.frameAbort === controller) state.frameAbort = null; }
       if (state.streaming && state.generation === generation) nextFrame(333);
@@ -135,6 +144,7 @@
     });
     if (!count) { const empty = document.createElement('div'); empty.className = 'status-empty'; empty.textContent = '표시할 차량 상태 정보가 없습니다.'; root.append(empty); }
     $('statusUpdated').textContent = '방금 확인';
+    $('statusGroups').classList.remove('is-historical'); $('modeCard').classList.remove('is-historical');
     if (!state.streaming) setConnection('online', state.statusMode === 'unavailable' ? '차량 신호 확인 중' : '차량 연결됨');
   }
   async function refreshStatus() {
@@ -155,10 +165,10 @@
       state.lastStatusAt = 0; state.statusMode = 'unavailable';
       state.statusParked = false;
       $('modeTitle').textContent = '상태 확인 불가'; $('modeDescription').textContent = '연결이 끊겼거나 정보가 오래되었습니다.'; $('modeCard').className = 'mode-card is-error';
-      $('statusUpdated').textContent = '업데이트 안 됨';
-      const empty = document.createElement('div'); empty.className = 'status-empty'; empty.textContent = '연결이 끊겼거나 정보가 오래되었습니다. 차량 상태를 알 수 없습니다.'; $('statusGroups').replaceChildren(empty);
+      $('modeCard').classList.add('is-historical');
+      $('statusUpdated').textContent = '업데이트 안 됨 · 이전 값'; $('statusGroups').classList.add('is-historical');
       setConnection('offline', '연결 확인 필요');
-      if (state.streaming) stopStream('차량 상태 연결을 확인할 수 없습니다.');
+    if (state.streaming) stopStream('차량 상태 연결을 확인할 수 없습니다.');
     } finally { clearTimeout(timeout); if (state.statusAbort === controller) state.statusAbort = null; }
   }
   function selectTab(name) {
@@ -178,11 +188,24 @@
   }
   document.querySelectorAll('.camera-button').forEach((button) => button.addEventListener('click', () => {
     if (state.camera === button.dataset.camera) return;
-    if (state.streaming) stopStream('카메라가 변경되어 연결을 종료했습니다.');
+    const wasStreaming = state.streaming;
+    if (wasStreaming) stopStream('카메라를 전환하고 있습니다.', false);
     state.camera = button.dataset.camera;
     document.querySelectorAll('.camera-button').forEach((other) => { const active = other === button; other.classList.toggle('is-active', active); other.setAttribute('aria-pressed', String(active)); });
+    if (wasStreaming) startStream();
   }));
   $('streamToggle').addEventListener('click', () => state.streaming ? stopStream() : startStream());
+  $('fullscreenToggle').addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await $('panel-live').requestFullscreen();
+    } catch (_) { $('streamStatus').textContent = '전체 화면을 사용할 수 없습니다.'; }
+  });
+  document.addEventListener('fullscreenchange', () => {
+    const active = !!document.fullscreenElement;
+    $('fullscreenToggle').textContent = active ? '전체 화면 종료' : '전체 화면';
+    $('fullscreenToggle').setAttribute('aria-pressed', String(active));
+  });
   $('refreshStatus').addEventListener('click', refreshStatus);
   $('pairForm').addEventListener('submit', async (event) => {
     event.preventDefault(); const button = event.currentTarget.querySelector('button'); const key = $('pairKey').value;

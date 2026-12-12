@@ -60,6 +60,9 @@ import javax.net.ssl.X509TrustManager;
  * provisioned CA validates TLS and the platform's normal IP-SAN hostname check succeeds.
  */
 public final class HotspotClient {
+  public static final class RegistrationExpiredException extends IOException {
+    RegistrationExpiredException() { super("차량 등록이 만료되었거나 해제되었습니다. 다시 등록해 주세요."); }
+  }
   private static final String PREFS = "pv5_park_secure_v1";
   private static final String BLOB_KEY = "sealed";
   private static final String REGISTERED_MARKER = "registered";
@@ -341,6 +344,7 @@ public final class HotspotClient {
       Response response = request(host, "POST", "/api/mobile/session", json("refresh", saved.optString("refresh")), null, 2500);
       if (response.code != 200) {
         sessionCookie = null;
+        if (response.code == 401) throw new RegistrationExpiredException();
         throw httpError("차량 로그인", response.code);
       }
       String setCookie = response.setCookie;
@@ -364,7 +368,7 @@ public final class HotspotClient {
   }
 
   public String start(String camera) throws IOException {
-    if (!"road".equals(camera) && !"driver".equals(camera)) throw new IllegalArgumentException("camera must be road or driver");
+    if (!"road".equals(camera) && !"driver".equals(camera) && !"wide".equals(camera)) throw new IllegalArgumentException("camera must be road, wide, or driver");
     return withSession(() -> {
       Response r = request(currentHost(), "POST", "/api/view", json("camera", camera), sessionCookie, 2500);
       requireCode(r, 200, "카메라 시작");

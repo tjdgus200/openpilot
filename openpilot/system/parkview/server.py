@@ -243,7 +243,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
 
   async def start(req):
     lens = (await payload(req)).get("camera")
-    if lens not in ("road", "driver"):
+    if lens not in ("road", "wide", "driver"):
       raise web.HTTPBadRequest()
     viewer.detail_owner = None
     viewer.watch(store)

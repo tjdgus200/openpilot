@@ -20,7 +20,8 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
     monkeypatch.setattr(camera, "_LEASE_FILE", runtime / "camera.lease")
     ipc_name = f"park-http-{os.getpid()}"
     publisher = VisionIpcServer(ipc_name)
-    streams = {"driver": VisionStreamType.VISION_STREAM_DRIVER, "road": VisionStreamType.VISION_STREAM_ROAD}
+    streams = {"driver": VisionStreamType.VISION_STREAM_DRIVER, "road": VisionStreamType.VISION_STREAM_ROAD,
+               "wide": VisionStreamType.VISION_STREAM_WIDE_ROAD}
     for stream in streams.values():
       publisher.create_buffers(stream, 3, 32, 32)
     publisher.start_listener()
@@ -42,7 +43,7 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
       headers["Cookie"] = f"{server.COOKIE}={pair.cookies[server.COOKIE].value}"
       overview = await client.get("/api/status", headers=headers)
       assert (await overview.json())["mode"] == "low_power" and not camera.camera_lease_active()
-      for lens, luminance in (("road", 180), ("driver", 70)):
+      for lens, luminance in (("road", 180), ("driver", 70), ("wide", 120)):
         start = await client.post("/api/view", headers=headers, json={"camera": lens})
         token = (await start.json())["view"]
         path = "/api/frame?view=" + token
