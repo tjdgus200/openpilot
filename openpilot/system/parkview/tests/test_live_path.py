@@ -46,6 +46,7 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
       for lens, luminance in (("road", 180), ("driver", 70), ("wide", 120)):
         start = await client.post("/api/view", headers=headers, json={"camera": lens})
         token = (await start.json())["view"]
+        assert camera.camera_lease_lens() == lens
         path = "/api/frame?view=" + token
         assert (await client.get(path, headers=headers)).status == 204
         for n in range(1, 6):
@@ -61,6 +62,7 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
       parked = False
       assert (await client.get(path, headers=headers)).status == 409
       assert not camera.camera_lease_active()
+      assert camera.camera_lease_lens() is None
     finally:
       await client.close()
 

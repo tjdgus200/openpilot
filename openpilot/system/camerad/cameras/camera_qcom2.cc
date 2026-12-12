@@ -511,18 +511,23 @@ void CameraState::sendState(const ModelFovSnapshot &context) {
   pm->send(camera.cc.publish_name, msg);
 }
 
-void camerad_thread() {
-  // TODO: centralize enabled handling
-
+void camerad_thread(std::optional<VisionStreamType> park_stream) {
   VisionIpcServer v("camerad");
 
   // *** initial ISP init ***
   SpectraMaster m;
+  m.park_stream = park_stream;
   m.init();
 
   // *** per-cam init ***
   std::vector<std::unique_ptr<CameraState>> cams;
-  for (const auto &config : ALL_CAMERA_CONFIGS) {
+  for (auto config : ALL_CAMERA_CONFIGS) {
+    if (park_stream && config.stream_type != *park_stream) {
+      // Only the two front ports need their shared strobe pins configured.
+      if (config.stream_type == VISION_STREAM_DRIVER) continue;
+      config.enabled = false;
+    }
+    m.sync_camera_count += config.enabled;
     auto cam = std::make_unique<CameraState>(&m, config);
     cam->init(&v);
     cams.emplace_back(std::move(cam));

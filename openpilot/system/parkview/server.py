@@ -66,7 +66,7 @@ class Viewer:
     self.stop()
     if not self.snapshot()["parked"]:
       raise web.HTTPConflict()
-    if not self.renew():
+    if not self.renew(lens):
       raise web.HTTPServiceUnavailable()
     self.view = secrets.token_urlsafe(24)
     self.owner, self.lens = owner, lens
@@ -85,7 +85,7 @@ class Viewer:
     if self.clock() < self.next_frame:
       return None
     self.next_frame = self.clock() + 0.30
-    if not self.renew():
+    if not self.renew(self.lens):
       self.stop()
       raise web.HTTPServiceUnavailable()
     self.expires = self.clock() + camera.LEASE_SECONDS

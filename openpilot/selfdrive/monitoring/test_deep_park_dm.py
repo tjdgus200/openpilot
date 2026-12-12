@@ -10,8 +10,9 @@ from openpilot.common import pv5_parked_dashcam
 from openpilot.selfdrive.monitoring import dm2d
 
 
+@pytest.mark.parametrize("park_mode", ["telemetry", "offroad"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, enabled):
+def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, enabled, park_mode):
   class Done(Exception):
     pass
 
@@ -34,6 +35,10 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
         assert all(reference() is None for _, reference in socket_refs[:2])
       if self.tick == 4:
         self.wake_ns = self.now_ns
+      self['deviceState'].started = park_mode != "offroad" or self.tick > 3
+      self['deviceState'].pv5ParkOffroad = park_mode == "offroad" and self.tick < 3
+      self['deviceState'].pv5ParkWakePending = park_mode == "offroad" and self.tick == 3
+      self.logMonoTime['deviceState'] = self.now_ns
       pre_wake = 4 <= self.tick <= 5
       sensor_ns = self.wake_ns if pre_wake else self.now_ns
       self['carState'].steeringTouch.sampleMonoTime = sensor_ns
@@ -48,6 +53,8 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
   cs.steeringTouch.available = cs.steeringTouch.valid = True
   sm = Messages(carState=cs, selfdriveState=log.SelfdriveState.new_message(enabled=True),
                 driverStateV2=log.DriverStateV2.new_message(), radarState=log.RadarState.new_message())
+  sm['deviceState'] = log.DeviceState.new_message()
+  sm.valid = {'deviceState': True}
   sm.logMonoTime = {}
   sm.updated = {'carParams': False, 'radarState': False, 'driverStateV2': True}
   polls, socket_refs, drains, published = [], [], [], []
@@ -114,7 +121,7 @@ def test_deep_park_quiesces_dm_and_rejects_parked_inputs_on_wake(monkeypatch, en
   monkeypatch.setattr(dm2d, 'time', SimpleNamespace(monotonic=lambda: sm.now_ns / 1e9,
                                                   monotonic_ns=lambda: sm.now_ns))
   monkeypatch.setattr(pv5_parked_dashcam, 'supported', lambda _: True)
-  monkeypatch.setattr(pv5_parked_dashcam, 'telemetry_only_requested', lambda *_: sm.tick <= 3)
+  monkeypatch.setattr(pv5_parked_dashcam, 'telemetry_only_requested', lambda *_: park_mode == 'telemetry' and sm.tick <= 3)
   monkeypatch.setattr(pv5_parked_dashcam, 'monitoring_pause_allowed', lambda *_: False)
   monkeypatch.setattr(dm2d.messaging, 'SubMaster', lambda *_, **__: sm)
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda _: SimpleNamespace(send=publish), raising=False)

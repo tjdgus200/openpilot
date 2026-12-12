@@ -404,7 +404,7 @@ def test_ten_degree_clipping_keeps_existing_meter_fallback(native, selection):
 
 def test_camera_owner_keeps_ipc_and_disk_reads_out_of_frame_delivery():
   source = (ROOT / 'system/camerad/cameras/camera_qcom2.cc').read_text(encoding='utf-8')
-  delivery = source.split('void CameraState::sendState(', 1)[1].split('void camerad_thread()', 1)[0]
+  delivery = source.split('void CameraState::sendState(', 1)[1].split('void camerad_thread(', 1)[0]
   frame_loop = source.split('ModelFovWorker fov_worker(', 1)[1]
   assert 'params.get' not in delivery and 'sm->update' not in delivery
   assert 'fov_worker.latest()' in frame_loop and 'context.update(' not in frame_loop

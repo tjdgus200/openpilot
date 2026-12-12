@@ -44,6 +44,7 @@ class Source:
     self.reads = []
     self.status_count = 0
     self.leases = 0
+    self.lease_lenses = []
     self.cleared = 0
     self.now = 10.
     self.move_in_capture = False
@@ -61,8 +62,9 @@ class Source:
   def close(self):
     pass
 
-  def renew(self):
+  def renew(self, lens):
     self.leases += 1
+    self.lease_lenses.append(lens)
     return True
 
   def clear(self):
@@ -108,9 +110,11 @@ def test_pairing_and_api(tmp_path):
       for cam in ("driver", "road", "wide"):
         response = await http.post("/api/view", headers=headers, json={"camera": cam})
         assert response.status == 200
+        assert source.lease_lenses[-1] == cam
         token = (await response.json())["view"]
         assert (await http.get("/api/frame?view=wrong", headers=headers)).status == 409
         frame = await http.get("/api/frame", params={"view": token}, headers=headers)
+        assert source.lease_lenses[-1] == cam
         assert frame.content_type == "image/jpeg" and await frame.read() == b"fixture-jpeg"
         assert frame.headers["Cache-Control"] == "no-store" and source.reads[-1] == cam
         assert (await http.get("/api/frame", params={"view": token}, headers=headers)).status == 204

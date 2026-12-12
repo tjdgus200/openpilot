@@ -24,7 +24,7 @@ from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
 from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
-from openpilot.system.parkview.camera import camera_lease_active
+from openpilot.system.parkview.camera import camera_lease_lens
 from openpilot.system.manager.process import PythonProcess, ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.manager.update_status import UpdateStatus
@@ -171,17 +171,41 @@ def clear_ignition_on_params(params: Params) -> None:
   params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
 
 
-def park_camera_admitted(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lease_active):
+def park_camera_admitted(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
   fresh = device_valid and 0 <= now_ns - device_log_ns < 1_500_000_000
   return (not started and fresh and device.pv5ParkOffroad and not device.pv5ParkWakePending
-          and not telemetry_only and lease_active)
+          and not telemetry_only and lens in ('road', 'wide', 'driver'))
 
 
-def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_admitted):
-  """Apply a manager-local camerad exception while retaining normal manager gates."""
+def _park_camera_cmdline(lens):
+  if lens is None:
+    return ['./camerad']
+  if lens not in ('road', 'wide', 'driver'):
+    raise ValueError(f'invalid Park View camera lens: {lens!r}')
+  return ['./camerad', '--park-view', lens]
+
+
+def _reconcile_park_camera_profile(lens):
+  """Switch camerad profiles only after the previous child has exited."""
+  process = managed_processes['camerad']
+  cmdline = _park_camera_cmdline(lens)
+  if process.cmdline == cmdline:
+    return
+
+  if process.proc is not None:
+    process.stop(block=False)
+  # Set argv immediately after requesting shutdown. If the old child exits
+  # between this point and ensure_running's reap, the replacement must still
+  # use the selected profile. NativeProcess.start will not overlap a live child.
+  process.cmdline = cmdline
+
+
+def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None):
+  """Apply one selected camera profile while retaining normal manager gates."""
+  _reconcile_park_camera_profile(park_camera_lens)
   return ensure_running(managed_processes.values(), started, params=params, CP=CP, not_run=not_run,
                         retain_running=retain_running,
-                        extra_running=('camerad',) if park_camera_admitted else ())
+                        extra_running=('camerad',) if park_camera_lens is not None else ())
 
 
 def read_rss_kb(pid: int) -> int:
@@ -242,8 +266,10 @@ def manager_thread(update_status: UpdateStatus) -> None:
     started = sm['deviceState'].started
     device = sm['deviceState']
     parked_offroad = not started and (device.pv5ParkOffroad or device.pv5ParkWakePending)
-    park_camera_allowed = park_camera_admitted(device, sm.valid['deviceState'], sm.logMonoTime['deviceState'],
-                                               now_ns, started, telemetry_only, parked_offroad and camera_lease_active())
+    requested_camera_lens = camera_lease_lens() if parked_offroad else None
+    park_camera_lens = requested_camera_lens if park_camera_admitted(
+      device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns, started, telemetry_only,
+      requested_camera_lens) else None
     entering_park_offroad = parked_offroad and started_prev
 
     if started and not started_prev:
@@ -268,7 +294,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     if parked_offroad:
       # Ignition is still on. Keep optional driving/media tasks and unattended
       # updates stopped. The existing driver monitor retains its lockout state.
-      park_stop = [name for name in PARK_TELEMETRY_STOP if name != 'camerad' or not park_camera_allowed]
+      park_stop = [name for name in PARK_TELEMETRY_STOP if name != 'camerad' or park_camera_lens is None]
       not_run = [*not_run, *park_stop, 'updated', 'pv5_basemap_install']
       if entering_park_offroad:
         for process in managed_processes.values():
@@ -283,7 +309,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
             process.spawn_on_next_start()
     # The local exception still respects p.enabled and not_run (including BLOCK).
     desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
-                                              ('dmonitoringd',) if parked_offroad else (), park_camera_allowed)
+                                              ('dmonitoringd',) if parked_offroad else (), park_camera_lens)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)

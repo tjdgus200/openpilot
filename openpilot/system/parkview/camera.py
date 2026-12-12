@@ -28,8 +28,10 @@ def _private_dir(create: bool = False) -> bool:
     return False
 
 
-def renew_camera_lease() -> bool:
-  """Renew the private local lease for three seconds; called by authenticated server only."""
+def renew_camera_lease(lens: str) -> bool:
+  """Renew the private local lease for one selected lens; authenticated server only."""
+  if lens not in ("road", "wide", "driver"):
+    return False
   if not _private_dir(create=True):
     return False
   deadline = time.monotonic_ns() + int(LEASE_SECONDS * 1e9)
@@ -37,7 +39,7 @@ def renew_camera_lease() -> bool:
   try:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w") as f:
-      f.write(str(deadline))
+      f.write(f"{lens} {deadline}")
       f.flush()
       os.fsync(f.fileno())
     os.replace(tmp, _LEASE_FILE)
@@ -58,18 +60,28 @@ def clear_camera_lease() -> None:
       pass
 
 
-def camera_lease_active(now_ns: int | None = None) -> bool:
+def camera_lease_lens(now_ns: int | None = None) -> str | None:
+  """Return the selected lens only for a well-formed, fresh private lease."""
   if not _private_dir():
-    return False
+    return None
   try:
     st = _LEASE_FILE.lstat()
     if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
-      return False
-    deadline = int(_LEASE_FILE.read_text().strip())
+      return None
+    fields = _LEASE_FILE.read_text().split()
+    if (len(fields) != 2 or fields[0] not in ("road", "wide", "driver") or
+        not fields[1].isascii() or not fields[1].isdigit()):
+      return None
+    lens, deadline_text = fields
+    deadline = int(deadline_text)
     now_ns = time.monotonic_ns() if now_ns is None else now_ns
-    return now_ns < deadline <= now_ns + int(LEASE_SECONDS * 1e9)
-  except (OSError, ValueError):
-    return False
+    return lens if now_ns < deadline <= now_ns + int(LEASE_SECONDS * 1e9) else None
+  except (OSError, UnicodeError, ValueError):
+    return None
+
+
+def camera_lease_active(now_ns: int | None = None) -> bool:
+  return camera_lease_lens(now_ns) is not None
 
 
 class CameraReader:
@@ -83,7 +95,7 @@ class CameraReader:
     self._last_frame = {}
 
   def read(self, camera: str) -> bytes | None:
-    if camera not in ("road", "wide", "driver") or not camera_lease_active():
+    if camera not in ("road", "wide", "driver") or camera_lease_lens() != camera:
       return None
     try:
       from msgq.visionipc import VisionIpcClient, VisionStreamType
