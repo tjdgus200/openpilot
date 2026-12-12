@@ -1,7 +1,7 @@
 """StatusReader tests use capnp-like objects (not just plain dictionaries)."""
 from types import SimpleNamespace
 
-from openpilot.system.parkview.status import StatusReader
+from openpilot.system.parkview.status import StatusReader, _climate_group
 
 
 NOW = 10_000_000_000
@@ -46,6 +46,16 @@ def base(*, deep=False, wake=False, gear="park", speed=0.0, car=True, cp=True, d
 
 def reader(data):
   return StatusReader(lambda: data, clock_ns=lambda: NOW)
+
+
+def test_climate_boolean_mapping_accepts_bool_and_binary_codes_only():
+  values = {row["label"].split(" (", 1)[0]: row["value"] for row in
+            _climate_group({"pv5_hvac_on": (1, BOOT / 1e9),
+                            "pv5_compressor_running_candidate": (True, BOOT / 1e9),
+                            "pv5_recirc_code": (3, BOOT / 1e9)}, BOOT)["items"]}
+  assert values["실내 공조 상태 추정"] == "켜짐"
+  assert values["압축기 운전 상태 추정"] == "가동"
+  assert values["공기 유입 모드 추정"] is None
 
 
 def test_realistic_deep_park_needs_no_running_stack_or_carparams_stream():
@@ -116,7 +126,13 @@ class FakeBatteryPublisher:
   def parked_can(self, now, *, clock, include_climate=False):
     assert include_climate
     self.climate_samples = {"pv5_hvac_on": (0, now - 0.1), "pv5_blower_stage": (0, now - 0.1),
-                            "pv5_ambient_c": (5.5, now - 0.1), "pv5_blower_load_index": (0, now - 0.1)}
+                            "pv5_ambient_c": (5.5, now - 0.1), "pv5_blower_load_index": (0, now - 0.1),
+                            "pv5_blower_target_count": (512, now - 0.1),
+                            "pv5_blower_actual_count": (508, now - 0.1),
+                            "pv5_climate_controller_voltage_v": (12.4, now - 0.1),
+                            "pv5_compressor_running_candidate": (False, now - 0.1),
+                            "pv5_cabin_temp_primary_c": (21.5, now - 0.1),
+                            "pv5_recirc_code": (1, now - 0.1)}
     self.calls += 1
     return {"sampled_at": now,
             "can_estimates": {"can_soc_235_percent": {"value": 72.5, "age_s": 0.2},
@@ -167,6 +183,12 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   assert thermal["송풍 단계 추정"] == "0단"
   assert thermal["송풍기 부하 지표 추정"] == "0"
   assert thermal["외기 온도 추정"] == "5.5 °C"
+  assert thermal["송풍 목표 원시 카운트"] == "512"
+  assert thermal["송풍 실제 원시 카운트"] == "508"
+  assert thermal["공조 제어기 전압 추정"] == "12.4 V"
+  assert thermal["압축기 운전 상태 추정"] == "정지"
+  assert thermal["실내 온도 추정"] == "21.5 °C"
+  assert thermal["공기 유입 모드 추정"] == "내기 순환"
   assert thermal["실내 공조 소비전력"] == "PV5 신호 미확인"
   assert instances[0].calls == 1
   data["services"]["carState"] = event(SimpleNamespace(gearShifter="drive", vEgo=1.0, vEgoRaw=1.0,

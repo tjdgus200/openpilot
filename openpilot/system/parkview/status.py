@@ -374,6 +374,14 @@ def _bool_text(value, yes, no):
   return yes if value is True else no if value is False else None
 
 
+def _binary_state(value, yes, no):
+  if value is True or (type(value) is int and value == 1):
+    return yes
+  if value is False or (type(value) is int and value == 0):
+    return no
+  return None
+
+
 def _gear_ko(value):
   return {"park": "주차", "drive": "주행", "reverse": "후진", "neutral": "중립"}.get(_enum(value))
 
@@ -528,6 +536,12 @@ def _climate_group(cache, now_boot_ns):
     ("송풍 단계 추정", "pv5_blower_stage", "단", 0),
     ("송풍기 부하 지표 추정", "pv5_blower_load_index", "", 0),
     ("외기 온도 추정", "pv5_ambient_c", " °C", 1),
+    ("실내 온도 추정", "pv5_cabin_temp_primary_c", " °C", 1),
+    ("공기 유입 모드 추정", "pv5_recirc_code", "", 0),
+    ("송풍 목표 원시 카운트", "pv5_blower_target_count", "", 0),
+    ("송풍 실제 원시 카운트", "pv5_blower_actual_count", "", 0),
+    ("공조 제어기 전압 추정", "pv5_climate_controller_voltage_v", " V", 1),
+    ("압축기 운전 상태 추정", "pv5_compressor_running_candidate", "", 0),
     ("배터리 히터 전력", "pack_heater_kw_est", " kW", 2),
     ("배터리 냉각수 In", "coolant_inlet_c", " °C", 0),
     ("배터리 냉각수 Out", "coolant_temp_b_c", " °C", 0),
@@ -540,7 +554,13 @@ def _climate_group(cache, now_boot_ns):
     value = None
     if age >= 0:
       raw = entry[0]
-      value = {0: "꺼짐", 1: "켜짐"}.get(raw) if key == "pv5_hvac_on" else _fmt(raw, suffix, digits)
+      if key in ("pv5_hvac_on", "pv5_compressor_running_candidate"):
+        value = _binary_state(raw, "가동" if key == "pv5_compressor_running_candidate" else "켜짐",
+                              "정지" if key == "pv5_compressor_running_candidate" else "꺼짐")
+      elif key == "pv5_recirc_code":
+        value = {1: "내기 순환", 2: "외기 유입"}.get(raw)
+      else:
+        value = _fmt(raw, suffix, digits)
       label += f" (최근 값 · CAN {age:.1f}초 전)" if age > 1.5 else f" (CAN {age:.1f}초 전)"
     else:
       label += " (수신 대기)"

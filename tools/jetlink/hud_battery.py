@@ -34,6 +34,9 @@ CELL_ADDRESS = 0x215
 PACK_VOLTAGE_SOC_ADDRESS = 0x235
 COMPRESSOR_ADDRESS = 0x145
 CLIMATE_DISPLAY_ADDRESS = 0x31A
+CLIMATE_STATUS_ADDRESS = 0x382
+CABIN_CLIMATE_ADDRESS = 0x1B0
+CLIMATE_BROADCASTS = frozenset((COMPRESSOR_ADDRESS, CLIMATE_DISPLAY_ADDRESS, CLIMATE_STATUS_ADDRESS, CABIN_CLIMATE_ADDRESS))
 PACK_HEATER_ADDRESS = 0x25A
 DRIVE_COOLING_ADDRESS = 0x15D
 DRIVE_COOLING_CRC_ADDRESS = DRIVE_COOLING_ADDRESS.to_bytes(2, 'little')
@@ -287,7 +290,7 @@ class BatterySweeps:
             if index >= 512:
                 break
             address = frame.address
-            battery_frame = address in self.broadcasts or (self.climate_enabled and address == CLIMATE_DISPLAY_ADDRESS)
+            battery_frame = address in self.broadcasts or (self.climate_enabled and address in CLIMATE_BROADCASTS)
             stop_frame = listen_stop and address in STOP_ADDRESSES
             if not (battery_frame or stop_frame) or frame.src != 0:
                 continue
@@ -300,7 +303,7 @@ class BatterySweeps:
                 self._feed_scalar_frame(address, data, stamp)
 
     def _feed_scalar_frame(self, address, data, stamp):
-        if address in (COMPRESSOR_ADDRESS, CLIMATE_DISPLAY_ADDRESS) and self.climate_enabled:
+        if self.climate_enabled and address in CLIMATE_BROADCASTS:
             self._feed_climate_frame(address, data, stamp)
         if address == DRIVE_COOLING_ADDRESS:
             # Bus 0, 10 Hz, unsigned little-endian. Reject unexpected bits
@@ -382,6 +385,10 @@ class BatterySweeps:
 
     @staticmethod
     def _valid_atlas_crc(address, data):
+        if address == CLIMATE_STATUS_ADDRESS:
+            return (len(data) == 8
+                    and int.from_bytes(data[:2], 'little')
+                    == (crc_hqx(data[2:] + address.to_bytes(2, 'little'), 0) ^ 0x5F29))
         return (len(data) == 32
                 and int.from_bytes(data[:2], 'little')
                 == (crc_hqx(data[2:] + address.to_bytes(2, 'little'), 0) ^ 0x9F5B))
@@ -389,7 +396,13 @@ class BatterySweeps:
     def _feed_climate_frame(self, address, data, stamp):
         if not self._valid_atlas_crc(address, data):
             return
-        if address == COMPRESSOR_ADDRESS:
+        if address == CLIMATE_STATUS_ADDRESS:
+            # 0x382 bits 50..51; 1=recirculation, 2=fresh-air. Require the
+            # documented 8-byte E2E checksum before updating the status.
+            code = (data[6] >> 2) & 0x03
+            if code in (1, 2):
+                self.climate_samples['pv5_recirc_code'] = (code, stamp)
+        elif address == COMPRESSOR_ADDRESS:
             # Atlas candidate, corroborated by 0x383 off-state and 0x31A
             # blower stage. Retain only the two observed byte values.
             raw = data[5]
@@ -401,10 +414,28 @@ class BatterySweeps:
             ambient_raw = data[21]
             if ambient_raw != 0xFF:
                 self.climate_samples['pv5_ambient_c'] = (ambient_raw * 0.5 - 40.0, stamp)
+            self.climate_samples['pv5_compressor_running_candidate'] = (bool(data[8] & 0x01), stamp)
+        elif address == CABIN_CLIMATE_ADDRESS:
+            # Primary cabin temperature candidate; use this single source
+            # rather than switching silently to the offset 0x31A copy.
+            raw = data[21]
+            if raw != 0xFF:
+                self.climate_samples['pv5_cabin_temp_primary_c'] = (raw * 0.5 - 40.0, stamp)
         elif address == CLIMATE_DISPLAY_ADDRESS:
-            raw = data[21] & 0x0F
-            if raw <= 13:
-                self.climate_samples['pv5_blower_load_index'] = (raw, stamp)
+            load_index = data[21] & 0x0F
+            if load_index <= 13:
+                self.climate_samples['pv5_blower_load_index'] = (load_index, stamp)
+            target = int.from_bytes(data[16:18], 'little')
+            actual = int.from_bytes(data[18:20], 'little')
+            if target != 0xFFFF:
+                self.climate_samples['pv5_blower_target_count'] = (target, stamp)
+            if actual != 0xFFFF:
+                self.climate_samples['pv5_blower_actual_count'] = (actual, stamp)
+            # Published atlas maps byte 20 independently; byte 21 contains
+            # the separate blower load nibble and is not part of voltage.
+            voltage_raw = data[20]
+            if voltage_raw not in (0, 0xFF):
+                self.climate_samples['pv5_climate_controller_voltage_v'] = (voltage_raw / 10.0, stamp)
 
     def fresh_climate_samples(self, now):
         """Return opt-in samples that have not exceeded their source cadence."""

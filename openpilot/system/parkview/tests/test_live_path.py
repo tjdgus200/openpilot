@@ -91,14 +91,22 @@ def test_parked_phone_status_decodes_climate_and_holds_it_after_park_exit():
   from openpilot.system.parkview.tests.test_status import BOOT, base, event
 
   def frame(address, payload):
-    payload[:2] = (crc_hqx(payload[2:] + address.to_bytes(2, "little"), 0) ^ 0x9F5B).to_bytes(2, "little")
+    xor = 0x5F29 if address == 0x382 else 0x9F5B
+    payload[:2] = (crc_hqx(payload[2:] + address.to_bytes(2, "little"), 0) ^ xor).to_bytes(2, "little")
     return NS(src=0, address=address, dat=bytes(payload))
 
   raw = base()
   hvac, blower = bytearray(32), bytearray(32)
   hvac[5], hvac[21], hvac[27] = 133, 96, 3 << 2
   blower[21] = 5
-  frames = [frame(0x145, hvac), frame(0x31A, blower)]
+  blower[16:18] = (1544).to_bytes(2, "little")
+  blower[18:20] = (1538).to_bytes(2, "little")
+  blower[20] = 124
+  cabin = bytearray(32)
+  cabin[21] = 131
+  recirc = bytearray(8)
+  recirc[6] = 2 << 2
+  frames = [frame(0x145, hvac), frame(0x31A, blower), frame(0x1B0, cabin), frame(0x382, recirc)]
   src = status._new_battery_publisher()
   events = iter([NS(valid=True, logMonoTime=BOOT, can=frames)])
   src._can_connection = (NS(recv_one_or_none=lambda sock: next(events, None)), object())
@@ -113,6 +121,11 @@ def test_parked_phone_status_decodes_climate_and_holds_it_after_park_exit():
   assert item(first, "송풍 단계 추정")["value"] == "3단"
   assert item(first, "송풍기 부하 지표 추정")["value"] == "5"
   assert item(first, "외기 온도 추정")["value"] == "8.0 °C"
+  assert item(first, "실내 온도 추정")["value"] == "25.5 °C"
+  assert item(first, "공기 유입 모드 추정")["value"] == "외기 유입"
+  assert item(first, "송풍 목표 원시 카운트")["value"] == "1544"
+  assert item(first, "송풍 실제 원시 카운트")["value"] == "1538"
+  assert item(first, "공조 제어기 전압 추정")["value"] == "12.4 V"
   raw["services"]["carState"] = event(NS(gearShifter="drive"))
   raw["boot_ns"] += 90_000_000_000
   exited = reader.snapshot(details=True)

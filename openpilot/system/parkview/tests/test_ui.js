@@ -190,6 +190,12 @@ async function testThermalTelemetryPresentation() {
       { label: '배터리 냉각수 In', value: '0.0 °C' },
       { label: '배터리 냉각수 Out', value: null },
       { label: '실내 공조 상태 추정', value: '꺼짐' },
+      { label: '실내 온도 추정', value: '21.5 °C' },
+      { label: '공기 유입 모드 추정', value: '내기 순환' },
+      { label: '송풍 목표 원시 카운트', value: '512' },
+      { label: '송풍 실제 원시 카운트', value: '508' },
+      { label: '공조 제어기 전압 추정', value: '12.4 V' },
+      { label: '압축기 운전 상태 추정', value: '가동' },
       { label: '실내 공조 소비전력', value: 'PV5 신호 미확인' }
     ] }
   ] }) : Promise.reject(new Error(`unexpected ${url}`)));
@@ -200,6 +206,12 @@ async function testThermalTelemetryPresentation() {
     ['배터리 냉각수 In', '0.0 °C'],
     ['배터리 냉각수 Out', '알 수 없음'],
     ['실내 공조 상태 추정', '꺼짐'],
+    ['실내 온도 추정', '21.5 °C'],
+    ['공기 유입 모드 추정', '내기 순환'],
+    ['송풍 목표 원시 카운트', '512'],
+    ['송풍 실제 원시 카운트', '508'],
+    ['공조 제어기 전압 추정', '12.4 V'],
+    ['압축기 운전 상태 추정', '가동'],
     ['실내 공조 소비전력', 'PV5 신호 미확인']
   ], 'zero remains distinct from unavailable telemetry');
 }
