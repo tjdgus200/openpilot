@@ -11,6 +11,7 @@ PARK_TELEMETRY_STOP = frozenset({
 })
 PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
 _DEVICE_FRESH_NS = 1_500_000_000
+_RECOVERY_STABLE_NS = 5_000_000_000
 
 
 def _parked_panda_ready(sm, boot_ns):
@@ -32,6 +33,7 @@ class ParkTelemetry:
     self._qualification_started_ns = 0
     self._last_ns = self._last_boot_ns = self._session = 0
     self._stamps = ()
+    self._park_reentry = False
 
   def update(self, sm, params, now_ns, boot_ns=None):
     self.watching = False
@@ -39,17 +41,56 @@ class ParkTelemetry:
     device = sm['deviceState']
     session = device.startedMonoTime
     device_age = now_ns - sm.logMonoTime['deviceState']
-    if (not device.started or not sm.valid['deviceState'] or not 0 < session <= sm.logMonoTime['deviceState']
-        or not 0 <= device_age < _DEVICE_FRESH_NS
-        or not sm.valid['carParams'] or cp.brand != 'hyundai' or not dashcam.supported_for(cp)
-        or not params.get_bool(dashcam.TELEMETRY_ONLY_PARAM) or not dashcam.setting_enabled(params)):
+    device_fresh = (sm.valid['deviceState'] and 0 < sm.logMonoTime['deviceState'] <= now_ns
+                    and 0 <= device_age < _DEVICE_FRESH_NS)
+    supported = (device_fresh and sm.valid['carParams'] and cp.brand == 'hyundai' and dashcam.supported_for(cp))
+    if not supported:
       return self._reset()
+    telemetry_opt_in = (params.get_bool(dashcam.TELEMETRY_ONLY_PARAM) and dashcam.setting_enabled(params))
+    if not telemetry_opt_in:
+      self._park_reentry = False
+      return self._reset()
+
+    # hardwared derives startedMonoTime from started_ts, resets it offroad,
+    # and assigns a new monotonic epoch on each start. Carry a recovery latch
+    # across its explicit deep-Park/wake markers instead of treating that
+    # epoch change as proof that the parked fault episode ended.
+    deep_park = bool(getattr(device, 'pv5ParkOffroad', False) or getattr(device, 'pv5ParkWakePending', False))
+    if deep_park:
+      self._park_reentry = True
+    started_stamp_ok = ((device.started and 0 < session <= sm.logMonoTime['deviceState'])
+                        or (not device.started and session == 0))
+    if not started_stamp_ok:
+      return self._reset()
+
+    if not device.started:
+      if not deep_park and self._park_reentry:
+        if boot_ns is None:
+          boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+        panda_fresh = dashcam.fresh(sm.valid['pandaStates'], sm.logMonoTime['pandaStates'], boot_ns)
+        ignition_off = (panda_fresh and len(sm['pandaStates']) > 0
+                        and not any(p.ignitionLine or p.ignitionCan for p in sm['pandaStates']))
+        if ignition_off:
+          self._park_reentry = False
+      return self._reset()
+
+    if boot_ns is None:
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+
+    # CarState is inspected only after the vehicle, setting, and DeviceState
+    # admission above. Clear parked-fault evidence on a fresh, valid CAN
+    # observation of a real non-Park gear, never on unknown/stale CAN state.
+    car = sm['carState']
+    gear = str(car.gearShifter)
+    car_fresh = dashcam.fresh(sm.valid['carState'], sm.logMonoTime['carState'], now_ns)
+    valid_nonpark = (car_fresh and sm.logMonoTime['carState'] > session and car.canValid and not car.canTimeout
+                     and gear in ('drive', 'reverse', 'neutral'))
+    if valid_nonpark:
+      self._park_reentry = False
 
     state = sm['selfdriveState']
     self.watching = self.active or (state.parkedDashcamRequested
                                     and dashcam.fresh(sm.valid['selfdriveState'], sm.logMonoTime['selfdriveState'], now_ns))
-    if boot_ns is None:
-      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
     if (not _parked_panda_ready(sm, boot_ns)
         or any(sm.logMonoTime[k] <= session for k in ('carState', 'carControl', 'selfdriveState'))
         or not dashcam.recording_requested(sm, now_ns) or not dashcam.telemetry_stationary(sm['carState'])
@@ -76,7 +117,11 @@ class ParkTelemetry:
       return False
     if not continuous:
       return False
+    if self._park_reentry:
+      if now_ns - self._qualification_started_ns < _RECOVERY_STABLE_NS:
+        return False
     self.active = True
+    self._park_reentry = True
     return self.active
 
   def _continuous(self, sm, now_ns, boot_ns, session, services):

@@ -217,6 +217,8 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
         'UNREGISTERED_DONGLE_ID': 'fake', 'messaging': messaging,
         'XiaogeStartupGate': lambda: SimpleNamespace(update=lambda *_: False),
         'ParkTelemetry': lambda: SimpleNamespace(active=False, watching=False, update=lambda *_: False),
+        # Manager now owns a park-camera retry gate; no park lease is admitted here.
+        'ParkCameraRetryGate': lambda: SimpleNamespace(defer=lambda *_: False),
         'write_onroad_params': lambda *_: None, 'managed_processes': {'owned': p},
         'park_camera_admitted': lambda *_: False,
         'ensure_running_with_park_camera': lambda *_args, **_kwargs: [p] if wanted else [],

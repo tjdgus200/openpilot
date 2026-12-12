@@ -208,6 +208,35 @@ def _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_came
   return not_run
 
 
+PARK_CAMERA_RETRY_COOLDOWN_NS = 30_000_000_000
+PARK_CAMERA_MEMORY_LIMIT_PERCENT = 90
+
+
+def park_camera_memory_pressured(device, device_valid, device_log_ns, now_ns):
+  """Use only the already-admitted fresh DeviceState sample for parked starts."""
+  return (_park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+          and device.memoryUsagePercent > PARK_CAMERA_MEMORY_LIMIT_PERCENT)
+
+
+class ParkCameraRetryGate:
+  """Throttle only unexpected camera exits during an admitted parked camera lease."""
+  def __init__(self, cooldown_ns=PARK_CAMERA_RETRY_COOLDOWN_NS):
+    self.cooldown_ns = cooldown_ns
+    self._retry_after_ns = 0
+
+  def defer(self, process, now_ns):
+    proc = process.proc
+    if proc is not None:
+      if not process.shutting_down and proc.exitcode is not None:
+        # ensure_running reaps this exited child in the same supervision tick.
+        self._retry_after_ns = now_ns + self.cooldown_ns
+        return True
+      # A running camera may have recovered during the cooldown; never kill it
+      # just to honor a delay intended only for cold starts.
+      return False
+    return now_ns < self._retry_after_ns
+
+
 def _park_camera_cmdline(lens):
   if lens is None:
     return ['./camerad']
@@ -232,14 +261,15 @@ def _reconcile_park_camera_profile(lens):
 
 
 def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None,
-                                    retain_full_camera=False):
+                                    retain_full_camera=False, only_if_running=()):
   """Apply a Park View profile while preserving manager enable and block gates."""
   _reconcile_park_camera_profile(park_camera_lens)
   retain_running = tuple(retain_running) + (('camerad',) if retain_full_camera else ())
   extra_running = ('camerad',) if park_camera_lens is not None else ()
+  conditional = {'only_if_running': only_if_running} if only_if_running else {}
   return ensure_running(managed_processes.values(), started, params=params, CP=CP, not_run=not_run,
-                        retain_running=retain_running,
-                        extra_running=extra_running)
+                        retain_running=retain_running, extra_running=extra_running,
+                        **conditional)
 
 
 def read_rss_kb(pid: int) -> int:
@@ -275,6 +305,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
   pm = messaging.PubMaster(['managerState'])
   xiaoge_startup = XiaogeStartupGate()
   park_telemetry = ParkTelemetry()
+  park_camera_retry = ParkCameraRetryGate()
 
   write_onroad_params(False, params)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
@@ -358,6 +389,18 @@ def manager_thread(update_status: UpdateStatus) -> None:
                                      retain_full_camera, keep_full_telemetry_camera)
     else:
       not_run = base_not_run
+    park_camera_requested = (park_camera_lens is not None or retain_full_camera
+                             or keep_full_telemetry_camera)
+    park_camera_blocked_by_existing_gate = 'camerad' in not_run
+    only_if_running = ()
+    if park_camera_requested and not park_camera_blocked_by_existing_gate:
+      camera_process = managed_processes['camerad']
+      if park_camera_memory_pressured(device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns):
+        # Applied after ensure_running reaps exited children, so even an exit
+        # between this sample and supervision cannot cold-start under pressure.
+        only_if_running = ('camerad',)
+      if park_camera_retry.defer(camera_process, now_ns) and 'camerad' not in not_run:
+        not_run.append('camerad')
     if telemetry_only and not parked_offroad:
       if not was_park_telemetry:
         # A cold wake happens after the manager's IPC threads are live.
@@ -367,7 +410,8 @@ def manager_thread(update_status: UpdateStatus) -> None:
     # The local exception still respects p.enabled and not_run (including BLOCK).
     desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
                                               ('dmonitoringd',) if parked_offroad else (), park_camera_lens,
-                                              retain_full_camera=retain_full_camera)
+                                              retain_full_camera=retain_full_camera,
+                                              only_if_running=only_if_running)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)

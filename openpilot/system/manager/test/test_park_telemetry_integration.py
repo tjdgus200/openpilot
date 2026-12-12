@@ -26,7 +26,8 @@ class Messages(UserDict):
     panda = SimpleNamespace(pandaType='tres', ignitionLine=False, ignitionCan=True, faultStatus='none',
                             heartbeatLost=False, safetyRxChecksInvalid=False, controlsAllowed=False)
     super().__init__(carParams=SimpleNamespace(brand='hyundai', carFingerprint='KIA_PV5', notCar=False, passive=False),
-                     deviceState=SimpleNamespace(started=True, startedMonoTime=1),
+                     deviceState=SimpleNamespace(started=True, startedMonoTime=1,
+                                                 pv5ParkOffroad=False, pv5ParkWakePending=False),
                      pandaStates=[panda],
                      carState=car, carControl=control, selfdriveState=state,
                      parkedDashcamState=SimpleNamespace(inferencePaused=False),
@@ -74,13 +75,30 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.update_request = namespace['update_parked_dashcam']
     self.selfdrived._parked_camera_stop_expected = MethodType(namespace['_parked_camera_stop_expected'], self.selfdrived)
 
-  def tick(self, *, model_running=True, live_can=True, live_panda=True):
+  def tick(self, *, model_running=True, live_can=True, live_panda=True, continuity_fault=False,
+           device_stage=None):
     self.now += TICK_NS
     sm = self.messages
     if self.now == TICK_NS or self.now % (5 * TICK_NS) == 0:
       sm.logMonoTime['deviceState'] = self.now
+    if device_stage == 'deep_offroad':
+      sm['deviceState'].started = False
+      sm['deviceState'].startedMonoTime = 0
+      sm['deviceState'].pv5ParkOffroad = True
+      sm['deviceState'].pv5ParkWakePending = False
+      sm.logMonoTime['deviceState'] = self.now
+    elif device_stage == 'wake_start':
+      sm['deviceState'].started = True
+      sm['deviceState'].startedMonoTime = self.now
+      sm['deviceState'].pv5ParkOffroad = False
+      sm['deviceState'].pv5ParkWakePending = False
+      sm.logMonoTime['deviceState'] = self.now
     if live_can:
       sm.logMonoTime['carState'] = sm.logMonoTime['carControl'] = self.now
+    if continuity_fault:
+      # Still fresh to consumers, but not a strictly newer service sample for
+      # ParkTelemetry's cross-tick continuity check.
+      sm.logMonoTime['carControl'] = self.now - 2 * TICK_NS
     if live_panda:
       sm.logMonoTime['pandaStates'] = self.now + self.boot_offset
     self.selfdrived.car_state_mono_time = sm.logMonoTime['carState']
@@ -240,6 +258,93 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     for _ in range(2):
       self.assertTrue(self.tick(model_running=False, live_panda=False))
     self.assertFalse(self.tick(model_running=False, live_panda=False))
+
+  def test_repeated_faults_require_five_seconds_stable_park_without_reentry_flapping(self):
+    self.enter()
+    activations = [self.now]
+
+    # First lose cross-tick continuity inside update while all consumer
+    # freshness checks still pass, then repeat hard panda faults after 3.9 s
+    # clean runs. No recovery interval reaches the 5 s stable threshold.
+    self.assertFalse(self.tick(continuity_fault=True))
+    for _ in range(39):
+      self.assertFalse(self.tick())
+
+    panda = self.messages['pandaStates'][0]
+    for _ in range(2):
+      panda.heartbeatLost = True
+      self.assertFalse(self.tick())
+      panda.heartbeatLost = False
+      for _ in range(39):
+        self.assertFalse(self.tick())
+
+    self.assertFalse(self.tick())
+    recovery_start = self.gate._qualification_started_ns
+    was_active = False
+    for _ in range(50):
+      active = self.tick()
+      if active and not was_active:
+        activations.append(self.now)
+      was_active = active
+    self.assertEqual(activations, [2 * TICK_NS, recovery_start + 5_000_000_000])
+
+  def test_drive_to_park_starts_a_fresh_episode_without_fault_backoff(self):
+    self.enter()
+    panda = self.messages['pandaStates'][0]
+    panda.heartbeatLost = True
+    self.assertFalse(self.tick())
+    panda.heartbeatLost = False
+
+    self.messages['carState'].gearShifter = 'drive'
+    self.assertFalse(self.tick())
+    self.assertFalse(self.gate._park_reentry)
+    self.messages['carState'].gearShifter = 'park'
+    self.assertFalse(self.tick(model_running=False))
+    self.assertTrue(self.tick(model_running=True))
+
+  def test_deep_park_wake_epoch_bounce_keeps_recovery_latch(self):
+    self.enter()
+    self.assertFalse(self.tick(device_stage='deep_offroad'))
+    self.assertTrue(self.gate._park_reentry)
+
+    # hardwared assigns a new startedMonoTime epoch on deep-stage wake.
+    self.assertFalse(self.tick(device_stage='wake_start'))
+    self.assertEqual(self.messages['deviceState'].startedMonoTime, self.now)
+    panda = self.messages['pandaStates'][0]
+    for _ in range(2):
+      panda.heartbeatLost = True
+      self.assertFalse(self.tick())
+      panda.heartbeatLost = False
+      for _ in range(39):
+        self.assertFalse(self.tick())
+
+    self.assertFalse(self.tick())
+    recovery_start = self.gate._qualification_started_ns
+    was_active = False
+    activations = []
+    for _ in range(50):
+      active = self.tick()
+      if active and not was_active:
+        activations.append(self.now)
+      was_active = active
+    self.assertEqual(activations, [recovery_start + 5_000_000_000])
+    self.assertTrue(self.tick())
+
+  def test_unknown_or_stale_gear_does_not_clear_reentry_latch(self):
+    self.enter()
+    panda = self.messages['pandaStates'][0]
+    panda.heartbeatLost = True
+    self.assertFalse(self.tick())
+    panda.heartbeatLost = False
+    self.assertTrue(self.gate._park_reentry)
+
+    self.messages['carState'].gearShifter = 'unknown'
+    self.assertFalse(self.tick())
+    self.assertTrue(self.gate._park_reentry)
+    self.messages['carState'].gearShifter = 'park'
+    self.messages.valid['carState'] = False
+    self.assertFalse(self.tick())
+    self.assertTrue(self.gate._park_reentry)
 
   def test_native_clock_offset_and_suspend_gap(self):
     self.boot_offset = 30_000_000_000
