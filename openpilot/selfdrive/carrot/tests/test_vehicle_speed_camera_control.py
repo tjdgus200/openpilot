@@ -442,3 +442,68 @@ def test_gas_floor_resets_on_brake_or_camera_speed_change(brake_pressed, road_li
   )
 
   assert (desired_speed, source, serv.gas_override_speed) == (60, "hda", 0)
+
+
+@pytest.mark.parametrize("source_changed", (False, True))
+def test_pv5_route_floor_clears_on_release_and_repress_restarts_it(source_changed):
+  serv = _serv(2)
+  serv._pv5_nav_auto = True
+  serv.source_last = "road" if source_changed else "route"
+  serv.gas_override_speed = 80 if source_changed else 0
+  serv.gas_pressed_state = False
+  CS = _car_state(gas=True, v_ego=18)
+
+  # A source transition clears the previous source's floor; once the held
+  # pedal is observed on route, the usual current-speed floor still applies.
+  desired, selected = serv._apply_speed_source_gas_floor(CS, 50, "route", 65, False)
+  if source_changed:
+    assert (desired, selected) == (50, "route")
+    desired, selected = serv._apply_speed_source_gas_floor(CS, 50, "route", 65, False)
+  assert (desired, selected, serv.gas_override_speed) == (65, "gas", 65)
+
+  CS.gasPressed = False
+  assert serv._apply_speed_source_gas_floor(CS, 50, "route", 65, False) == (50, "route")
+  assert serv.gas_override_speed == 0
+
+  CS.gasPressed = True
+  assert serv._apply_speed_source_gas_floor(CS, 50, "route", 66, False) == (66, "gas")
+  assert serv.gas_override_speed == 66
+
+
+def test_pv5_route_brake_and_standstill_clear_floor():
+  serv = _serv(2)
+  serv._pv5_nav_auto = True
+  serv.source_last = "route"
+  serv.gas_override_speed = 65
+  desired, selected = serv._apply_speed_source_gas_floor(
+    _car_state(brake=True, v_ego=18), 50, "route", 65, False,
+  )
+  assert (desired, selected, serv.gas_override_speed) == (50, "route", 0)
+  serv.gas_override_speed = 65
+  desired, selected = serv._apply_speed_source_gas_floor(
+    _car_state(v_ego=0), 50, "route", 0, False,
+  )
+  assert (desired, selected, serv.gas_override_speed) == (50, "route", 0)
+
+
+def test_non_pv5_route_release_keeps_existing_floor_even_without_owner_attribute():
+  serv = _serv(2)
+  serv.source_last = "route"
+  serv.gas_override_speed = 65
+  serv.gas_pressed_state = True
+  assert serv._apply_speed_source_gas_floor(
+    _car_state(v_ego=18), 50, "route", 65, False,
+  ) == (65, "gas")
+  assert serv.gas_override_speed == 65
+
+
+def test_pv5_nonroute_release_keeps_existing_road_floor():
+  serv = _serv(2)
+  serv._pv5_nav_auto = True
+  serv.source_last = "road"
+  serv.gas_override_speed = 65
+  serv.gas_pressed_state = True
+  assert serv._apply_speed_source_gas_floor(
+    _car_state(v_ego=18), 50, "road", 65, False,
+  ) == (65, "gas")
+  assert serv.gas_override_speed == 65

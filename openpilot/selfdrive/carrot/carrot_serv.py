@@ -577,6 +577,12 @@ class CarrotServ:
     else:
       self.gas_pressed_state = False
 
+    # PV5 route guidance contains successive curve constraints. Once the
+    # driver releases the accelerator, resume the current route ceiling.
+    # Keep other source and non-PV5 override policies unchanged.
+    if getattr(self, "_pv5_nav_auto", False) and source == "route" and not CS.gasPressed:
+      self.gas_override_speed = 0
+
     self.source_last = source
     if desired_speed < self.gas_override_speed:
       return self.gas_override_speed, "gas"
