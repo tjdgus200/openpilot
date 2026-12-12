@@ -2,7 +2,9 @@ import asyncio
 import ipaddress
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import web
 
@@ -181,3 +183,49 @@ def test_c3_family_pv5_identity_includes_tizi_and_fails_closed(monkeypatch):
   monkeypatch.setattr(vehicle_settings, "_current_car_params_identity", lambda _params=None: None)
   hardware_module.HARDWARE.get_device_type = lambda: "tici"
   assert not vehicle_settings.current_is_pv5_on_c3()
+
+
+def test_registration_start_uses_real_interface_parser_and_creates_cabin_code(tmp_path, monkeypatch):
+  fcntl = pytest.importorskip("fcntl")
+  local = ipaddress.IPv4Address("192.168.43.18")
+  gateway = ipaddress.IPv4Address("192.168.43.17")
+  subnet = ipaddress.IPv4Network("192.168.43.16/28")
+  calls = []
+
+  def ioctl(_fd, request, ifreq):
+    assert ifreq.startswith(b"wlan0\0")
+    calls.append(request)
+    value = {0x8915: local, 0x891B: subnet.netmask}[request]
+    return bytes(20) + value.packed + bytes(232)
+
+  monkeypatch.setattr(fcntl, "ioctl", ioctl)
+  monkeypatch.setattr(routes.parkview_server, "default_gateway",
+                      lambda _interface, network: gateway if network == subnet else None)
+  monkeypatch.setattr(routes.parkview_status, "StatusReader", ParkStatus)
+  monkeypatch.setattr(routes.vehicle_settings, "current_is_pv5_on_c3", lambda: True)
+  monkeypatch.setattr(routes.web_registration, "RUNTIME", tmp_path / "runtime")
+  monkeypatch.setattr(config, "ROOT", tmp_path / "viewer")
+
+  # Send real HTTP over loopback. Only the accepted socket's addresses
+  # stand in for the two devices on the hotspot.
+  addresses = {"sockname": (str(local), 7000), "peername": (str(gateway), 52000)}
+  wifi_transport = SimpleNamespace(get_extra_info=addresses.get)
+  @web.middleware
+  async def wifi_socket(request, handler):
+    with patch.object(web.Request, "transport", property(lambda _: wifi_transport)):
+      return await handler(request)
+
+  async def run():
+    app = web.Application(middlewares=[wifi_socket])
+    routes.register(app)
+    async with TestClient(TestServer(app)) as client:
+      authority = f"{local}:7000"
+      response = await client.post("/api/parkview/registration/start", json={},
+                                   headers={"Host": authority, "Origin": f"http://{authority}"})
+      assert response.status == 200
+      assert calls == [0x8915, 0x891B] * 2
+      payload = await response.json()
+      assert payload["ok"] is True and len(payload["requestId"]) == 32
+      assert len(routes.web_registration.display_code()) == 6
+
+  asyncio.run(run())

@@ -15,6 +15,29 @@ import pytest
 from openpilot.system.parkview import config, server
 
 
+def test_interface_ipv4_decodes_ifreq_address_and_netmask(monkeypatch):
+  fcntl = pytest.importorskip("fcntl")
+  calls = []
+  address = ipaddress.IPv4Address("192.168.43.1")
+  netmask = ipaddress.IPv4Address("255.255.255.0")
+
+  def ioctl(_fd, request, ifreq):
+    assert ifreq.startswith(b"wlan0\0")
+    calls.append(request)
+    value = {0x8915: address, 0x891B: netmask}[request]
+    return bytes(20) + value.packed + bytes(232)
+
+  monkeypatch.setattr(fcntl, "ioctl", ioctl)
+  result = server.interface_ipv4("wlan0")
+  assert result == (address, ipaddress.IPv4Network("192.168.43.0/24"))
+  assert calls == [0x8915, 0x891B]
+
+  # Public, loopback, and link-local interface addresses remain excluded.
+  for value in ("203.0.113.7", "127.0.0.1", "169.254.1.1"):
+    address = ipaddress.IPv4Address(value)
+    assert server.interface_ipv4("wlan0") is None
+
+
 class Source:
   def __init__(self):
     self.parked = True

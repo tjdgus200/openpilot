@@ -296,7 +296,7 @@ def interface_ipv4(interface="wlan0"):
       mask_req = fcntl.ioctl(probe.fileno(), 0x891B, struct.pack("256s", name))
       address = ipaddress.IPv4Address(addr_req[20:24])
       mask = ipaddress.IPv4Address(mask_req[20:24])
-      network = ipaddress.IPv4Network((address, mask), strict=False)
+      network = ipaddress.IPv4Network((address, str(mask)), strict=False)
       if address.is_unspecified or address.is_loopback or address.is_link_local or not any(address in n for n in config.PRIVATE_NETS):
         return None
       return address, network
