@@ -132,9 +132,8 @@ function requestParkViewCode() {
 }
 
 function showParkViewRegistrationSuccess(fingerprint) {
-  appAlert("", {
+  appAlert(`휴대폰 등록 요청이 확인되었습니다.\n\n차량 지문: ${fingerprint}\n\n휴대폰에서 주차 뷰어 앱 1.2를 열고 차량 지문이 같은지 확인한 뒤 등록을 확인하세요.`, {
     title: "주차 뷰어 휴대폰 등록",
-    messageHtml: `<p>휴대폰 등록 요청이 확인되었습니다.</p><p><strong>차량 지문: ${escapeHtml(fingerprint)}</strong></p><p>휴대폰에서 주차 뷰어 앱 1.2를 열고 차량 지문이 같은지 확인한 뒤 등록을 확인하세요.</p>`,
   });
 }
 
