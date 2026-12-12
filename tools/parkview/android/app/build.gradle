@@ -1,0 +1,14 @@
+plugins { id 'com.android.application' }
+
+android {
+  namespace 'kr.pv5.parkview'
+  compileSdk 35
+
+  defaultConfig {
+    applicationId 'kr.pv5.parkview'
+    minSdk 26
+    targetSdk 35
+    versionCode 2
+    versionName '1.1'
+  }
+}

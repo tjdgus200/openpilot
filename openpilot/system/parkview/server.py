@@ -2,10 +2,13 @@
 import asyncio
 import contextlib
 import errno
+import ipaddress
+import re
 from pathlib import Path
 import secrets
 import socket
 import ssl
+import struct
 import time
 
 from aiohttp import web
@@ -122,13 +125,22 @@ class Viewer:
       self.timer = asyncio.create_task(self.supervise(store))
 
 
-def app_for(store, viewer):
-  startup = store.read()
-  binding = (startup.get("transport"), startup.get("origin"), startup.get("owner"))
+def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port=config.PUBLIC_PORT):
+  hotspot = isinstance(store, config.HotspotStore)
+  def current_state():
+    if hotspot:
+      state = store.read()
+      if not state or hotspot_address is None:
+        return {}
+      state["origin"] = f"https://{hotspot_address}:{hotspot_port}"
+      return state
+    return store.read()
+  startup = current_state()
+  binding = (startup.get("transport"), startup.get("origin"), startup.get("owner"), startup.get("vehicle"))
   @web.middleware
   async def authorize(request, handler):
-    state = store.read()
-    if not state or (state.get("transport"), state.get("origin"), state.get("owner")) != binding:
+    state = current_state()
+    if not state or (state.get("transport"), state.get("origin"), state.get("owner"), state.get("vehicle")) != binding:
       raise web.HTTPServiceUnavailable()
     # The Serve backend is bound to loopback. Serve strips inbound identity
     # headers and supplies its authenticated value. Direct mode terminates TLS here.
@@ -142,10 +154,13 @@ def app_for(store, viewer):
       raise web.HTTPForbidden()
     if request.method == "POST" and (request.headers.get("Origin") != origin or request.content_type != "application/json"):
       raise web.HTTPForbidden()
-    if request.path.startswith("/api/") and request.path != "/api/pair":
+    mobile_open = hotspot and request.path in ("/api/mobile/enroll", "/api/mobile/session")
+    if request.path.startswith("/api/") and request.path != "/api/pair" and not mobile_open:
       if (not config.matches(request.cookies.get(COOKIE), state.get("session", ""))
           or state.get("session_until", 0) <= time.time()):
         raise web.HTTPUnauthorized()
+    if hotspot and request.path == "/api/pair":
+      raise web.HTTPNotFound()
     request["state"] = state
     return await handler(request)
 
@@ -169,6 +184,27 @@ def app_for(store, viewer):
     if not token:
       raise web.HTTPUnauthorized()
     viewer.stop()
+    response = web.json_response({"paired": True})
+    response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite="Strict", path="/", max_age=config.SESSION_SECONDS)
+    return response
+
+  async def mobile_enroll(req):
+    if not hotspot:
+      raise web.HTTPNotFound()
+    data = await payload(req)
+    if set(data) != {"key", "refresh"} or not store.enroll(data.get("key"), data.get("refresh")):
+      raise web.HTTPUnauthorized()
+    return web.json_response({"paired": True})
+
+  async def mobile_session(req):
+    if not hotspot:
+      raise web.HTTPNotFound()
+    data = await payload(req)
+    if set(data) != {"refresh"}:
+      raise web.HTTPUnauthorized()
+    token = store.issue_session(data.get("refresh"))
+    if not token:
+      raise web.HTTPUnauthorized()
     response = web.json_response({"paired": True})
     response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite="Strict", path="/", max_age=config.SESSION_SECONDS)
     return response
@@ -215,16 +251,200 @@ def app_for(store, viewer):
       viewer.timer.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await viewer.timer
-    viewer.close()
+    if close_viewer:
+      viewer.close()
 
   app.on_cleanup.append(cleanup)
   app.add_routes([web.get("/", asset), web.get("/{name}", asset), web.post("/api/pair", pair),
+                  web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/session", mobile_session),
                   web.get("/api/status", status), web.post("/api/view", start), web.get("/api/frame", frame),
                   web.post("/api/stop", stop)])
   return app
 
 
+def interface_ipv4(interface="wlan0"):
+  """Return the current IPv4 address and its on-link subnet without shelling out."""
+  try:
+    import fcntl
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+      name = interface.encode("ascii")[:15]
+      addr_req = fcntl.ioctl(probe.fileno(), 0x8915, struct.pack("256s", name))
+      mask_req = fcntl.ioctl(probe.fileno(), 0x891B, struct.pack("256s", name))
+      address = ipaddress.IPv4Address(addr_req[20:24])
+      mask = ipaddress.IPv4Address(mask_req[20:24])
+      network = ipaddress.IPv4Network((address, mask), strict=False)
+      if address.is_unspecified or address.is_loopback or address.is_link_local or not any(address in n for n in config.PRIVATE_NETS):
+        return None
+      return address, network
+    finally:
+      probe.close()
+  except (OSError, ValueError, ImportError):
+    return None
+
+
+def default_gateway(interface="wlan0", network=None):
+  """Read the IPv4 default route for the selected Wi-Fi interface."""
+  try:
+    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+      fields = line.split()
+      if len(fields) < 4 or fields[0] != interface or fields[1] != "00000000":
+        continue
+      raw = bytes.fromhex(fields[2])
+      gateway = ipaddress.IPv4Address(struct.unpack("<I", raw)[0])
+      if network is not None and gateway in network and not gateway.is_unspecified:
+        return gateway
+  except (OSError, ValueError, IndexError, struct.error):
+    pass
+  return None
+
+
+class HotspotDiscovery(asyncio.DatagramProtocol):
+  REQUEST = re.compile(rb"PV5-PARK/1 ([0-9a-f]{32}) ([0-9a-f]{32})\Z")
+
+  def __init__(self, vehicle, network, clock=time.monotonic):
+    self.vehicle, self.network, self.clock = vehicle, network, clock
+    self.transport = None
+    self.last_reply = {}
+
+  def connection_made(self, transport):
+    self.transport = transport
+
+  def datagram_received(self, data, addr):
+    if len(data) > 96:
+      return
+    match = self.REQUEST.fullmatch(data)
+    if not match or match.group(1).decode("ascii") != self.vehicle:
+      return
+    try:
+      source = ipaddress.IPv4Address(addr[0])
+    except (ValueError, IndexError):
+      return
+    if source not in self.network:
+      return
+    now = self.clock()
+    if now - self.last_reply.get(str(source), -1e9) < 0.25:
+      return
+    if len(self.last_reply) >= 64 and str(source) not in self.last_reply:
+      # Bound attacker-controlled per-source state.
+      oldest = min(self.last_reply, key=self.last_reply.get)
+      self.last_reply.pop(oldest, None)
+    self.last_reply[str(source)] = now
+    reply = b"PV5-PARK/1 " + match.group(1) + b" " + match.group(2) + b" 8443"
+    self.transport.sendto(reply, addr)
+
+
+async def open_hotspot_udp(loop, address, interface, protocol):
+  """Bind challenge discovery to wlan0; use unicast-only fallback if device pinning is denied."""
+  sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bind_addr = str(address)
+    try:
+      sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_BINDTODEVICE", 25), interface.encode("ascii") + b"\0")
+      bind_addr = "0.0.0.0"
+    except OSError:
+      # Unprivileged kernels still get same-subnet unicast challenges without
+      # exposing a wildcard listener on Ethernet or cellular-facing interfaces.
+      pass
+    sock.bind((bind_addr, 38448))
+    transport, _ = await loop.create_datagram_endpoint(lambda: protocol, sock=sock)
+    return transport
+  except BaseException:
+    sock.close()
+    raise
+
+
+async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
+  store = store or config.HotspotStore()
+  pair = store.read_pair()
+  if not pair:
+    return
+  viewer = viewer or Viewer()
+  camera.clear_camera_lease()
+  runner = udp = tls = None
+  bound = None
+  gateway, last_beacon, last_cert_check = None, 0., 0.
+  loop = asyncio.get_running_loop()
+  try:
+    while True:
+      store.recover()
+      current_pair = store.read_pair()
+      if not current_pair:
+        # Pair rotation briefly hides both old and new auth while its journal
+        # is being committed. Recover under the store lock before deciding to exit.
+        store.recover()
+        current_pair = store.read_pair()
+      if not current_pair:
+        if store.file.exists():
+          await asyncio.sleep(poll)
+          continue
+        break
+      identity_changed = current_pair["vehicle"] != pair["vehicle"] or current_pair["ca"] != pair["ca"]
+      pair = current_pair
+      found = interface_ipv4(interface)
+      address, network = found if found else (None, None)
+      next_gateway = default_gateway(interface, network) if network is not None else None
+      if address != bound or (address is not None and runner is None) or identity_changed:
+        if runner is not None:
+          await runner.cleanup()
+          runner = None
+        if udp is not None:
+          udp.close()
+          udp = None
+        if bound is not None:
+          viewer.stop()
+        bound, gateway = address, next_gateway
+        if address is not None:
+          config.make_hotspot_certificate(store, address)
+          tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          tls.minimum_version = ssl.TLSVersion.TLSv1_2
+          tls.load_cert_chain(store.root / "hotspot-server.pem")
+          runner = web.AppRunner(app_for(store, viewer, address, close_viewer=False,
+                                          hotspot_port=config.PUBLIC_PORT), access_log=None)
+          await runner.setup()
+          site = web.TCPSite(runner, str(address), config.PUBLIC_PORT, ssl_context=tls)
+          try:
+            await site.start()
+          except OSError as error:
+            await runner.cleanup()
+            runner = None
+            if error.errno not in (errno.EADDRNOTAVAIL, errno.EADDRINUSE):
+              raise
+          else:
+            last_cert_check = time.monotonic()
+      elif address is not None and runner is not None:
+        if next_gateway != gateway:
+          gateway = next_gateway
+          last_beacon = 0.
+      if runner is not None and udp is None and address is not None:
+        try:
+          protocol = HotspotDiscovery(pair["vehicle"], network)
+          udp = await open_hotspot_udp(loop, address, interface, protocol)
+        except OSError:
+          udp = None
+      if runner is not None and udp is not None and gateway is not None and time.monotonic() - last_beacon >= 3.0:
+        udp.sendto(f"PV5-PARK/1 HERE {pair['vehicle']} 8443".encode("ascii"), (str(gateway), 38449))
+        last_beacon = time.monotonic()
+      if runner is not None and address is not None and time.monotonic() - last_cert_check >= 86400:
+        config.make_hotspot_certificate(store, address)
+        tls.load_cert_chain(store.root / "hotspot-server.pem")
+        last_cert_check = time.monotonic()
+      await asyncio.sleep(poll)
+  finally:
+    if udp is not None:
+      udp.close()
+    if runner is not None:
+      await runner.cleanup()
+    viewer.close()
+
+
 def main():
+  hotspot = config.HotspotStore()
+  hotspot.recover()
+  if hotspot.read_pair():
+    asyncio.run(run_hotspot(hotspot))
+    return
   store = config.OwnerStore()
   state = store.read()
   if not state:
