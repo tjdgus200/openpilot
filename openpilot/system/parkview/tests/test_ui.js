@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const appPath = path.resolve(__dirname, '../static/app.js');
 const source = fs.readFileSync(appPath, 'utf8');
+const html = fs.readFileSync(path.resolve(__dirname, '../static/index.html'), 'utf8');
 const environments = [];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, label, timeout = 1200) {
@@ -183,6 +184,25 @@ async function testStatusRowsRetainedAsHistoricalOnNetworkError() {
   await until(() => env.get('pairing').hidden === false, 'unpair response');
   assert.equal(env.get('statusGroups').children[0].className, 'status-empty', 'true unpair clears retained status rows');
 }
+async function testThermalTelemetryPresentation() {
+  const env = makeEnv((url) => url === '/api/status' ? json({ parked: true, mode: 'low_power', groups: [
+    { title: '공조·열관리', items: [
+      { label: '배터리 냉각수 In', value: '0.0 °C' },
+      { label: '배터리 냉각수 Out', value: null },
+      { label: '실내 공조 상태 추정', value: '꺼짐' },
+      { label: '실내 공조 소비전력', value: 'PV5 신호 미확인' }
+    ] }
+  ] }) : Promise.reject(new Error(`unexpected ${url}`)));
+  await until(() => env.get('statusUpdated').textContent === '방금 확인', 'thermal telemetry status');
+  const group = env.get('statusGroups').children[0];
+  const rendered = group.children.slice(1).map((row) => row.children.map((cell) => cell.textContent));
+  assert.deepEqual(rendered, [
+    ['배터리 냉각수 In', '0.0 °C'],
+    ['배터리 냉각수 Out', '알 수 없음'],
+    ['실내 공조 상태 추정', '꺼짐'],
+    ['실내 공조 소비전력', 'PV5 신호 미확인']
+  ], 'zero remains distinct from unavailable telemetry');
+}
 async function testFullscreenLensSwitchAndExit() {
   const env = makeEnv((url) => {
     if (url === '/api/status') return lowPowerStatus();
@@ -216,6 +236,7 @@ async function testFullscreenLensSwitchAndExit() {
     await testVisibilityChangeAbortsFrame();
     await testFrameRequestTimeout();
     await testStatusRowsRetainedAsHistoricalOnNetworkError();
+    await testThermalTelemetryPresentation();
     await testFullscreenLensSwitchAndExit();
     console.log('PASS: low-power Park, frame warm-up and display, denied view, details tab, background tab, frame timeout.');
   } finally {

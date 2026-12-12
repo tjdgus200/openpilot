@@ -113,7 +113,10 @@ class FakeBatteryPublisher:
     self.closes = 0
     self.sweeps = SimpleNamespace(voltage_sample=(4000, BOOT / 1e9 - 0.2), current_sample=(-75, BOOT / 1e9 - 0.2))
 
-  def parked_can(self, now, *, clock):
+  def parked_can(self, now, *, clock, include_climate=False):
+    assert include_climate
+    self.climate_samples = {"pv5_hvac_on": (0, now - 0.1), "pv5_blower_stage": (0, now - 0.1),
+                            "pv5_ambient_c": (5.5, now - 0.1), "pv5_blower_load_index": (0, now - 0.1)}
     self.calls += 1
     return {"sampled_at": now,
             "can_estimates": {"can_soc_235_percent": {"value": 72.5, "age_s": 0.2},
@@ -153,8 +156,18 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   assert values["셀 최고 전압"] == "3.900 V"
   assert values["셀 최저 전압"] == "3.800 V"
   assert values["셀 전압차"] == "100 mV"
-  assert values["냉각 컴프레서 원시값"] == "4007"
   assert values["BMS 회생 한도"] == "40.00 kW"
+  climate = next(group for group in result["groups"] if group["title"] == "공조·열관리")
+  thermal = {item["label"].split(" (", 1)[0]: item["value"] for item in climate["items"]}
+  assert thermal["배터리 냉각수 In"] == "25 °C"
+  assert thermal["배터리 냉각수 Out"] == "20 °C"
+  assert thermal["배터리 히터 전력"] == "0.00 kW"
+  assert thermal["컴프레서 원시 카운트"] == "4007"
+  assert thermal["실내 공조 상태 추정"] == "꺼짐"
+  assert thermal["송풍 단계 추정"] == "0단"
+  assert thermal["송풍기 부하 지표 추정"] == "0"
+  assert thermal["외기 온도 추정"] == "5.5 °C"
+  assert thermal["실내 공조 소비전력"] == "PV5 신호 미확인"
   assert instances[0].calls == 1
   data["services"]["carState"] = event(SimpleNamespace(gearShifter="drive", vEgo=1.0, vEgoRaw=1.0,
                                                         canValid=True, canTimeout=False, standstill=False,
@@ -162,6 +175,9 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   exited = status.snapshot(details=True)
   assert exited["parked"] is False
   assert instances[0].calls == 1
+  climate = next(group for group in exited["groups"] if group["title"] == "공조·열관리")
+  thermal = {item["label"].split(" (", 1)[0]: item["value"] for item in climate["items"]}
+  assert thermal["배터리 히터 전력"] == "0.00 kW"  # cached detail; no new CAN read while onroad
   status.close()
 
 
@@ -175,21 +191,28 @@ def test_can_display_cache_keeps_partial_zero_fields_through_reader_pause_and_lo
   def readings(result):
     return {item["label"].split(" (", 1)[0]: item for group in result["groups"]
             if group["title"] == "배터리·충전" for item in group["items"]}
-  first = readings(status.snapshot(details=True))
+  response = status.snapshot(details=True)
+  first = readings(response)
   assert first["배터리 잔량"]["value"] == "72.5%"
-  assert first["배터리 히터 전력"]["value"] == "0.00 kW"
+  first_climate = next(group for group in response["groups"] if group["title"] == "공조·열관리")
+  assert {item["label"].split(" (", 1)[0]: item["value"] for item in first_climate["items"]}["배터리 히터 전력"] == "0.00 kW"
   status.snapshot(details=False)  # tab exit pauses the passive reader
   data["boot_ns"] += 8_000_000_000
   data["services"]["pandaStates"]["boot_mono_time"] = data["boot_ns"] - 100_000_000
   partial = instances[0]
-  partial.parked_can = lambda now, *, clock: {"fields": {"min_temp_c": {"value": 0, "age_s": 0.1}},
+  partial.parked_can = lambda now, *, clock, include_climate: {"fields": {"min_temp_c": {"value": 0, "age_s": 0.1}},
                                               "can_estimates": {"can_soc_2fa_percent": {"value": 74.0, "age_s": 0.1}}}
-  second = readings(status.snapshot(details=True))
+  response = status.snapshot(details=True)
+  second = readings(response)
   assert second["배터리 잔량"]["value"] == "72.5%"
   assert second["배터리 잔량 보조값"]["value"] == "74.0%"
   assert second["최저 배터리 온도"]["value"] == "0.0 °C"
   assert "8.2초 전" in second["배터리 잔량"]["label"]
   assert second["팩 전력"]["value"] == "-3.00 kW"
+  second_climate = next(group for group in response["groups"] if group["title"] == "공조·열관리")
+  held_switch = next(item for item in second_climate["items"] if item["label"].startswith("실내 공조 상태 추정"))
+  assert held_switch["value"] == "꺼짐" and "8.1초 전" in held_switch["label"]
+  assert {item["label"].split(" (", 1)[0]: item["value"] for item in second_climate["items"]}["배터리 히터 전력"] == "0.00 kW"
   data["boot_ns"] += 601_000_000_000
   long_gap = readings(status.snapshot(details=True))
   assert long_gap["배터리 잔량"]["value"] == "72.5%"
@@ -214,6 +237,21 @@ def test_can_display_cache_is_cleared_when_vehicle_identity_changes():
   values = {item["label"].split(" (", 1)[0]: item["value"] for group in second["groups"]
             if group["title"] == "배터리·충전" for item in group["items"]}
   assert values["배터리 잔량"] == "72.5%"  # new fresh read, not the prior vehicle cache
+  status.close()
+
+
+def test_climate_cache_is_retained_for_same_identity_when_status_becomes_unavailable():
+  data = base()
+  status = StatusReader(lambda: data, battery_factory=FakeBatteryPublisher)
+  first = status.snapshot(details=True)
+  assert any(group["title"] == "공조·열관리" for group in first["groups"])
+  data["services"] = {}
+  data["car_params"] = None
+  fallback = status.snapshot(details=True)
+  climate = next(group for group in fallback["groups"] if group["title"] == "공조·열관리")
+  values = {item["label"].split(" (", 1)[0]: item["value"] for item in climate["items"]}
+  assert values["배터리 히터 전력"] == "0.00 kW"
+  assert values["컴프레서 원시 카운트"] == "4007"
   status.close()
 
 

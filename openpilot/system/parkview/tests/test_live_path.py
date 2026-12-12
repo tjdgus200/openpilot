@@ -86,6 +86,41 @@ def test_existing_decoder_fields_are_readable_by_phone():
   assert values["팩 전류"] == "-7.5 A"
 
 
+def test_parked_phone_status_decodes_climate_and_holds_it_after_park_exit():
+  from binascii import crc_hqx
+  from openpilot.system.parkview.tests.test_status import BOOT, base, event
+
+  def frame(address, payload):
+    payload[:2] = (crc_hqx(payload[2:] + address.to_bytes(2, "little"), 0) ^ 0x9F5B).to_bytes(2, "little")
+    return NS(src=0, address=address, dat=bytes(payload))
+
+  raw = base()
+  hvac, blower = bytearray(32), bytearray(32)
+  hvac[5], hvac[21], hvac[27] = 133, 96, 3 << 2
+  blower[21] = 5
+  frames = [frame(0x145, hvac), frame(0x31A, blower)]
+  src = status._new_battery_publisher()
+  events = iter([NS(valid=True, logMonoTime=BOOT, can=frames)])
+  src._can_connection = (NS(recv_one_or_none=lambda sock: next(events, None)), object())
+  reader = status.StatusReader(lambda: raw, battery_factory=lambda: src)
+  from unittest.mock import patch
+  with patch.object(status, "_boot_time_ns", return_value=BOOT):
+    first = reader.snapshot(details=True)
+  def item(snapshot, label):
+    climate = next(group for group in snapshot["groups"] if group["title"] == "공조·열관리")
+    return next(row for row in climate["items"] if row["label"].split(" (")[0] == label)
+  assert first["parked"] and item(first, "실내 공조 상태 추정")["value"] == "켜짐"
+  assert item(first, "송풍 단계 추정")["value"] == "3단"
+  assert item(first, "송풍기 부하 지표 추정")["value"] == "5"
+  assert item(first, "외기 온도 추정")["value"] == "8.0 °C"
+  raw["services"]["carState"] = event(NS(gearShifter="drive"))
+  raw["boot_ns"] += 90_000_000_000
+  exited = reader.snapshot(details=True)
+  assert not exited["parked"] and item(exited, "실내 공조 상태 추정")["value"] == "켜짐"
+  assert "90.0초 전" in item(exited, "실내 공조 상태 추정")["label"]
+  reader.close()
+
+
 def test_current_car_params_arrive_after_first_phone_poll(monkeypatch):
   from openpilot.cereal import car, messaging
   from openpilot.common import params
