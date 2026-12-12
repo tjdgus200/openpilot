@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from openpilot.cereal import log
+from openpilot.common.pv5_parked_dashcam import quiet_park_notice
 from openpilot.system.parkview.status import (
   CAR_MAX_AGE_NS, DEVICE_MAX_AGE_NS, STATE_MAX_AGE_NS, _is_pv5, _park_admitted,
 )
@@ -59,6 +61,29 @@ def admitted_park(ui_state, now):
   return _park_admitted(device, car, control, sd, ignition=bool(getattr(ui_state, "ignition", False)))
 
 
+def _alert_blocks_registration(ui_state, layout):
+  layouts = getattr(layout, "_layouts", {})
+  if not ui_state.started:
+    home = layouts.get(0)
+    return bool(home and int(home.current_state) != 0)
+
+  sm = ui_state.sm
+  sd = sm["selfdriveState"]
+  size = str(sd.alertSize)
+  if not quiet_park_notice(sd) or size not in ("none", "small"):
+    return True
+
+  onroad = layouts.get(2)
+  alert = onroad.alert_renderer.get_alert(sm) if onroad is not None else None
+  if alert is None:
+    return size != "none"
+  # The permanent dashcam notice occupies the footer. A renderer-generated
+  # timeout or any other alert still takes priority over the code.
+  return not (size == "small" and alert.alert_type == sd.alertType
+              and alert.status == log.SelfdriveState.AlertStatus.normal
+              and alert.size == log.SelfdriveState.AlertSize.small)
+
+
 class ParkRegistrationDisplay:
   """Rate-limit challenge reads and revoke a cached code on every unsafe frame."""
 
@@ -90,6 +115,18 @@ class ParkRegistrationDisplay:
       except (OSError, RuntimeError, ValueError):
         self._code = None
     return self._code
+
+  def render(self, ui_state, layout, app, now, *, critical, impact, cli_recording):
+    code = self.update(ui_state, now)
+    if code is None:
+      return
+    if (critical or impact or cli_recording or app.is_recording() or app.get_active_widget() is not layout
+        or _alert_blocks_registration(ui_state, layout)):
+      self._code = None
+      return
+
+    import pyray as rl
+    draw_park_registration_code(rl.Rectangle(0, 0, app.width, app.height), code)
 
 
 def draw_park_registration_code(rect, code):

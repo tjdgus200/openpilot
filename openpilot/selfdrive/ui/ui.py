@@ -8,13 +8,13 @@ from openpilot.system.hardware import HARDWARE, TICI
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
-from openpilot.system.ui.lib.application import FontWeight, gui_app
+from openpilot.system.ui.lib.application import RECORD, FontWeight, gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.impact_dashcam import ImpactDashcamPrompt
 from openpilot.selfdrive.ui.critical_alert import draw_critical_alert, uses_pv5_critical_alert
-from openpilot.selfdrive.ui.onroad.park_registration_display import ParkRegistrationDisplay, draw_park_registration_code
+from openpilot.selfdrive.ui.onroad.park_registration_display import ParkRegistrationDisplay
 
 BIG_UI = gui_app.big_ui()
 
@@ -59,23 +59,8 @@ def main():
     if rendered and not critical_drawn:
       impact_prompt.render()
     if rendered and c3:
-      now = time.monotonic()
-      code = park_registration_display.update(ui_state, now)
-      if code is not None:
-        alert_active = (critical_drawn or gui_app.is_recording() or gui_app.get_active_widget() is not layout
-                        or bool(impact_prompt.notice))
-        if ui_state.started:
-          onroad = layout._layouts.get(2) if hasattr(layout, "_layouts") else None
-          sd = ui_state.sm["selfdriveState"]
-          alert_active = alert_active or str(sd.alertStatus) != "normal" or str(sd.alertSize) != "none"
-          alert_active = alert_active or (onroad is not None and onroad.alert_renderer.get_alert(ui_state.sm) is not None)
-        elif hasattr(layout, "_layouts"):
-          home = layout._layouts.get(0)
-          alert_active = alert_active or bool(home and int(home.current_state) != 0)
-        if alert_active:
-          code = park_registration_display.update(ui_state, now, alert_active=True)
-        if code is not None:
-          draw_park_registration_code(rl.Rectangle(0, 0, gui_app.width, gui_app.height), code)
+      park_registration_display.render(ui_state, layout, gui_app, time.monotonic(),
+                                       critical=critical_drawn, impact=bool(impact_prompt.notice), cli_recording=RECORD)
 
 
 if __name__ == "__main__":
