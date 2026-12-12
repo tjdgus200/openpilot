@@ -154,7 +154,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       raise web.HTTPForbidden()
     if request.method == "POST" and (request.headers.get("Origin") != origin or request.content_type != "application/json"):
       raise web.HTTPForbidden()
-    mobile_open = hotspot and request.path in ("/api/mobile/enroll", "/api/mobile/session")
+    mobile_open = hotspot and request.path in ("/api/mobile/enroll", "/api/mobile/session", "/api/mobile/claim")
     if request.path.startswith("/api/") and request.path != "/api/pair" and not mobile_open:
       if (not config.matches(request.cookies.get(COOKIE), state.get("session", ""))
           or state.get("session_until", 0) <= time.time()):
@@ -193,6 +193,28 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       raise web.HTTPNotFound()
     data = await payload(req)
     if set(data) != {"key", "refresh"} or not store.enroll(data.get("key"), data.get("refresh")):
+      raise web.HTTPUnauthorized()
+    return web.json_response({"paired": True})
+
+  async def mobile_claim(req):
+    if not hotspot:
+      raise web.HTTPNotFound()
+    data = await payload(req)
+    # The address and gateway are sampled now, never inherited from listener
+    # startup or forwarded headers. Only the actual current wlan0 gateway peer
+    # may make the initial claim.
+    peer = req.transport.get_extra_info("peername") if req.transport else None
+    try:
+      peer_ip = ipaddress.IPv4Address(peer[0])
+    except (ValueError, TypeError, IndexError):
+      raise web.HTTPForbidden() from None
+    live = interface_ipv4("wlan0")
+    if live is None or hotspot_address is None or live[0] != ipaddress.IPv4Address(hotspot_address):
+      raise web.HTTPForbidden()
+    gateway = default_gateway("wlan0", live[1])
+    if gateway is None or peer_ip != gateway or peer_ip not in live[1]:
+      raise web.HTTPForbidden()
+    if set(data) != {"vehicle", "refresh"} or not store.claim(data.get("vehicle"), data.get("refresh")):
       raise web.HTTPUnauthorized()
     return web.json_response({"paired": True})
 
@@ -256,7 +278,8 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
 
   app.on_cleanup.append(cleanup)
   app.add_routes([web.get("/", asset), web.get("/{name}", asset), web.post("/api/pair", pair),
-                  web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/session", mobile_session),
+                  web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/claim", mobile_claim),
+                  web.post("/api/mobile/session", mobile_session),
                   web.get("/api/status", status), web.post("/api/view", start), web.get("/api/frame", frame),
                   web.post("/api/stop", stop)])
   return app
@@ -355,6 +378,14 @@ async def open_hotspot_udp(loop, address, interface, protocol):
     raise
 
 
+def hotspot_offer(store, pair):
+  """Return the public-CA enrollment offer only while local registration is armed."""
+  auth = store.read_auth()
+  if not store.auth_valid() or auth.get("refresh") or time.time() >= auth.get("pair_until", 0):
+    return None
+  return f"PV5-PARK/2 OFFER {pair['vehicle']} {pair['ca']} 8443".encode("ascii")
+
+
 async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
   store = store or config.HotspotStore()
   pair = store.read_pair()
@@ -425,6 +456,9 @@ async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
           udp = None
       if runner is not None and udp is not None and gateway is not None and time.monotonic() - last_beacon >= 3.0:
         udp.sendto(f"PV5-PARK/1 HERE {pair['vehicle']} 8443".encode("ascii"), (str(gateway), 38449))
+        offer = hotspot_offer(store, pair)
+        if offer is not None:
+          udp.sendto(offer, (str(gateway), 38449))
         last_beacon = time.monotonic()
       if runner is not None and address is not None and time.monotonic() - last_cert_check >= 86400:
         config.make_hotspot_certificate(store, address)

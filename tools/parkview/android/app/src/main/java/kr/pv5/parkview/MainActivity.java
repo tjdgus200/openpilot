@@ -2,13 +2,11 @@ package kr.pv5.parkview;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Intent;
 import android.graphics.BitmapFactory;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,14 +23,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
-  private static final int PICK_PAIR_FILE = 41;
   private static final int BG = Color.rgb(10, 16, 19), CARD = Color.rgb(20, 29, 33), CARD_ALT = Color.rgb(27, 39, 43);
   private static final int TEXT = Color.rgb(241, 247, 245), MUTED = Color.rgb(162, 180, 176), MINT = Color.rgb(91, 213, 189), RED = Color.rgb(255, 112, 112);
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -45,13 +40,13 @@ public final class MainActivity extends Activity {
   private Button streamButton, registerButton, retryButton, forgetButton;
   private String viewToken, camera = "road";
   private volatile String activeTab = "video";
-  private Uri pendingPairUri;
   private long lifecycle = 0;
   private boolean resumed, streaming, connected, statusParked, registrationKnown;
   private boolean statusRequestInFlight, pendingStart;
   private long pendingStartLifecycle;
   private String pendingStartCamera;
-  private boolean pickerActive;
+  private boolean registrationDialogShowing;
+  private AlertDialog registrationDialog;
   private int frameTick;
   private JSONObject latestStatus;
 
@@ -72,7 +67,7 @@ public final class MainActivity extends Activity {
           if (!resumed || epoch != lifecycle) { cancelPendingStart(null); return; }
           if (error != null) { cancelPendingStart("상태 조회에 실패해 영상 시작을 취소했습니다."); onConnectionFailure(error); }
           else {
-            connected = true; latestStatus = data; renderStatus(data); setConnection("연결됨", true);
+          showConnectedStatus(data);
             runPendingStartAfterStatus();
           }
         });
@@ -117,11 +112,12 @@ public final class MainActivity extends Activity {
   @Override protected void onResume() {
     super.onResume(); resumed = true; lifecycle++;
     main.removeCallbacks(statusPoll); main.removeCallbacks(framePoll);
-    if (pendingPairUri != null) consumePendingPairFile(); else checkRegistrationAndConnect();
+    checkRegistrationAndConnect();
   }
 
   @Override protected void onPause() {
     resumed = false; lifecycle++;
+    if (registrationDialog != null) { registrationDialog.setOnDismissListener(null); registrationDialog.dismiss(); registrationDialog = null; registrationDialogShowing = false; }
     statusRequestInFlight = false;
     cancelPendingStart(null);
     main.removeCallbacks(statusPoll); main.removeCallbacks(framePoll);
@@ -172,7 +168,7 @@ public final class MainActivity extends Activity {
     retryButton = smallButton("다시 연결", false); retryButton.setOnClickListener(v -> connect(true)); footer.addView(retryButton, new LinearLayout.LayoutParams(0, dp(48), 1));
     forgetButton = smallButton("등록 해제", false); LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(0, dp(48), 1); fp.leftMargin = dp(8); footer.addView(forgetButton, fp);
     forgetButton.setOnClickListener(v -> confirmForget());
-    registerButton = smallButton("휴대폰 등록", true); registerButton.setOnClickListener(v -> pickPairFile());
+    registerButton = smallButton("휴대폰 등록", true); registerButton.setOnClickListener(v -> findRegistration());
     LinearLayout.LayoutParams rp = params(-1, dp(50)); rp.topMargin = dp(8); root.addView(footer, params(-1, dp(48))); root.addView(registerButton, rp);
     setContentView(root);
     chooseTab("video");
@@ -215,7 +211,7 @@ public final class MainActivity extends Activity {
         busy.set(false);
         if (!resumed || epoch != lifecycle) return;
         if (error != null) { onConnectionFailure(error); return; }
-        connected = true; latestStatus = result; renderStatus(result); setConnection("차량에 연결됨", true);
+        showConnectedStatus(result);
         if (showFeedback) videoStatus.setText("연결을 다시 확인했습니다.");
         main.removeCallbacks(statusPoll); main.post(statusPoll);
       });
@@ -333,71 +329,107 @@ public final class MainActivity extends Activity {
 
   private void renderRegistration() {
     connected = false; statusParked = false; latestStatus = null; stopStream("휴대폰을 등록한 뒤 차량에 연결하세요.", true);
-    setConnection("휴대폰 등록 필요", false); modeTitle.setText("안전한 연결 준비"); modeDescription.setText("차량에서 발급한 등록 파일을 선택하면 주변 차량에 자동으로 연결합니다.");
-    videoMessage.setText("먼저 휴대폰을 등록해 주세요.\n등록 파일은 이 기기에서만 처리됩니다."); videoStatus.setText("등록 파일이 필요합니다.");
+    setConnection("휴대폰 등록 필요", false); modeTitle.setText("안전한 연결 준비"); modeDescription.setText("휴대폰을 차량 핫스팟에 연결한 뒤 등록을 시작하세요.");
+    videoMessage.setText("차량 핫스팟에 연결한 뒤 휴대폰을 등록해 주세요."); videoStatus.setText("차량을 찾을 준비가 되었습니다.");
     if (registerButton != null) { registerButton.setText("휴대폰 등록"); registerButton.setVisibility(View.VISIBLE); }
     if (retryButton != null) retryButton.setEnabled(false);
     if (forgetButton != null) forgetButton.setEnabled(false);
   }
 
-  private void pickPairFile() {
-    if (pickerActive) return;
-    pickerActive = true;
+  private void findRegistration() {
+    if (!resumed || client == null || registrationDialogShowing || !busy.compareAndSet(false, true)) return;
+    final long epoch = lifecycle;
     registerButton.setEnabled(false);
-    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT); pick.addCategory(Intent.CATEGORY_OPENABLE); pick.setType("application/json");
-    pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "application/octet-stream", "text/plain"});
-    try { startActivityForResult(pick, PICK_PAIR_FILE); }
-    catch (Exception e) { pickerActive = false; registerButton.setEnabled(true); videoStatus.setText("파일 선택기를 열 수 없습니다."); }
-  }
-
-  @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-    super.onActivityResult(requestCode, resultCode, data);
-    if (requestCode != PICK_PAIR_FILE) return;
-    pickerActive = false;
-    if (registerButton != null) registerButton.setEnabled(true);
-    if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-    pendingPairUri = data.getData();
-    if (resumed) consumePendingPairFile();
-  }
-
-  private void consumePendingPairFile() {
-    final Uri uri = pendingPairUri;
-    if (uri == null || !resumed) return;
-    pendingPairUri = null;
-    videoStatus.setText("등록 파일을 확인하고 있습니다…");
+    videoStatus.setText("차량 핫스팟에서 등록 정보를 찾는 중…");
     io.execute(() -> {
-      byte[] bytes = null; Exception error = null;
-      try (InputStream in = getContentResolver().openInputStream(uri); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-        if (in == null) throw new java.io.IOException("file");
-        byte[] buf = new byte[4096]; int n, total = 0;
-        while ((n = in.read(buf)) != -1) { total += n; if (total > 65536) throw new java.io.IOException("size"); out.write(buf, 0, n); }
-        bytes = out.toByteArray();
-      } catch (Exception e) { error = e; }
-      final byte[] file = bytes; final Exception failure = error;
+      String fingerprint = null; Exception failure = null;
+      try { fingerprint = client.findRegistration(); } catch (Exception e) { failure = e; }
+      final String found = fingerprint; final Exception error = failure;
       main.post(() -> {
-        if (!resumed || isFinishing()) return;
-        if (failure != null || file == null) { videoStatus.setText("등록 파일을 읽지 못했습니다. 올바른 파일을 선택해 주세요."); return; }
-        if (!busy.compareAndSet(false, true)) { videoStatus.setText("다른 연결 작업이 진행 중입니다."); return; }
-        io.execute(() -> {
-          Exception enrollError = null;
-          try { client.enroll(file); } catch (Exception e) { enrollError = e; }
-          final Exception result = enrollError;
-          java.util.Arrays.fill(file, (byte)0);
-          main.post(() -> {
-            busy.set(false);
-            if (!resumed || isFinishing()) return;
-            if (result != null) { videoStatus.setText("등록에 실패했습니다. 파일을 확인하고 다시 시도해 주세요."); return; }
-            registrationKnown = true;
-            videoStatus.setText("휴대폰 등록 완료 · 차량을 찾습니다."); connect(true);
-          });
-        });
+        busy.set(false);
+        if (registerButton != null) registerButton.setEnabled(true);
+        if (!resumed || epoch != lifecycle || isFinishing()) return;
+        if (error != null || found == null) {
+          videoStatus.setText(error == null ? "차량 등록 정보를 찾지 못했습니다." : usefulRegistrationError(error));
+          return;
+        }
+        showRegistrationConfirmation(found, epoch);
       });
     });
   }
 
+  private void showRegistrationConfirmation(String fingerprint, long epoch) {
+    if (!resumed || epoch != lifecycle || isFinishing() || registrationDialogShowing) return;
+    registrationDialogShowing = true;
+    AlertDialog dialog = new AlertDialog.Builder(this).setTitle("차량 등록 확인")
+        .setMessage("차량 화면에 표시된 지문과 아래 값이 같은지 확인하세요.\n\n" + fingerprint + "\n\n같을 때만 등록을 진행합니다.")
+        .setNegativeButton("취소", (d, w) -> { registrationDialogShowing = false; if (resumed && epoch == lifecycle) videoStatus.setText("등록을 취소했습니다. 차량을 다시 찾을 수 있습니다."); })
+        .setPositiveButton("같음 · 등록", null).create();
+    registrationDialog = dialog;
+    dialog.setOnCancelListener(d -> { registrationDialogShowing = false; });
+    dialog.setOnDismissListener(d -> { registrationDialogShowing = false; });
+    dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      if (!resumed || epoch != lifecycle || !busy.compareAndSet(false, true)) return;
+      dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+      dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+      videoStatus.setText("차량 등록을 확인하는 중…");
+      io.execute(() -> {
+        Exception failure = null;
+        try { client.confirmRegistration(fingerprint); } catch (Exception e) { failure = e; }
+        final Exception error = failure;
+        main.post(() -> {
+          busy.set(false);
+          if (registerButton != null) registerButton.setEnabled(true);
+          if (!resumed || epoch != lifecycle || isFinishing()) { dialog.dismiss(); registrationDialog = null; return; }
+          if (error != null) {
+            dialog.dismiss(); registrationDialog = null; registerButton.setEnabled(true);
+            videoStatus.setText(usefulRegistrationError(error));
+            return;
+          }
+          dialog.dismiss(); registrationDialog = null; registrationKnown = true;
+          videoStatus.setText("휴대폰 등록 완료 · 차량 상태를 확인합니다."); loadStatusWithCurrentSession();
+        });
+      });
+    }));
+    dialog.show();
+  }
+
+  private String usefulRegistrationError(Exception e) {
+    String message = e.getMessage();
+    if (message == null || message.trim().isEmpty()) return "차량 등록에 실패했습니다. 핫스팟 연결을 확인하고 다시 시도해 주세요.";
+    return message;
+  }
+
+  private void loadStatusWithCurrentSession() {
+    if (!resumed || client == null) return;
+    if (!busy.compareAndSet(false, true)) { main.postDelayed(this::loadStatusWithCurrentSession, 250); return; }
+    if (registerButton != null) registerButton.setVisibility(View.GONE);
+    if (retryButton != null) retryButton.setEnabled(true);
+    if (forgetButton != null) forgetButton.setEnabled(true);
+    setConnection("차량 상태 확인 중", false);
+    final long epoch = lifecycle;
+    io.execute(() -> {
+      JSONObject result = null; Exception failure = null;
+      try { result = client.status("status".equals(activeTab)); } catch (Exception e) { failure = e; }
+      final JSONObject data = result; final Exception error = failure;
+      main.post(() -> {
+        busy.set(false);
+        if (!resumed || epoch != lifecycle) return;
+        if (error != null) { onConnectionFailure(error); return; }
+        showConnectedStatus(data);
+        videoStatus.setText("차량 등록 및 연결이 완료되었습니다.");
+        main.removeCallbacks(statusPoll); main.post(statusPoll);
+      });
+    });
+  }
+
+  private void showConnectedStatus(JSONObject data) {
+    connected = true; latestStatus = data; renderStatus(data); setConnection("차량에 연결됨", true);
+  }
+
   private void confirmForget() {
     new AlertDialog.Builder(this).setTitle("휴대폰 등록 해제")
-        .setMessage("이 기기에 저장된 차량 등록 정보를 지울까요? 다시 연결하려면 새 등록 파일이 필요합니다.")
+        .setMessage("이 기기에 저장된 차량 등록 정보를 지울까요? 다시 연결하려면 차량에서 새 등록을 진행해야 합니다.")
         .setNegativeButton("취소", (d, w) -> {}).setPositiveButton("등록 해제", (d, w) -> forgetNow()).show();
   }
 

@@ -190,6 +190,31 @@ class HotspotStore:
         state[name] = value
     return state
 
+  def auth_valid(self):
+    """Distinguish an absent auth file from a malformed one; claims fail closed."""
+    if not self.auth_file.exists():
+      return False
+    raw = self._read_json(self.auth_file)
+    if not raw:
+      return False
+    allowed = {"refresh", "session", "enrolled_key", "pair_until", "session_until"}
+    if set(raw) - allowed:
+      return False
+    for name in ("refresh", "session", "enrolled_key"):
+      if name in raw and (not isinstance(raw[name], str) or not DIGEST_RE.fullmatch(raw[name])):
+        return False
+    for name in ("pair_until", "session_until"):
+      if name in raw and (not isinstance(raw[name], (int, float)) or not math.isfinite(raw[name])):
+        return False
+    if not raw.get("refresh"):
+      if any(name in raw for name in ("session", "session_until", "enrolled_key")) or "pair_until" not in raw:
+        return False
+    elif "session" in raw and "session_until" not in raw:
+      return False
+    elif "session_until" in raw and "session" not in raw:
+      return False
+    return True
+
   def _recover_pending_locked(self):
     pending_path = self.root / "hotspot.pending"
     pending = self._read_json(pending_path)
@@ -253,7 +278,8 @@ class HotspotStore:
     with self.locked():
       self._recover_pending_locked()
       self.private()
-      if self.file.exists():
+      if any(path.exists() for path in (self.file, self.auth_file, self.root / "hotspot-ca.key",
+                                         self.root / "hotspot.pending", self.root / "hotspot-server.pem")):
         raise FileExistsError("Hotspot pairing already initialized")
       vehicle = vehicle or secrets.token_hex(16)
       if not VEHICLE_RE.fullmatch(vehicle):
@@ -276,6 +302,17 @@ class HotspotStore:
       self.write_auth({"pair_until": time.time() + 900})
       return vehicle
 
+  def fingerprint(self):
+    pair = self.read_pair()
+    if not pair:
+      raise FileNotFoundError("Hotspot pairing is not initialized")
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    der = base64.b64decode(pair["ca"], validate=True)
+    value = x509.load_der_x509_certificate(der).fingerprint(hashes.SHA256()).hex()[:12].upper()
+    return "-".join(value[i:i + 4] for i in range(0, 12, 4))
+
+
   def rotate_pairing(self):
     with self.locked():
       self._recover_pending_locked()
@@ -296,7 +333,7 @@ class HotspotStore:
       self._recover_pending_locked()
       pair = self.read_pair()
       auth = self.read_auth()
-      if not pair:
+      if not pair or not self.auth_valid():
         return False
       refresh_digest = digest(refresh)
       enrolled_key_digest = auth.get("enrolled_key", "")
@@ -312,6 +349,26 @@ class HotspotStore:
       # Consume the presented key while keeping the public schema fixed.
       pair["key"] = secrets.token_urlsafe(32)
       self.write_pair(pair)
+      return True
+
+  def claim(self, vehicle, refresh):
+    """Claim the sole phone slot during the local 15-minute arm window."""
+    if (not isinstance(vehicle, str) or not VEHICLE_RE.fullmatch(vehicle) or
+        not isinstance(refresh, str) or not TOKEN_RE.fullmatch(refresh)):
+      return False
+    with self.locked():
+      self._recover_pending_locked()
+      pair = self.read_pair()
+      if not pair or not self.auth_valid() or vehicle != pair["vehicle"]:
+        return False
+      auth = self.read_auth()
+      refresh_hash = digest(refresh)
+      # Idempotence for a retry after the server committed but the response was lost.
+      if auth.get("refresh"):
+        return hmac.compare_digest(auth["refresh"], refresh_hash)
+      if time.time() >= auth.get("pair_until", 0):
+        return False
+      self.write_auth({"refresh": refresh_hash, "pair_until": auth.get("pair_until", 0)})
       return True
 
   def issue_session(self, refresh):
@@ -331,6 +388,35 @@ class HotspotStore:
     with self.locked():
       for path in (self.file, self.auth_file, self.root / "hotspot.pending", self.root / "hotspot-ca.key", self.root / "hotspot-server.pem"):
         path.unlink(missing_ok=True)
+
+
+def open_phone_registration(root=None):
+  """Locally arm hotspot phone registration for 15 minutes, without replacing an enrolled phone."""
+  root = Path(root) if root is not None else ROOT
+  owner, hotspot = OwnerStore(root), HotspotStore(root)
+  with owner.locked():
+    if owner.file.exists():
+      raise ValueError("An existing direct/serve owner is configured")
+    initialize = False
+    with hotspot.locked():
+      hotspot._recover_pending_locked()
+      if hotspot.file.exists():
+        pair = hotspot.read_pair()
+        if not pair or not hotspot.auth_valid():
+          raise PermissionError("Hotspot registration state is invalid")
+        auth = hotspot.read_auth()
+        if auth.get("refresh"):
+          raise FileExistsError("A phone is already enrolled; rotate locally to replace it")
+        auth["pair_until"] = time.time() + 900
+        hotspot.write_auth(auth)
+      else:
+        remnants = (hotspot.auth_file, root / "hotspot-ca.key", root / "hotspot.pending", root / "hotspot-server.pem")
+        if any(path.exists() for path in remnants):
+          raise PermissionError("Incomplete hotspot registration state; refusing replacement")
+        initialize = True
+    if initialize:
+      hotspot.initialize()
+  return hotspot.fingerprint()
 
 
 def make_hotspot_certificate(store, address):
@@ -406,11 +492,13 @@ def main():
         vehicle = hotspot.initialize(args.vehicle)
       except (ValueError, FileExistsError) as error:
         parser.error(str(error))
-      print("Private phone hotspot pairing initialized for vehicle", vehicle)
+      print("Private phone hotspot registration armed for vehicle", vehicle)
+      print("Phone CA SHA-256:", hotspot.fingerprint())
       return
     if args.command == "pair" and hotspot.file.exists():
       hotspot.rotate_pairing()
       print("Phone pairing key rotated; existing phone sessions revoked")
+      print("Phone CA SHA-256:", hotspot.fingerprint())
       return
     if args.command.startswith("init-") and store.file.exists():
       parser.error("Already enabled. Use pair to replace the phone, or disable before changing transport.")

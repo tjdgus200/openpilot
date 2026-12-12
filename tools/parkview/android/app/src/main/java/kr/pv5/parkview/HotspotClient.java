@@ -23,6 +23,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -67,6 +68,8 @@ public final class HotspotClient {
   private static final int DISCOVERY_PORT = 38448;
   private static final int LOCATOR_PORT = 38449;
   private static final int HTTPS_PORT = 8443;
+  private static final int BEACON_WINDOW_MS = 6500;
+  private static final int MAX_CA_DER = 8192;
   private static final long DISCOVERY_MS = 3000;
   private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_-]{43}");
   private static final Pattern VEHICLE = Pattern.compile("[0-9a-f]{32}");
@@ -80,6 +83,7 @@ public final class HotspotClient {
   private SSLContext sslContext;
   private String origin;
   private String sessionCookie;
+  private Candidate pendingCandidate;
 
   public HotspotClient(Context context) {
     this.context = context.getApplicationContext();
@@ -90,6 +94,171 @@ public final class HotspotClient {
   public boolean isRegistered() {
     // UI-safe, non-secret metadata. Credential decryption is deferred to the worker API calls.
     return prefs.getBoolean(REGISTERED_MARKER, false) && prefs.contains(BLOB_KEY);
+  }
+
+  /** Find and persist the single reviewed hotspot candidate; returns its CA fingerprint. */
+  public String findRegistration() throws IOException {
+    synchronized (lock) {
+      JSONObject saved = readState();
+      if (prefs.getBoolean(REGISTERED_MARKER, false) && saved != null &&
+          saved.has("refresh") && !"review".equals(saved.optString("phase")))
+        throw new IOException("이미 차량에 등록된 기기입니다.");
+      if (saved != null && "review".equals(saved.optString("phase")) && saved.has("refresh"))
+        return fingerprint(Base64.decode(saved.optString("ca"), Base64.DEFAULT));
+      if (saved != null && "review".equals(saved.optString("phase"))) clearPendingReview();
+      if (saved != null && (saved.has("bootstrap") || saved.has("refresh")))
+        throw new IOException("기존 등록 정보를 먼저 완료하거나 해제해 주세요.");
+      Candidate candidate = receiveOffer();
+      pendingCandidate = candidate;
+      return fingerprint(candidate.caDer);
+    }
+  }
+
+  /** Commit only the exact candidate most recently persisted by findRegistration(). */
+  public void confirmRegistration(String fingerprint) throws IOException {
+    synchronized (lock) {
+      JSONObject saved = readState();
+      if (saved != null && "review".equals(saved.optString("phase")) && saved.has("refresh")) {
+        String expected = fingerprint(Base64.decode(saved.optString("ca"), Base64.DEFAULT));
+        if (fingerprint == null || !expected.equals(fingerprint))
+          throw new IOException("차량 지문이 일치하지 않습니다.");
+        claimAndFinish(saved, retryClaimHost(saved));
+        return;
+      }
+      Candidate candidate = pendingCandidate;
+      if (candidate == null)
+        throw new IOException("검토 중인 차량이 없습니다. 차량 검색을 다시 해 주세요.");
+      String expected = fingerprint(candidate.caDer);
+      if (fingerprint == null || !expected.equals(fingerprint))
+        throw new IOException("차량 지문이 일치하지 않습니다.");
+      saved = new JSONObject();
+      try {
+        saved.put("phase", "review");
+        saved.put("vehicle", candidate.vehicle);
+        saved.put("ca", Base64.encodeToString(candidate.caDer, Base64.NO_WRAP));
+        saved.put("lastHost", candidate.host);
+        saved.put("refresh", randomToken());
+        sealState(saved); // Durable before the first request; retries use the same credential.
+      } catch (Exception e) { throw new IOException("등록 자격 증명을 안전하게 저장하지 못했습니다."); }
+      String host = saved.optString("lastHost", "");
+      if (!isPrivateAddress(host)) throw new IOException("검토한 차량 주소가 올바르지 않습니다.");
+      pendingCandidate = null;
+      claimAndFinish(saved, host);
+    }
+  }
+
+  private void claimAndFinish(JSONObject saved, String host) throws IOException {
+    try { tlsProbe(host, saved, 2500); }
+    catch (IOException e) { throw new IOException("검토한 차량의 TLS 인증과 IP 주소를 확인할 수 없습니다.", e); }
+    JSONObject payload = new JSONObject();
+    try { payload.put("vehicle", saved.getString("vehicle")); payload.put("refresh", saved.getString("refresh")); }
+    catch (Exception e) { throw new IOException("등록 요청을 만들지 못했습니다."); }
+    Response response = request(host, "POST", "/api/mobile/claim", payload.toString(), null, 3500);
+    if (response.code == 401 || response.code == 409) {
+      clearPendingReview();
+      throw httpError("휴대폰 등록", response.code);
+    }
+    if (response.code != 200) throw httpError("휴대폰 등록", response.code);
+    try {
+      if (!new JSONObject(new String(response.body, StandardCharsets.UTF_8)).optBoolean("paired", false))
+        throw new IOException("차량이 등록을 확인하지 않았습니다.");
+    } catch (IOException e) { throw e; }
+    catch (Exception e) { throw new IOException("차량 등록 응답을 확인할 수 없습니다."); }
+    try { saved.put("phase", "claimed"); sealState(saved); }
+    catch (Exception e) { throw new IOException("등록 완료 상태를 저장하지 못했습니다."); }
+    connect();
+  }
+
+  private void clearPendingReview() {
+    pendingCandidate = null;
+    state = null; caCertificate = null; sslContext = null;
+    prefs.edit().remove(BLOB_KEY).remove(REGISTERED_MARKER).commit();
+  }
+
+  private String retryClaimHost(JSONObject saved) throws IOException {
+    String previous = saved.optString("lastHost", "");
+    // Prefer the legacy vehicle-specific locator so a DHCP change is followed without trusting
+    // a stale address. Every result is still pinned to this saved CA and checked for IP SAN.
+    List<String> candidates = discover(saved.optString("vehicle", ""));
+    for (String host : candidates) {
+      try {
+        tlsProbe(host, saved, 2200);
+        saved.put("lastHost", host);
+        sealState(saved);
+        return host;
+      } catch (IOException ignored) { }
+      catch (Exception e) { throw new IOException("차량 주소를 저장하지 못했습니다."); }
+    }
+    if (isPrivateAddress(previous)) {
+      try { tlsProbe(previous, saved, 1800); return previous; }
+      catch (IOException ignored) { }
+    }
+    throw new IOException("같은 차량을 다시 찾지 못했습니다. 핫스팟 연결 후 다시 시도해 주세요.");
+  }
+
+  private Candidate receiveOffer() throws IOException {
+    DatagramSocket socket = null;
+    Candidate found = null;
+    boolean malformed = false;
+    long deadline = android.os.SystemClock.elapsedRealtime() + BEACON_WINDOW_MS;
+    try {
+      socket = new DatagramSocket(null);
+      socket.setReuseAddress(true);
+      socket.bind(new java.net.InetSocketAddress(LOCATOR_PORT));
+      socket.setSoTimeout(250);
+      byte[] buffer = new byte[14000];
+      while (android.os.SystemClock.elapsedRealtime() < deadline) {
+        DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+        try { socket.receive(packet); } catch (SocketTimeoutException ignored) { continue; }
+        String host = ipv4(packet.getAddress());
+        if (!isPrivateUnicast(packet.getAddress(), host)) continue;
+        String line = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.US_ASCII);
+        if (!line.startsWith("PV5-PARK/2")) continue;
+        try {
+          String[] fields = line.split(" ", -1);
+          if (fields.length != 5 || !fields[0].equals("PV5-PARK/2") || !fields[1].equals("OFFER") ||
+              !VEHICLE.matcher(fields[2]).matches() || !fields[4].equals(Integer.toString(HTTPS_PORT)) ||
+              fields[3].length() > 12000) throw new Exception();
+          byte[] der = Base64.decode(fields[3], Base64.DEFAULT);
+          if (der.length < 128 || der.length > MAX_CA_DER ||
+              !Base64.encodeToString(der, Base64.NO_WRAP).equals(fields[3])) throw new Exception();
+          X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
+              .generateCertificate(new java.io.ByteArrayInputStream(der));
+          if (cert.getBasicConstraints() < 0 || !MessageDigest.isEqual(cert.getEncoded(), der)) throw new Exception();
+          cert.checkValidity();
+          Candidate current = new Candidate(fields[2], der, host);
+          if (found != null && (!found.vehicle.equals(current.vehicle) ||
+              !MessageDigest.isEqual(found.caDer, current.caDer))) throw new IOException("여러 차량이 검색되었습니다. 한 대만 핫스팟에 연결해 주세요.");
+          if (found == null) found = current;
+        } catch (IOException e) { throw e; }
+        catch (Exception e) { malformed = true; }
+      }
+    } catch (IOException e) { throw e; }
+    finally { if (socket != null) socket.close(); }
+    if (malformed) throw new IOException("차량 검색 응답 형식이 올바르지 않습니다.");
+    if (found == null) throw new IOException("같은 Wi-Fi 핫스팟에서 PV5를 찾지 못했습니다.");
+    // Candidate CA is not trusted merely because it arrived in a beacon. Enforce the platform's
+    // normal certificate chain and IP-SAN hostname verification before presenting its fingerprint.
+    JSONObject pin = new JSONObject();
+    try { pin.put("ca", Base64.encodeToString(found.caDer, Base64.NO_WRAP)); }
+    catch (Exception e) { throw new IOException("차량 인증서를 준비하지 못했습니다."); }
+    tlsProbe(found.host, pin, 2500);
+    return found;
+  }
+
+  private static String fingerprint(byte[] der) throws IOException {
+    try {
+      byte[] digest = MessageDigest.getInstance("SHA-256").digest(der);
+      char[] hex = "0123456789ABCDEF".toCharArray();
+      StringBuilder out = new StringBuilder(14);
+      for (int i = 0; i < 6; i++) { if (i == 2 || i == 4) out.append('-'); out.append(hex[(digest[i] >> 4) & 15]).append(hex[digest[i] & 15]); }
+      return out.toString();
+    } catch (Exception e) { throw new IOException("차량 지문을 계산하지 못했습니다."); }
+  }
+
+  private static final class Candidate {
+    final String vehicle, host; final byte[] caDer;
+    Candidate(String vehicle, byte[] caDer, String host) { this.vehicle = vehicle; this.caDer = caDer.clone(); this.host = host; }
   }
 
   /**
@@ -148,6 +317,8 @@ public final class HotspotClient {
   public void connect() throws IOException {
     synchronized (lock) {
       JSONObject saved = requireState();
+      if ("review".equals(saved.optString("phase")))
+        throw new IOException("차량 지문을 확인하고 등록을 확정해 주세요.");
       String host = findServer(saved, false);
       if (saved.has("bootstrap")) {
         JSONObject enrollment = new JSONObject();
@@ -298,7 +469,9 @@ public final class HotspotClient {
         throw new IOException("차량 등록 정보를 저장하지 못했습니다.");
       // Presence only: this lets the UI resume an interrupted enrollment after process death.
       // The credential itself remains only inside the authenticated AES-GCM blob.
-      if (!prefs.edit().putBoolean(REGISTERED_MARKER, true).commit())
+      boolean registered = value.has("bootstrap") || "claimed".equals(value.optString("phase")) ||
+          (!value.has("phase") && value.has("refresh"));
+      if (!prefs.edit().putBoolean(REGISTERED_MARKER, registered).commit())
         throw new IOException("차량 등록 상태를 저장하지 못했습니다.");
       state = value;
     } catch (IOException e) { throw e; }
@@ -338,9 +511,9 @@ public final class HotspotClient {
   }
 
   private SSLContext tlsFor(JSONObject s) throws IOException {
-    if (sslContext != null && caCertificate != null) return sslContext;
     try {
       byte[] der = Base64.decode(s.getString("ca"), Base64.DEFAULT);
+      if (sslContext != null && caCertificate != null && MessageDigest.isEqual(caCertificate.getEncoded(), der)) return sslContext;
       X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new java.io.ByteArrayInputStream(der));
       if (cert.getBasicConstraints() < 0) throw new Exception();
       cert.checkValidity();
@@ -616,5 +789,16 @@ public final class HotspotClient {
   private static final class Response {
     final int code; final String setCookie; final byte[] body;
     Response(int code, String setCookie, byte[] body) { this.code = code; this.setCookie = setCookie; this.body = body; }
+  }
+
+  private static boolean isPrivateUnicast(InetAddress address, String host) {
+    if (!(address instanceof Inet4Address) || address.isAnyLocalAddress() || address.isLoopbackAddress() ||
+        address.isLinkLocalAddress() || address.isMulticastAddress() || address.isSiteLocalAddress() == false) return false;
+    String[] p = host.split("\\.", -1);
+    if (p.length != 4) return false;
+    try {
+      int a = Integer.parseInt(p[0]), b = Integer.parseInt(p[1]);
+      return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+    } catch (NumberFormatException e) { return false; }
   }
 }

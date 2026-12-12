@@ -249,6 +249,127 @@ def test_hotspot_discovery_is_narrow_and_nonce_bound():
   asyncio.run(run())
 
 
+def test_hotspot_claim_slot_is_atomic_and_expires(tmp_path, monkeypatch):
+  import concurrent.futures
+  import time
+  owner = config.HotspotStore(tmp_path / "claim-slot")
+  owner.initialize("f" * 32)
+  pair = owner.read_pair()
+  offer = server.hotspot_offer(owner, pair)
+  assert offer.startswith(f"PV5-PARK/2 OFFER {'f' * 32} ".encode())
+  fields = offer.decode().split(" ")
+  assert len(fields) == 5 and base64.b64decode(fields[3], validate=True)
+  key = pair["key"]
+  claims = [secrets.token_urlsafe(32), secrets.token_urlsafe(32)]
+  def claim(value):
+    return owner.claim(pair["vehicle"], value)
+  with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(claim, claims))
+  assert sorted(results) == [False, True]
+  winner = claims[results.index(True)]
+  assert owner.claim(pair["vehicle"], winner)
+  assert not owner.claim(pair["vehicle"], claims[results.index(False)])
+  assert not owner.enroll(key, claims[results.index(False)])
+  assert owner.read_auth()["refresh"] == config.digest(winner)
+  assert server.hotspot_offer(owner, pair) is None
+
+  expired = config.HotspotStore(tmp_path / "expired-claim")
+  expired.initialize("1" * 32)
+  expired_pair = expired.read_pair()
+  auth = expired.read_auth()
+  auth["pair_until"] = time.time() - 1
+  expired.write_auth(auth)
+  assert not expired.claim("1" * 32, secrets.token_urlsafe(32))
+  assert server.hotspot_offer(expired, expired_pair) is None
+  expired.auth_file.write_text("{bad json")
+  assert not expired.claim("1" * 32, secrets.token_urlsafe(32))
+  expired.auth_file.unlink()
+  assert not expired.claim("1" * 32, secrets.token_urlsafe(32))
+
+
+def test_hotspot_registration_arm_preserves_owner_and_slot(tmp_path):
+  legacy = config.OwnerStore(tmp_path)
+  with legacy.locked():
+    legacy.rotate({"transport": "direct", "origin": "https://192.168.1.2", "owner": ""})
+  before = legacy.file.read_bytes()
+  with pytest.raises(ValueError):
+    config.open_phone_registration(tmp_path)
+  assert legacy.file.read_bytes() == before
+
+  hotspot = config.HotspotStore(tmp_path / "hotspot-arm")
+  fingerprint = config.open_phone_registration(hotspot.root)
+  first = hotspot.read_pair()
+  assert fingerprint == hotspot.fingerprint()
+  assert config.open_phone_registration(hotspot.root) == fingerprint
+  assert hotspot.read_pair() == first
+  assert callable(hotspot.rotate_pairing) and callable(hotspot.claim) and callable(hotspot.enroll)
+  refresh = secrets.token_urlsafe(32)
+  assert hotspot.claim(first["vehicle"], refresh)
+  auth_before = hotspot.auth_file.read_bytes()
+  with pytest.raises(FileExistsError):
+    config.open_phone_registration(hotspot.root)
+  assert hotspot.auth_file.read_bytes() == auth_before
+  assert len(fingerprint) == 14 and fingerprint == fingerprint.upper()
+
+  orphan = config.HotspotStore(tmp_path / "orphan")
+  orphan.root.mkdir(mode=0o700)
+  orphan.auth_file.write_text('{"pair_until": 123}')
+  with pytest.raises(PermissionError):
+    config.open_phone_registration(orphan.root)
+
+
+def test_hotspot_claim_real_tls_gateway_peer_and_parallel_requests(tmp_path, monkeypatch):
+  async def run():
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from aiohttp import ClientSession, CookieJar
+    owner = config.HotspotStore(tmp_path / "claim-tls")
+    owner.initialize("3" * 32)
+    pair = owner.read_pair()
+    ca = x509.load_der_x509_certificate(base64.b64decode(pair["ca"]))
+    ca_path = owner.root / "test-ca.pem"
+    ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    trust = ssl.create_default_context(cafile=str(ca_path))
+    config.make_hotspot_certificate(owner, ipaddress.ip_address("127.0.0.1"))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(owner.root / "hotspot-server.pem")
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    network = ipaddress.ip_network("127.0.0.0/8")
+    monkeypatch.setattr(server, "interface_ipv4", lambda _if: (ipaddress.ip_address("127.0.0.1"), network))
+    monkeypatch.setattr(server, "default_gateway", lambda *_args: ipaddress.ip_address("127.0.0.1"))
+    runner = web.AppRunner(server.app_for(owner, Source().make_viewer(), "127.0.0.1", hotspot_port=port))
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", port, ssl_context=context).start()
+    origin = f"https://127.0.0.1:{port}"
+    refreshes = [secrets.token_urlsafe(32), secrets.token_urlsafe(32)]
+    try:
+      async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as phone:
+        async def send(value, extra=None):
+          headers = {"Origin": origin, **(extra or {})}
+          return await phone.post(origin + "/api/mobile/claim", json={"vehicle": pair["vehicle"], "refresh": value},
+                                  headers=headers, ssl=trust)
+        # Forwarded identity is ignored: only the actual socket peer and fresh
+        # gateway route are considered. The positive route agrees with this peer.
+        responses = await asyncio.gather(*(send(value, {"X-Forwarded-For": "198.51.100.3"}) for value in refreshes))
+        codes = [response.status for response in responses]
+        assert sorted(codes) == [200, 401]
+        winner = refreshes[codes.index(200)]
+        same = await send(winner)
+        assert same.status == 200 and await same.json() == {"paired": True}
+        wrong_schema = await phone.post(origin + "/api/mobile/claim", json={"vehicle": pair["vehicle"],
+              "refresh": secrets.token_urlsafe(32), "key": pair["key"]}, headers={"Origin": origin}, ssl=trust)
+        assert wrong_schema.status == 401
+        monkeypatch.setattr(server, "default_gateway", lambda *_args: ipaddress.ip_address("127.0.0.2"))
+        spoofed = await send(winner, {"X-Forwarded-For": "127.0.0.2"})
+        assert spoofed.status == 403
+    finally:
+      await runner.cleanup()
+  asyncio.run(run())
+
+
 def test_hotspot_rebinds_tls_on_dhcp_change_and_clears_lease(tmp_path, monkeypatch):
   async def run():
     from cryptography import x509

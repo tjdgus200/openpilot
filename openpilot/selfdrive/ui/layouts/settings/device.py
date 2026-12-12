@@ -46,6 +46,11 @@ class DeviceLayout(Widget):
                                         callback=lambda: gui_app.push_widget(PairingDialog()))
     self._pair_device_btn.set_visible(lambda: not ui_state.prime_state.is_paired())
 
+    park_phone = button_item(lambda: "주차 뷰어 휴대폰 등록", lambda: "등록",
+                             lambda: "내 휴대폰 핫스팟에 연결한 뒤 주차 뷰어 앱에서 등록하세요.",
+                             callback=self._open_park_phone, enabled=self._park_phone_available)
+    park_phone.set_visible(self._is_pv5)
+
     self._reset_calib_btn = button_item(lambda: tr("Reset Calibration"), lambda: tr("RESET"), lambda: tr(DESCRIPTIONS['reset_calibration']),
                                         callback=self._reset_calibration_prompt)
     self._reset_calib_btn.set_description_opened_callback(self._update_calib_description)
@@ -57,6 +62,7 @@ class DeviceLayout(Widget):
       text_item(lambda: tr("Dongle ID"), self._params.get("DongleId") or (lambda: tr("N/A"))),
       text_item(lambda: tr("Serial"), self._params.get("HardwareSerial") or (lambda: tr("N/A"))),
       self._pair_device_btn,
+      park_phone,
       button_item(lambda: tr("Driver Camera"), lambda: tr("PREVIEW"), lambda: tr(DESCRIPTIONS['driver_camera']),
                   callback=lambda: gui_app.push_widget(DriverCameraDialog()), enabled=ui_state.is_offroad),
       self._reset_calib_btn,
@@ -67,6 +73,27 @@ class DeviceLayout(Widget):
       self._power_off_btn,
     ]
     return items
+
+  @staticmethod
+  def _is_pv5():
+    cp = ui_state.CP
+    return cp is not None and not cp.notCar and cp.brand == "hyundai" and cp.carFingerprint == "KIA_PV5"
+
+  def _park_phone_available(self):
+    return self._is_pv5() and not ui_state.engaged and (ui_state.is_offroad() or ui_state.park_telemetry_only)
+
+  def _open_park_phone(self):
+    if not self._park_phone_available():
+      return
+    from openpilot.system.parkview.config import open_phone_registration
+    try:
+      fingerprint = open_phone_registration()
+      message = f"앱에서 휴대폰 등록을 누르세요.\n두 화면의 코드가 같으면 확인하세요.\n{fingerprint}\n등록 가능 시간은 15분입니다."
+    except FileExistsError:
+      message = "이미 등록된 휴대폰이 있습니다. 새 휴대폰을 등록하려면 먼저 콤마에서 기존 등록을 해제하세요."
+    except (OSError, ValueError, RuntimeError):
+      message = "등록을 시작할 수 없습니다. 주차 뷰어의 연결 방식과 저장 상태를 확인하세요."
+    gui_app.push_widget(alert_dialog(message))
 
   def _offroad_transition(self):
     self._power_off_btn.action_item.right_button.set_visible(ui_state.is_offroad())
