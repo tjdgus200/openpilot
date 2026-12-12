@@ -50,6 +50,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
@@ -63,6 +64,12 @@ public final class HotspotClient {
   public static final class RegistrationExpiredException extends IOException {
     RegistrationExpiredException() { super("차량 등록이 만료되었거나 해제되었습니다. 다시 등록해 주세요."); }
   }
+  public static final class AudioUnsupportedException extends IOException {
+    AudioUnsupportedException() { super("차량 서버가 차내 오디오를 지원하지 않습니다."); }
+  }
+  private static final class AudioCancelledException extends IOException {
+    AudioCancelledException() { super("차내 오디오 요청이 취소되었습니다."); }
+  }
   private static final String PREFS = "pv5_park_secure_v1";
   private static final String BLOB_KEY = "sealed";
   private static final String REGISTERED_MARKER = "registered";
@@ -73,6 +80,7 @@ public final class HotspotClient {
   private static final int HTTPS_PORT = 8443;
   private static final int BEACON_WINDOW_MS = 6500;
   private static final int MAX_CA_DER = 8192;
+  private static final int MAX_AUDIO_BYTES = 1600;
   private static final long DISCOVERY_MS = 3000;
   private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_-]{43}");
   private static final Pattern VEHICLE = Pattern.compile("[0-9a-f]{32}");
@@ -81,9 +89,12 @@ public final class HotspotClient {
   private final Context context;
   private final SharedPreferences prefs;
   private final Object lock = new Object();
+  private final Object audioLock = new Object();
+  private long audioSessionId;
+  private HttpsURLConnection activeAudioConnection;
   private JSONObject state;
   private X509Certificate caCertificate;
-  private SSLContext sslContext;
+  private SSLSocketFactory sslSocketFactory;
   private String origin;
   private String sessionCookie;
   private Candidate pendingCandidate;
@@ -174,7 +185,7 @@ public final class HotspotClient {
 
   private void clearPendingReview() {
     pendingCandidate = null;
-    state = null; caCertificate = null; sslContext = null;
+    state = null; caCertificate = null; sslSocketFactory = null;
     prefs.edit().remove(BLOB_KEY).remove(REGISTERED_MARKER).commit();
   }
 
@@ -393,6 +404,49 @@ public final class HotspotClient {
     });
   }
 
+  /** Open one cancellable audio polling session; audio requests never hold the shared session lock. */
+  public long openAudioSession() {
+    synchronized (audioLock) { return ++audioSessionId; }
+  }
+
+  public void cancelAudioSession(long id) {
+    HttpsURLConnection connection = null;
+    synchronized (audioLock) {
+      if (id == audioSessionId) {
+        audioSessionId++;
+        connection = activeAudioConnection;
+        activeAudioConnection = null;
+      }
+    }
+    if (connection != null) connection.disconnect();
+  }
+
+  /** One fresh 50 ms PCM chunk; null means the authenticated endpoint is warming (204). */
+  public byte[] audio(String view, long audioId) throws IOException {
+    requireView(view);
+    String host, cookie;
+    JSONObject registration;
+    SSLSocketFactory audioFactory;
+    synchronized (lock) {
+      if (sessionCookie == null) throw new IOException("차량 연결이 준비되지 않았습니다.");
+      host = currentHost();
+      cookie = sessionCookie;
+      try { registration = new JSONObject(requireState().toString()); }
+      catch (Exception e) { throw new IOException("차량 등록 정보를 확인할 수 없습니다."); }
+      audioFactory = tlsFor(registration);
+    }
+    Response response = request(host, "GET", "/api/audio?view=" + view, null, cookie, 1000,
+                                audioFactory, audioId);
+    if (response.code == 204) return null;
+    if (response.code == 404) throw new AudioUnsupportedException();
+    requireCode(response, 200, "차내 오디오");
+    if (response.contentType == null || !"application/octet-stream".equalsIgnoreCase(response.contentType.split(";", 2)[0].trim()))
+      throw new IOException("차내 오디오 형식이 올바르지 않습니다.");
+    if (response.body.length == 0 || response.body.length > MAX_AUDIO_BYTES || (response.body.length & 1) != 0)
+      throw new IOException("차내 오디오 청크 크기가 올바르지 않습니다.");
+    return response.body;
+  }
+
   public void stop(String view) throws IOException {
     requireView(view);
     withSession(() -> {
@@ -409,7 +463,7 @@ public final class HotspotClient {
       origin = null;
       state = null;
       caCertificate = null;
-      sslContext = null;
+      sslSocketFactory = null;
       prefs.edit().remove(BLOB_KEY).remove(REGISTERED_MARKER).commit();
     }
   }
@@ -508,22 +562,22 @@ public final class HotspotClient {
       // Validate currently valid CA certificate, and insist registration has one DER cert only.
       cert.checkValidity();
       caCertificate = cert;
-      sslContext = buildTls(cert);
+      sslSocketFactory = buildTls(cert).getSocketFactory();
       obj.put("ca", Base64.encodeToString(cert.getEncoded(), Base64.NO_WRAP));
       return obj;
     } catch (Exception e) { throw new IOException("등록 파일 형식이나 CA 인증서가 올바르지 않습니다."); }
   }
 
-  private SSLContext tlsFor(JSONObject s) throws IOException {
+  private SSLSocketFactory tlsFor(JSONObject s) throws IOException {
     try {
       byte[] der = Base64.decode(s.getString("ca"), Base64.DEFAULT);
-      if (sslContext != null && caCertificate != null && MessageDigest.isEqual(caCertificate.getEncoded(), der)) return sslContext;
+      if (sslSocketFactory != null && caCertificate != null && MessageDigest.isEqual(caCertificate.getEncoded(), der)) return sslSocketFactory;
       X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new java.io.ByteArrayInputStream(der));
       if (cert.getBasicConstraints() < 0) throw new Exception();
       cert.checkValidity();
-      sslContext = buildTls(cert);
+      sslSocketFactory = buildTls(cert).getSocketFactory();
       caCertificate = cert;
-      return sslContext;
+      return sslSocketFactory;
     } catch (Exception e) { throw new IOException("저장된 CA 인증서를 확인할 수 없습니다. 다시 등록해 주세요."); }
   }
 
@@ -574,7 +628,7 @@ public final class HotspotClient {
     HttpsURLConnection c = null;
     try {
       c = (HttpsURLConnection) new URL("https://" + host + ":" + HTTPS_PORT + "/").openConnection();
-      c.setSSLSocketFactory(tlsFor(s).getSocketFactory());
+      c.setSSLSocketFactory(tlsFor(s));
       c.setConnectTimeout(timeout);
       c.setReadTimeout(timeout);
       c.setInstanceFollowRedirects(false);
@@ -699,11 +753,23 @@ public final class HotspotClient {
   }
 
   private Response request(String host, String method, String path, String body, String cookie, int timeout) throws IOException {
+    return request(host, method, path, body, cookie, timeout, null, 0);
+  }
+
+  private Response request(String host, String method, String path, String body, String cookie, int timeout,
+                          SSLSocketFactory explicitSocketFactory, long audioId) throws IOException {
     if (!isPrivateAddress(host)) throw new IOException("차량 주소가 사설 IPv4가 아닙니다.");
     HttpsURLConnection c = null;
+    boolean responseDrained = false;
     try {
       c = (HttpsURLConnection) new URL("https://" + host + ":" + HTTPS_PORT + path).openConnection();
-      c.setSSLSocketFactory(tlsFor(requireState()).getSocketFactory());
+      c.setSSLSocketFactory(explicitSocketFactory == null ? tlsFor(requireState()) : explicitSocketFactory);
+      if (audioId != 0) {
+        synchronized (audioLock) {
+          if (audioId != audioSessionId) throw new AudioCancelledException();
+          activeAudioConnection = c;
+        }
+      }
       c.setConnectTimeout(timeout);
       c.setReadTimeout(timeout);
       c.setInstanceFollowRedirects(false);
@@ -726,15 +792,31 @@ public final class HotspotClient {
         try (InputStream input = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
           byte[] buf = new byte[8192]; int n;
           while ((n = input.read(buf)) != -1) {
-            if (out.size() + n > 4 * 1024 * 1024) throw new IOException("차량 응답이 너무 큽니다.");
+            int limit = audioId == 0 ? 4 * 1024 * 1024 : MAX_AUDIO_BYTES;
+            if (out.size() + n > limit) throw new IOException("차량 응답이 너무 큽니다.");
             out.write(buf, 0, n);
           }
           data = out.toByteArray();
         }
       }
-      return new Response(code, setCookie, data);
+      if (audioId != 0) {
+        synchronized (audioLock) {
+          if (audioId != audioSessionId) throw new AudioCancelledException();
+        }
+      }
+      responseDrained = true;
+      return new Response(code, setCookie, c.getContentType(), data);
     } catch (IOException e) { throw new IOException("차량과 안전하게 통신하지 못했습니다.", e); }
-    finally { if (c != null) c.disconnect(); }
+    finally {
+      boolean audioCancelled = false;
+      if (audioId != 0) {
+        synchronized (audioLock) {
+          audioCancelled = audioId != audioSessionId;
+          if (activeAudioConnection == c) activeAudioConnection = null;
+        }
+      }
+      if (c != null && (!responseDrained || audioCancelled)) c.disconnect();
+    }
   }
 
   private static String json(String key, String value) throws IOException {
@@ -791,8 +873,8 @@ public final class HotspotClient {
   }
 
   private static final class Response {
-    final int code; final String setCookie; final byte[] body;
-    Response(int code, String setCookie, byte[] body) { this.code = code; this.setCookie = setCookie; this.body = body; }
+    final int code; final String setCookie; final String contentType; final byte[] body;
+    Response(int code, String setCookie, String contentType, byte[] body) { this.code = code; this.setCookie = setCookie; this.contentType = contentType; this.body = body; }
   }
 
   private static boolean isPrivateUnicast(InetAddress address, String host) {

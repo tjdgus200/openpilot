@@ -7,6 +7,9 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -23,6 +26,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +36,7 @@ public final class MainActivity extends Activity {
   private static final int TEXT = Color.rgb(241, 247, 245), MUTED = Color.rgb(162, 180, 176), MINT = Color.rgb(91, 213, 189), RED = Color.rgb(255, 112, 112);
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService io = Executors.newSingleThreadExecutor();
+  private final ExecutorService audioIo = Executors.newSingleThreadExecutor();
   private final AtomicBoolean busy = new AtomicBoolean(false);
   private HotspotClient client;
   private FrameLayout host, fullscreenOverlay;
@@ -39,22 +44,27 @@ public final class MainActivity extends Activity {
   private android.widget.ScrollView scroll;
   private TextView connectionLabel, modeTitle, modeDescription, videoMessage, videoStatus, roadTab, wideTab, driverTab, liveTab, carTab;
   private ImageView frameImage;
-  private Button streamButton, registerButton, retryButton, forgetButton, fullscreenButton;
-  private Button fullRoadButton, fullWideButton, fullDriverButton, fullExitButton;
+  private Button streamButton, registerButton, retryButton, forgetButton, fullscreenButton, audioButton;
+  private Button fullRoadButton, fullWideButton, fullDriverButton, fullExitButton, fullAudioButton;
+  private TextView audioIndicator;
   private FrameLayout preview;
   private String viewToken, camera = "road";
   private volatile String activeTab = "video";
   private long lifecycle = 0;
   private boolean resumed, streaming, streamWanted, streamOpenInFlight, connected, statusParked, registrationKnown;
-  private boolean statusRequestInFlight, pendingStart;
+  private boolean statusRequestInFlight, statusDue, frameRequestInFlight, pendingStart;
   private long pendingStartLifecycle;
   private String pendingStartCamera;
   private boolean registrationDialogShowing;
   private AlertDialog registrationDialog;
-  private int frameTick;
   private JSONObject latestStatus;
   private boolean fullscreen;
   private boolean showingLastStatusReceipt;
+  private boolean audioActive, audioMuted, audioUnsupported;
+  private volatile long audioGeneration;
+  private long audioSessionId;
+  private volatile AudioTrack activeAudioTrack;
+  private long lastFrameAtMs;
   private long streamRequestGeneration;
   private String pendingCameraSwitch;
 
@@ -64,6 +74,7 @@ public final class MainActivity extends Activity {
       final long epoch = lifecycle;
       if (client == null || !registrationKnown) { renderRegistration(); return; }
       if (busy.compareAndSet(false, true)) {
+        statusDue = false;
         statusRequestInFlight = true;
         final boolean includeDetails = "status".equals(activeTab);
         io.execute(() -> {
@@ -78,11 +89,19 @@ public final class MainActivity extends Activity {
           else {
           showConnectedStatus(data, includeDetails);
             runPendingStartAfterStatus();
+            if (streaming) { main.removeCallbacks(framePoll); main.post(framePoll); }
+            main.postDelayed(statusPoll, 2000);
           }
         });
         });
+      } else {
+        if (frameRequestInFlight) {
+          // A due status takes the next completed frame slot exactly once.
+          statusDue = true;
+        } else {
+          main.postDelayed(this, 250);
+        }
       }
-      main.postDelayed(this, 2000);
     }
   };
 
@@ -90,22 +109,46 @@ public final class MainActivity extends Activity {
     @Override public void run() {
       if (!resumed || !streaming || viewToken == null || !"video".equals(activeTab)) return;
       final long epoch = lifecycle; final String token = viewToken;
-      if (busy.compareAndSet(false, true)) io.execute(() -> {
+      if (busy.compareAndSet(false, true)) {
+        frameRequestInFlight = true;
+        io.execute(() -> {
         byte[] jpeg = null; Bitmap bitmap = null; Exception failure = null;
         try { jpeg = client.frame(token); if (jpeg != null && jpeg.length > 0) bitmap = decodeFrame(jpeg); }
         catch (Exception e) { failure = e; }
-        final byte[] data = jpeg; final Bitmap decoded = bitmap; final Exception error = failure;
+        final Bitmap decoded = bitmap; final Exception error = failure;
         main.post(() -> {
           busy.set(false);
+          frameRequestInFlight = false;
           if (!resumed || epoch != lifecycle || !streaming || !token.equals(viewToken)) return;
-          if (error != null) { stopStream("영상 연결이 끊겼습니다.", true); onConnectionFailure(error); return; }
-          if (decoded != null) { frameImage.setImageBitmap(decoded); frameImage.setVisibility(View.VISIBLE); videoMessage.setVisibility(View.GONE); }
-          else { frameImage.setImageDrawable(null); frameImage.setVisibility(View.GONE); videoMessage.setText("새 화면을 기다리는 중…"); videoMessage.setVisibility(View.VISIBLE); }
-          frameTick++;
-          if (frameTick % 3 == 0) videoStatus.setText(data == null ? "화면 준비 중" : "실시간 화면 · 약 3 fps");
-          main.postDelayed(this, 333);
+          if (error != null) { statusDue = false; stopStream("영상 연결이 끊겼습니다.", true); onConnectionFailure(error); return; }
+          if (decoded != null) {
+            frameImage.setImageBitmap(decoded); frameImage.setVisibility(View.VISIBLE); videoMessage.setVisibility(View.GONE);
+            lastFrameAtMs = android.os.SystemClock.elapsedRealtime();
+            videoStatus.setText("실시간 화면");
+          } else {
+            // Keep the last fresh image visible through ordinary capture gaps.
+            if (frameImage.getVisibility() != View.VISIBLE) {
+              videoMessage.setText("새 화면을 기다리는 중…"); videoMessage.setVisibility(View.VISIBLE);
+              videoStatus.setText("화면 준비 중");
+            } else if (android.os.SystemClock.elapsedRealtime() - lastFrameAtMs > 1200) {
+              frameImage.setImageDrawable(null); frameImage.setVisibility(View.GONE);
+              videoMessage.setText("새 화면을 기다리는 중…"); videoMessage.setVisibility(View.VISIBLE);
+              videoStatus.setText("화면 준비 중"); lastFrameAtMs = 0;
+            }
+          }
+          if (statusDue) {
+            statusDue = false;
+            main.removeCallbacks(framePoll);
+            main.post(statusPoll);
+          } else if (decoded != null) {
+            main.post(this);
+          } else {
+            long sinceFrame = android.os.SystemClock.elapsedRealtime() - lastFrameAtMs;
+            main.postDelayed(this, lastFrameAtMs != 0 && sinceFrame < 250 ? 10 : 50);
+          }
         });
-      }); else main.postDelayed(this, 100);
+        });
+      } else main.postDelayed(this, 50);
     }
   };
 
@@ -128,6 +171,7 @@ public final class MainActivity extends Activity {
     resumed = false; lifecycle++;
     if (registrationDialog != null) { registrationDialog.setOnDismissListener(null); registrationDialog.dismiss(); registrationDialog = null; registrationDialogShowing = false; }
     statusRequestInFlight = false;
+    statusDue = false;
     cancelPendingStart(null);
     main.removeCallbacks(statusPoll); main.removeCallbacks(framePoll);
     stopStream("화면을 나가 영상 연결을 종료했습니다.", true);
@@ -136,7 +180,8 @@ public final class MainActivity extends Activity {
 
   @Override protected void onDestroy() {
     cancelPendingStart(null);
-    main.removeCallbacksAndMessages(null); io.shutdown(); super.onDestroy();
+    stopAudio("차내 오디오 종료", true);
+    main.removeCallbacksAndMessages(null); io.shutdown(); audioIo.shutdownNow(); super.onDestroy();
   }
 
   private void buildUi() {
@@ -204,6 +249,13 @@ public final class MainActivity extends Activity {
     FrameLayout.LayoutParams fullParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.RIGHT | Gravity.TOP); fullParams.setMargins(0, dp(8), dp(8), 0); preview.addView(fullscreenButton, fullParams);
     fullscreenButton.setOnClickListener(v -> setFullscreen(!fullscreen));
     videoStatus = label("영상 대기", 13, MUTED, false); videoStatus.setPadding(dp(2), dp(8), 0, dp(2)); videoPanel.addView(videoStatus);
+    LinearLayout audioRow = row(); audioRow.setGravity(Gravity.CENTER_VERTICAL);
+    audioIndicator = label("차내 오디오 꺼짐", 13, MUTED, false);
+    audioRow.addView(audioIndicator, new LinearLayout.LayoutParams(0, dp(44), 1));
+    audioButton = smallButton("오디오 음소거", false); audioButton.setVisibility(View.GONE);
+    audioButton.setContentDescription("차내 오디오 음소거 또는 다시 재생");
+    audioButton.setOnClickListener(v -> toggleAudioMute()); audioRow.addView(audioButton);
+    videoPanel.addView(audioRow);
     streamButton = smallButton("영상 시작", true);
     LinearLayout.LayoutParams sp = params(-1, dp(52));
     sp.topMargin = dp(8);
@@ -221,10 +273,13 @@ public final class MainActivity extends Activity {
     fullRoadButton = fullscreenCameraButton("전방", "road");
     fullWideButton = fullscreenCameraButton("광각", "wide");
     fullDriverButton = fullscreenCameraButton("실내", "driver");
+    fullAudioButton = smallButton("음소거", false); fullAudioButton.setVisibility(View.GONE);
+    fullAudioButton.setContentDescription("차내 오디오 음소거 또는 다시 재생");
+    fullAudioButton.setOnClickListener(v -> toggleAudioMute());
     fullExitButton = smallButton("닫기", false); fullExitButton.setContentDescription("전체 화면을 닫고 이전 화면으로 돌아가기");
     fullExitButton.setOnClickListener(v -> setFullscreen(false));
     addOverlayButton(fullRoadButton, false); addOverlayButton(fullWideButton, true);
-    addOverlayButton(fullDriverButton, true); addOverlayButton(fullExitButton, true);
+    addOverlayButton(fullDriverButton, true); addOverlayButton(fullAudioButton, true); addOverlayButton(fullExitButton, true);
     FrameLayout.LayoutParams controls = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     fullscreenOverlay.addView(fullscreenControls, controls);
   }
@@ -309,7 +364,12 @@ public final class MainActivity extends Activity {
         boolean current = resumed && epoch == lifecycle && "video".equals(activeTab) && selectedCamera.equals(camera) && requestGeneration == streamRequestGeneration;
         if (!current) { if (result != null) queueStop(result); resumePendingCameraSwitch(); return; }
         if (failure != null || result == null || result.isEmpty()) { streamWanted = false; streamButton.setText("영상 시작"); videoStatus.setText("영상 연결에 실패했습니다. 연결을 다시 확인해 주세요."); resumePendingCameraSwitch(); return; }
-        viewToken = result; streaming = true; frameTick = 0; streamButton.setText("영상 종료"); fullscreenButton.setVisibility(View.VISIBLE); videoStatus.setText("화면 준비 중"); main.removeCallbacks(framePoll); main.post(framePoll);
+        viewToken = result; streaming = true; lastFrameAtMs = 0; streamButton.setText("영상 종료"); fullscreenButton.setVisibility(View.VISIBLE); videoStatus.setText("화면 준비 중"); main.removeCallbacks(framePoll); main.post(framePoll);
+        if ("driver".equals(selectedCamera)) {
+          audioMuted = false; audioUnsupported = false; showAudioControls(true); startAudio(result);
+        } else {
+          showAudioControls(false);
+        }
       });
     });
   }
@@ -320,9 +380,11 @@ public final class MainActivity extends Activity {
 
   private void stopStream(String message, boolean notifyServer, boolean leaveFullscreen) {
     streamRequestGeneration++;
+    stopAudio("차내 오디오 종료", true);
     if (leaveFullscreen) { pendingCameraSwitch = null; streamWanted = false; }
     main.removeCallbacks(framePoll);
     String old = viewToken; viewToken = null; streaming = false;
+    lastFrameAtMs = 0;
     if (streamButton != null) streamButton.setText("영상 시작");
     if (fullscreenButton != null) fullscreenButton.setVisibility(View.GONE);
     if (videoStatus != null) videoStatus.setText(message);
@@ -330,6 +392,126 @@ public final class MainActivity extends Activity {
     if (videoMessage != null) { videoMessage.setText(message); videoMessage.setVisibility(View.VISIBLE); }
     if (fullscreen && leaveFullscreen) setFullscreen(false);
     if (notifyServer && old != null) queueStop(old);
+  }
+
+  private void toggleAudioMute() {
+    if (audioActive) {
+      audioMuted = true;
+      stopAudio("차내 오디오 음소거", false);
+    } else if (streaming && "driver".equals(camera) && viewToken != null) {
+      audioMuted = false; audioUnsupported = false;
+      startAudio(viewToken);
+    }
+    updateAudioControls();
+  }
+
+  private void showAudioControls(boolean visible) {
+    if (audioIndicator == null) return;
+    audioIndicator.setVisibility(visible ? View.VISIBLE : View.GONE);
+    audioButton.setVisibility(visible ? View.VISIBLE : View.GONE);
+    if (fullAudioButton != null) fullAudioButton.setVisibility(visible && fullscreen ? View.VISIBLE : View.GONE);
+    if (!visible) {
+      audioIndicator.setText("차내 오디오 꺼짐");
+      audioMuted = false; audioUnsupported = false;
+    }
+    updateAudioControls();
+  }
+
+  private void updateAudioControls() {
+    if (audioButton == null) return;
+    String label = audioMuted ? "오디오 켜기" : (audioUnsupported ? "다시 시도" : "오디오 음소거");
+    audioButton.setText(label);
+    audioButton.setContentDescription(audioMuted ? "차내 오디오 다시 재생" : "차내 오디오 음소거 또는 다시 재생");
+    if (fullAudioButton != null) {
+      fullAudioButton.setText(audioMuted ? "오디오 켜기" : (audioUnsupported ? "다시 시도" : "음소거"));
+      fullAudioButton.setVisibility(audioIndicator != null && audioIndicator.getVisibility() == View.VISIBLE && fullscreen ? View.VISIBLE : View.GONE);
+    }
+  }
+
+  private void startAudio(String token) {
+    if (!resumed || !streaming || !"driver".equals(camera) || !"video".equals(activeTab) || audioMuted || audioActive) return;
+    audioActive = true; audioUnsupported = false;
+    final long generation = ++audioGeneration;
+    final long session = audioSessionId = client.openAudioSession();
+    final String selectedView = token;
+    audioIndicator.setText("차내 오디오 연결 중"); updateAudioControls();
+    audioIo.execute(() -> {
+      AudioTrack track = null;
+      try {
+        while (generation == audioGeneration) {
+          byte[] pcm = client.audio(selectedView, session);
+          if (generation != audioGeneration) break;
+          if (pcm == null) {
+            Thread.sleep(50);
+            continue;
+          }
+          if (track == null) {
+            int minimum = AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minimum <= 0) throw new IOException("차내 오디오 출력을 초기화하지 못했습니다.");
+            track = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setBufferSizeInBytes(Math.max(minimum, 3200))
+                .setTransferMode(AudioTrack.MODE_STREAM).build();
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) throw new IOException("차내 오디오 출력을 시작하지 못했습니다.");
+            activeAudioTrack = track;
+            track.play();
+          }
+          int offset = 0;
+          while (offset < pcm.length && generation == audioGeneration) {
+            int written = track.write(pcm, offset, pcm.length - offset, AudioTrack.WRITE_BLOCKING);
+            if (written <= 0) throw new IOException("차내 오디오 재생을 중단했습니다.");
+            offset += written;
+          }
+          if (offset == pcm.length && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) main.post(() -> {
+            if (generation == audioGeneration && audioActive && audioIndicator != null)
+              audioIndicator.setText("차내 오디오 재생 중");
+          });
+        }
+      } catch (HotspotClient.AudioUnsupportedException error) {
+        main.post(() -> finishAudio(generation, "차량 서버가 차내 오디오를 지원하지 않습니다."));
+      } catch (InterruptedException error) {
+        Thread.currentThread().interrupt();
+      } catch (IOException | RuntimeException error) {
+        main.post(() -> finishAudio(generation, "차내 오디오 연결이 종료되었습니다."));
+      } finally {
+        if (track != null) {
+          try { track.pause(); track.flush(); track.stop(); } catch (IllegalStateException ignored) { }
+          track.release();
+        }
+        if (activeAudioTrack == track) activeAudioTrack = null;
+      }
+    });
+  }
+
+  private void finishAudio(long generation, String message) {
+    if (generation != audioGeneration) return;
+    long session = audioSessionId; audioSessionId = 0;
+    audioActive = false; audioUnsupported = true;
+    if (session != 0 && client != null) client.cancelAudioSession(session);
+    AudioTrack track = activeAudioTrack;
+    if (track != null) {
+      try { track.pause(); track.flush(); track.stop(); } catch (IllegalStateException ignored) { }
+    }
+    audioIndicator.setText(message); updateAudioControls();
+  }
+
+  private void stopAudio(String message, boolean hide) {
+    audioGeneration++;
+    long session = audioSessionId; audioSessionId = 0;
+    audioActive = false;
+    if (session != 0 && client != null) client.cancelAudioSession(session);
+    AudioTrack track = activeAudioTrack;
+    if (track != null) {
+      try { track.pause(); track.flush(); track.stop(); } catch (IllegalStateException ignored) { }
+    }
+    if (audioIndicator != null) {
+      audioIndicator.setText(message);
+      if (hide) showAudioControls(false);
+      else updateAudioControls();
+    }
   }
 
   private void queueStop(String token) {
@@ -630,6 +812,7 @@ public final class MainActivity extends Activity {
       fullscreenOverlay.setVisibility(View.GONE); root.setVisibility(View.VISIBLE);
       fullscreenButton.setVisibility(streamWanted ? View.VISIBLE : View.GONE);
     }
+    updateAudioControls();
     Window w = getWindow();
     if (android.os.Build.VERSION.SDK_INT >= 30) {
       w.getInsetsController().setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);

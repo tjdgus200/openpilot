@@ -42,6 +42,10 @@ class TestParkOffroad(unittest.TestCase):
 
   def enter(self):
     self.assertFalse(self.tick())
+    self.sm['managerState'].pv5ParkTelemetryOnly = False
+    self.assertFalse(self.tick())  # This false sample causes the witness teardown.
+    self.assertFalse(self.tick())  # Rearm only on a newer false publication after release.
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
     self.rx.ready = True
     self.assertTrue(self.tick())
     self.session = None
@@ -57,13 +61,54 @@ class TestParkOffroad(unittest.TestCase):
     self.session = self.now / 1e9
     self.rx.ready = True
     self.adm.valid = dict.fromkeys(self.adm, True)
+    self.sm['managerState'].pv5ParkTelemetryOnly = False
+    self.assertFalse(self.tick())  # Fresh false is the rearm boundary.
     self.sm['managerState'].pv5ParkTelemetryOnly = True
-    self.assertFalse(self.tick(dashcam.SCREEN_OFF_DELAY_NS))
+    self.assertTrue(self.tick())
+
+  def test_startup_requires_current_epoch_manager_sample_then_enters_immediately(self):
+    self.session = self.now / 1e9
+    self.rx.ready = True
+    stale_stamp = int(self.session * 1e9)
+    self.sm.logMonoTime['managerState'] = stale_stamp
+    self.assertFalse(self.lease.update(self.sm, self.provider, self.session, True, self.now, self.now + self.boot_offset))
+    self.assertIsNone(self.lease.receiver)
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
+    self.assertTrue(self.tick())
+
+  def test_witness_rejects_fresh_but_pre_epoch_admission_samples(self):
+    self.session = (self.now - 50_000_000) / 1e9
+    self.rx.ready = True
+    self.sm.logMonoTime['managerState'] = self.now
+    boot = self.now + self.boot_offset
+    self.sm.logMonoTime['pandaStates'] = boot
+    for service in ('carState', 'carControl', 'selfdriveState'):
+      self.adm.logMonoTime[service] = int(self.session * 1e9)
+    self.assertFalse(self.lease.update(self.sm, self.provider, self.session, True, self.now, boot))
+    self.assertFalse(self.lease.active)
+
+    now = self.now + 100_000_000
+    boot = now + self.boot_offset
+    self.sm.logMonoTime['managerState'] = now
+    self.sm.logMonoTime['pandaStates'] = boot
+    for service in ('carState', 'carControl', 'selfdriveState'):
+      self.adm.logMonoTime[service] = now
+    self.assertTrue(self.lease.update(self.sm, self.provider, self.session, True, now, boot))
+
+  def test_false_sample_before_release_cannot_rearm_park(self):
+    self.enter()
+    self.session = self.now / 1e9
+    self.rx.ready = False
+    self.sm['managerState'].pv5ParkTelemetryOnly = False
+    self.assertFalse(self.tick())  # This false sample is concurrent with release.
+    self.rx.ready = True
+    self.adm.valid = dict.fromkeys(self.adm, True)
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
+    self.assertFalse(self.tick())  # A later true cannot skip a fresh post-release false.
     self.sm['managerState'].pv5ParkTelemetryOnly = False
     self.assertFalse(self.tick())
     self.sm['managerState'].pv5ParkTelemetryOnly = True
-    self.assertFalse(self.tick())
-    self.assertTrue(self.tick(dashcam.SCREEN_OFF_DELAY_NS))
+    self.assertTrue(self.tick())
 
   def test_each_hold_failure_wakes(self):
     for fault in ('dt', 'panda', 'option', 'ignition', 'cycle'):
@@ -76,7 +121,7 @@ class TestParkOffroad(unittest.TestCase):
         self.assertFalse(self.tick(dashcam.FRESH_NS if fault == 'dt' else 100_000_000, fault != 'cycle'))
 
   def test_fresh_disabled_admission_and_stale_session(self):
-    self.session = self.now / 1e9
+    self.session = (self.now + 100_000_000 + 10_000) / 1e9
     self.assertFalse(self.tick())
     self.assertIsNone(self.lease.receiver)
     self.session = 1.0
@@ -87,6 +132,10 @@ class TestParkOffroad(unittest.TestCase):
     self.adm.valid['selfdriveState'] = False
     self.assertFalse(self.tick())
     self.adm.valid['selfdriveState'] = True
+    self.sm['managerState'].pv5ParkTelemetryOnly = False
+    self.assertFalse(self.tick())
+    self.assertFalse(self.tick())  # New post-release false sample acknowledges teardown.
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
     self.assertTrue(self.tick())
 
   def test_quick_shift_requires_cold_manager_ack(self):

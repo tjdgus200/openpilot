@@ -13,7 +13,7 @@ import time
 
 from aiohttp import web
 
-from openpilot.system.parkview import camera, config
+from openpilot.system.parkview import audio, camera, config
 from openpilot.system.parkview.status import StatusReader
 
 STATIC = Path(__file__).with_name("static")
@@ -32,12 +32,18 @@ SECURITY = {
 
 class Viewer:
   def __init__(self, status_factory=StatusReader, camera_factory=camera.CameraReader, renew=camera.renew_camera_lease,
-               clear=camera.clear_camera_lease, clock=time.monotonic):
+               clear=camera.clear_camera_lease, clock=time.monotonic, audio_factory=audio.reader_for_mode):
     self.status_factory, self.camera_factory = status_factory, camera_factory
     self.renew, self.clear, self.clock = renew, clear, clock
+    self.audio_factory = audio_factory
     self.status = self.reader = None
     self.view = self.lens = self.owner = None
-    self.expires = self.last_status = self.next_frame = 0.
+    self.expires = self.last_status = 0.
+    self.next_lease_renew = 0.
+    self.audio_reader = self.micd_audio_reader = self.audio_mode = None
+    self.audio_until = 0.
+    self.audio_lock = asyncio.Lock()
+    self.audio_close_task = None
     self.detail_deadline = 0.
     self.detail_owner = None
     self.timer = None
@@ -51,16 +57,62 @@ class Viewer:
   def stop(self):
     if self.view:
       self.clear()
+    self._release_audio()
     if self.reader is not None:
       self.reader.close()
     self.reader = self.view = self.lens = self.owner = None
-    self.expires = self.next_frame = 0.
+    self.expires = 0.
+    self.next_lease_renew = 0.
 
   def close(self):
     self.stop()
+    if self.micd_audio_reader is not None:
+      self.micd_audio_reader.close()
+      self.micd_audio_reader = None
     if self.status is not None:
       self.status.close()
     self.status = None
+
+  def _release_audio(self):
+    reader, mode = self.audio_reader, self.audio_mode
+    self.audio_reader = self.audio_mode = None
+    self.audio_until = 0.
+    # Retain at most one conflated micd subscription for reuse. A deep-Park
+    # direct input stream is stopped whenever its viewer listener expires.
+    if reader is not None and mode == "low_power":
+      try:
+        loop = asyncio.get_running_loop()
+        self.audio_close_task = loop.create_task(asyncio.to_thread(reader.close))
+      except RuntimeError:
+        reader.close()
+
+  async def _wait_audio_close(self):
+    if self.audio_close_task is not None:
+      task, self.audio_close_task = self.audio_close_task, None
+      await task
+
+  async def _release_audio_wait(self):
+    self._release_audio()
+    try:
+      await self._wait_audio_close()
+    except Exception:
+      pass
+
+  async def _open_audio(self, mode):
+    task = asyncio.create_task(asyncio.to_thread(self.audio_factory, mode))
+    try:
+      return await asyncio.shield(task)
+    except asyncio.CancelledError:
+      try:
+        reader = await task
+      except Exception:
+        pass
+      else:
+        try:
+          await asyncio.to_thread(reader.close)
+        except Exception:
+          pass
+      raise
 
   def start(self, lens, owner):
     self.stop()
@@ -71,34 +123,111 @@ class Viewer:
     self.view = secrets.token_urlsafe(24)
     self.owner, self.lens = owner, lens
     self.expires = self.clock() + camera.LEASE_SECONDS
+    self.next_lease_renew = self.clock() + camera.LEASE_SECONDS / 3
     self.reader = self.camera_factory()
     return self.view
 
   def admit(self):
-    if self.view and (self.clock() >= self.expires or not self.snapshot()["parked"]):
+    return self.admission_state() is not None
+
+  def admission_state(self):
+    if not self.view:
+      return None
+    if self.clock() >= self.expires:
       self.stop()
-    return self.view is not None
+      return None
+    state = self.snapshot()
+    if not state.get("parked"):
+      self.stop()
+      return None
+    return state
 
   def frame(self, view, owner):
     if not self.view or view != self.view or owner != self.owner or not self.admit():
       raise web.HTTPConflict()
-    if self.clock() < self.next_frame:
-      return None
-    self.next_frame = self.clock() + 0.30
-    if not self.renew(self.lens):
-      self.stop()
-      raise web.HTTPServiceUnavailable()
-    self.expires = self.clock() + camera.LEASE_SECONDS
+    now = self.clock()
+    if now >= self.next_lease_renew:
+      if not self.renew(self.lens):
+        self.stop()
+        raise web.HTTPServiceUnavailable()
+      self.next_lease_renew = now + camera.LEASE_SECONDS / 3
+    self.expires = now + camera.LEASE_SECONDS
     frame = self.reader.read(self.lens)
     # Re-read admission after capture/encoding, before releasing bytes.
     if not self.admit():
       raise web.HTTPConflict()
     return frame
 
+  async def audio(self, view, owner):
+    """Return one live PCM chunk only during the current authenticated driver view."""
+    async with self.audio_lock:
+      if not self.view or view != self.view or owner != self.owner or self.lens != "driver":
+        raise web.HTTPConflict()
+      state = self.admission_state()
+      if state is None:
+        await self._release_audio_wait()
+        raise web.HTTPConflict()
+      mode = state.get("mode")
+      if not state.get("parked") or mode not in ("parked", "low_power"):
+        await self._release_audio_wait()
+        raise web.HTTPConflict()
+
+      if self.audio_mode is not None and self.audio_mode != mode:
+        # Finish releasing deep-Park direct capture before normal micd resumes.
+        await self._release_audio_wait()
+      await self._wait_audio_close()
+      reader = self.audio_reader
+      try:
+        if reader is None:
+          if mode == "parked":
+            if self.micd_audio_reader is None:
+              self.micd_audio_reader = await self._open_audio(mode)
+            reader = self.micd_audio_reader
+          else:
+            reader = await self._open_audio(mode)
+          reader.activate()
+          self.audio_reader, self.audio_mode = reader, mode
+        self.audio_until = self.clock() + 0.5
+        if mode == "parked":
+          # Micd MSGQ reads are nonblocking; keep the 20 Hz request path light.
+          chunk = reader.read()
+        else:
+          read_task = asyncio.create_task(asyncio.to_thread(reader.read))
+          try:
+            chunk = await asyncio.shield(read_task)
+          except asyncio.CancelledError:
+            try:
+              await read_task
+            except Exception:
+              pass
+            raise
+      except asyncio.CancelledError:
+        await self._release_audio_wait()
+        raise
+      except Exception:
+        await self._release_audio_wait()
+        raise web.HTTPServiceUnavailable() from None
+
+      # Audio polling cannot extend or renew the existing camera lease.
+      after = self.admission_state()
+      if after is None:
+        await self._release_audio_wait()
+        raise web.HTTPConflict()
+      if (not after.get("parked") or after.get("mode") != mode or self.view != view
+          or self.owner != owner or self.lens != "driver"):
+        await self._release_audio_wait()
+        raise web.HTTPConflict()
+      if chunk is None:
+        return None
+      if not isinstance(chunk, bytes) or not 0 < len(chunk) <= audio.MAX_CHUNK_BYTES or len(chunk) % 2:
+        await self._release_audio_wait()
+        raise web.HTTPServiceUnavailable()
+      return chunk
+
   async def supervise(self, store):
     try:
       while self.status is not None:
-        await asyncio.sleep(0.08 if self.detail_owner else 0.35 if self.view else 0.8)
+        await asyncio.sleep(0.08 if self.detail_owner or self.audio_reader is not None else 0.35 if self.view else 0.8)
         if self.detail_owner:
           state = store.read()
           if (self.clock() >= self.detail_deadline or state.get("session") != self.detail_owner or
@@ -110,7 +239,13 @@ class Viewer:
           if state.get("session") != self.owner or state.get("session_until", 0) <= time.time():
             self.stop()
           else:
+            current = self.snapshot()
+            if (self.audio_reader is not None
+                and (not current.get("parked") or current.get("mode") != self.audio_mode)):
+              await self._release_audio_wait()
             self.admit()
+        if self.audio_reader is not None and self.clock() >= self.audio_until:
+          await self._release_audio_wait()
         if not self.view and not self.detail_owner and self.clock() - self.last_status >= 20:
           # MSGQ reader slots are not reclaimed on close. Retain the one passive
           # reader for reuse, without polling sockets while the app is idle.
@@ -255,6 +390,21 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       return web.Response(status=204)
     return web.Response(body=data, content_type="image/jpeg")
 
+  async def audio_chunk(req):
+    data = await viewer.audio(req.query.get("view"), req["state"]["session"])
+    live = current_state()
+    if not live or (live.get("transport"), live.get("origin"), live.get("owner"), live.get("vehicle")) != binding:
+      viewer.stop()
+      raise web.HTTPServiceUnavailable()
+    if live.get("session") != req["state"]["session"] or live.get("session_until", 0) <= time.time():
+      viewer.stop()
+      raise web.HTTPUnauthorized()
+    if data is None:
+      return web.Response(status=204)
+    return web.Response(body=data, content_type="application/octet-stream",
+                        headers={"X-Audio-Sample-Rate": str(audio.SAMPLE_RATE),
+                                 "X-Audio-Channels": "1", "X-Audio-Format": "pcm_s16le"})
+
   async def stop(req):
     view = (await payload(req)).get("view")
     if view and view == viewer.view and req["state"]["session"] == viewer.owner:
@@ -274,6 +424,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       with contextlib.suppress(asyncio.CancelledError):
         await viewer.timer
     if close_viewer:
+      await viewer._release_audio_wait()
       viewer.close()
 
   app.on_cleanup.append(cleanup)
@@ -281,6 +432,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
                   web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/claim", mobile_claim),
                   web.post("/api/mobile/session", mobile_session),
                   web.get("/api/status", status), web.post("/api/view", start), web.get("/api/frame", frame),
+                  web.get("/api/audio", audio_chunk),
                   web.post("/api/stop", stop)])
   return app
 

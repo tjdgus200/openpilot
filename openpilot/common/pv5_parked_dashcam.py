@@ -130,7 +130,7 @@ class ParkedDashcamRequest:
     self.last_resume = start_after
     self.pause_again_after = 0
 
-  def update(self, allowed, now, *, parked_gas=False):
+  def update(self, allowed, now, *, parked_gas=False, immediate=False):
     discontinuity = self.last is not None and not 0 <= now - self.last < FRESH_NS
     previously_qualified = self._park_since is not None and self.last - self._park_since >= PARK_ENTRY_DELAY_NS
     if discontinuity or (not allowed and not (parked_gas and previously_qualified)):
@@ -143,7 +143,7 @@ class ParkedDashcamRequest:
     if parked_gas:
       self.pause_again_after = now + PEDAL_REARM_NS
     eligible = allowed and not discontinuity and now >= self.pause_again_after
-    requested = eligible and self._park_since is not None and now - self._park_since >= PARK_ENTRY_DELAY_NS
+    requested = eligible and self._park_since is not None and (immediate or now - self._park_since >= PARK_ENTRY_DELAY_NS)
     self.entry_pending = eligible and not requested
     if self.requested and not requested:
       self.resume_after = max(self.resume_after, now)

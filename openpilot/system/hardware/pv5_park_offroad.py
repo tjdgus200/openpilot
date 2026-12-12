@@ -24,7 +24,7 @@ class ParkOffroad:
     self.active = False
     self.await_clear = False
     self.teardown_since = self.teardown_boot = self.panda_count = 0
-    self.rearm_after = self.opened = self.last_boot = 0
+    self.clear_stamp = self.release_after = self.opened = self.last_boot = 0
 
   def wake_pending(self, sm, params, ignition, now, boot):
     if not self.teardown_since:
@@ -51,18 +51,22 @@ class ParkOffroad:
       self.receiver.close()
     self.receiver = self.admission = None
     self.await_clear = True
-    self.rearm_after = now + dashcam.SCREEN_OFF_DELAY_NS
+    self.clear_stamp = 0
+    self.release_after = now
     return False
 
   def update(self, sm, params, started_ts, running_allowed, now, boot):
-    # The current onroad epoch must itself cover the full qualification time.
+    # Require a manager publication from this onroad epoch. A prior session's
+    # parked lease must not authorize the new startup transition.
+    start_ns = int(started_ts * 1e9) if started_ts is not None else 0
     stamp = sm.logMonoTime['managerState']
-    fresh_manager = sm.valid['managerState'] and 0 < stamp <= now < stamp + dashcam.MANAGER_LEASE_NS
-    if self.await_clear and fresh_manager and not sm['managerState'].pv5ParkTelemetryOnly:
+    fresh_manager = (started_ts is not None and sm.valid['managerState'] and start_ns < stamp <= now
+                     and now < stamp + dashcam.MANAGER_LEASE_NS)
+    if (self.await_clear and fresh_manager and stamp > self.release_after
+        and not sm['managerState'].pv5ParkTelemetryOnly):
       self.await_clear = False
-      self.rearm_after = now + dashcam.SCREEN_OFF_DELAY_NS
-    request = (started_ts is not None and fresh_manager and not self.await_clear
-               and stamp - int(started_ts * 1e9) >= dashcam.SCREEN_OFF_DELAY_NS and now >= self.rearm_after
+      self.clear_stamp = stamp
+    request = (fresh_manager and not self.await_clear and stamp > self.clear_stamp
                and sm['managerState'].pv5ParkTelemetryOnly)
     if self.receiver is None and not request:
       return False
@@ -86,7 +90,10 @@ class ParkOffroad:
         return self._release(now)
       self.admission.update(0)
       state = self.admission['selfdriveState']
-      if (parked and dashcam.recording_requested(self.admission, now)
+      witness_epoch_ready = (started_ts is not None
+                             and all(self.admission.logMonoTime.get(k, 0) > start_ns
+                                     for k in ('carState', 'carControl', 'selfdriveState')))
+      if (parked and witness_epoch_ready and dashcam.recording_requested(self.admission, now)
           and dashcam.telemetry_stationary(self.admission['carState'])
           and state.parkedDashcamBlocking and str(state.alertStatus) != 'critical'):
         self.admission = None

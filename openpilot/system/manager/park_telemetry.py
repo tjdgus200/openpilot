@@ -11,7 +11,6 @@ PARK_TELEMETRY_STOP = frozenset({
 })
 PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
 _DEVICE_FRESH_NS = 1_500_000_000
-_PARKED_SERVICES = (*PARK_TELEMETRY_SERVICES, 'parkedDashcamState')
 
 
 def _parked_panda_ready(sm, boot_ns):
@@ -29,7 +28,8 @@ class ParkTelemetry:
   def __init__(self):
     self.active = False
     self.watching = False
-    self._since = None
+    self._observing = False
+    self._qualification_started_ns = 0
     self._last_ns = self._last_boot_ns = self._session = 0
     self._stamps = ()
 
@@ -51,6 +51,7 @@ class ParkTelemetry:
     if boot_ns is None:
       boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
     if (not _parked_panda_ready(sm, boot_ns)
+        or any(sm.logMonoTime[k] <= session for k in ('carState', 'carControl', 'selfdriveState'))
         or not dashcam.recording_requested(sm, now_ns) or not dashcam.telemetry_stationary(sm['carState'])
         or not state.parkedDashcamBlocking or str(state.alertStatus) == 'critical'
         or params.get_bool('IsDriverViewEnabled') or params.get_bool('CarrotVisionActive')):
@@ -63,16 +64,23 @@ class ParkTelemetry:
       return True
 
     self.active = False
-    if not dashcam.monitoring_pause_allowed(sm, now_ns):
-      return self._reset()
-    if not self._continuous(sm, now_ns, boot_ns, session, _PARKED_SERVICES):
-      self._since = now_ns
-    self._observe(sm, now_ns, boot_ns, session, _PARKED_SERVICES)
-    self.active = now_ns - self._since >= dashcam.SCREEN_OFF_DELAY_NS
+    continuous = self._continuous(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
+    if not continuous:
+      self._observing = True
+      self._qualification_started_ns = now_ns
+    self._observe(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
+    # The opt-in mode enters as soon as the existing selfdrived/model pause
+    # handshake is fresh. There is no separate parked dwell in the manager.
+    if (sm.logMonoTime['parkedDashcamState'] <= max(session, self._qualification_started_ns)
+        or not dashcam.monitoring_pause_allowed(sm, now_ns)):
+      return False
+    if not continuous:
+      return False
+    self.active = True
     return self.active
 
   def _continuous(self, sm, now_ns, boot_ns, session, services):
-    return (self._since is not None and self._session == session
+    return (self._observing and self._session == session
             and 0 <= now_ns - self._last_ns < dashcam.FRESH_NS
             and 0 <= boot_ns - self._last_boot_ns < dashcam.FRESH_NS
             and len(self._stamps) >= len(services)
@@ -86,6 +94,7 @@ class ParkTelemetry:
     self._stamps = tuple(sm.logMonoTime[s] for s in services)
 
   def _reset(self):
-    self._since = None
+    self._observing = False
+    self._qualification_started_ns = 0
     self.active = False
     return False

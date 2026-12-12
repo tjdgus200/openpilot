@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
 from openpilot.system.parkview import config, server
+from openpilot.system.parkview import audio
 
 
 def test_interface_ipv4_decodes_ifreq_address_and_netmask(monkeypatch):
@@ -38,6 +39,24 @@ def test_interface_ipv4_decodes_ifreq_address_and_netmask(monkeypatch):
     assert server.interface_ipv4("wlan0") is None
 
 
+class FakeAudioReader:
+  def __init__(self, source, mode):
+    self.source, self.mode, self.closed = source, mode, False
+    self.activations = 0
+
+  def activate(self):
+    self.activations += 1
+
+  def read(self):
+    self.source.audio_reads += 1
+    if self.source.audio_on_read:
+      self.source.audio_on_read()
+    return self.source.audio_chunk
+
+  def close(self):
+    self.closed = True
+
+
 class Source:
   def __init__(self):
     self.parked = True
@@ -48,10 +67,15 @@ class Source:
     self.cleared = 0
     self.now = 10.
     self.move_in_capture = False
+    self.mode = "low_power"
+    self.audio_chunk = None
+    self.audio_reads = 0
+    self.audio_readers = []
+    self.audio_on_read = None
 
   def snapshot(self, details=False):
     self.status_count += 1
-    return {"parked": self.parked, "mode": "low_power" if self.parked else "unavailable", "groups": []}
+    return {"parked": self.parked, "mode": self.mode if self.parked else "unavailable", "groups": []}
 
   def read(self, lens):
     self.reads.append(lens)
@@ -71,7 +95,11 @@ class Source:
     self.cleared += 1
 
   def make_viewer(self):
-    return server.Viewer(lambda: self, lambda: self, self.renew, self.clear, lambda: self.now)
+    def audio_factory(mode):
+      reader = FakeAudioReader(self, mode)
+      self.audio_readers.append(reader)
+      return reader
+    return server.Viewer(lambda: self, lambda: self, self.renew, self.clear, lambda: self.now, audio_factory)
 
 
 def test_pairing_and_api(tmp_path):
@@ -117,7 +145,11 @@ def test_pairing_and_api(tmp_path):
         assert source.lease_lenses[-1] == cam
         assert frame.content_type == "image/jpeg" and await frame.read() == b"fixture-jpeg"
         assert frame.headers["Cache-Control"] == "no-store" and source.reads[-1] == cam
-        assert (await http.get("/api/frame", params={"view": token}, headers=headers)).status == 204
+        # The server has no artificial frame-rate gate; the camera reader alone
+        # decides whether another fresh source frame is available.
+        again = await http.get("/api/frame", params={"view": token}, headers=headers)
+        assert again.status == 200 and await again.read() == b"fixture-jpeg"
+        assert source.reads[-2:] == [cam, cam]
         assert (await http.post("/api/stop", json={"view": "old"}, headers=headers)).status == 204 and viewer.view == token
         assert (await http.post("/api/stop", json={"view": token}, headers=headers)).status == 204
         assert (await http.get("/api/frame", params={"view": token}, headers=headers)).status == 409
@@ -144,6 +176,242 @@ def test_disconnect_expiry_and_shift_after_capture():
   with pytest.raises(web.HTTPConflict):
     viewer.frame(view, "paired")
   assert source.reads == ["road"] and source.cleared == 2 and viewer.view is None
+
+
+def test_frame_requests_are_not_rate_limited_and_lease_renewal_is_bounded():
+  source = Source()
+  viewer = source.make_viewer()
+  view = viewer.start("road", "paired")
+  assert source.leases == 1  # Initial lease is live before the first capture.
+  assert viewer.frame(view, "paired") == b"fixture-jpeg"
+  assert viewer.frame(view, "paired") == b"fixture-jpeg"
+  assert source.reads == ["road", "road"] and source.leases == 1
+  source.now += 1.01
+  assert viewer.frame(view, "paired") == b"fixture-jpeg"
+  assert source.leases == 2  # Heartbeat remains well below the 3s camera lease.
+
+
+def test_authenticated_driver_audio_endpoint_returns_bounded_pcm_and_rejects_other_views(tmp_path):
+  async def run():
+    source = Source()
+    source.mode = "parked"
+    owner = config.OwnerStore(tmp_path / "audio-state")
+    origin = "https://audio.unit.ts.net:8443"
+    with owner.locked():
+      key = owner.rotate({"transport": "serve", "origin": origin, "owner": "owner"})
+    viewer = source.make_viewer()
+    http = TestClient(TestServer(server.app_for(owner, viewer)))
+    await http.start_server()
+    identity = {"Tailscale-User-Login": "owner"}
+    headers = {**identity, "Origin": origin}
+    try:
+      paired = await http.post("/api/pair", json={"key": key}, headers=headers)
+      assert paired.status == 200
+      headers["Cookie"] = f"{server.COOKIE}={paired.cookies[server.COOKIE].value}"
+
+      road = await http.post("/api/view", headers=headers, json={"camera": "road"})
+      road_view = (await road.json())["view"]
+      denied = await http.get("/api/audio", params={"view": road_view}, headers=headers)
+      assert denied.status == 409 and not source.audio_readers
+
+      driver = await http.post("/api/view", headers=headers, json={"camera": "driver"})
+      view = (await driver.json())["view"]
+      assert (await http.get("/api/audio", params={"view": "wrong"}, headers=headers)).status == 409
+      assert viewer.view == view and not source.audio_readers
+
+      warming = await http.get("/api/audio", params={"view": view}, headers=headers)
+      assert warming.status == 204
+      source.audio_chunk = bytes(audio.MAX_CHUNK_BYTES)
+      response = await http.get("/api/audio", params={"view": view}, headers=headers)
+      assert response.status == 200 and response.content_type == "application/octet-stream"
+      assert response.headers["X-Audio-Sample-Rate"] == "16000"
+      assert response.headers["X-Audio-Channels"] == "1"
+      assert response.headers["X-Audio-Format"] == "pcm_s16le"
+      assert len(await response.read()) == audio.MAX_CHUNK_BYTES
+      active_reader = source.audio_readers[-1]
+      assert active_reader.mode == "parked" and active_reader.activations == 1
+
+      # A stale token cannot stop a still-valid listener or force a new reader.
+      assert (await http.get("/api/audio", params={"view": "stale"}, headers=headers)).status == 409
+      assert viewer.audio_reader is active_reader and not active_reader.closed
+      assert len(source.audio_readers) == 1
+    finally:
+      await http.close()
+  asyncio.run(run())
+
+
+def test_audio_post_capture_gate_mode_switch_and_direct_stream_release():
+  async def run():
+    source = Source()
+    source.mode = "low_power"
+    source.audio_chunk = bytes(audio.MAX_CHUNK_BYTES)
+    viewer = source.make_viewer()
+    view = viewer.start("driver", "paired")
+    assert await viewer.audio(view, "paired") == source.audio_chunk
+    direct = source.audio_readers[-1]
+    assert direct.mode == "low_power" and not direct.closed
+
+    # A deep-to-normal transition closes direct input before selecting micd.
+    source.mode = "parked"
+    assert await viewer.audio(view, "paired") == source.audio_chunk
+    assert direct.closed
+    assert source.audio_readers[-1].mode == "parked"
+
+    # Lost Park admission during capture discards bytes and tears down the view.
+    source.mode = "low_power"
+    source.audio_on_read = lambda: setattr(source, "parked", False)
+    with pytest.raises(web.HTTPConflict):
+      await viewer.audio(view, "paired")
+    assert viewer.view is None
+    assert source.audio_readers[-1].closed
+    await viewer._wait_audio_close()
+  asyncio.run(run())
+
+
+def test_wrong_audio_view_does_not_stop_another_valid_listener():
+  async def run():
+    source = Source()
+    source.mode = "low_power"
+    viewer = source.make_viewer()
+    view = viewer.start("driver", "paired")
+    assert await viewer.audio(view, "paired") is None
+    reader = viewer.audio_reader
+    with pytest.raises(web.HTTPConflict):
+      await viewer.audio("stale-token", "paired")
+    assert viewer.view == view and viewer.audio_reader is reader and not reader.closed
+    await viewer._release_audio_wait()
+    assert reader.closed
+  asyncio.run(run())
+
+
+def test_cancel_during_direct_audio_open_closes_created_input():
+  import threading
+  async def run():
+    source = Source()
+    source.mode = "low_power"
+    opened, release = threading.Event(), threading.Event()
+    made = []
+    def factory(mode):
+      reader = FakeAudioReader(source, mode)
+      made.append(reader)
+      opened.set()
+      release.wait(1)
+      return reader
+    viewer = server.Viewer(lambda: source, lambda: source, source.renew, source.clear,
+                           lambda: source.now, factory)
+    view = viewer.start("driver", "paired")
+    pending = asyncio.create_task(viewer.audio(view, "paired"))
+    assert await asyncio.wait_for(asyncio.to_thread(opened.wait), 1)
+    pending.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+      await pending
+    assert made and made[0].closed and viewer.audio_reader is None
+  asyncio.run(run())
+
+
+def test_audio_route_rechecks_pair_session_after_capture(tmp_path):
+  async def run():
+    source = Source()
+    source.mode = "parked"
+    source.audio_chunk = bytes(audio.MAX_CHUNK_BYTES)
+    owner = config.OwnerStore(tmp_path / "audio-revoke")
+    origin = "https://audio-revoke.unit.ts.net:8443"
+    with owner.locked():
+      key = owner.rotate({"transport": "serve", "origin": origin, "owner": "owner"})
+    viewer = source.make_viewer()
+    http = TestClient(TestServer(server.app_for(owner, viewer)))
+    await http.start_server()
+    headers = {"Tailscale-User-Login": "owner", "Origin": origin}
+    try:
+      paired = await http.post("/api/pair", json={"key": key}, headers=headers)
+      headers["Cookie"] = f"{server.COOKIE}={paired.cookies[server.COOKIE].value}"
+      response = await http.post("/api/view", headers=headers, json={"camera": "driver"})
+      view = (await response.json())["view"]
+      source.audio_on_read = lambda: owner.rotate(owner.read())
+      revoked = await http.get("/api/audio", params={"view": view}, headers=headers)
+      assert revoked.status == 401 and viewer.view is None
+    finally:
+      await http.close()
+  asyncio.run(run())
+
+
+def test_micd_reader_discards_pre_activation_and_stale_or_malformed_chunks():
+  now = [1_000_000_000]
+  messages = []
+  class Audio:
+    def __init__(self, data, rate=16000):
+      self.data, self.sampleRate = data, rate
+  class Message:
+    valid = True
+    def __init__(self, stamp, data, rate=16000):
+      self.logMonoTime = stamp
+      self.rawAudioData = Audio(data, rate)
+  reader = audio.MicdAudioReader(lambda: object(), lambda _sock: messages.pop(0) if messages else None,
+                                 clock_ns=lambda: now[0])
+  reader.activate()
+  messages.append(Message(now[0], bytes(800)))
+  assert reader.read() is None  # Equal to activation boundary.
+  now[0] += 1
+  messages.append(Message(now[0], bytes(800)))
+  assert reader.read() == bytes(800)
+  messages.append(Message(now[0] - audio.MAX_AUDIO_AGE_NS, bytes(800)))
+  assert reader.read() is None
+  messages.append(Message(now[0], bytes(audio.MAX_CHUNK_BYTES + 2)))
+  assert reader.read() is None
+  messages.append(Message(now[0], bytes(800), rate=8000))
+  assert reader.read() is None
+  reader.close()
+
+
+def test_sounddevice_capture_matches_micd_geometry_and_bounds_live_queue():
+  import numpy as np
+  from openpilot.system import micd
+  calls = {}
+  class InputStream:
+    def __init__(self, **kwargs):
+      calls.update(kwargs)
+      self.started = self.stopped = self.closed = False
+    def start(self):
+      self.started = True
+    def stop(self):
+      self.stopped = True
+    def close(self):
+      self.closed = True
+  now = [100]
+  reader = audio.SoundDeviceAudioReader(InputStream, clock_ns=lambda: now[0])
+  assert calls["channels"] == 1 and calls["samplerate"] == micd.SAMPLE_RATE == 16000
+  assert calls["blocksize"] == micd.SAMPLE_BUFFER == 800 and "device" not in calls
+  assert InputStream  # Stream is constructed with sounddevice's default device selection.
+  callback = calls["callback"]
+  for value in (.1, .2, .3):
+    now[0] += 1
+    callback(np.full((800, 1), value, dtype=np.float32), 800, None, None)
+  chunk = reader.read()
+  assert chunk is not None and len(chunk) == audio.MAX_CHUNK_BYTES
+  assert reader.read() is None  # No retained sample ring.
+  reader.activate(now[0])
+  assert reader.read() is None
+  reader.close()
+  assert reader.stream.stopped and reader.stream.closed
+
+
+def test_direct_stream_start_failure_closes_native_stream():
+  class BrokenStream:
+    def __init__(self, **_kwargs):
+      self.closed = False
+    def start(self):
+      raise RuntimeError("device unavailable")
+    def close(self):
+      self.closed = True
+  streams = []
+  def factory(**kwargs):
+    stream = BrokenStream(**kwargs)
+    streams.append(stream)
+    return stream
+  with pytest.raises(RuntimeError):
+    audio.SoundDeviceAudioReader(factory)
+  assert streams[0].closed
 
 
 def test_direct_tls_pairing(tmp_path):

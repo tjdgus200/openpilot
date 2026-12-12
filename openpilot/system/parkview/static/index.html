@@ -48,6 +48,10 @@
         <div class="frame-badge" id="frameBadge" hidden><span></span> LIVE</div>
       </div>
       <div class="stream-status" id="streamStatus" role="status" aria-live="polite">영상 연결 전</div>
+      <div class="audio-controls" id="audioControls" role="group" aria-label="실내 카메라 마이크 오디오">
+        <span class="audio-status" id="audioLiveStatus" role="status" aria-live="polite">실내 카메라에서 마이크 오디오를 사용할 수 있습니다.</span>
+        <button class="secondary-button audio-mute" id="audioMuteToggle" type="button" aria-pressed="false" disabled>마이크 음소거</button>
+      </div>
       <button class="secondary-button" id="fullscreenToggle" type="button" aria-pressed="false">전체 화면</button>
       <button class="primary-button" id="streamToggle" type="button">영상 시작</button>
       <p class="privacy-note"><span aria-hidden="true">●</span> 영상은 저장하지 않으며 화면을 벗어나면 연결을 종료합니다.</p>

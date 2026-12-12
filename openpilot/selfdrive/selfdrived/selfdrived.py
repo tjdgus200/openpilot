@@ -90,8 +90,10 @@ class SelfdriveD:
 
     self.parked_dashcam = None
     self.parked_dashcam_enabled = False
+    self.parked_telemetry_only_enabled = False
     if pv5_parked_dashcam.supported_for(self.CP, REPLAY or SIMULATION):
       self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
+      self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
       start_after = time.monotonic_ns() if self.parked_dashcam_enabled else 0
       self.parked_dashcam = pv5_parked_dashcam.ParkedDashcamRequest(start_after=start_after)
     self.car_events = CarSpecificEvents(self.CP)
@@ -998,7 +1000,9 @@ class SelfdriveD:
                and pv5_parked_dashcam.parked(CS, self.sm['carControl']))
     parked_gas = (self.parked_dashcam_enabled and current_car and CS.canValid and not CS.canTimeout
                   and str(CS.gearShifter) == 'park' and CS.gasPressed)
-    requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas)
+    immediate = (self.parked_dashcam_enabled and self.parked_telemetry_only_enabled
+                 and pv5_parked_dashcam.telemetry_stationary(CS))
+    requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas, immediate=immediate)
     if (not requested and 0 < self.parked_dashcam.last_resume < self.sm.logMonoTime['controlsState'] and
         pv5_parked_dashcam.fresh(self.sm.valid['controlsState'], self.sm.logMonoTime['controlsState'], now) and
         self.sm['controlsState'].pv5SteeringZeroWaiting):
@@ -1059,6 +1063,7 @@ class SelfdriveD:
       self.personality = self.read_personality_param()
       if self.parked_dashcam is not None:
         self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
+        self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
       time.sleep(0.1)
 
   def run(self):

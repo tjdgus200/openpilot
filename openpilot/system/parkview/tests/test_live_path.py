@@ -22,8 +22,10 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
     publisher = VisionIpcServer(ipc_name)
     streams = {"driver": VisionStreamType.VISION_STREAM_DRIVER, "road": VisionStreamType.VISION_STREAM_ROAD,
                "wide": VisionStreamType.VISION_STREAM_WIDE_ROAD}
+    # Full-HD NV12 source frames exercise the production downsample/JPEG path.
+    width, height = 1920, 1080
     for stream in streams.values():
-      publisher.create_buffers(stream, 3, 32, 32)
+      publisher.create_buffers(stream, 3, width, height)
     publisher.start_listener()
     parked = True
     def sample():
@@ -49,16 +51,37 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
         assert camera.camera_lease_lens() == lens
         path = "/api/frame?view=" + token
         assert (await client.get(path, headers=headers)).status == 204
-        for n in range(1, 6):
-          publisher.send(streams[lens], bytes([luminance] * 1024 + [128] * 512),
-                         frame_id=n, timestamp_eof=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
-          await asyncio.sleep(0.32)
-          frame = await client.get(path, headers=headers)
-          if frame.status == 200:
+        y_bytes, uv_bytes = width * height, width * height // 2
+        frame_luma = bytes([luminance]) * y_bytes + bytes([128]) * uv_bytes
+        next_luminance = luminance // 2
+        next_frame = bytes([next_luminance]) * y_bytes + bytes([128]) * uv_bytes
+        publisher.send(streams[lens], frame_luma, frame_id=1,
+                       timestamp_eof=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+        first = None
+        for _ in range(5):
+          await asyncio.sleep(0.02)
+          first = await client.get(path, headers=headers)
+          if first.status == 200:
             break
-        assert frame.status == 200 and frame.content_type == "image/jpeg"
-        image = Image.open(io.BytesIO(await frame.read()))
-        assert image.size == (32, 32) and abs(image.getpixel((12, 12))[0] - luminance) <= 3
+        assert first is not None and first.status == 200 and first.content_type == "image/jpeg"
+        first_image = Image.open(io.BytesIO(await first.read()))
+        assert first_image.size == (960, 540) and abs(first_image.getpixel((480, 270))[0] - luminance) <= 3
+
+        # Deliver a distinct second source frame immediately, within 300 ms.
+        # The old Viewer gate returned 204 here even though VisionIPC had a new frame.
+        capture_clock = time.monotonic()
+        publisher.send(streams[lens], next_frame, frame_id=2,
+                       timestamp_eof=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+        second = None
+        for _ in range(5):
+          second = await client.get(path, headers=headers)
+          if second.status == 200:
+            break
+          await asyncio.sleep(0.02)
+        assert second is not None and second.status == 200 and second.content_type == "image/jpeg"
+        assert time.monotonic() - capture_clock < 0.30, "distinct fresh frame was delayed by the old ~300 ms gate"
+        second_image = Image.open(io.BytesIO(await second.read()))
+        assert second_image.size == (960, 540) and abs(second_image.getpixel((480, 270))[0] - next_luminance) <= 3
       parked = False
       assert (await client.get(path, headers=headers)).status == 409
       assert not camera.camera_lease_active()

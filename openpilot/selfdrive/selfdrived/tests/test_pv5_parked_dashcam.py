@@ -47,6 +47,17 @@ def test_entry_restarts_on_any_interruption_and_exit_needs_new_camera_and_plan()
   enter(gate, release + TICK)
 
 
+def test_immediate_entry_requires_explicit_opt_in_and_fresh_tick():
+  gate = park.ParkedDashcamRequest()
+  assert not gate.update(True, TICK)  # Existing default retains its delay.
+  immediate = park.ParkedDashcamRequest()
+  assert immediate.update(True, TICK, immediate=True)
+  assert immediate.block_engagement(True, TICK, TICK, True)
+  assert not immediate.update(False, TICK + TICK, immediate=True)
+  assert immediate.last_resume == TICK + TICK
+  assert not immediate.update(True, TICK + TICK + park.FRESH_NS, immediate=True)
+
+
 def test_scheduler_stall_cannot_count_as_park_evidence():
   gate = park.ParkedDashcamRequest()
   assert not gate.update(True, TICK)
@@ -232,7 +243,9 @@ def test_parked_state_round_trip_uses_dedicated_service():
 
 @pytest.mark.parametrize("turn_off_in_park", [False, True])
 @pytest.mark.parametrize("cold_start", [False, True])
-def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_on_exit(turn_off_in_park, cold_start):
+@pytest.mark.parametrize("telemetry_only", [False, True])
+@pytest.mark.parametrize("rolling", [False, True])
+def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_on_exit(turn_off_in_park, cold_start, telemetry_only, rolling):
   import ast
   from collections import UserDict
   from pathlib import Path
@@ -256,8 +269,10 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   events.add = events.names.append
   st = NS(sm=process, events=events, initialized=not cold_start, model_startup_complete=not cold_start, enabled=False, active=False,
           state_machine=NS(state='disabled'), parked_dashcam=park.ParkedDashcamRequest(),
-          parked_dashcam_enabled=False, car_state_valid=True, car_state_mono_time=0)
-  cs = state()
+          parked_dashcam_enabled=False, car_state_valid=True, car_state_mono_time=0,
+          parked_telemetry_only_enabled=telemetry_only,
+          params=NS(get_bool=lambda key: telemetry_only and key == park.TELEMETRY_ONLY_PARAM))
+  cs = state(standstill=not rolling, vEgo=.04 if rolling else 0., vEgoRaw=.03 if rolling else 0.)
 
   def tick(now):
     events.names[:] = ['existing_alert']
@@ -271,7 +286,7 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   assert events.names == ['existing_alert']
 
   st.parked_dashcam_enabled = True
-  entry = 2*TICK + park.PARK_ENTRY_DELAY_NS
+  entry = 2*TICK + (0 if telemetry_only and not rolling else park.PARK_ENTRY_DELAY_NS)
   for now in range(2*TICK, entry, TICK):
     tick(now)
     assert not st.parked_dashcam.requested

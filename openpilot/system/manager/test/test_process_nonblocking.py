@@ -199,13 +199,15 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
     def __init__(self, *_args, **_kwargs):
       self.step = 0
       self.updated = {'deviceState': True}
+      self.valid = {'deviceState': True}
+      self.logMonoTime = {'deviceState': 1}
     def update(self, _timeout):
       if self.step == 3:
         raise End
       p.shutting_down = self.step == 1
       self.step += 1
     def __getitem__(self, key):
-      return [] if key == 'pandaStates' else SimpleNamespace(started=False)
+      return [] if key == 'pandaStates' else SimpleNamespace(started=False, pv5ParkOffroad=False, pv5ParkWakePending=False)
     def all_checks(self, _topics):
       return False  # Keep the production power-watchdog file outside this test.
   params = SimpleNamespace(get=lambda *_: None, get_bool=lambda *_: False)
@@ -216,6 +218,8 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
         'XiaogeStartupGate': lambda: SimpleNamespace(update=lambda *_: False),
         'ParkTelemetry': lambda: SimpleNamespace(active=False, watching=False, update=lambda *_: False),
         'write_onroad_params': lambda *_: None, 'managed_processes': {'owned': p},
+        'park_camera_admitted': lambda *_: False,
+        'ensure_running_with_park_camera': lambda *_args, **_kwargs: [p] if wanted else [],
         'ensure_running': lambda *_args, **_kwargs: [p] if wanted else []}
   exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), ns)
   with pytest.raises(End):

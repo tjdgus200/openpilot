@@ -334,6 +334,35 @@ body {
   font-size: 12px
 }
 
+.audio-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.audio-status {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.audio-status.is-live { color: var(--accent); }
+.audio-status.is-error { color: var(--warning); }
+.audio-mute { flex: 0 0 auto; padding: 8px 12px; }
+.audio-mute:disabled { opacity: .55; cursor: not-allowed; }
+
+@media (max-width: 480px) {
+  .audio-controls { align-items: stretch; flex-direction: column; }
+  .audio-mute { align-self: flex-start; }
+}
+
 .primary-button,.secondary-button {
   width: 100%;
   min-height: 50px;
