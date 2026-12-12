@@ -159,6 +159,13 @@ cdef class VisionIpcClient:
   def connect(self, bool blocking):
     return self.client.connect(blocking)
 
+  def connect_nogil(self, int timeout_ms=250):
+    """Bounded connect while releasing the GIL around native FD negotiation."""
+    cdef bool connected
+    with nogil:
+      connected = self.client.connect_with_timeout(timeout_ms)
+    return connected
+
   def is_connected(self):
     return self.client.is_connected()
 

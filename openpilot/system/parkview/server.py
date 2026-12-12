@@ -38,6 +38,7 @@ class Viewer:
     self.audio_factory = audio_factory
     self.status = self.reader = None
     self.view = self.lens = self.owner = None
+    self.frame_job = self.frame_reader = None
     self.expires = self.last_status = 0.
     self.next_lease_renew = 0.
     self.audio_reader = self.micd_audio_reader = self.audio_mode = None
@@ -59,7 +60,18 @@ class Viewer:
       self.clear()
     self._release_audio()
     if self.reader is not None:
-      self.reader.close()
+      reader = self.reader
+      if self.frame_job is not None and self.frame_reader is reader:
+        # Finish reading the mapped buffer before releasing the native client.
+        def retire(job):
+          if not job.cancelled():
+            job.exception()
+          reader.close()
+          if self.frame_job is job:
+            self.frame_job = self.frame_reader = None
+        self.frame_job.add_done_callback(retire)
+      else:
+        reader.close()
     self.reader = self.view = self.lens = self.owner = None
     self.expires = 0.
     self.next_lease_renew = 0.
@@ -142,7 +154,7 @@ class Viewer:
       return None
     return state
 
-  def frame(self, view, owner):
+  async def frame(self, view, owner):
     if not self.view or view != self.view or owner != self.owner or not self.admit():
       raise web.HTTPConflict()
     now = self.clock()
@@ -152,10 +164,25 @@ class Viewer:
         raise web.HTTPServiceUnavailable()
       self.next_lease_renew = now + camera.LEASE_SECONDS / 3
     self.expires = now + camera.LEASE_SECONDS
-    frame = self.reader.read(self.lens)
-    # Re-read admission after capture/encoding, before releasing bytes.
-    if not self.admit():
+    # One capture at a time, including across lens changes. A slow first
+    # import, buffer setup, or JPEG leaves the HTTP loop free to renew the
+    # lease and process status, stop and session changes.
+    reader = self.reader
+    if self.frame_job is None:
+      self.frame_reader = reader
+      self.frame_job = asyncio.get_running_loop().run_in_executor(None, reader.read, self.lens)
+    elif self.frame_reader is not reader:
+      return None
+    job = self.frame_job
+    done, _ = await asyncio.wait((job,), timeout=0.1)
+    if self.view != view or self.owner != owner or self.reader is not reader or not self.admit():
       raise web.HTTPConflict()
+    if not done or self.frame_job is not job:
+      return None
+    self.frame_job = self.frame_reader = None
+    frame = job.result()
+    if frame is not None and not reader.frame_is_fresh(self.lens):
+      return None
     return frame
 
   async def audio(self, view, owner):
@@ -385,13 +412,13 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
     return web.json_response({"view": viewer.start(lens, req["state"]["session"])})
 
   async def frame(req):
-    data = viewer.frame(req.query.get("view"), req["state"]["session"])
+    data = await viewer.frame(req.query.get("view"), req["state"]["session"])
+    require_current_media_session(req)
     if data is None:
       return web.Response(status=204)
     return web.Response(body=data, content_type="image/jpeg")
 
-  async def audio_chunk(req):
-    data = await viewer.audio(req.query.get("view"), req["state"]["session"])
+  def require_current_media_session(req):
     live = current_state()
     if not live or (live.get("transport"), live.get("origin"), live.get("owner"), live.get("vehicle")) != binding:
       viewer.stop()
@@ -399,6 +426,10 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
     if live.get("session") != req["state"]["session"] or live.get("session_until", 0) <= time.time():
       viewer.stop()
       raise web.HTTPUnauthorized()
+
+  async def audio_chunk(req):
+    data = await viewer.audio(req.query.get("view"), req["state"]["session"])
+    require_current_media_session(req)
     if data is None:
       return web.Response(status=204)
     return web.Response(body=data, content_type="application/octet-stream",

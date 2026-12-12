@@ -310,8 +310,20 @@ class Tici(HardwareBase):
       if not powersave_enabled:
         self.amplifier.initialize_configuration(self.get_device_type())
 
-    # *** CPU config ***
+    self.set_cpu_power_save(powersave_enabled)
 
+    # *** IRQ config ***
+
+    # GPU, modeld core
+    affine_irq(7, "kgsl-3d0")
+
+    # Match camerad/main.cc: restore the AGNOS-isolated camera core.
+    camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
+    for n in camera_irqs:
+      affine_irq(6, n)
+
+  def set_cpu_power_save(self, powersave_enabled):
+    """CPU-only counterpart to set_power_save, without amp/GPU/IRQ changes."""
     # offline big cluster
     for i in range(4, 8):
       val = '0' if powersave_enabled else '1'
@@ -323,18 +335,36 @@ class Tici(HardwareBase):
       gov = 'ondemand' if powersave_enabled else 'performance'
       sudo_write(gov, f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
       if not powersave_enabled:
-        # cap max core freq to 1689 Mhz
+        # Keep the existing normal onroad cap; never raise the platform maximum.
         sudo_write('1689600', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
 
-    # *** IRQ config ***
+  def set_cpu_park_idle(self, idle_enabled):
+    """Use online cores and existing ondemand governors for an idle deep Park."""
+    if not idle_enabled:
+      self.set_cpu_power_save(False)
+      return True
 
-    # GPU, modeld core
-    affine_irq(7, "kgsl-3d0")
+    policies = ('0', '4')
+    if any('ondemand' not in sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_available_governors').split()
+           for n in policies):
+      # Safe fallback: the normal, capped CPU policy is preferred over an
+      # unverified governor or taking camera core 6 offline.
+      self.set_cpu_power_save(False)
+      return False
 
-    # Match camerad/main.cc: restore the AGNOS-isolated camera core.
-    camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
-    for n in camera_irqs:
-      affine_irq(6, n)
+    for core in range(4, 8):
+      sudo_write('1', f'/sys/devices/system/cpu/cpu{core}/online')
+    if any(sudo_read(f'/sys/devices/system/cpu/cpu{core}/online') != '1' for core in range(4, 8)):
+      self.set_cpu_power_save(False)
+      return False
+
+    for n in policies:
+      sudo_write('ondemand', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
+    if any(sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor') != 'ondemand'
+           for n in policies):
+      self.set_cpu_power_save(False)
+      return False
+    return True
 
   def get_gpu_usage_percent(self):
     try:

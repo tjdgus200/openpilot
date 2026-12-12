@@ -77,6 +77,9 @@ class Source:
     self.status_count += 1
     return {"parked": self.parked, "mode": self.mode if self.parked else "unavailable", "groups": []}
 
+  def frame_is_fresh(self, lens):
+    return lens in ("driver", "road", "wide")
+
   def read(self, lens):
     self.reads.append(lens)
     if self.move_in_capture:
@@ -169,12 +172,12 @@ def test_disconnect_expiry_and_shift_after_capture():
   view = viewer.start("driver", "paired")
   source.now += 3
   with pytest.raises(web.HTTPConflict):
-    viewer.frame(view, "paired")
+    asyncio.run(viewer.frame(view, "paired"))
   assert not source.reads and source.cleared == 1
   view = viewer.start("road", "paired")
   source.move_in_capture = True
   with pytest.raises(web.HTTPConflict):
-    viewer.frame(view, "paired")
+    asyncio.run(viewer.frame(view, "paired"))
   assert source.reads == ["road"] and source.cleared == 2 and viewer.view is None
 
 
@@ -183,11 +186,11 @@ def test_frame_requests_are_not_rate_limited_and_lease_renewal_is_bounded():
   viewer = source.make_viewer()
   view = viewer.start("road", "paired")
   assert source.leases == 1  # Initial lease is live before the first capture.
-  assert viewer.frame(view, "paired") == b"fixture-jpeg"
-  assert viewer.frame(view, "paired") == b"fixture-jpeg"
+  assert asyncio.run(viewer.frame(view, "paired")) == b"fixture-jpeg"
+  assert asyncio.run(viewer.frame(view, "paired")) == b"fixture-jpeg"
   assert source.reads == ["road", "road"] and source.leases == 1
   source.now += 1.01
-  assert viewer.frame(view, "paired") == b"fixture-jpeg"
+  assert asyncio.run(viewer.frame(view, "paired")) == b"fixture-jpeg"
   assert source.leases == 2  # Heartbeat remains well below the 3s camera lease.
 
 

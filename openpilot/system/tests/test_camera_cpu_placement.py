@@ -26,7 +26,11 @@ def test_camera_irqs_follow_camerad_across_power_save():
     "affine_irq": lambda core, action: calls.append((core, action)),
     "sudo_write": lambda value, path: writes.append((value, path)),
   })
+  set_cpu_power_save = load_function("openpilot/system/hardware/tici/hardware.py", "set_cpu_power_save", {
+    "sudo_write": lambda value, path: writes.append((value, path)),
+  })
   hardware = SimpleNamespace(amplifier=None)
+  hardware.set_cpu_power_save = lambda powersave: set_cpu_power_save(hardware, powersave)
   # Exercise real power-save code, including offline/online transitions, with
   # sysfs writes mocked. Camera work must stay off non-isolated core5.
   for powersave in (False, True, False):
@@ -46,8 +50,9 @@ def test_camera_irqs_follow_camerad_across_power_save():
 def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
   calls, events = [], []
   states = iter([True, False, True])
-  ui_state = SimpleNamespace(started=False)
-  ui_state.update = lambda: setattr(ui_state, "started", next(states))
+  # Current exact-source UI checks the bound CarParams before loading PV5 fonts.
+  ui_state = SimpleNamespace(started=False, CP=None, park_telemetry_only=False, park_offroad=False, sm=None)
+  ui_state.update = lambda **_kwargs: setattr(ui_state, "started", next(states))
   def scheduler(core, *, enabled, include_little, extra_onroad_cores):
     assert core == 6 and enabled
     assert include_little == (device_type in ('tici', 'tizi'))
@@ -59,9 +64,16 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
     "gc": SimpleNamespace(disable=lambda: events.append("gc_disabled")),
     "set_core_affinity": lambda cores: events.append(tuple(cores)),
     "ensure_ui_sched_other": lambda: events.append("sched_other"),
-    "gui_app": SimpleNamespace(init_window=lambda _: None, render=lambda: iter([True, False, True])),
+    "gui_app": SimpleNamespace(init_window=lambda *_args, **_kwargs: None,
+                                render=lambda: iter([True, False, True]), frame=0),
     "ui_state": ui_state, "MainLayout": lambda: None, "MiciMainLayout": lambda: None,
-    "ImpactDashcamPrompt": lambda: SimpleNamespace(render=lambda: None),
+    "ImpactDashcamPrompt": lambda: SimpleNamespace(render=lambda: None, notice=None),
+    "ParkRegistrationDisplay": lambda: SimpleNamespace(render=lambda *_args, **_kwargs: None),
+    "draw_critical_alert": lambda _state: False,
+    "uses_pv5_critical_alert": lambda _state: False,
+    "device": SimpleNamespace(update=lambda **_kwargs: None),
+    "time": SimpleNamespace(monotonic=lambda: 0.0),
+    "RECORD": False,
   })
   main()
   assert events == ["gc_disabled", (0,), "sched_other"]

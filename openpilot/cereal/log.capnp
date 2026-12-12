@@ -474,6 +474,7 @@ struct DeviceState @0xa4d8b5af2aa492eb {
   startedMonoTime @13 :UInt64;
   pv5ParkOffroad @51 :Bool;  # Ignition live, driving stack off, Park checked by hardwared.
   pv5ParkWakePending @52 :Bool;  # Leaving Park, waiting for the old control session to stop.
+  pv5ParkDriverView @53 :Bool;  # Fresh private Park View driver-camera lease admitted by hardwared.
 
   # system utilization
   freeSpacePercent @7 :Float32;

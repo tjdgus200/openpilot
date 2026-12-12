@@ -12,6 +12,8 @@ _LEASE_DIR = Path("/dev/shm/openpilot-park-view")
 _LEASE_FILE = _LEASE_DIR / "camera.lease"
 _MAX_AGE_NS = 1_200_000_000
 _MAX_SIZE = (960, 540)
+_CONNECT_RETRY_SECONDS = 0.2
+_CONNECT_TIMEOUT_MS = 250
 
 
 def _private_dir(create: bool = False) -> bool:
@@ -93,6 +95,55 @@ class CameraReader:
     self._created_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
     self._clients = {}
     self._last_frame = {}
+    self._last_connect_attempt = {}
+    self._awaiting_frame = set()
+
+  def _connect_if_needed(self, camera: str, client, now_boot_ns: int) -> bool:
+    """Reconnect the existing client at a bounded rate after empty/stale mappings."""
+    now_monotonic = time.monotonic()
+    connected = client.is_connected() and bool(client.num_buffers)
+    if connected:
+      if camera in self._awaiting_frame:
+        last_attempt = self._last_connect_attempt.get(camera)
+        needs_reconnect = last_attempt is None or now_monotonic - last_attempt >= self.max_age_ns * 1e-9
+      else:
+        eof = int(client.timestamp_eof)
+        needs_reconnect = (eof <= 0 or now_boot_ns < eof or now_boot_ns - eof > self.max_age_ns)
+    else:
+      needs_reconnect = True
+
+    if not needs_reconnect:
+      return True
+
+    last_attempt = self._last_connect_attempt.get(camera, float("-inf"))
+    if now_monotonic - last_attempt < _CONNECT_RETRY_SECONDS:
+      return connected
+
+    # connect() frees and reimports mappings on this same object. Limit that
+    # FD/mmap work to 5 Hz even when read() is polled for every phone frame.
+    self._last_connect_attempt[camera] = now_monotonic
+    self._awaiting_frame.add(camera)
+    connect_nogil = getattr(client, "connect_nogil", None)
+    if not callable(connect_nogil):
+      # Older native extensions expose only connect(), which may block while
+      # waiting for the publisher's FD reply and hold the GIL. Fail closed
+      # rather than risking an unbounded Park View request stall.
+      return False
+    try:
+      return bool(connect_nogil(_CONNECT_TIMEOUT_MS) and client.num_buffers)
+    except Exception:
+      return False
+
+  def frame_is_fresh(self, lens: str) -> bool:
+    """Read-only BOOTTIME age check for the last accepted frame after worker completion."""
+    if lens not in ("road", "wide", "driver"):
+      return False
+    frame = self._last_frame.get(lens)
+    if frame is None:
+      return False
+    eof = frame[1]
+    now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
+    return eof >= self._created_ns and now >= eof and now - eof <= self.max_age_ns
 
   def read(self, camera: str) -> bytes | None:
     if camera not in ("road", "wide", "driver") or camera_lease_lens() != camera:
@@ -108,7 +159,8 @@ class CameraReader:
       if client is None:
         client = VisionIpcClient(self.vipc_name, stream, True)
         self._clients[camera] = client
-      if not client.is_connected() and not (client.connect(False) and client.num_buffers):
+      before_connect = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
+      if not self._connect_if_needed(camera, client, before_connect):
         return None
       buf = client.recv(timeout_ms=0)
       if buf is None:
@@ -116,14 +168,17 @@ class CameraReader:
       now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
       eof = int(client.timestamp_eof)
       if eof < self._created_ns or now - eof < 0 or now - eof > self.max_age_ns:
+        self._awaiting_frame.add(camera)
         return None
       frame_id = int(client.frame_id)
-      if self._last_frame.get(camera) == frame_id:
+      previous = self._last_frame.get(camera)
+      if previous is not None and eof <= previous[1]:
         return None
-      self._last_frame[camera] = frame_id
       w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
       if min(w, h) <= 0 or stride < w or w > 8192 or h > 8192:
         return None
+      self._last_frame[camera] = (frame_id, eof)
+      self._awaiting_frame.discard(camera)
       y = np.frombuffer(buf.data, dtype=np.uint8, count=stride * h).reshape(h, stride)[:, :w]
       uv_h = h // 2
       uv = np.frombuffer(buf.data, dtype=np.uint8, count=stride * uv_h, offset=int(buf.uv_offset)).reshape(uv_h, stride)
@@ -139,7 +194,8 @@ class CameraReader:
       image = Image.fromarray(rgb)
       output = io.BytesIO()
       image.save(output, format="JPEG", quality=72, optimize=False)
-      return output.getvalue()
+      encoded = output.getvalue()
+      return encoded if self.frame_is_fresh(camera) else None
     except Exception:
       return None
 
@@ -147,3 +203,5 @@ class CameraReader:
     # The native VisionIpcClient destructor releases its socket and mappings.
     self._clients.clear()
     self._last_frame.clear()
+    self._last_connect_attempt.clear()
+    self._awaiting_frame.clear()
