@@ -171,10 +171,41 @@ def clear_ignition_on_params(params: Params) -> None:
   params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
 
 
+def _park_camera_device_fresh(device_valid, device_log_ns, now_ns):
+  return device_valid and 0 < device_log_ns <= now_ns and now_ns - device_log_ns < 1_500_000_000
+
+
 def park_camera_admitted(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
-  fresh = device_valid and 0 <= now_ns - device_log_ns < 1_500_000_000
-  return (not started and fresh and device.pv5ParkOffroad and not device.pv5ParkWakePending
+  device_fresh = _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+  return (not started and device_fresh and device.pv5ParkOffroad and not device.pv5ParkWakePending
           and not telemetry_only and lens in ('road', 'wide', 'driver'))
+
+
+def park_camera_lease_keeps_full_profile(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
+  """Keep normal road streams available for an active viewer during Park telemetry-only."""
+  device_fresh = _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+  return (started and device.started and device_fresh and telemetry_only and not device.pv5ParkOffroad
+          and not device.pv5ParkWakePending and lens in ('road', 'wide', 'driver'))
+
+
+def park_camera_retain_full_profile(selfdrived_alive, camerad_alive, camerad_shutting_down, camerad_cmdline):
+  """Retain only a healthy, already-running normal profile during stack teardown."""
+  return (selfdrived_alive and camerad_alive and not camerad_shutting_down
+          and camerad_cmdline == ['./camerad'])
+
+
+def _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_camera_lens, retain_full_camera,
+                         keep_full_telemetry_camera):
+  """Append local park stops without deleting caller gates such as BLOCK."""
+  not_run = list(base_not_run)
+  if parked_offroad:
+    keep_camera = park_camera_lens is not None or retain_full_camera
+    not_run.extend(name for name in PARK_TELEMETRY_STOP if name != 'camerad' or not keep_camera)
+    not_run.extend(('updated', 'pv5_basemap_install'))
+  elif telemetry_only:
+    not_run.extend(name for name in PARK_TELEMETRY_STOP
+                   if name != 'camerad' or not keep_full_telemetry_camera)
+  return not_run
 
 
 def _park_camera_cmdline(lens):
@@ -200,12 +231,15 @@ def _reconcile_park_camera_profile(lens):
   process.cmdline = cmdline
 
 
-def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None):
-  """Apply one selected camera profile while retaining normal manager gates."""
+def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None,
+                                    retain_full_camera=False):
+  """Apply a Park View profile while preserving manager enable and block gates."""
   _reconcile_park_camera_profile(park_camera_lens)
+  retain_running = tuple(retain_running) + (('camerad',) if retain_full_camera else ())
+  extra_running = ('camerad',) if park_camera_lens is not None else ()
   return ensure_running(managed_processes.values(), started, params=params, CP=CP, not_run=not_run,
                         retain_running=retain_running,
-                        extra_running=('camerad',) if park_camera_lens is not None else ())
+                        extra_running=extra_running)
 
 
 def read_rss_kb(pid: int) -> int:
@@ -266,10 +300,31 @@ def manager_thread(update_status: UpdateStatus) -> None:
     started = sm['deviceState'].started
     device = sm['deviceState']
     parked_offroad = not started and (device.pv5ParkOffroad or device.pv5ParkWakePending)
-    requested_camera_lens = camera_lease_lens() if parked_offroad else None
-    park_camera_lens = requested_camera_lens if park_camera_admitted(
-      device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns, started, telemetry_only,
-      requested_camera_lens) else None
+    requested_camera_lens = camera_lease_lens() if parked_offroad or telemetry_only else None
+    park_camera_lens = None
+    if parked_offroad and requested_camera_lens is not None:
+      if park_camera_admitted(device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns,
+                              started, telemetry_only, requested_camera_lens):
+        park_camera_lens = requested_camera_lens
+    keep_full_telemetry_camera = False
+    if telemetry_only and requested_camera_lens is not None:
+      keep_full_telemetry_camera = park_camera_lease_keeps_full_profile(
+        device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns, started, telemetry_only,
+        requested_camera_lens)
+    retain_full_camera = False
+    if park_camera_lens is not None:
+      # Process-state reads stay inside an already admitted deep-Park lease.
+      selfdrived = managed_processes.get('selfdrived')
+      selfdrived_alive = selfdrived is not None and selfdrived.proc is not None and selfdrived.proc.is_alive()
+      if selfdrived_alive:
+        camerad = managed_processes['camerad']
+        camerad_alive = camerad.proc is not None and camerad.proc.is_alive()
+        retain_full_camera = park_camera_retain_full_profile(
+          selfdrived_alive, camerad_alive, camerad.shutting_down, camerad.cmdline)
+        # Even without a retainable camera, don't cold-start a selected-only
+        # profile under the outgoing selfdrived process. It will be reconsidered
+        # on the next normal supervision cycle after that process exits.
+        park_camera_lens = None
     entering_park_offroad = parked_offroad and started_prev
 
     if started and not started_prev:
@@ -290,18 +345,20 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignition_prev = ignition
 
     xiaoge_ready = xiaoge_startup.update(started, sm, sm['carParams'], params.get_bool('ControlsReady'), now)
-    not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
+    base_not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
     if parked_offroad:
       # Ignition is still on. Keep optional driving/media tasks and unattended
       # updates stopped. The existing driver monitor retains its lockout state.
-      park_stop = [name for name in PARK_TELEMETRY_STOP if name != 'camerad' or park_camera_lens is None]
-      not_run = [*not_run, *park_stop, 'updated', 'pv5_basemap_install']
       if entering_park_offroad:
         for process in managed_processes.values():
           if isinstance(process, PythonProcess) and process.proc is not None:
             process.spawn_on_next_start()
-    elif telemetry_only:
-      not_run = [*not_run, *PARK_TELEMETRY_STOP]
+    if parked_offroad or telemetry_only:
+      not_run = _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_camera_lens,
+                                     retain_full_camera, keep_full_telemetry_camera)
+    else:
+      not_run = base_not_run
+    if telemetry_only and not parked_offroad:
       if not was_park_telemetry:
         # A cold wake happens after the manager's IPC threads are live.
         for process in managed_processes.values():
@@ -309,7 +366,8 @@ def manager_thread(update_status: UpdateStatus) -> None:
             process.spawn_on_next_start()
     # The local exception still respects p.enabled and not_run (including BLOCK).
     desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
-                                              ('dmonitoringd',) if parked_offroad else (), park_camera_lens)
+                                              ('dmonitoringd',) if parked_offroad else (), park_camera_lens,
+                                              retain_full_camera=retain_full_camera)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
