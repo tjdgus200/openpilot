@@ -39,9 +39,9 @@ def main():
   impact_prompt = ImpactDashcamPrompt()
 
   for rendered in gui_app.render():
-    was_parked = ui_state.park_telemetry_only
+    was_parked = ui_state.park_telemetry_only or ui_state.park_offroad
     ui_state.update(update_device=False)
-    if was_parked or ui_state.park_telemetry_only:
+    if was_parked or ui_state.park_telemetry_only or ui_state.park_offroad:
       layout.discard_record_command(ui_state.sm)
     scheduler.update(ui_state.started)
     critical_drawn = rendered and draw_critical_alert(ui_state)

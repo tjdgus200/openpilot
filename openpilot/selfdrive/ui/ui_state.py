@@ -105,6 +105,7 @@ class UIState:
     self.recording_audio: bool = False
     self.parked_dashcam_active: bool = False
     self.park_telemetry_only = False
+    self.park_offroad = False
     self.parked_dashcam_screen_off_enabled = realtime_params.pv5_dashcam_screen_off
     self.charge_dashcam_active: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
@@ -163,7 +164,8 @@ class UIState:
       self.started and cp is not None and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5'
       and not cp.notCar and not cp.passive and pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
     )
-    gui_app.set_recording_inhibited(self.park_telemetry_only)
+    self.park_offroad = pv5_parked_dashcam.offroad_park_requested(self.sm, time.monotonic_ns(), include_wake=True)
+    gui_app.set_recording_inhibited(self.park_telemetry_only or self.park_offroad)
     if self.park_telemetry_only:
       self.recording_audio = False
     self.parked_dashcam_active = (
@@ -421,6 +423,11 @@ class Device:
 
   def _parked_dashcam_screen_due(self, *, touched: bool, critical_alert_visible: bool | None) -> bool:
     sm = ui_state.sm
+    if getattr(ui_state, 'park_offroad', False) and sm['deviceState'].pv5ParkOffroad:
+      # The ignition remains live. Use the offroad touch timeout even after
+      # selfdrived has exited; a gear change immediately wakes the display.
+      self._parked_screen_timeout.update(0, 0)
+      return not touched and not critical_alert_visible and time.monotonic() > self._interaction_time
     if ui_state.pv5_comma_brightness and getattr(ui_state, 'park_telemetry_only', False):
       # The manager already measured the 10 minutes. Touch wakes the display
       # for its normal interactive window without starting the cameras.

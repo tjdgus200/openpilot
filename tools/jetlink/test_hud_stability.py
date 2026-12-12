@@ -17,7 +17,6 @@ def test_actual_host_loop_keeps_panel_open_through_short_and_long_telemetry_gaps
   source = Path(hud.__file__)
   tree = ast.parse(source.read_text(encoding='utf-8'))
   main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
-  ready = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'dashboard_ready')
   watch = next(n for n in main.body if isinstance(n, ast.ClassDef) and n.name == 'QualityWatch')
   loop = next(n for n in reversed(main.body) if isinstance(n, ast.While))
   now, boot_polls, gap = [100.], [0], [False]
@@ -58,10 +57,10 @@ def test_actual_host_loop_keeps_panel_open_through_short_and_long_telemetry_gaps
          'sys': NS(argv=[]), 'base': ['hud.py'], 'codec_options': quality.codec_options,
          'NAMES': quality.NAMES, 'RATES': RATES, 'extra_args': [], 'cluster': NS(main=render),
          'panel_owner': lambda **kwargs: Owner(), 'CpuJpegError': quality.CpuJpegError,
-         'read_snapshot': snapshot, 'time': NS(sleep=sleep)}
+         'dashboard_ready': hud.dashboard_ready, 'time': NS(sleep=sleep)}
   runner = ast.FunctionDef(name='run', args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[],
       kw_defaults=[], defaults=[]), body=[ast.Global(names=['requested']), loop], decorator_list=[])
-  exec(compile(ast.fix_missing_locations(ast.Module(body=[ready, watch, runner], type_ignores=[])),
+  exec(compile(ast.fix_missing_locations(ast.Module(body=[watch, runner], type_ignores=[])),
                str(source), 'exec'), env)
   env['run']()
   assert events == ['owner acquired', 'display opened', 'display ended', 'owner released']

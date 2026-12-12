@@ -237,6 +237,60 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.assertFalse(park_sources & PARK_TELEMETRY_STOP)
 
 class TestParkTelemetrySupervisor(unittest.TestCase):
+  def test_parked_offroad_display_wakes_on_touch_alert_and_gear_exit(self):
+    source = Path(__file__).resolve().parents[3] / 'selfdrive/ui/ui_state.py'
+    node = next(n for n in ast.walk(ast.parse(source.read_text(encoding='utf-8')))
+                if isinstance(n, ast.FunctionDef) and n.name == '_parked_dashcam_screen_due')
+    state = SimpleNamespace(park_offroad=True, sm=Messages(), pv5_comma_brightness=False)
+    device = state.sm['deviceState']
+    device.pv5ParkOffroad = True
+    namespace = {'ui_state': state, 'time': SimpleNamespace(monotonic=lambda: 20.)}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), namespace)
+    screen = SimpleNamespace(_interaction_time=15., _parked_screen_timeout=dashcam.ParkedScreenTimeout())
+    due = MethodType(namespace[node.name], screen)
+    self.assertTrue(due(touched=False, critical_alert_visible=False))
+    self.assertFalse(due(touched=True, critical_alert_visible=False))
+    self.assertFalse(due(touched=False, critical_alert_visible=True))
+    screen._interaction_time = 25.
+    self.assertFalse(due(touched=False, critical_alert_visible=False))
+    screen._interaction_time = 15.
+    device.pv5ParkOffroad = False
+    self.assertFalse(due(touched=False, critical_alert_visible=False))
+
+  def test_offroad_marker_expires_and_wake_pending_cannot_authorize_hud(self):
+    sm = Messages()
+    device = sm['deviceState']
+    device.started = False
+    sm.logMonoTime['deviceState'] = 10
+    self.assertFalse(dashcam.offroad_park_requested(sm, 11))  # Older deviceState.
+    device.pv5ParkOffroad = True
+    self.assertTrue(dashcam.offroad_park_requested(sm, 11))
+    self.assertFalse(dashcam.offroad_park_requested(sm, 9))
+    self.assertFalse(dashcam.offroad_park_requested(sm, 10 + dashcam.OFFROAD_PARK_LEASE_NS))
+    sm.valid['deviceState'] = False
+    self.assertFalse(dashcam.offroad_park_requested(sm, 11))
+    sm.valid['deviceState'] = True
+    device.pv5ParkOffroad, device.pv5ParkWakePending = False, True
+    self.assertFalse(dashcam.offroad_park_requested(sm, 11))
+    self.assertTrue(dashcam.offroad_park_requested(sm, 11, include_wake=True))
+    device.started = True
+    self.assertFalse(dashcam.offroad_park_requested(sm, 11, include_wake=True))
+
+  def test_offroad_retains_only_existing_monitor_until_ordinary_offroad(self):
+    ns = load_process()
+    dm = ns['PythonProcess']('dmonitoringd', 'unused', lambda *_: False)
+    dm.proc = SimpleNamespace(exitcode=None, pid=41)
+    signals = []
+    dm.signal = signals.append
+    ensure = ns['ensure_running']
+    self.assertEqual(ensure([dm], False, retain_running=('dmonitoringd',)), [dm])
+    self.assertEqual(signals, [])
+    self.assertEqual(ensure([dm], False), [])
+    self.assertEqual(len(signals), 1)
+    self.assertEqual(ensure([dm], False, retain_running=('dmonitoringd',)), [])
+    dm.proc = None
+    self.assertEqual(ensure([dm], False, retain_running=('dmonitoringd',)), [])
+
   def test_logger_starts_again_only_after_old_child_exits(self):
     for graceful in (True, False):
       with self.subTest(graceful=graceful):

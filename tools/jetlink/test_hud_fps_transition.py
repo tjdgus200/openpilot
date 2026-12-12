@@ -119,12 +119,12 @@ def test_publisher_restart_onroad_keeps_saved_choice_without_waiting_for_park(mo
 
 
 @pytest.mark.parametrize('wrapped_failure', [False, True])
-def test_actual_host_restart_loop_applies_each_admitted_fps(wrapped_failure):
+def test_actual_host_restart_loop_applies_each_admitted_fps(monkeypatch, wrapped_failure):
+  import hud
   import hud_quality as quality
   source=Path(__file__).with_name('hud.py')
   tree=ast.parse(source.read_text(encoding='utf-8'))
   main=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='main')
-  dashboard_ready=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='dashboard_ready')
   loop=next(n for n in reversed(main.body) if isinstance(n,ast.While))
   class Owner:
     def __enter__(self):
@@ -141,6 +141,7 @@ def test_actual_host_restart_loop_applies_each_admitted_fps(wrapped_failure):
   def snapshot():
     return None if waited[0] < 2 else (1., {'alive': {'carState': True},
         'valid': {'carState': True}, 'events': {'carState': 'valid event'}})
+  monkeypatch.setattr(hud, 'read_snapshot', snapshot)
   def render(**kwargs):
     commands.append(list(env['sys'].argv))
     if fail[0]:
@@ -154,10 +155,10 @@ def test_actual_host_restart_loop_applies_each_admitted_fps(wrapped_failure):
        'NAMES':quality.NAMES,'RATES':RATES,'extra_args':[],'cluster':NS(main=render),
        'panel_owner':lambda **kwargs:Owner(),'CpuJpegError':quality.CpuJpegError,
        'QualityWatch':lambda:NS(read=lambda:int(position[0]<len(choices))),
-       'read_snapshot':snapshot,'time':NS(sleep=sleep)}
+       'dashboard_ready':hud.dashboard_ready,'time':NS(sleep=sleep)}
   runner=ast.FunctionDef(name='run',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],
     kw_defaults=[],defaults=[]),body=[loop],decorator_list=[])
-  exec(compile(ast.fix_missing_locations(ast.Module(body=[dashboard_ready,runner],type_ignores=[])),str(source),'exec'),env)
+  exec(compile(ast.fix_missing_locations(ast.Module(body=[runner],type_ignores=[])),str(source),'exec'),env)
   env['run']()
   assert [args[-1] for args in (commands[1:] if wrapped_failure else commands)] == ['10','15','20','25','30','10']
   jpeg_commands = [args for args in commands if '--usb-jpeg-quality' in args]

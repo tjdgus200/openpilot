@@ -69,7 +69,7 @@ def battery_parked(sm, now):
 
 class Publisher:
   """Keep cereal decoding, JSON and preview work outside the USB owner's GIL."""
-  def __init__(self, navi=False, nav_map=False, rate_control=False, map_demand=False):
+  def __init__(self, navi=False, nav_map=False, rate_control=False, map_demand=False, *, offroad_park=False, parked_only=False):
     import os
     from hud_recovery import ExitedChild
     self.path = Path(f'/dev/shm/carrot-jetlink-display-{os.getpid()}-{secrets.token_hex(8)}.packet')
@@ -78,8 +78,11 @@ class Publisher:
     self.rate_control = rate_control
     self.nav_map = nav_map
     self.park_telemetry_only = False
+    self.park_offroad_packet = False
     self.snapshot_child = None
     self.media_socket = self.media_process = None
+    self.offroad_park = offroad_park
+    self.parked_only = parked_only
     self.navi = navi
     self.map_demand = map_demand
     self.set_media_paused(False)
@@ -120,6 +123,8 @@ class Publisher:
   def _start_snapshot(self):
     return subprocess.Popen(['chrt', '--other', '0', sys.executable,
                              str(Path(__file__).with_name('hud_publisher.py')), str(self.path),
+                             *(['--offroad-park'] if self.offroad_park else []),
+                             *(['--parked-only'] if self.parked_only else []),
                              *(['--nav-map'] if self.nav_map else []),
                              *(['--rate-control'] if self.rate_control else [])],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
@@ -162,6 +167,7 @@ class Publisher:
       if child is not None:
         child.healthy()
       self.park_telemetry_only = b'"park_telemetry_only":' in body
+      self.park_offroad_packet = b'"pv5_park_offroad_ns":' in body
       if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
           or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body
@@ -184,16 +190,22 @@ class Publisher:
 
 
 class SnapshotBuilder:
-  def __init__(self, nav_map=False, rate_control=False):
+  def __init__(self, nav_map=False, rate_control=False, *, offroad_park=False, parked_only=False):
     from openpilot.cereal import messaging
     from openpilot.common.params import Params
-    from hud_radar_source import HudRadarSource, radar_socket_errors
-    try:
-      self.radar_input = HudRadarSource(messaging)
-    except radar_socket_errors(messaging):
-      self.radar_input = None
-    services = [name for name in SERVICES if name != 'radarState' or self.radar_input is None]
-    self.sm = messaging.SubMaster([*services, 'driverMonitoringState', 'parkedDashcamState', 'managerState'])
+    self.offroad_park, self.parked_only = offroad_park, parked_only
+    self.radar_input = None
+    if parked_only:
+      services = [*PARK_TELEMETRY_SERVICES, 'carControl', 'managerState']
+    else:
+      from hud_radar_source import HudRadarSource, radar_socket_errors
+      try:
+        self.radar_input = HudRadarSource(messaging)
+      except radar_socket_errors(messaging):
+        pass
+      services = [name for name in SERVICES if name != 'radarState' or self.radar_input is None]
+      services.extend(('driverMonitoringState', 'parkedDashcamState', 'managerState'))
+    self.sm = messaging.SubMaster(services)
     self.params = Params()
     self.cached = {}
     self.settings = {}
@@ -214,7 +226,7 @@ class SnapshotBuilder:
     from hud_nav_map import NavPreviewPublisher
     self.nav_map = NavPreviewPublisher() if nav_map else None
     from openpilot.selfdrive.carrot.cluster.cluster_system_monitor import NetworkAddressProvider
-    self.network = NetworkAddressProvider()
+    self.network = None if parked_only else NetworkAddressProvider()
     self.battery = None
     self.battery_retry_at = 0.0
     self.radar_context = None
@@ -249,7 +261,8 @@ class SnapshotBuilder:
     self.receive_radar = None
     if self.camera is not None:
       self.camera.close()
-    self.network.close()
+    if self.network is not None:
+      self.network.close()
 
   def camera_previews(self, status_snapshot=None):
     from openpilot.common.jetlink_status import LINK_STATUS, _fresh, fresh_value, host_label
@@ -348,7 +361,7 @@ class SnapshotBuilder:
       self.battery_retry_at = now + 5.0
       return {'version': 1, 'sampled_at': now, 'status': 'waiting', 'fields': {}}
 
-  def parked_telemetry_packet(self, now, boot_now):
+  def parked_telemetry_packet(self, now, boot_now, *, offroad=False):
     if self.camera is not None and self.camera.close() is not False:
       self.camera = None
     self.parked_screen_timeout = None
@@ -360,7 +373,10 @@ class SnapshotBuilder:
         if self.battery is None:
           from hud_battery import BatteryPublisher
           self.battery = BatteryPublisher()
-        self.configure_stop_motion(now)
+        if not offroad:
+          self.configure_stop_motion(now)
+        elif getattr(self, 'stop_motion', None) is not None:
+          self.stop_motion.reset()
         battery = self.battery.parked_can(now, clock=time.monotonic)
       except Exception:
         if self.battery is not None:
@@ -371,7 +387,7 @@ class SnapshotBuilder:
     sent = time.monotonic()
     if self.battery is not None:
       battery = self.battery.prepare_for_send(battery, sent)
-    fields = PARK_TELEMETRY_SERVICES
+    fields = ('deviceState',) if offroad else PARK_TELEMETRY_SERVICES
     record = {'version': 1, 'sent': sent, 'events': {k: self.cached[k] for k in fields if k in self.cached},
               'params': {**self.settings, FPS_PARAM: 'MA=='},
               'received': {k: self.sm.recv_time[k] for k in fields},
@@ -379,6 +395,16 @@ class SnapshotBuilder:
               'valid': {k: self.sm.valid[k] for k in fields},
               'alive': {k: self.sm.alive[k] for k in fields},
               'battery_hud': {**battery, 'parked': True}, 'park_telemetry_only': True}
+    if offroad:
+      # Hardwared owns Park. No stale vehicle event or synthesized onroad bit
+      # is required on the host. Send the remaining source lifetime only.
+      remaining = self.sm.logMonoTime['deviceState'] + pv5_parked_dashcam.OFFROAD_PARK_LEASE_NS - round(sent * 1e9)
+      if not 0 < remaining <= pv5_parked_dashcam.OFFROAD_PARK_LEASE_NS:
+        return None
+      # The deviceState attestation can precede the next Params refresh.
+      record['params']['IsOnroad'] = 'MA=='
+      record['pv5_park_offroad_ns'] = remaining
+      return encode_snapshot(record)
     self.add_stop_motion(record)
     oldest = min(self.sm.logMonoTime[k] for k in ('carState', 'carControl', 'selfdriveState'))
     remaining = pv5_parked_dashcam.FRESH_NS - (round(sent * 1e9) - oldest)
@@ -515,7 +541,12 @@ class SnapshotBuilder:
     if now < self.next_send:
       return None
     self.sm.update(0)
-    deep_park = pv5_parked_dashcam.telemetry_only_requested(self.sm, time.monotonic_ns())
+    source_now = time.monotonic_ns()
+    offroad = getattr(self, 'offroad_park', False) and pv5_parked_dashcam.offroad_park_requested(self.sm, source_now)
+    deep_park = offroad or pv5_parked_dashcam.telemetry_only_requested(self.sm, source_now)
+    if getattr(self, 'parked_only', False) and not deep_park:
+      self.next_send = now + .1
+      return None
     was_deep_park = getattr(self, 'was_deep_park', False)
     radar_input = getattr(self, 'radar_input', None)
     if radar_input is not None:
@@ -595,6 +626,8 @@ class SnapshotBuilder:
         self.select_radar_context(None, False)
         self.cached = {k: self.cached[k] for k in PARK_TELEMETRY_SERVICES if k in self.cached}
       self.was_deep_park = True
+      if offroad:
+        return self.parked_telemetry_packet(now, charge_source_now_ns(), offroad=True)
       return self.parked_telemetry_packet(now, charge_source_now_ns())
     self.was_deep_park = False
     # Display cadence follows the saved selection onroad too, including
@@ -738,6 +771,11 @@ def age_warning_packet(body, now):
     if 0 < remaining <= pv5_parked_dashcam.FRESH_NS:
       # Only the relative lease crosses the link. The two hosts' clocks differ.
       record['parked_screen_off_ns'] = remaining
+  if 'pv5_park_offroad_ns' in record:
+    remaining = record['pv5_park_offroad_ns']
+    if type(remaining) is not int or not 0 <= age_ns < remaining <= pv5_parked_dashcam.OFFROAD_PARK_LEASE_NS:
+      return None
+    record['pv5_park_offroad_ns'] = remaining - age_ns
   if record.pop('park_telemetry_only', False):
     from hud_battery import prepare_native_can_for_send
     record['battery_hud'] = prepare_native_can_for_send(record['battery_hud'], now)
@@ -893,6 +931,17 @@ def snapshot_event_bytes(value, name):
       _event_bytes[name] = encoded, raw
     return raw
   return cached[1]
+
+
+def offroad_park_display(snapshot, now):
+  if snapshot is None:
+    return False
+  received, record = snapshot
+  remaining = record.get('pv5_park_offroad_ns')
+  if type(remaining) is not int or not 0 < remaining <= pv5_parked_dashcam.OFFROAD_PARK_LEASE_NS:
+    return False
+  age = now - received
+  return 0 <= age < .5 and age * 1e9 < remaining
 
 
 def read_snapshot():

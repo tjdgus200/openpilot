@@ -70,7 +70,7 @@ def update_affinity():
       pass
 
 
-def publish_hud(client, publisher, *, include_media=True, parked_only=False, admit=None, admit_send=None):
+def publish_hud(client, publisher, *, include_media=True, parked_only=False, offroad_only=False, admit=None, admit_send=None):
   # Packet construction/Cap'n Proto encoding is in the publisher child. These
   # scopes measure only snapshot access and synchronous writes on the USB owner.
   metrics = {'display_snapshot_read_ms': 0., 'display_hud_send_ms': 0., 'display_media_read_ms': 0.,
@@ -82,7 +82,7 @@ def publish_hud(client, publisher, *, include_media=True, parked_only=False, adm
     except Exception:
       log.exception('display snapshot unavailable')
       return metrics
-    if parked_only and not publisher.park_telemetry_only:
+    if (parked_only and not publisher.park_telemetry_only) or offroad_only != getattr(publisher, 'park_offroad_packet', False):
       return metrics  # Never send a pending road snapshot after entry.
     ready = time.monotonic()
     metrics['display_snapshot_read_ms'] = (ready - started) * 1000
@@ -316,14 +316,14 @@ class CarrotTransport(FfsTransport):
 
 def parked_telemetry_reader():
   if not pv5_parked_dashcam.supported():
-    return lambda: False
+    return lambda **_: False
   from openpilot.common.params import Params
   params = sm = None
   next_poll = next_eligibility = 0
   last_car_params = None
   real_pv5 = False
 
-  def requested():
+  def requested(*, offroad_only=False):
     nonlocal params, sm, next_poll, next_eligibility, last_car_params, real_pv5
     now = time.monotonic_ns()
     if now >= next_eligibility:
@@ -333,7 +333,7 @@ def parked_telemetry_reader():
           params = Params()
         opted_in = (params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
                     and pv5_parked_dashcam.setting_enabled(params))
-        raw = params.get('CarParams') if opted_in else None
+        raw = (params.get('CarParams') or params.get('CarParamsPersistent')) if opted_in else None
       except Exception:
         # Optional standby must not interrupt normal inference on a missing
         # Params directory or a native Params build without the new setting.
@@ -351,7 +351,7 @@ def parked_telemetry_reader():
             pass
       if real_pv5 and sm is None:
         from openpilot.cereal import messaging
-        sm = messaging.SubMaster(['managerState'])
+        sm = messaging.SubMaster(['managerState', 'deviceState'])
         next_poll = 0
       elif not real_pv5:
         sm = None
@@ -361,19 +361,25 @@ def parked_telemetry_reader():
       sm.update(0)
       now = time.monotonic_ns()
       next_poll = now + 500_000_000
+    if pv5_parked_dashcam.offroad_park_requested(sm, now):
+      return True
     stamp = sm.logMonoTime['managerState']
     # Only manager owns the stop/restart decision. A missed car sample can
     # revoke the screen lease sooner without starting a parked engine warm-up.
-    return (sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS
+    return (not offroad_only and real_pv5 and sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS
             and sm['managerState'].pv5ParkTelemetryOnly)
 
   return requested
 
 
-def serve_parked_display(client, peer, requested, params):
+def serve_parked_display(client, peer, requested, params, *, offroad_requested=None):
   # A Jetson can reconnect after modeld has stopped. Keep the negotiated
   # display transport alive without requesting or warming an engine.
-  publisher = display_publisher(client, peer, lambda **_: Publisher())
+  if not host_attached():
+    raise LinkError('Jetson disconnected before parked display')
+  publisher = None
+  if peer.get('carrot_host') == 'jetson' and peer.get(HUD_USB_CAPABILITY) is True:
+    publisher = display_publisher(client, peer, lambda **_: Publisher(offroad_park=True, parked_only=True))
   next_status = 0.
   connected = None
   try:
@@ -381,14 +387,14 @@ def serve_parked_display(client, peer, requested, params):
       started = time.monotonic()
       if started >= next_status:
         client.last_state = client.state()
-        hud_connected = client.last_state.get('carrot_hud_connected') is True
+        hud_connected = publisher is not None and client.last_state.get('carrot_hud_connected') is True
         if hud_connected != connected:
           params.put_bool_nonblocking('ClusterHudConnected', hud_connected)
           connected = hud_connected
         publish('parked', peer=peer, telemetry=client.last_state, telemetry_updated=time.monotonic())
         next_status = started + 2.
       if publisher is not None and peer.get(HUD_USB_CAPABILITY) is True:
-        publish_hud(client, publisher, include_media=False, parked_only=True)
+        publish_parked_hud(client, publisher, offroad_requested)
       time.sleep(max(.001, started + .05 - time.monotonic()))
   finally:
     if publisher is not None:
@@ -397,9 +403,18 @@ def serve_parked_display(client, peer, requested, params):
     raise LinkError('Jetson disconnected during parked display')
 
 
-def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, resident_retry=None):
+def publish_parked_hud(client, publisher, offroad_requested):
+  if offroad_requested is not None and offroad_requested():
+    return publish_hud(client, publisher, include_media=False, parked_only=True, offroad_only=True)
+  return publish_hud(client, publisher, include_media=False, parked_only=True)
+
+
+def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, resident_retry=None, offroad_requested=None):
   from blink_protocol import Sender as BlinkerSender
-  publisher = display_publisher(client, peer, Publisher)
+  factory = Publisher
+  if peer.get('carrot_host') == 'jetson' and peer.get(HUD_USB_CAPABILITY) is True:
+    factory = lambda **kwargs: Publisher(offroad_park=True, **kwargs)
+  publisher = display_publisher(client, peer, factory)
   phase = PhasePublisher()
   blinker = None
 
@@ -417,7 +432,7 @@ def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, res
 
   try:
     _serve_local(listener, client, peer, publisher, phase, wifi, parked_telemetry=parked_telemetry,
-                 set_parked=set_parked, resident_retry=resident_retry)
+                 set_parked=set_parked, resident_retry=resident_retry, offroad_requested=offroad_requested)
   finally:
     if blinker is not None:
       blinker.close()
@@ -444,7 +459,7 @@ def jetson_nav_preview(spec, params, peer):
 
 
 def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None, parked_telemetry=None, set_parked=None,
-                 *, resident_retry=None):
+                 *, resident_retry=None, offroad_requested=None):
   from openpilot.common.params import Params
   from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
   from openpilot.common.swaglog import cloudlog
@@ -469,13 +484,17 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
     if not usb_display:
       return {}
     if parked:
-      return publish_hud(client, publisher, include_media=False, parked_only=True)
+      return publish_parked_hud(client, publisher, offroad_requested)
     return publish_idle_hud(client, publisher, idle_budget, connection,
                             navigation=bool(peer.get(NAVI_CAPABILITY)),
                             fast_receiver=peer.get(PUMP_CAPABILITY) is True)
 
   while host_attached():
     parked = parked_telemetry is not None and parked_telemetry()
+    if parked and (not is_jetson(peer) or peer.get(HUD_USB_CAPABILITY) is not True):
+      # Retire an independent legacy Wi-Fi/media worker before standby.
+      # The next HELLO enters the status-only wait for this peer.
+      raise PreparationDeferred('Host session paused while ignition is on in Park')
     if parked != was_parked:
       if set_parked is not None:
         blinker = set_parked(parked)
@@ -827,6 +846,7 @@ def main():
   resident_retry = ResidentRetry()
   usb_power = UsbInputPower()
   parked_telemetry = parked_telemetry_reader()
+  parked_telemetry()  # Subscribe before USB HELLO so an already-parked reconnect sees hardwared.
   try:
     while True:
       usb_power.step()
@@ -961,8 +981,17 @@ def main():
         ACTIVE_UDC = udc
         from openpilot.common.params import Params
         params = Params()
-        if is_jetson(peer) and parked_telemetry():
-          serve_parked_display(client, peer, parked_telemetry, params)
+        def peer_parked():
+          return parked_telemetry(offroad_only=not is_jetson(peer))
+
+        def offroad_requested():
+          return parked_telemetry(offroad_only=True)
+
+        def wait_for_park_exit():
+          if peer_parked():
+            serve_parked_display(client, peer, peer_parked, params, offroad_requested=offroad_requested)
+
+        wait_for_park_exit()
         if peer.get(WIFI_CAPABILITY) is True:
           wifi = WifiPublisher()
           # Provision before ensure_engine: a new host may need Internet to
@@ -978,8 +1007,8 @@ def main():
                                       allow_internal=peer.get('carrot_internal_update_v1') is True) if is_jetson(peer) else None
         needs_setup = setup_permission is not None and peer.get('loaded') != JETSON_SPEC.sha256
         def setup_allowed(permission=setup_permission, current=params):
-          return permission.allowed() if permission is not None else (
-            current.get_bool('IsOffroad') and not current.get_bool('IsOnroad'))
+          return not peer_parked() and (permission.allowed() if permission is not None else (
+            current.get_bool('IsOffroad') and not current.get_bool('IsOnroad')))
         last_progress = 0.
 
         def progress(stage, fraction, message, current_peer=peer):
@@ -988,12 +1017,11 @@ def main():
             publish('loading', peer=current_peer, preparation={'stage': stage, 'fraction': fraction, 'message': str(message)[:160]})
             last_progress = time.monotonic()
 
-        peer = wait_for_selection(client, peer, progress)
+        peer = wait_for_selection(client, peer, progress, wait_for_park_exit)
         if needs_setup:
           legacy_receiver = legacy_usb_receiver_required(peer)
           def waiting_for_park(report=progress, current_wifi=wifi, current_client=client):
-            if parked_telemetry():
-              serve_parked_display(current_client, peer, parked_telemetry, params)
+            wait_for_park_exit()
             if legacy_receiver and setup_permission.reason == 'boot_receiver_required':
               publish('updating', peer=peer, host_update={'state': 'receiver_required'})
             else:
@@ -1002,8 +1030,7 @@ def main():
               current_wifi.send(current_client)
             current_client.state()
           wait_for_permission(setup_permission, host_attached, waiting_for_park)
-        if is_jetson(peer) and parked_telemetry():
-          serve_parked_display(client, peer, parked_telemetry, params)
+        wait_for_park_exit()
         prepare(client, peer, setup_allowed,
                 host_attached, progress, mode=session_mode())
         spec = client.spec
@@ -1017,8 +1044,7 @@ def main():
         # Warm independently of camera/modeld; every real session resets state.
         usb_priority.start(peer, bulk_usb=transport is owner)
         for frame in range(10):
-          if is_jetson(peer) and parked_telemetry():
-            serve_parked_display(client, peer, parked_telemetry, params)
+          wait_for_park_exit()
           if needs_setup and not setup_allowed():
             raise PreparationDeferred('Jetson setup requires fresh Park/zero-speed state or offroad')
           client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.packed_nelem, np.float32), frame, reset=True)
@@ -1030,9 +1056,10 @@ def main():
           from openpilot.common.jetlink_maintenance import lease
           lease().release()
         if is_jetson(peer):
-          serve_local(listener, client, peer, wifi, parked_telemetry, resident_retry=resident_retry)
+          serve_local(listener, client, peer, wifi, parked_telemetry, resident_retry=resident_retry,
+                      offroad_requested=offroad_requested)
         else:
-          serve_local(listener, client, peer, wifi)
+          serve_local(listener, client, peer, wifi, peer_parked)
       except RuntimeHandoff as exc:
         log.info('%s', exc)
         publish('connecting', peer=peer, preparation={'stage': exc.stage})
@@ -1146,12 +1173,14 @@ def validate_speed(speed, mode, peer=None, selected=None):
     log.warning('Recognized %s App is using USB 2; real-time throughput is not guaranteed', selected)
 
 
-def wait_for_selection(client, peer, progress):
+def wait_for_selection(client, peer, progress, wait_for_park_exit=None):
   if peer.get('protocol') != 3 or not may_provision(peer, session_mode()):
     return peer
   while peer.get('loaded') is None:
     if not host_attached():
       raise PreparationDeferred('Jetlink host disconnected before App model preparation')
+    if wait_for_park_exit is not None:
+      wait_for_park_exit()
     progress('app-selection', None, 'With ignition off, select Use Model in the Jetlink App')
     time.sleep(1)
     current = client.state()

@@ -5,6 +5,7 @@ PARAM = 'PV5ParkedDashcamTrial'
 SCREEN_OFF_PARAM = 'Pv5DashcamScreenOff10Min'
 TELEMETRY_ONLY_PARAM = 'Pv5ParkTelemetryOnly10Min'
 MANAGER_LEASE_NS = 1_500_000_000
+OFFROAD_PARK_LEASE_NS = 1_500_000_000  # deviceState is normally published at 2 Hz.
 FRESH_NS = 250_000_000
 PARK_ENTRY_DELAY_NS = 10_000_000_000
 PEDAL_REARM_NS = 2_000_000_000
@@ -65,6 +66,15 @@ def telemetry_only_requested(sm, now_ns):
 
 def telemetry_stationary(car):
   return car.standstill and abs(car.vEgo) <= 0.01 and car.vEgoRaw == 0
+
+
+def offroad_park_requested(sm, now_ns, *, include_wake=False):
+  stamp = sm.logMonoTime.get('deviceState', 0)
+  if not (sm.valid.get('deviceState') is True and 0 < stamp <= now_ns < stamp + OFFROAD_PARK_LEASE_NS):
+    return False
+  device = sm['deviceState']
+  return not device.started and (getattr(device, 'pv5ParkOffroad', False)
+                                 or (include_wake and getattr(device, 'pv5ParkWakePending', False)))
 
 
 def quiet_park_notice(state):

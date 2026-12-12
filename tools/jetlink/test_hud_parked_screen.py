@@ -122,7 +122,8 @@ def test_deep_park_snapshot_carries_can_and_no_model_or_video(monkeypatch):
     recv_time = dict.fromkeys(PARK_TELEMETRY_SERVICES, 99.99)
     logMonoTime = {**dict.fromkeys(PARK_TELEMETRY_SERVICES, 99_990_000_000), 'carControl': 99_980_000_000}
     valid = alive = dict.fromkeys(PARK_TELEMETRY_SERVICES, True)
-  builder.sm = SubMaster(selfdriveState=state)
+  builder.sm = SubMaster(selfdriveState=state, carParams=NS(carFingerprint='KIA_PV5', notCar=False),
+                         carState=NS(gearShifter='park', vEgoRaw=0., canValid=True, canTimeout=False, standstill=True))
   battery = {'version': 1, 'sampled_at': 100., 'status': 'receiving',
              'fields': {'max_temp_c': {'value': 26., 'age_s': 1.96, 'source': 'can'}}}
   builder.battery = NS(parked_can=lambda now, clock: battery, prepare_for_send=lambda value, now: value)

@@ -226,6 +226,9 @@ def manager_thread(update_status: UpdateStatus) -> None:
     supervised_at = now
 
     started = sm['deviceState'].started
+    device = sm['deviceState']
+    parked_offroad = not started and (device.pv5ParkOffroad or device.pv5ParkWakePending)
+    entering_park_offroad = parked_offroad and started_prev
 
     if started and not started_prev:
       params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
@@ -246,14 +249,23 @@ def manager_thread(update_status: UpdateStatus) -> None:
 
     xiaoge_ready = xiaoge_startup.update(started, sm, sm['carParams'], params.get_bool('ControlsReady'), now)
     not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
-    if telemetry_only:
+    if parked_offroad:
+      # Ignition is still on. Keep optional driving/media tasks and unattended
+      # updates stopped. The existing driver monitor retains its lockout state.
+      not_run = [*not_run, *PARK_TELEMETRY_STOP, 'updated', 'pv5_basemap_install']
+      if entering_park_offroad:
+        for process in managed_processes.values():
+          if isinstance(process, PythonProcess) and process.proc is not None:
+            process.spawn_on_next_start()
+    elif telemetry_only:
       not_run = [*not_run, *PARK_TELEMETRY_STOP]
       if not was_park_telemetry:
         # A cold wake happens after the manager's IPC threads are live.
         for process in managed_processes.values():
           if process.name in PARK_TELEMETRY_STOP and isinstance(process, PythonProcess):
             process.spawn_on_next_start()
-    desired = ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=not_run)
+    desired = ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=not_run,
+                             retain_running=('dmonitoringd',) if parked_offroad else ())
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)

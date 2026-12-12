@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from host_health import STATUS
+from hud_protocol import offroad_park_display
 from hud_navi import MAP_KEY
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
@@ -390,8 +391,11 @@ class HealthRenderer(ClusterUiRenderer):
     from hud_protocol import read_snapshot
     from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, warning_sides, WarningPulse
     snapshot = read_snapshot()
-    self._vehicle_data_current = vehicle_data_ready(snapshot)
     now = time.monotonic()
+    self._offroad_park_display = offroad_park_display(snapshot, now)
+    if snapshot and 'pv5_park_offroad_ns' in snapshot[1] and not self._offroad_park_display:
+      snapshot = None
+    self._vehicle_data_current = vehicle_data_ready(snapshot)
     if (getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
         and not lane_departure_critical_fresh(snapshot, now)):
       state = replace(state, alert=None)
@@ -437,7 +441,7 @@ class HealthRenderer(ClusterUiRenderer):
          or getattr(getattr(state, 'alert', None), 'status', None) == 2)):
       self._label_reader.reset(time.monotonic_ns())
     self._trip_soc_used = self._trip_soc.update(battery, vehicle_current)
-    battery_screen = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+    battery_screen = self._offroad_park_display or getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
     trip_start_ns = getattr(state, 'trip_start_ns', None)
     if battery_screen and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
       received, record = snapshot
@@ -453,7 +457,7 @@ class HealthRenderer(ClusterUiRenderer):
     if not hasattr(self, '_charge_session'):
       self._charge_session = ChargeSession()
     parked = charging_parked(snapshot, now) if battery_screen else False
-    history = self._charge_session.update(battery, parked, now)
+    history = self._charge_session.update(battery, self._offroad_park_display or parked, now)
     if (battery_screen or battery.value('can_pack_power_kw') is not None or battery.value('pack_power_kw') is not None
         or battery.value(PV5_CAN_REGEN_LIMIT_FIELD) is not None):
       state = replace(state, battery=battery, charging_history=history)
@@ -462,11 +466,11 @@ class HealthRenderer(ClusterUiRenderer):
     stationary_detail = self._battery_view.update(
       getattr(state, 'battery', None), getattr(state, 'gear_text', ''), getattr(state, 'speed_kph', None),
       battery_screen and vehicle_current, now)
-    self._charging_dashboard_active = history is not None or stationary_detail
+    self._charging_dashboard_active = self._offroad_park_display or history is not None or stationary_detail
     super().render(state, signal_lights)
 
   def _render_world(self, state, signal_lights=None):
-    if self._pv5_hud_gear == 'R':
+    if getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R':
       self._clear_world()
     else:
       if ((self._track_tiles or self._track_models) and getattr(self, '_label_snapshot', None)
@@ -671,13 +675,14 @@ class HealthRenderer(ClusterUiRenderer):
         else:
           self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
       message, color = health_banner(self.host_health, self.language)
-      if not getattr(self, '_vehicle_data_current', True):
+      if not getattr(self, '_vehicle_data_current', True) and not getattr(self, '_offroad_park_display', False):
         waiting = '콤마 데이터 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for comma data · Vehicle data unavailable'
         message = waiting + (' · ' + message if message else '')
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False):
+      if (not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False)
+          and not getattr(self, '_offroad_park_display', False)):
         self._draw_inference_timing()
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))

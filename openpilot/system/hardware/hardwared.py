@@ -22,6 +22,7 @@ from openpilot.system.hardware import HARDWARE, TICI, AGNOS, PC
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.system.statsd import statlog
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.hardware.pv5_park_offroad import ParkOffroad
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.tici.pins import GPIO
@@ -172,7 +173,7 @@ class _CarParamsCache:
 
 def hardware_thread(end_event, hw_queue) -> None:
   pm = messaging.PubMaster(['deviceState'])
-  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates"], poll="pandaStates")
+  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "managerState"], poll="pandaStates")
 
   count = 0
 
@@ -209,6 +210,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   params = Params()
   cp_cache = _CarParamsCache()
+  park_offroad = ParkOffroad()
   power_monitor = PowerMonitoring()
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
@@ -246,9 +248,17 @@ def hardware_thread(end_event, hw_queue) -> None:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 
-    # Run at 2Hz, plus either edge of ignition
-    ign_edge = (started_ts is not None) != all(onroad_conditions.values())
-    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge:
+    was_parked_offroad = park_offroad.active
+    now_ns = time.monotonic_ns()
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+    parked_offroad = park_offroad.update(sm, params, started_ts, all(onroad_conditions.values()), now_ns, boot_ns)
+
+    wake_pending = park_offroad.wake_pending(sm, params, onroad_conditions["ignition"], now_ns, boot_ns)
+    park_blocks_start = parked_offroad or wake_pending
+
+    # Run at 2Hz, plus either edge of ignition or the parked-offroad lease
+    ign_edge = (started_ts is not None) != (all(onroad_conditions.values()) and not park_blocks_start)
+    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge and was_parked_offroad == parked_offroad:
       continue
 
     msg = messaging.new_message('deviceState', valid=True)
@@ -342,7 +352,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       startup_conditions["registered_device"] = True #PC or (params.get("DongleId") != UNREGISTERED_DONGLE_ID)
 
     # Handle offroad/onroad transition
-    should_start = all(onroad_conditions.values())
+    should_start = all(onroad_conditions.values()) and not park_blocks_start
     if started_ts is None:
       should_start = should_start and all(startup_conditions.values())
 
@@ -410,6 +420,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True)
 
+    msg.deviceState.pv5ParkWakePending = wake_pending
+    msg.deviceState.pv5ParkOffroad = parked_offroad
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))
 

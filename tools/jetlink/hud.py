@@ -10,7 +10,7 @@ import types
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
-from hud_protocol import read_snapshot, snapshot_event_bytes, SERVICES
+from hud_protocol import offroad_park_display, read_snapshot, snapshot_event_bytes, SERVICES
 from hud_stop import age_stop_packet
 from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PARAM
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
@@ -38,6 +38,8 @@ def dashboard_ready():
   # Leave panel ownership with the independent detailed boot diagnostic until
   # actual vehicle telemetry arrives. Cached preferences never prove a link.
   snapshot = read_snapshot()
+  if offroad_park_display(snapshot, time.monotonic()):
+    return True
   return bool(snapshot and snapshot[1].get('alive', {}).get('carState')
               and snapshot[1].get('valid', {}).get('carState')
               and snapshot[1].get('events', {}).get('carState'))
@@ -233,7 +235,8 @@ def main():
   if '--help' not in sys.argv:
     settings = DisplayParams()
     while not (settings.get_int('ClusterHud') == 1 and
-               (settings.get_bool('IsOnroad') or settings.get_int('ClusterHudDebug') >= 1)):
+               (settings.get_bool('IsOnroad') or settings.get_int('ClusterHudDebug') >= 1
+                or offroad_park_display(read_snapshot(), time.monotonic()))):
       time.sleep(.2)
   from openpilot.cereal import log
   params_module = types.ModuleType('openpilot.common.params')
@@ -298,6 +301,11 @@ def main():
   cluster_navi_source.NaviIpcMediaSource = RemoteNaviSource
   vehicle_stats = VehicleSystemStats()
   import main as cluster
+  class RemoteOutputGate(cluster.ClusterHudOutputGateParamReader):
+    def parked_display_allowed(self):
+      return offroad_park_display(read_snapshot(), time.monotonic())
+
+  cluster.ClusterHudOutputGateParamReader = RemoteOutputGate
   class RemoteLiveSource(cluster.OpenpilotLiveSource):
     def set_navi_map_layout(self, screen_mode, camera_mode):
       source = self._carrot_navi_media
