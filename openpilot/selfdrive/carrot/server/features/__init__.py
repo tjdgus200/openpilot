@@ -9,6 +9,7 @@ from . import (
   mapbox_tokens,
   navigation,
   params,
+  parkview_registration,
   screenrecord,
   settings,
   setting_favorites,
@@ -39,6 +40,7 @@ def register_all(app: web.Application) -> None:
   ws.register(app)
   settings.register(app)
   params.register(app)
+  parkview_registration.register(app)
   setting_favorites.register(app)
   setting_popular_values.register(app)
   setting_profiles.register(app)

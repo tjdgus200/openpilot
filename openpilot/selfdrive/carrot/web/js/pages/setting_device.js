@@ -13,6 +13,7 @@ let deviceSshStatus = null;
 let deviceSshRefreshTimer = null;
 let deviceSshRefreshInFlight = false;
 let deviceTabLoaded = false;
+let pv5ParkPhoneAvailable = false;
 const deviceValueRepository = window.CarrotSettingsRuntime?.values || null;
 const DEVICE_VALUE_CACHE_PREFIX = "__device__:";
 
@@ -86,6 +87,7 @@ function normalizeDeviceSshStatus(status) {
 
 function hydrateDeviceSettingsSnapshot(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return false;
+  pv5ParkPhoneAvailable = snapshot.pv5ParkPhone === true;
   hydrateDeviceGroupParamNames(snapshot.device_groups);
   mergeDeviceParamValues(snapshot.device_values || {});
   if (snapshot.device_network && typeof snapshot.device_network === "object") {
@@ -489,6 +491,9 @@ function renderDeviceGroupItems(groupId, values) {
     let html = "";
     html += renderDeviceInfoRow(getUIText("dongle_id", "Dongle ID"), data.DongleId || "N/A");
     html += renderDeviceInfoRow(getUIText("serial", "Serial"), data.HardwareSerial || "N/A");
+    if (pv5ParkPhoneAvailable) {
+      html += renderDeviceActionRow("주차 뷰어 휴대폰 등록", "콤마에 표시되는 6자리 코드를 입력해 본인 휴대폰을 등록합니다.", "등록", "btnParkViewPhoneRegister");
+    }
     html += renderDeviceActionRow(getUIText("reboot", "Reboot"), getUIText("reboot_device_desc", "Reboot device"), getUIText("reboot", "Reboot"), "btnDeviceReboot");
     html += renderDeviceActionRow(getUIText("recalibration", "ReCalibration"), "", getUIText("reset", "Reset"), "btnDeviceRecalib");
     html += renderDeviceActionRow(getUIText("power_off", "Power Off"), getUIText("power_off_desc", "Power off device"), getUIText("power_off", "Power Off"), "btnDevicePoweroff", "smallBtn btn--danger");

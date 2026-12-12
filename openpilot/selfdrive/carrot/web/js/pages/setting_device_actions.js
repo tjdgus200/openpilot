@@ -1,10 +1,56 @@
 "use strict";
 
+const PARK_VIEW_REGISTRATION_START = "/api/parkview/registration/start";
+const PARK_VIEW_REGISTRATION_CONFIRM = "/api/parkview/registration/confirm";
+
+async function runParkViewEnrollment({ post, requestCode, onSuccess, onError }) {
+  try {
+    // Keep the short-lived request id in this call only. It is never written to
+    // Params, localStorage, sessionStorage, or a URL.
+    const start = await post(PARK_VIEW_REGISTRATION_START, {});
+    if (start?.ok !== true || !/^[a-f0-9]{32}$/i.test(String(start.requestId || ""))) {
+      throw new Error(start?.error || "등록 요청을 시작하지 못했습니다.");
+    }
+
+    const code = await requestCode();
+    if (code === null || code === undefined) return { status: "cancelled" };
+    const normalizedCode = String(code).trim();
+    if (!/^\d{6}$/.test(normalizedCode)) {
+      throw new Error("콤마 화면에 표시된 6자리 코드를 입력하세요.");
+    }
+
+    const result = await post(PARK_VIEW_REGISTRATION_CONFIRM, {
+      requestId: start.requestId,
+      code: normalizedCode,
+    });
+    if (result?.ok !== true || !/^[A-F0-9]{4}(?:-[A-F0-9]{4}){2}$/.test(String(result.fingerprint || ""))) {
+      throw new Error(result?.error || "휴대폰 등록을 확인하지 못했습니다.");
+    }
+    onSuccess?.(result.fingerprint);
+    return { status: "success", fingerprint: result.fingerprint };
+  } catch (error) {
+    const networkFailure = error?.status === undefined &&
+      (error?.name === "TypeError" || /failed to fetch|networkerror/i.test(String(error?.message || "")));
+    const message = networkFailure
+      ? "콤마와 연결할 수 없습니다. 네트워크를 확인한 뒤 다시 시도하세요."
+      : (typeof error?.message === "string" && error.message) || "등록 요청에 실패했습니다.";
+    onError?.(message);
+    return { status: "error" };
+  }
+}
+
+// The focused Node test exercises the same workflow used by the page script.
+if (typeof window !== "undefined") {
+  window.CarrotParkViewEnrollment = Object.freeze({ run: runParkViewEnrollment });
+}
+
 function bindDeviceTabEvents(container) {
   bindDeviceDisabledControls(container);
   bindDeviceToggleRows(container);
   bindDevicePersonality(container);
   bindDeviceLanguage(container);
+
+  bindParkViewPhoneRegistration(container);
 
   bindDeviceAction(container, "btnDeviceReboot", "/api/reboot", getUIText("confirm_reboot", "Reboot now?"));
   bindDeviceAction(container, "btnDevicePoweroff", "/api/poweroff", getUIText("power_off_confirm", "Power off device?"));
@@ -37,6 +83,58 @@ function bindDeviceTabEvents(container) {
 
   container.querySelectorAll("[data-ssh-action]").forEach((button) => {
     button.addEventListener("click", () => handleSshKeysButton(button));
+  });
+}
+
+function bindParkViewPhoneRegistration(container) {
+  const button = container.querySelector("#btnParkViewPhoneRegister");
+  if (!button) return;
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await runParkViewEnrollment({
+        post: postJson,
+        requestCode: requestParkViewCode,
+        onSuccess: showParkViewRegistrationSuccess,
+        onError: (message) => {
+          appAlert(message || "등록에 실패했습니다. 콤마와의 연결을 확인하세요.", {
+            title: "주차 뷰어 휴대폰 등록",
+          }).catch(() => {});
+        },
+      });
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+function requestParkViewCode() {
+  return appForm(
+    "콤마 화면에 표시된 6자리 코드를 입력하세요. 화면이 잠들어 있으면 콤마 화면을 한 번 터치하세요. 코드는 2분 동안 유효합니다.",
+    {
+      title: "주차 뷰어 휴대폰 등록",
+      placeholder: "6자리 코드",
+      inputMode: "numeric",
+      autocomplete: "one-time-code",
+      autocapitalize: "off",
+      spellcheck: false,
+      confirmLabel: "등록",
+      cancelLabel: "취소",
+      showCancel: true,
+      onSubmit: (value) => {
+        if (!/^\d{6}$/.test(String(value || "").trim())) {
+          throw new Error("콤마 화면에 표시된 6자리 코드를 입력하세요.");
+        }
+      },
+    },
+  );
+}
+
+function showParkViewRegistrationSuccess(fingerprint) {
+  appAlert("", {
+    title: "주차 뷰어 휴대폰 등록",
+    messageHtml: `<p>휴대폰 등록 요청이 확인되었습니다.</p><p><strong>차량 지문: ${escapeHtml(fingerprint)}</strong></p><p>휴대폰에서 주차 뷰어 앱 1.2를 열고 차량 지문이 같은지 확인한 뒤 등록을 확인하세요.</p>`,
   });
 }
 

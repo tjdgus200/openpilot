@@ -1,10 +1,16 @@
 import json
 import os
 from copy import deepcopy
+import threading
 from typing import Any, Dict, List, Tuple
 
 from ..config import DEFAULT_SETTINGS_PATH
 from openpilot.selfdrive.carrot.cruise_gap import supported_gap_levels
+
+
+_CAR_PARAMS_LOCK = threading.Lock()
+_CAR_PARAMS_BYTES: bytes | None = None
+_CAR_PARAMS_IDENTITY: tuple[str, str, bool, bool] | None = None
 
 
 # mtime-based cache for carrot_settings.json
@@ -27,6 +33,46 @@ def _param_text(value) -> str:
   return str(value or "").strip()
 
 
+def _current_car_params_identity(params=None) -> tuple[str, str, bool, bool] | None:
+  """Decode the current persistent CarParams identity once per byte value."""
+  global _CAR_PARAMS_BYTES, _CAR_PARAMS_IDENTITY
+  if params is None:
+    from .params import HAS_PARAMS, Params
+    if not HAS_PARAMS or Params is None:
+      return None
+    params = Params()
+  try:
+    encoded = params.get("CarParamsPersistent")
+    if not isinstance(encoded, bytes) or not encoded:
+      return None
+    with _CAR_PARAMS_LOCK:
+      if encoded == _CAR_PARAMS_BYTES:
+        return _CAR_PARAMS_IDENTITY
+      from openpilot.cereal import car, messaging
+      cp = messaging.log_from_bytes(encoded, car.CarParams)
+      identity = (_param_text(cp.brand).lower(), _param_text(cp.carFingerprint).split(".")[-1],
+                  bool(cp.notCar), bool(cp.passive))
+      _CAR_PARAMS_BYTES, _CAR_PARAMS_IDENTITY = encoded, identity
+      return identity
+  except Exception:
+    return None
+
+
+def current_is_pv5_on_c3(params=None) -> bool:
+  """Return true only for a real PV5 on C3 hardware; unknown is false."""
+  identity = _current_car_params_identity(params)
+  if identity is None:
+    return False
+  brand, fingerprint, not_car, passive = identity
+  if brand != "hyundai" or fingerprint != "KIA_PV5" or not_car or passive:
+    return False
+  try:
+    from openpilot.system.hardware import HARDWARE
+    return HARDWARE.get_device_type() in ("tici", "tizi")
+  except Exception:
+    return False
+
+
 def current_vehicle_brand(params=None) -> str:
   """Return the opendbc brand for the currently fingerprinted vehicle."""
   if params is None:
@@ -36,12 +82,9 @@ def current_vehicle_brand(params=None) -> str:
     params = Params()
 
   try:
-    cp_bytes = params.get("CarParamsPersistent")
-    if cp_bytes:
-      from openpilot.cereal import car, messaging
-      brand = _param_text(messaging.log_from_bytes(cp_bytes, car.CarParams).brand).lower()
-      if brand:
-        return brand
+    identity = _current_car_params_identity(params)
+    if identity and identity[0]:
+      return identity[0]
   except Exception:
     pass
 

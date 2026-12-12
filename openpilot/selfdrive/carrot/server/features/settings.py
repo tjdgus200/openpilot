@@ -17,7 +17,8 @@ from ..services.popular_values import read_popular_values_memory, schedule_popul
 from ..services.setting_favorites import read_setting_favorites
 from ..services.setting_profiles import read_setting_profiles
 from ..services.setting_unit_index import read_setting_unit_index, update_setting_unit_index
-from ..services.settings import current_vehicle_brand, filter_settings_catalog_for_brand, get_settings_cached, settings_cache
+from ..services.settings import (current_is_pv5_on_c3, current_vehicle_brand, filter_settings_catalog_for_brand,
+                                 get_settings_cached, settings_cache)
 from ..services.ssh_keys import get_ssh_key_status
 
 
@@ -75,6 +76,7 @@ def _settings_snapshot_payload() -> dict:
   favorites = [name for name in read_setting_favorites().get("favorites", []) if name in visible_names]
   return {
     "ok": True,
+    "pv5ParkPhone": current_is_pv5_on_c3(),
     "settings": catalog,
     "values": values,
     "device_values": get_device_setting_values(ssh_status),
