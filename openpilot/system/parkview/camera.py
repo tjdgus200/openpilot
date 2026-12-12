@@ -150,8 +150,6 @@ class CameraReader:
       return None
     try:
       from msgq.visionipc import VisionIpcClient, VisionStreamType
-      import numpy as np
-      from PIL import Image
       stream = {"road": VisionStreamType.VISION_STREAM_ROAD,
                 "wide": VisionStreamType.VISION_STREAM_WIDE_ROAD,
                 "driver": VisionStreamType.VISION_STREAM_DRIVER}[camera]
@@ -177,6 +175,8 @@ class CameraReader:
       w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
       if min(w, h) <= 0 or stride < w or w > 8192 or h > 8192:
         return None
+      import numpy as np
+      from PIL import Image
       self._last_frame[camera] = (frame_id, eof)
       self._awaiting_frame.discard(camera)
       y = np.frombuffer(buf.data, dtype=np.uint8, count=stride * h).reshape(h, stride)[:, :w]

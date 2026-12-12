@@ -29,6 +29,12 @@ SECURITY = {
                              "connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 }
 
+# A low-power Park View lease must produce a fresh frame periodically. This is
+# longer than the camera lease itself, but shorter than manager's parked
+# camera crash retry cooldown, so a wedged publisher cannot be kept awake by
+# repeated empty frame polls.
+DEEP_PARK_NO_FRAME_SECONDS = 12.0
+
 
 class Viewer:
   def __init__(self, status_factory=StatusReader, camera_factory=camera.CameraReader, renew=camera.renew_camera_lease,
@@ -41,6 +47,7 @@ class Viewer:
     self.frame_job = self.frame_reader = None
     self.expires = self.last_status = 0.
     self.next_lease_renew = 0.
+    self.deep_park_frame_deadline = None
     self.audio_reader = self.micd_audio_reader = self.audio_mode = None
     self.audio_until = 0.
     self.audio_lock = asyncio.Lock()
@@ -75,6 +82,7 @@ class Viewer:
     self.reader = self.view = self.lens = self.owner = None
     self.expires = 0.
     self.next_lease_renew = 0.
+    self.deep_park_frame_deadline = None
 
   def close(self):
     self.stop()
@@ -128,7 +136,8 @@ class Viewer:
 
   def start(self, lens, owner):
     self.stop()
-    if not self.snapshot()["parked"]:
+    state = self.snapshot()
+    if not state["parked"]:
       raise web.HTTPConflict()
     if not self.renew(lens):
       raise web.HTTPServiceUnavailable()
@@ -136,6 +145,8 @@ class Viewer:
     self.owner, self.lens = owner, lens
     self.expires = self.clock() + camera.LEASE_SECONDS
     self.next_lease_renew = self.clock() + camera.LEASE_SECONDS / 3
+    if state.get("mode") == "low_power":
+      self.deep_park_frame_deadline = self.clock() + DEEP_PARK_NO_FRAME_SECONDS
     self.reader = self.camera_factory()
     return self.view
 
@@ -150,6 +161,14 @@ class Viewer:
       return None
     state = self.snapshot()
     if not state.get("parked"):
+      self.stop()
+      return None
+    if state.get("mode") == "low_power" and self.deep_park_frame_deadline is None:
+      # The same view may have started in ordinary Park and transitioned to
+      # deep Park. Begin the bound on this first deep-state observation.
+      self.deep_park_frame_deadline = self.clock() + DEEP_PARK_NO_FRAME_SECONDS
+    if (self.deep_park_frame_deadline is not None
+        and self.clock() >= self.deep_park_frame_deadline):
       self.stop()
       return None
     return state
@@ -183,6 +202,11 @@ class Viewer:
     frame = job.result()
     if frame is not None and not reader.frame_is_fresh(self.lens):
       return None
+    if frame is not None and self.deep_park_frame_deadline is not None:
+      # Only a successfully returned fresh frame buys another bounded window,
+      # including across the normal-Park handoff. Polls, empty results and late
+      # jobs cannot extend it.
+      self.deep_park_frame_deadline = self.clock() + DEEP_PARK_NO_FRAME_SECONDS
     return frame
 
   async def audio(self, view, owner):

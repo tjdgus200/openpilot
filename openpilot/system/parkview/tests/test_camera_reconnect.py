@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import gc
 import os
 import socket
@@ -100,6 +101,32 @@ def test_disabled_lens_does_not_create_or_connect_client(monkeypatch):
   assert reader._clients == {}
   assert FakeClient.instances == []
   reader.close()
+
+
+@pytest.mark.parametrize("buffers", [0, 2])
+def test_no_parked_camera_frame_does_not_import_image_dependencies(monkeypatch, buffers):
+  clock = FakeClock()
+  install_fake_vipc(monkeypatch, clock)
+  if buffers == 0:
+    FakeClient.initial_connect_results = [(True, 0)]
+  imports = []
+  real_import = builtins.__import__
+
+  def track_image_imports(name, *args, **kwargs):
+    if name == "numpy" or name == "PIL" or name.startswith("PIL."):
+      imports.append(name)
+    return real_import(name, *args, **kwargs)
+
+  monkeypatch.setattr(builtins, "__import__", track_image_imports)
+  reader = camera.CameraReader()
+  try:
+    assert reader.read("road") is None
+    assert imports == []
+    if buffers == 2:
+      assert FakeClient.instances[0].num_buffers == 2
+      assert FakeClient.instances[0].frames == []
+  finally:
+    reader.close()
 
 
 def test_empty_handshake_retries_same_client_after_cooldown(monkeypatch):

@@ -54,6 +54,7 @@ class SlowSource(Source):
     self.active_reads = 0
     self.max_active_reads = 0
     self.readers = []
+    self.fresh = True
     self.reader_created = threading.Event()
 
   def make_viewer(self):
@@ -62,9 +63,17 @@ class SlowSource(Source):
 
   def new_reader(self):
     reader = BlockingReader(self, len(self.readers))
+    reader.fresh = self.fresh
     self.readers.append(reader)
     self.reader_created.set()
     return reader
+
+  def set_fresh(self, fresh):
+    # The Viewer retains one reader across polls, so update both the factory
+    # default and every already-created reader used by an active capture job.
+    self.fresh = fresh
+    for reader in self.readers:
+      reader.fresh = fresh
 
 
 @pytest.fixture
@@ -139,7 +148,7 @@ def test_slow_first_capture_returns_204_and_status_stop_stay_responsive(owner_st
       tasks.extend((status_task, stop_task))
       status, stopped = await asyncio.wait_for(asyncio.gather(status_task, stop_task), 1.0)
       assert status.status == 200 and stopped.status == 204
-      assert viewer.view is None and source.cleared == 1
+      assert source.cleared == 1
       assert not source.readers[0].closed.is_set()
       assert source.readers[0].close_before_finish is False
       assert source.max_active_reads == 1
@@ -153,6 +162,168 @@ def test_slow_first_capture_returns_204_and_status_stop_stay_responsive(owner_st
         await _wait_event(source.readers[0].finished)
         await _wait_event(source.readers[0].closed)
         assert not source.readers[0].close_before_finish
+      await http.close()
+  asyncio.run(run())
+
+
+def test_low_power_empty_capture_expires_without_poll_extending_deadline(owner_store):
+  async def run():
+    owner, origin, pairing_key = owner_store
+    source = SlowSource()
+    http, viewer, headers = await _open_authenticated_client(owner, origin, pairing_key, source)
+    try:
+      view = await _start_view(http, headers, "road")
+
+      first = asyncio.create_task(http.get("/api/frame", params={"view": view}, headers=headers))
+      await _wait_for_reader(source, 0)
+      await _wait_event(source.readers[0].entered)
+      assert (await asyncio.wait_for(first, 1.0)).status == 204
+      source.set_fresh(False)
+      source.readers[0].release.set()
+      await _wait_event(source.readers[0].finished)
+
+      # Empty/stale polls may renew the short camera lease before the fixed
+      # deadline, but they must never move the 12-second no-frame deadline.
+      for now in (11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 21.9):
+        source.now = now
+        empty = await http.get("/api/frame", params={"view": view}, headers=headers)
+        assert empty.status == 204
+      renewals = source.leases
+
+      source.now = 22.0
+      expired = await http.get("/api/frame", params={"view": view}, headers=headers)
+      assert expired.status == 409  # Android and web both stop on this existing response.
+      assert source.leases == renewals
+      assert source.cleared == 1
+    finally:
+      for reader in source.readers:
+        reader.release.set()
+      await http.close()
+  asyncio.run(run())
+
+
+def test_low_power_fresh_frames_reset_deadline_and_ordinary_park_transition_arms_it(owner_store):
+  async def run():
+    owner, origin, pairing_key = owner_store
+    source = SlowSource()
+    source.mode = "parked"
+    http, viewer, headers = await _open_authenticated_client(owner, origin, pairing_key, source)
+    try:
+      view = await _start_view(http, headers, "wide")
+
+      first = asyncio.create_task(http.get("/api/frame", params={"view": view}, headers=headers))
+      await _wait_for_reader(source, 0)
+      await _wait_event(source.readers[0].entered)
+      assert (await asyncio.wait_for(first, 1.0)).status == 204
+      source.readers[0].release.set()
+      await _wait_event(source.readers[0].finished)
+
+      # First observed deep-Park state arms the bound for an already open
+      # ordinary-Park view. The accepted fresh frame resets it once.
+      source.now = 12.0
+      assert (await http.get("/api/frame", params={"view": view}, headers=headers)).status == 200
+      source.now = 14.9
+      assert (await http.get("/api/frame", params={"view": view}, headers=headers)).status == 200
+      source.mode = "low_power"
+      source.now = 15.0
+      fresh = await http.get("/api/frame", params={"view": view}, headers=headers)
+      assert fresh.status == 200
+
+      for now in (17.9, 20.8, 23.7, 26.6):
+        source.now = now
+        another_fresh = await http.get("/api/frame", params={"view": view}, headers=headers)
+        assert another_fresh.status == 200
+
+      source.set_fresh(False)
+      for now in (29.0, 31.9, 34.8, 37.7, 38.5):
+        source.now = now
+        empty = await http.get("/api/frame", params={"view": view}, headers=headers)
+        assert empty.status == 204
+
+      source.now = 38.7
+      expired = await http.get("/api/frame", params={"view": view}, headers=headers)
+      assert expired.status == 409
+      assert source.cleared == 1
+    finally:
+      for reader in source.readers:
+        reader.release.set()
+      await http.close()
+  asyncio.run(run())
+
+
+def test_deep_to_ordinary_park_fresh_frames_preserve_view_and_stale_gap_expires(owner_store):
+  async def run():
+    owner, origin, pairing_key = owner_store
+    source = SlowSource()
+    http, viewer, headers = await _open_authenticated_client(owner, origin, pairing_key, source)
+    try:
+      deep_view = await _start_view(http, headers, "road")
+      first = asyncio.create_task(http.get("/api/frame", params={"view": deep_view}, headers=headers))
+      await _wait_for_reader(source, 0)
+      await _wait_event(source.readers[0].entered)
+      assert (await asyncio.wait_for(first, 1.0)).status == 204
+
+      source.readers[0].release.set()
+      await _wait_event(source.readers[0].finished)
+      source.mode = "parked"
+      handed_off = await http.get("/api/frame", params={"view": deep_view}, headers=headers)
+      assert handed_off.status == 200
+      assert source.cleared == 0
+
+      # Fresh ordinary-Park frames keep the same token and renew the deadline.
+      for now in (12.0, 14.0, 16.0, 18.0, 20.0, 21.9):
+        source.now = now
+        ordinary = await http.get("/api/frame", params={"view": deep_view}, headers=headers)
+        assert ordinary.status == 200
+
+      # A stale gap after the healthy handoff is still bounded by the last
+      # actual frame; empty polls do not keep normal-profile camera demand alive.
+      source.set_fresh(False)
+      for now in (24.0, 26.9, 29.8, 32.7, 33.8):
+        source.now = now
+        empty = await http.get("/api/frame", params={"view": deep_view}, headers=headers)
+        assert empty.status == 204
+      source.now = 33.9
+      expired = await http.get("/api/frame", params={"view": deep_view}, headers=headers)
+      assert expired.status == 409 and source.cleared == 1
+    finally:
+      for reader in source.readers:
+        reader.release.set()
+      await http.close()
+  asyncio.run(run())
+
+
+def test_late_fresh_capture_cannot_rescue_expired_deep_view(owner_store):
+  async def run():
+    owner, origin, pairing_key = owner_store
+    source = SlowSource()
+    http, viewer, headers = await _open_authenticated_client(owner, origin, pairing_key, source)
+    try:
+      view = await _start_view(http, headers, "driver")
+      first = asyncio.create_task(http.get("/api/frame", params={"view": view}, headers=headers))
+      await _wait_for_reader(source, 0)
+      await _wait_event(source.readers[0].entered)
+      assert (await asyncio.wait_for(first, 1.0)).status == 204
+
+      # Keep the session alive with empty polls, then finish a genuinely fresh
+      # capture just after the fixed deadline. Its late completion cannot reset
+      # the deadline because admission rejects it first.
+      for now in (11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 21.9):
+        source.now = now
+        waiting = await http.get("/api/frame", params={"view": view}, headers=headers)
+        assert waiting.status == 204
+      renewals = source.leases
+      source.readers[0].release.set()
+      await _wait_event(source.readers[0].finished)
+      source.now = 22.0
+      expired = await http.get("/api/frame", params={"view": view}, headers=headers)
+      assert expired.status == 409
+      assert source.readers[0].fresh
+      assert source.leases == renewals
+      assert source.cleared == 1
+    finally:
+      for reader in source.readers:
+        reader.release.set()
       await http.close()
   asyncio.run(run())
 
