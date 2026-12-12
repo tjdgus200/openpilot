@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090d12">
+  <meta name="description" content="주차 중 PV5의 실시간 영상과 차량 상태를 확인합니다.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <title>PV5 주차 뷰어</title>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="#home" aria-label="PV5 주차 뷰어 홈">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span><strong>PV5</strong><small>주차 뷰어</small></span>
+      </a>
+      <div class="connection" id="connection" role="status" aria-live="polite">
+        <span class="connection-dot" aria-hidden="true"></span><span id="connectionText">연결 확인 중</span>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="화면 선택" role="tablist">
+      <button class="tab is-active" id="tab-live" type="button" role="tab" aria-selected="true" aria-controls="panel-live">실시간 영상</button>
+      <button class="tab" id="tab-status" type="button" role="tab" aria-selected="false" aria-controls="panel-status">차량 상태</button>
+    </nav>
+
+    <section class="panel" id="panel-live" role="tabpanel" aria-labelledby="tab-live">
+      <div class="section-heading">
+        <h1>실시간 영상</h1>
+        <span class="live-pill" id="livePill"><i aria-hidden="true"></i> 대기 중</span>
+      </div>
+      <div class="camera-switch" role="group" aria-label="카메라 선택">
+        <button class="camera-button is-active" type="button" data-camera="road" aria-pressed="true">도로</button>
+        <button class="camera-button" type="button" data-camera="driver" aria-pressed="false">실내</button>
+      </div>
+      <div class="viewer" id="viewer" aria-label="카메라 영상">
+        <img id="frame" alt="" hidden>
+        <div class="viewer-placeholder" id="placeholder">
+          <div class="camera-glyph" aria-hidden="true"><span></span></div>
+          <strong id="viewerTitle">영상을 시작해 주세요</strong>
+          <p id="viewerMessage">주차 중일 때만 영상 연결을 시작할 수 있습니다.</p>
+        </div>
+        <div class="frame-badge" id="frameBadge" hidden><span></span> LIVE</div>
+      </div>
+      <div class="stream-status" id="streamStatus" role="status" aria-live="polite">영상 연결 전</div>
+      <button class="primary-button" id="streamToggle" type="button">영상 시작</button>
+      <p class="privacy-note"><span aria-hidden="true">●</span> 영상은 저장하지 않으며 화면을 벗어나면 연결을 종료합니다.</p>
+    </section>
+
+    <section class="panel" id="panel-status" role="tabpanel" aria-labelledby="tab-status" hidden>
+      <div class="section-heading">
+        <h1>차량 상태</h1>
+        <span class="updated" id="statusUpdated">확인 중</span>
+      </div>
+      <div class="mode-card" id="modeCard">
+        <span class="mode-icon" aria-hidden="true">P</span>
+        <div><strong id="modeTitle">상태 확인 중</strong><p id="modeDescription">차량 상태를 불러오고 있습니다.</p></div>
+      </div>
+      <div id="statusGroups" class="status-groups">
+        <div class="status-empty">차량 상태를 불러오는 중입니다.</div>
+      </div>
+      <button class="secondary-button" id="refreshStatus" type="button">상태 새로고침</button>
+      <p class="status-footnote">표시되지 않거나 오래된 정보는 알 수 없음으로 처리됩니다.</p>
+    </section>
+
+    <section class="pairing" id="pairing" hidden aria-labelledby="pairingTitle">
+      <div class="pairing-icon" aria-hidden="true">⌁</div>
+      <h2 id="pairingTitle">차량에 연결</h2>
+      <p class="pairing-copy">발급받은 연결 키를 입력해 이 기기를 연결하세요.</p>
+      <form id="pairForm">
+        <label for="pairKey">연결 키</label>
+        <input id="pairKey" name="key" type="password" autocomplete="current-password" required>
+        <button class="primary-button" type="submit">안전하게 연결</button>
+        <p class="form-error" id="pairError" role="alert" hidden></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

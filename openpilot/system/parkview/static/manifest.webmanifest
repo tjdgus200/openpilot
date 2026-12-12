@@ -1,0 +1,13 @@
+{
+  "name": "PV5 주차 뷰어",
+  "short_name": "PV5 뷰어",
+  "description": "주차 중 PV5의 실시간 영상과 차량 상태를 확인합니다.",
+  "lang": "ko-KR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090d12",
+  "theme_color": "#090d12",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
