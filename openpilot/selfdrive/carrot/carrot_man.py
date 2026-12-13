@@ -63,6 +63,7 @@ NAVI_DEBUG_PARAM = "CarrotNaviDebug"
 NAVI_IMAGE_PARAM = "CarrotNaviImage"
 NAVI_IMAGE_BASE64_MAX_CHARS = 6 * 1024 * 1024
 NAVI_ROUTE_MAX_POINTS = 4096
+PV5_COMPACT_ROUTE_MATCH_DISTANCE = 25.  # Matches navd's reroute distance.
 NAVI_ROUTE_SUMMARY_MAX_SCAN = 20000
 AUTO_ONROAD_DIAGNOSTICS = os.environ.get("CARROT_AUTO_ONROAD_DIAGNOSTICS", "1").strip().lower() in ("1", "true", "yes", "on")
 BROADCAST_INTERVAL = 1.0
@@ -311,6 +312,121 @@ def calculate_curvature(p1, p2, p3):
 
     #curvature_cache[key] = curvature
     return curvature
+
+
+def _compact_turn_curvature(before, center, after, broad_curvature):
+  v1x, v1y = center[0] - before[0], center[1] - before[1]
+  v2x, v2y = after[0] - center[0], after[1] - center[1]
+  cross = v1x * v2y - v1y * v2x
+  dot = v1x * v2x + v1y * v2y
+  angle = math.degrees(math.atan2(abs(cross), dot))
+  if angle <= 30.:
+    return broad_curvature
+
+  denominator = math.hypot(v1x, v1y) * math.hypot(v2x, v2y) * math.hypot(v1x + v2x, v1y + v2y)
+  if not math.isfinite(denominator) or denominator <= 1e-6:
+    return broad_curvature
+
+  tight_curvature = 2. * abs(cross) / denominator
+  weight = min(1., (angle - 30.) / 15.)
+  return broad_curvature + weight * max(0., tight_curvature - broad_curvature)
+
+
+def _route_history(coordinates, route_index, start_point, heading_deg, support):
+  # Build the rear support from the same original segment used to match the car.
+  history = [(0., 0.)]
+  length = 0.
+  for i in range(route_index, -1, -1):
+    point, = gps_to_relative_xy((coordinates[i],), start_point, heading_deg)
+    segment_length = math.dist(history[-1], point)
+    if segment_length > 1e-6:
+      history.append(point)
+      length += segment_length
+      if length >= support:
+        break
+  return history, length
+
+
+def _first_forward_turn_distance(previous, forward, horizon):
+  # The backward support can cross a turn already passed. Check real vertices
+  # from the projected position before using that support.
+  point = forward[0]
+  dx, dy = point[0] - previous[0], point[1] - previous[1]
+  distance = 0.
+  for following in forward[1:]:
+    nx, ny = following[0] - point[0], following[1] - point[1]
+    segment_length = math.hypot(nx, ny)
+    if segment_length == 0.:
+      continue
+    cross = dx * ny - dy * nx
+    dot = dx * nx + dy * ny
+    if math.atan2(abs(cross), dot) > 1e-5:
+      return distance
+    dx, dy = nx, ny
+    point = following
+    distance += segment_length
+    if distance > horizon:
+      break
+  return math.inf
+
+
+def _compact_route_heading_matches(relative_coords, history, at_vertex):
+  # Relative x points along the vehicle bearing. Use the 75 degree limit
+  # from the OEM route matcher. At a vertex either adjacent tangent can
+  # represent the vehicle's heading through the turn.
+  min_alignment = math.cos(math.radians(75.))
+  for dx, dy in relative_coords[1:]:
+    length = math.hypot(dx, dy)
+    if length <= 1e-6:
+      at_vertex = True
+      continue
+    if dx >= min_alignment * length:
+      return True
+    break
+  if at_vertex and len(history) > 1:
+    dx, dy = history[1]
+    return -dx >= min_alignment * math.hypot(dx, dy)
+  return False
+
+
+def _pv5_compact_route_curvatures(coordinates, route_index, start_point, heading_deg,
+                                  relative_coords, resampled_points, distance_interval, broad_curvatures):
+  compact_samples = 2  # 20 m of route support on each side at the existing 10 m spacing.
+  if len(resampled_points) <= compact_samples:
+    return broad_curvatures
+
+  support = compact_samples * distance_interval
+  history, history_length = _route_history(coordinates, route_index, start_point, heading_deg, support)
+  if not _compact_route_heading_matches(relative_coords, history, start_point == coordinates[route_index]):
+    return broad_curvatures
+  history_line = LineString(history) if history_length >= distance_interval else None
+  first_turn = (_first_forward_turn_distance(history[1], relative_coords, support * 2.)
+                if history_line is not None else math.inf)
+
+  curvatures = broad_curvatures
+  for center in range(len(resampled_points) - compact_samples):
+    before = center - compact_samples
+    if before < 0:
+      rear_distance = -before * distance_interval
+      if rear_distance > history_length or first_turn > (center + compact_samples) * distance_interval:
+        continue
+      rear_point = history_line.interpolate(rear_distance)
+      rear_xy = (rear_point.x, rear_point.y)
+    else:
+      rear_xy = resampled_points[before]
+
+    # The old envelope indexes 80 m windows by their leading sample. Align
+    # their centers, with already imminent turns contributing to slot zero.
+    slot = max(0, center - 2 * compact_samples)
+    broad = broad_curvatures[slot] if slot < len(broad_curvatures) else 0.
+    tight = _compact_turn_curvature(rear_xy, resampled_points[center], resampled_points[center + compact_samples], broad)
+    if tight > broad:
+      if curvatures is broad_curvatures:
+        curvatures = broad_curvatures.copy()
+      if slot >= len(curvatures):
+        curvatures.extend([0.] * (slot + 1 - len(curvatures)))
+      curvatures[slot] = max(curvatures[slot], tight)
+  return curvatures
 
 class CarrotMan:
   def __init__(self):
@@ -561,7 +677,7 @@ class CarrotMan:
     if path:
         #relative_coords = gps_to_relative_xy(path, current_position, heading_deg)
         relative_coords = gps_to_relative_xy(path, start_point, heading_deg)
-        # Resample relative_coords at 5m intervals using LineString
+        # Resample the forward route on the existing 10 m grid.
         line = LineString(relative_coords)
         resampled_points = []
         resampled_distances = []
@@ -572,69 +688,56 @@ class CarrotMan:
             resampled_distances.append(current_distance)
             current_distance += distance_interval
 
-        curvatures = []
-        distances = []
-        distance = 10.0
         sample = 4
-        if len(resampled_points) >= sample * 2 + 1:
-            # Calculate curvatures and speeds based on curvature
-            speeds = []
-            for i in range(len(resampled_points) - sample * 2):
-                distance += distance_interval
-                p1, p2, p3 = resampled_points[i], resampled_points[i + sample], resampled_points[i + sample * 2]
-                curvature = calculate_curvature(p1, p2, p3)
-                curvatures.append(curvature)
-                speed = np.interp(abs(curvature), V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
-                if abs(curvature) < 0.02:
-                  speed = max(speed, self.carrot_serv.nRoadLimitSpeed)
-                speeds.append(speed)
-                distances.append(distance)
-            #print(f"curvatures= {[round(s, 4) for s in curvatures]}")
-            #print(f"speeds= {[round(s, 1) for s in speeds]}")
-            # Apply acceleration limits in reverse to adjust speeds
-            accel_limit = self.carrot_serv.autoNaviSpeedDecelRate # m/s^2
-            accel_limit_kmh = accel_limit * 3.6  # Convert to km/h per second
-            out_speeds = [0] * len(speeds)
-            out_speeds[-1] = speeds[-1]  # Set the last speed as the initial value
-            v_ego_kph = self.sm['carState'].vEgo * 3.6
-
-            time_delay = self.carrot_serv.autoNaviSpeedCtrlEnd
-            time_wait = 0
-            for i in range(len(speeds) - 2, -1, -1):
-                target_speed = speeds[i]
-                next_out_speed = out_speeds[i + 1]
-
-                if target_speed < next_out_speed:
-                  time_delay = max(0, ((v_ego_kph - target_speed) / accel_limit_kmh))
-                  time_wait = - time_delay
-
-                # Calculate time interval for the current segment based on speed
-                time_interval = distance_interval / (next_out_speed / 3.6) if next_out_speed > 0 else 0
-
-                time_apply = min(time_interval, max(0, time_interval + time_wait))
-
-                # Calculate maximum allowed speed with acceleration limit
-                max_allowed_speed = next_out_speed + (accel_limit_kmh * time_apply)
-                adjusted_speed = min(target_speed, max_allowed_speed)
-
-                #time_wait += time_interval
-                time_wait += min(2.0, time_interval)
-
-                out_speeds[i] = adjusted_speed
-
-            #distance_advance = self.sm['carState'].vEgo * 3.0  # Advance distance by 3.0 seconds
-            #out_speed = interp(distance_advance, distances, out_speeds)
-            out_speed = out_speeds[0]
-            #print(f"out_speeds= {[round(s, 1) for s in out_speeds]}")
+        curvatures = [
+          abs(calculate_curvature(resampled_points[i], resampled_points[i + sample], resampled_points[i + sample * 2]))
+          for i in range(len(resampled_points) - sample * 2)
+        ]
+        compact = curvatures
+        if (pv5 and getattr(self.carrot_serv, 'position_source', 'none') != 'none'
+            and getattr(self.carrot_serv, 'position_heading_valid', False) and math.isfinite(heading_deg)
+            and haversine(*current_position, *start_point) <= PV5_COMPACT_ROUTE_MATCH_DISTANCE):
+            compact = _pv5_compact_route_curvatures(
+                self.navi_points, self.navi_points_start_index, start_point, heading_deg,
+                relative_coords, resampled_points, distance_interval, curvatures)
+        out_speed = self._route_speed_from_curvatures(curvatures, distance_interval)
+        if compact is not curvatures:
+            # The reverse envelope can reset its wait at different points when a
+            # target changes. Keep the broad output as an upper bound as well.
+            out_speed = min(out_speed, self._route_speed_from_curvatures(compact, distance_interval))
     else:
         resampled_points = []
         resampled_distances = []
-        curvatures = []
-        speeds = []
-        distances = []
-        #self.params.remove("NavDestination")
 
-    return resampled_points, resampled_distances, out_speed #speeds, distances
+    return resampled_points, resampled_distances, out_speed
+
+  def _route_speed_from_curvatures(self, curvatures, distance_interval):
+    if not curvatures:
+      return 300
+    speeds = []
+    for curvature in curvatures:
+      speed = np.interp(curvature, V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
+      if curvature < 0.02:
+        speed = max(speed, self.carrot_serv.nRoadLimitSpeed)
+      speeds.append(speed)
+
+    # Apply the existing acceleration limits in reverse.
+    accel_limit_kmh = self.carrot_serv.autoNaviSpeedDecelRate * 3.6
+    v_ego_kph = self.sm['carState'].vEgo * 3.6
+    next_out_speed = speeds[-1]
+    time_wait = 0
+    for target_speed in reversed(speeds[:-1]):
+      if target_speed < next_out_speed:
+        time_delay = max(0, ((v_ego_kph - target_speed) / accel_limit_kmh))
+        time_wait = -time_delay
+
+      time_interval = distance_interval / (next_out_speed / 3.6) if next_out_speed > 0 else 0
+      time_apply = min(time_interval, max(0, time_interval + time_wait))
+      max_allowed_speed = next_out_speed + (accel_limit_kmh * time_apply)
+      next_out_speed = min(target_speed, max_allowed_speed)
+      time_wait += min(2.0, time_interval)
+
+    return next_out_speed
 
 
   def make_send_message(self):
