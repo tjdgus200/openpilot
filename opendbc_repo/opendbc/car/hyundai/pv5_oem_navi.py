@@ -4,6 +4,12 @@ from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 
 TBT_ADDRESS = 0x2A3
 TBT_MAX_AGE_NS = 2_000_000_000
+DISPLAY_TBT_MAX_AGE_NS = 3_000_000_000
+DISPLAY_MAP_MAX_AGE_NS = 10_000_000_000
+POSITION_ADDRESS = 0x363
+POSITION_LENGTH = 16
+DISPLAY_MAP_LANE_COUNTS = range(1, 8)
+_CLEAR_TBT = object()
 HDA_ADDRESS = 0x364
 HDA_MESSAGE = "CANFD_HDA_INFO_364"
 HDA_MAX_AGE_NS = 1_000_000_000
@@ -52,18 +58,29 @@ def _decode_turn(data, link_class):
   return turns[1] if link_class in CONTROLLED_ACCESS_LINK_CLASSES else turns[0]
 
 
-def decode_pv5_oem_navi(data, link_class=None):
+def _decode_pv5_oem_navi_state(data, link_class=None):
   if (len(data) != 24 or any(data[3:8]) or any(data[22:24]) or
-      data[9:11] == b"\xff\xff" or not _checksum_valid(TBT_ADDRESS, data)):
+      not _checksum_valid(TBT_ADDRESS, data)):
     return None
 
+  # These are explicit navigation-state transitions, not malformed turn
+  # samples. Clear even when the distance fields carry their unavailable code.
   turn = _decode_turn(data, link_class)
+  if data[9:11] == b"\xff\xff" or turn is None:
+    return _CLEAR_TBT
+
   distance = _decode_distance(int.from_bytes(data[12:14], "little"), data[14] & 0xF, data[15] >> 4)
-  if turn is None or distance is None:
+  if distance is None:
     return None
 
   # The second-maneuver bytes have no verified distance encoding. Zero means unknown in CarState.
   return turn, distance, 0, data[8]
+
+
+def decode_pv5_oem_navi(data, link_class=None):
+  """Decode a supported maneuver; malformed or non-maneuver frames return None."""
+  state = _decode_pv5_oem_navi_state(data, link_class)
+  return state if isinstance(state, tuple) else None
 
 
 def _road_class(pt_parser, timestamp):
@@ -79,35 +96,95 @@ class Pv5OemNavi:
     self._last_batch_time = 0
     self._sample_time = 0
     self._sample = None
+    self._display_tbt_time = 0
+    self._display_tbt_sample = None
+    self._display_map_time = 0
+    self._display_map_count = None
+
+  def _clear_display(self):
+    self._display_tbt_time = 0
+    self._display_tbt_sample = None
+    self._display_map_time = 0
+    self._display_map_count = None
+
+  def _publish_display(self, now, ret):
+    if (self._display_map_count is not None and self._display_map_time > 0 and
+        0 <= now - self._display_map_time <= DISPLAY_MAP_MAX_AGE_NS):
+      ret.pv5VehicleMapLaneCountCode = self._display_map_count
+      ret.pv5VehicleMapLaneCountValid = True
+      ret.pv5VehicleMapLaneCountMonoTime = self._display_map_time
+    elif self._display_map_count is not None:
+      self._display_map_count = None
+      self._display_map_time = 0
+
+    if (self._display_tbt_sample is not None and self._display_tbt_time > 0 and
+        0 <= now - self._display_tbt_time <= DISPLAY_TBT_MAX_AGE_NS):
+      turn, distance, _, icon = self._display_tbt_sample
+      ret.pv5VehicleTbtTurnInfo = turn
+      ret.pv5VehicleTbtDistanceM = distance
+      ret.pv5VehicleTbtIcon = icon
+      ret.pv5VehicleTbtValid = True
+      ret.pv5VehicleTbtMonoTime = self._display_tbt_time
+    elif self._display_tbt_sample is not None:
+      self._display_tbt_sample = None
+      self._display_tbt_time = 0
 
   def update(self, can_packets, pt_parser, ret):
     if not can_packets:
+      # Preserve the original actuation-linked freshness contract. The
+      # independent display cache below may retain a sample until its own TTL.
       self._sample = None
-      return
-
     newest = None
-    for timestamp, frames in can_packets:
+    for timestamp, frames in can_packets or ():
       if timestamp <= 0 or timestamp < self._last_batch_time:
         self._sample = None
         self._last_batch_time = 0
+        self._clear_display()
+        self._publish_display(0, ret)
         return
       self._last_batch_time = timestamp
       for address, data, bus in frames:
         if address == TBT_ADDRESS and bus == pt_parser.bus:
-          newest = timestamp, data
+          # Existing consumers keep their original newest-only/current-batch
+          # behavior. The display cache below processes each verified event.
+          state = _decode_pv5_oem_navi_state(data, _road_class(pt_parser, timestamp))
+          newest = timestamp, data, state
+          if state is _CLEAR_TBT:
+            self._display_tbt_sample = None
+            self._display_tbt_time = 0
+          elif state is not None:
+            self._display_tbt_sample = state
+            self._display_tbt_time = timestamp
+        elif address == POSITION_ADDRESS and bus == pt_parser.bus:
+          if len(data) == POSITION_LENGTH and _checksum_valid(POSITION_ADDRESS, data):
+            offset = int.from_bytes(data[8:10], "little") & 0x1FFF
+            lane_count = (data[14] >> 2) & 0xF
+            if offset != 0x1FFF and lane_count in DISPLAY_MAP_LANE_COUNTS:
+              self._display_map_count = lane_count
+              self._display_map_time = timestamp
+            else:
+              self._display_map_count = None
+              self._display_map_time = 0
 
-    now = self._last_batch_time
+          # Bad-length and checksum-invalid position frames are transient
+          # corruption: they neither clear nor refresh the last good sample.
+    batch_now = self._last_batch_time
+    display_now = max(batch_now, getattr(pt_parser, "_last_update_nanos", 0) or 0)
     if newest is not None:
-      self._sample_time, data = newest
-      self._sample = decode_pv5_oem_navi(data, _road_class(pt_parser, self._sample_time))
+      self._sample_time, _, state = newest
+      self._sample = state if isinstance(state, tuple) else None
 
-    if self._sample is None or not 0 <= now - self._sample_time <= TBT_MAX_AGE_NS:
-      return
+    # Keep this deadline and clock identical to the prior actuation-linked
+    # path; the longer independent display cache is not an authority source.
+    if self._sample is None or not 0 <= batch_now - self._sample_time <= TBT_MAX_AGE_NS:
+      self._sample = None
+    else:
+      turn, distance, next_distance, icon = self._sample
+      ret.vehicleNaviTurnInfo = turn
+      ret.vehicleNaviTurnDistance = distance
+      ret.vehicleNaviTurnNextDistance = next_distance
+      ret.vehicleNaviTurnDisplayType = icon
+      ret.vehicleNaviTurnMonoTime = self._sample_time
+      ret.vehicleNaviTurnValid = True
 
-    turn, distance, next_distance, icon = self._sample
-    ret.vehicleNaviTurnInfo = turn
-    ret.vehicleNaviTurnDistance = distance
-    ret.vehicleNaviTurnNextDistance = next_distance
-    ret.vehicleNaviTurnDisplayType = icon
-    ret.vehicleNaviTurnMonoTime = self._sample_time
-    ret.vehicleNaviTurnValid = True
+    self._publish_display(display_now, ret)

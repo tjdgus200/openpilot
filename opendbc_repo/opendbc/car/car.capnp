@@ -323,6 +323,16 @@ struct CarState {
   pv5VehicleVoltageMv @134 :UInt16; # display-only bus 0 12 V system measurement, zero if unavailable
   pv5VehicleVoltageMonoTime @135 :UInt64; # source CAN frame time (ns), zero if unavailable
 
+  # Display-only PV5 OEM navigation fields. Never consumed by vehicle controls.
+  pv5VehicleMapLaneCountCode @136 :UInt8; # raw 0x363 MAP_LANE_COUNT; only 1..7 are displayable
+  pv5VehicleMapLaneCountValid @137 :Bool;
+  pv5VehicleMapLaneCountMonoTime @138 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5VehicleTbtTurnInfo @139 :Int8 = -1; # accepted 0x2A3 turn code; -1 unavailable
+  pv5VehicleTbtDistanceM @140 :Float32; # accepted 0x2A3 distance in meters
+  pv5VehicleTbtIcon @141 :UInt8; # accepted 0x2A3 icon byte
+  pv5VehicleTbtValid @142 :Bool;
+  pv5VehicleTbtMonoTime @143 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
     left @1 :LaneCurve;

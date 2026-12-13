@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car import Bus, structs
-from opendbc.car.hyundai.pv5_oem_navi import HDA_ADDRESS, HDA_MESSAGE, TBT_ADDRESS, TBT_MAX_AGE_NS, Pv5OemNavi, decode_pv5_oem_navi
+from opendbc.car.hyundai.pv5_oem_navi import (DISPLAY_MAP_MAX_AGE_NS, DISPLAY_TBT_MAX_AGE_NS, HDA_ADDRESS,
+                                               HDA_MESSAGE, POSITION_ADDRESS, TBT_ADDRESS, TBT_MAX_AGE_NS,
+                                               Pv5OemNavi, decode_pv5_oem_navi)
 
 
 from opendbc.car.hyundai.tests.test_pv5_gear import make_state as make_state
@@ -95,6 +97,128 @@ def test_invalid_checksum_and_loss_of_can_do_not_retain_old_maneuver():
   ret = structs.CarState.new_message()
   observer.update([], pt, ret)
   assert not ret.vehicleNaviTurnValid and ret.vehicleNaviTurnInfo == -1
+
+
+def test_display_cache_retains_source_stamp_across_sparse_and_malformed_frames():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={}, _last_update_nanos=START)
+  position = bytearray(16)
+  position[14] = 3 << 2
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(TBT_ADDRESS, RECORDED_RIGHT_900, 0), (POSITION_ADDRESS, checked(bytes(position), POSITION_ADDRESS), 0)])], pt, ret)
+  assert ret.pv5VehicleMapLaneCountValid and ret.pv5VehicleMapLaneCountCode == 3
+  assert ret.pv5VehicleMapLaneCountMonoTime == START
+  assert ret.pv5VehicleTbtValid and ret.pv5VehicleTbtDistanceM == 900
+  assert ret.pv5VehicleTbtMonoTime == START
+
+  # No packet batch or a malformed frame does not refresh or erase good display evidence.
+  pt._last_update_nanos = START + 1_000_000_000
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert not ret.vehicleNaviTurnValid  # existing actuation-linked behavior is unchanged
+  assert ret.pv5VehicleMapLaneCountValid and ret.pv5VehicleMapLaneCountMonoTime == START
+  assert ret.pv5VehicleTbtValid and ret.pv5VehicleTbtMonoTime == START
+
+  bad_tbt = bytes([RECORDED_RIGHT_900[0] ^ 1]) + RECORDED_RIGHT_900[1:]
+  good_position = checked(bytes(position), POSITION_ADDRESS)
+  bad_position = bytes([good_position[0] ^ 1]) + good_position[1:]
+  pt._last_update_nanos = START + 2_000_000_000
+  ret = structs.CarState.new_message()
+  observer.update([(START + 2_000_000_000, [(TBT_ADDRESS, bad_tbt, 0), (POSITION_ADDRESS, bad_position, 0)])], pt, ret)
+  assert ret.pv5VehicleMapLaneCountValid and ret.pv5VehicleMapLaneCountMonoTime == START
+  assert ret.pv5VehicleTbtValid and ret.pv5VehicleTbtMonoTime == START
+
+
+def test_display_cache_expiry_and_valid_invalid_map_code_clear():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={}, _last_update_nanos=START)
+  position = bytearray(16)
+  position[14] = 7 << 2
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(POSITION_ADDRESS, checked(bytes(position), POSITION_ADDRESS), 0), (TBT_ADDRESS, RECORDED_RIGHT_900, 0)])], pt, ret)
+  assert ret.pv5VehicleMapLaneCountValid and ret.pv5VehicleMapLaneCountCode == 7
+  assert ret.pv5VehicleTbtValid
+
+  # A well-formed but unsupported/zero map code explicitly clears map count.
+  invalid_position = bytearray(16)
+  invalid_position[14] = 8 << 2
+  pt._last_update_nanos = START + 1
+  ret = structs.CarState.new_message()
+  observer.update([(START + 1, [(POSITION_ADDRESS, checked(bytes(invalid_position), POSITION_ADDRESS), 0)])], pt, ret)
+  assert not ret.pv5VehicleMapLaneCountValid
+  assert ret.pv5VehicleTbtValid
+
+  # A later good map sample starts a new retention interval after the explicit clear.
+  refreshed_position = bytearray(16)
+  refreshed_position[14] = 5 << 2
+  pt._last_update_nanos = START + 2
+  ret = structs.CarState.new_message()
+  observer.update([(START + 2, [(POSITION_ADDRESS, checked(bytes(refreshed_position), POSITION_ADDRESS), 0)])], pt, ret)
+  assert ret.pv5VehicleMapLaneCountValid and ret.pv5VehicleMapLaneCountCode == 5
+  assert ret.pv5VehicleMapLaneCountMonoTime == START + 2
+
+  # Source samples remain valid at the inclusive deadline; expire one ns later.
+  pt._last_update_nanos = START + DISPLAY_TBT_MAX_AGE_NS
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert ret.pv5VehicleTbtValid
+  assert ret.pv5VehicleMapLaneCountValid
+  pt._last_update_nanos += 1
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert not ret.pv5VehicleTbtValid and ret.pv5VehicleMapLaneCountValid
+
+  pt._last_update_nanos = START + 2 + DISPLAY_MAP_MAX_AGE_NS
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert ret.pv5VehicleMapLaneCountValid
+  pt._last_update_nanos += 1
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert not ret.pv5VehicleMapLaneCountValid
+
+
+def test_checksum_valid_non_maneuver_immediately_clears_display_tbt():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={}, _last_update_nanos=START)
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(TBT_ADDRESS, RECORDED_RIGHT_900, 0)])], pt, ret)
+  assert ret.pv5VehicleTbtValid
+
+  compass = bytearray(RECORDED_RIGHT_900)
+  compass[8] = 0x08
+  pt._last_update_nanos = START + 1
+  ret = structs.CarState.new_message()
+  observer.update([(START + 1, [(TBT_ADDRESS, checked(bytes(compass)), 0)])], pt, ret)
+  assert not ret.pv5VehicleTbtValid
+
+
+def test_valid_tbt_clear_precedes_distance_validation_and_position_offset_reset():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={}, _last_update_nanos=START)
+  position = bytearray(16)
+  position[14] = 2 << 2
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(TBT_ADDRESS, RECORDED_RIGHT_900, 0),
+                            (POSITION_ADDRESS, checked(bytes(position), POSITION_ADDRESS), 0)])], pt, ret)
+  assert ret.pv5VehicleTbtValid and ret.pv5VehicleMapLaneCountValid
+
+  # A valid compass frame clears even with an unavailable distance sentinel.
+  compass = bytearray(RECORDED_RIGHT_900)
+  compass[8] = 0x08
+  compass[12:14] = b"\xff\xff"
+  pt._last_update_nanos = START + 1
+  ret = structs.CarState.new_message()
+  observer.update([(START + 1, [(TBT_ADDRESS, checked(bytes(compass)), 0)])], pt, ret)
+  assert not ret.pv5VehicleTbtValid and ret.pv5VehicleMapLaneCountValid
+
+  # A checksum-valid position with the invalid 13-bit offset clears its count.
+  invalid_offset = bytearray(position)
+  invalid_offset[8:10] = (0x1FFF).to_bytes(2, "little")
+  pt._last_update_nanos = START + 2
+  ret = structs.CarState.new_message()
+  observer.update([(START + 2, [(POSITION_ADDRESS, checked(bytes(invalid_offset), POSITION_ADDRESS), 0)])], pt, ret)
+  assert not ret.pv5VehicleMapLaneCountValid
 
 
 @pytest.mark.parametrize("icon,link_class,age,expected", [

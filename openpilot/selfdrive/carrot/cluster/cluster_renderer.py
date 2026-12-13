@@ -4617,6 +4617,7 @@ class ClusterUiRenderer:
                 if getattr(self, "_nav_drive_position", None) is None:
                     self._nav_drive_position = NaviPositionProgress()
                 draw_nav_drive(self, state, signal_lights, self._nav_drive_vehicle_current(state))
+                self._draw_pv5_nav_advisory(state)
                 self._draw_pv5_stop_motion(state, 55, 268)
                 self._draw_driving_popup(state, CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
                 return
@@ -4698,6 +4699,8 @@ class ClusterUiRenderer:
                 profile_stage = self._profile_start()
                 self._draw_trip_report_panel(state)
                 self._profile_add("hud.trip_report", profile_stage)
+                if state.trip_driving:
+                    self._draw_pv5_nav_advisory(state, left_aligned=True)
             elif navi_debug_active:
                 profile_stage = self._profile_start()
                 self._draw_navi_debug_panel(state.navi_debug)
@@ -5516,6 +5519,8 @@ class ClusterUiRenderer:
             if not popup_visible or screen_mode != CLUSTER_SCREEN_MODE_FULLSCREEN_3D:
                 self._draw_center_clock(state, center_x=self._center_clock_x(screen_mode))
             self._profile_add("hud.center_clock", profile_stage)
+            if screen_mode == CLUSTER_SCREEN_MODE_DEFAULT:
+                self._draw_pv5_nav_advisory(state)
         finally:
             rl.rl_pop_matrix()
 
@@ -6959,6 +6964,32 @@ class ClusterUiRenderer:
         finally:
             rl.end_scissor_mode()
         self._rounded_rect(box.x, box.y, box.width, box.height, 8.0, (0, 0, 0, 0), theme.faint, 2.0)
+
+    def _draw_pv5_nav_advisory(self, state: ClusterUiState, left_aligned: bool = False) -> None:
+        alert = state.alert
+        if (not state.is_real_pv5 or not state.onroad or state.gear_text == "P" or state.pv5_hud_gear == "P"
+                or (alert is not None and (alert.status == 2 or alert.size > 0 and (alert.text1 or alert.text2)))):
+            return
+        parts = []
+        if state.pv5_map_lane_count is not None:
+            parts.append(f"지도상 {state.pv5_map_lane_count}차로")
+        if state.pv5_tbt_turn_label and state.pv5_tbt_distance_m is not None:
+            parts.append(f"{state.pv5_tbt_turn_label} {self._format_navi_distance(state.pv5_tbt_distance_m)}")
+        if state.pv5_visual_edge_side in ("left", "right"):
+            side = "왼쪽" if state.pv5_visual_edge_side == "left" else "오른쪽"
+            parts.append(f"{side} 도로 경계 추정")
+        text = "  ·  ".join(parts)
+        if not text:
+            return
+        font_size = 23.0
+        text = self._ellipsize_text(text, font_size, 468.0)
+        text_width = self._measure_text(text, font_size)[0]
+        width = min(500.0, text_width + 32.0)
+        height = 42.0
+        x = 16.0 if left_aligned else CAMERA_BACKGROUND_W - 16.0 - width
+        y = 74.0
+        self._rounded_rect(x, y, width, height, 11.0, HUD_LANE_CARD_BG, HUD_LANE_CARD_BORDER, 1.0)
+        self._draw_text(text, x + 16.0, y + height * 0.5, font_size, WHITE, anchor="left")
 
     def _draw_hud_lane_navigation(self, state: ClusterUiState) -> None:
         if not state.onroad:

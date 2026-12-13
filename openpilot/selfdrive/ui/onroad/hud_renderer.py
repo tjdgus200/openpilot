@@ -17,6 +17,9 @@ from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
   vehicle_voltage_text,
 )
+from openpilot.common.pv5_nav_advisory import (
+  RoadEdgeEstimateStability, advisory_text, pv5_nav_advisory,
+)
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -190,6 +193,7 @@ class HudRenderer(Widget):
     self._overlay = OverlayLayer(1)
     self._mounting_angle = MountingAngleDisplay()
     self._driving_feedback = Pv5DrivingFeedbackOverlay()
+    self._pv5_edge_stability = RoadEdgeEstimateStability()
     self._clean_layout = None
     self.clean_layout_visible = False
     self.layout_selector_visible = False
@@ -377,6 +381,7 @@ class HudRenderer(Widget):
         self._exp_button.set_enabled(True)
       self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
       self._draw_cruise_speed_animation(rect)
+      self._draw_pv5_nav_advisory(rect, None, now)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
@@ -384,6 +389,72 @@ class HudRenderer(Widget):
     top_reserved = DRIVING_HEADER_HEIGHT * layout_scale(rect) if self.clean_layout_visible and not self._clean_layout.selector_pinned else 0.
     self._driving_feedback.draw_popup(rect, self._font_display, ui_state,
                                       self.set_speed if self._engaged and self.is_cruise_set else None, top_reserved=top_reserved)
+
+  def _draw_pv5_nav_advisory(self, rect, car_state, now: float) -> None:
+    cp = getattr(ui_state, "CP", None)
+    if cp is None or cp.notCar or cp.carFingerprint != "KIA_PV5":
+      return
+    is_onroad = getattr(ui_state, "is_onroad", None)
+    if not callable(is_onroad) or not is_onroad() or getattr(self._driving_feedback, "warning", False):
+      return
+    selected_view = getattr(self._clean_layout, "selected", None)
+    if selected_view in (DrivingView.MAP, DrivingView.SUMMARY, DrivingView.PARKED):
+      return
+    if getattr(ui_state, "parked_dashcam_active", False) or getattr(ui_state, "charge_dashcam_active", False):
+      return
+    sm = getattr(ui_state, "sm", None)
+    if sm is None or not hasattr(sm, "seen") or "carState" not in sm.seen or "modelV2" not in sm.seen:
+      return
+    if car_state is None:
+      car_state = fresh_sample(sm, "carState", ui_state.started_frame, now, CAR_STATE_AGE)
+    if (car_state is None or not car_state.canValid or car_state.canTimeout
+        or str(getattr(car_state, "gearShifter", "")).lower() == "park"):
+      return
+    edge_stability = getattr(self, "_pv5_edge_stability", None)
+    if edge_stability is None:
+      self._pv5_edge_stability = edge_stability = RoadEdgeEstimateStability()
+    model = fresh_sample(sm, "modelV2", ui_state.started_frame, now, JETSON_MODEL_OUTPUT_AGE)
+    model_stamp = getattr(sm, "logMonoTime", {})
+    advisory = pv5_nav_advisory(
+      car_state, model, charge_source_now_ns(), is_real_pv5=True, car_fresh=True,
+      model_fresh=model is not None,
+      model_stamp_ns=int(model_stamp.get("modelV2", 0)) if hasattr(model_stamp, "get") else 0,
+      edge_stability=edge_stability,
+    )
+    text = advisory_text(advisory, metric=ui_state.is_metric)
+    if not text:
+      return
+    scale = layout_scale(rect)
+    font_size = 23 * scale
+    padding_x, padding_y = 16 * scale, 10 * scale
+    max_width = max(0.0, rect.width * .68 - 2 * padding_x)
+    text = self._fit_hud_advisory_text(text, self._font_display, font_size, max_width)
+    if not text:
+      return
+    text_width = rl.measure_text_ex(self._font_display, text, font_size, 0).x
+    width = text_width + 2 * padding_x
+    height = 40 * scale
+    x = rect.x + 34 * scale
+    y = rect.y + 110 * scale
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .24, 6, rl.Color(8, 18, 25, 222))
+    draw_text_ui_style(text, x + padding_x, y + padding_y, font_size, rl.WHITE,
+                       font=self._font_display, border_width=0, shadow_offset=0,
+                       align="left_top", y_offset=0)
+
+
+  def _fit_hud_advisory_text(self, text, font, font_size, max_width):
+    if rl.measure_text_ex(font, text, font_size, 0).x <= max_width:
+      return text
+    suffix = "…"
+    low, high = 0, len(text)
+    while low < high:
+      middle = (low + high + 1) // 2
+      candidate = text[:middle].rstrip() + suffix
+      if rl.measure_text_ex(font, candidate, font_size, 0).x <= max_width:
+        low = middle
+      else:
+        high = middle - 1
+    return (text[:low].rstrip() + suffix) if low else ""
 
   def _draw_clean_layout(self, rect: rl.Rectangle, now: float) -> None:
     self.clean_layout_visible = True
@@ -438,6 +509,7 @@ class HudRenderer(Widget):
       voltage = vehicle_voltage_text(car_state, charge_source_now_ns()) if can_valid else '--'
       render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
                             getattr(self._clean_layout, 'model_nav_labels', None), vehicle_voltage=voltage)
+      self._draw_pv5_nav_advisory(rect, car_state, now)
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
                         posted_limit=posted_limit,
                         control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)
