@@ -52,6 +52,7 @@ from openpilot.common.hud_driving_feedback import (
 from openpilot.common.hud_lane_change_complete import is_lane_change_complete_alert, lane_change_complete_fresh
 from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
+from openpilot.common.pv5_nav_advisory import RoadEdgeEstimateStability, pv5_nav_advisory
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
 )
@@ -153,6 +154,7 @@ class OpenpilotLiveSource:
             self.log = None
         self.services = list(LIVE_SERVICES_BASE + (LIVE_CAN_SERVICES if include_can else ()))
         self.sm = messaging.SubMaster(self.services)
+        self._pv5_edge_stability = RoadEdgeEstimateStability()
         self.parser = live_route_parser()
         self.parser.trip_report_tracker.set_onroad(False)
         self.timeout_ms = max(0, int(timeout_ms))
@@ -540,6 +542,7 @@ class OpenpilotLiveSource:
         pv5_hud_gear = None
         pv5_cruise_target_kph = None
         is_real_pv5 = False
+        nav_advisory = None
         road_warning_fallback = None
         trip_start_ns = None
         trip_driving = False
@@ -593,6 +596,27 @@ class OpenpilotLiveSource:
             if self._service_is_fresh("modelV2", now, 0.5):
                 model = self._service_data("modelV2")
                 left_lane_probability, right_lane_probability = lane_line_probabilities(model)
+            car_advisory_fresh = (self._service_is_fresh("carState", now, 0.3)
+                                  and safe_get(car_state, "canValid", False)
+                                  and not safe_get(car_state, "canTimeout", True))
+            model_advisory_fresh = self._service_is_fresh("modelV2", now, 0.25)
+            advisory_model = self._service_data("modelV2") if model_advisory_fresh else None
+            if hasattr(self.sm, "generations"):
+                can_offset = getattr(self.sm, "source_can_offset_ns", None)
+                can_now_ns = (round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+                              + getattr(self.sm, "hud_role_wait_ns", 0) + can_offset
+                              if type(can_offset) is int and can_offset >= 0 else 0)
+            else:
+                can_now_ns = charge_source_now_ns()
+            edge_stability = getattr(self, "_pv5_edge_stability", None)
+            if edge_stability is None:
+                self._pv5_edge_stability = edge_stability = RoadEdgeEstimateStability()
+            nav_advisory = pv5_nav_advisory(
+                car_state, advisory_model, can_now_ns, is_real_pv5=is_real_pv5,
+                car_fresh=car_advisory_fresh, model_fresh=model_advisory_fresh,
+                model_stamp_ns=self._service_source_stamp("modelV2"),
+                edge_stability=edge_stability,
+            )
             pv5_target_visible = is_real_pv5 and state.cruise_display_state == "engaged" and state.cruise_kph is not None
             banner_candidate = cruise_override_label is not None and cruise_override_label != "eco"
             if ((pv5_target_visible or banner_candidate)
@@ -635,6 +659,10 @@ class OpenpilotLiveSource:
             vehicle_navi_available=vehicle_navi_available,
             road_warning_fallback=road_warning_fallback,
             vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
+            pv5_map_lane_count=nav_advisory.map_lane_count if nav_advisory is not None else None,
+            pv5_tbt_turn_label=nav_advisory.turn_label if nav_advisory is not None else None,
+            pv5_tbt_distance_m=nav_advisory.turn_distance_m if nav_advisory is not None else None,
+            pv5_visual_edge_side=nav_advisory.road_edge_side if nav_advisory is not None else None,
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
             navi_live=navi_live,
