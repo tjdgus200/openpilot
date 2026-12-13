@@ -47,10 +47,16 @@ def scenario(monkeypatch):
       ),))
       setattr(radar, 'pv5' + side.title() + 'LaneRadarBlocked', True)
 
-    def step(codes=(-1, -1), *, sensors_valid=True, atc_valid=True, bsd_valid=True, active=True, indicator_valid=True):
-      helper.update(car, model, active, .5, nav, radar, pv5_lane_codes=codes if pv5 else None,
+    completion_now_ns = 1_000_000_000
+
+    def step(codes=(-1, -1), *, sensors_valid=True, atc_valid=True, bsd_valid=True, active=True, indicator_valid=True,
+             lane_change_prob=.5, frame_gap_ns=50_000_000, completion_enabled=False):
+      nonlocal completion_now_ns
+      completion_now_ns += frame_gap_ns
+      helper.update(car, model, active, lane_change_prob, nav, radar, pv5_lane_codes=codes if pv5 else None,
                     pv5_sensors_valid=pv5 and sensors_valid, pv5_atc_valid=pv5 and atc_valid, pv5_bsd_valid=pv5 and bsd_valid,
-                    indicator_valid=indicator_valid)
+                    indicator_valid=indicator_valid,
+                    pv5_completion_now_ns=completion_now_ns if pv5 and completion_enabled and indicator_valid else 0)
 
     for _ in range(24):
       step()
@@ -60,6 +66,137 @@ def scenario(monkeypatch):
     return helper, car, model, nav, radar, step
 
   return setup
+
+
+@pytest.fixture
+def completion(scenario):
+  def begin(side='right', origin='driver', pv5=True):
+    helper, car, model, nav, _, step = scenario(side, 1, 10, pv5=pv5)
+    car.leftBlinkerStalkCount = car.rightBlinkerStalkCount = 0
+    if origin != 'driver':
+      setattr(car, side + 'Blinker', False)
+    if origin == 'app':
+      nav.carrotCmd, nav.carrotArg, nav.carrotCmdIndex = 'LANECHANGE', side.upper(), 1
+    elif origin == 'nav':
+      nav.atcType = 'fork ' + side
+      # The first type change is filtered and the real start must use the
+      # existing dashed-line admission (right) or torque confirmation (left).
+      step((10, 10), completion_enabled=True)
+
+    def tick(lane_change_prob=.5, **kwargs):
+      step((10, 10), lane_change_prob=lane_change_prob, completion_enabled=True, **kwargs)
+
+    tick()
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    if origin == 'nav':
+      car.steeringPressed = True
+      car.steeringTorque = 1. if side == 'left' else -1.
+    tick()
+    car.steeringPressed = False
+    assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+    return helper, car, model, nav, tick
+
+  return begin
+
+
+def observe_crossing(model, side, tick):
+  line = model.laneLines[1 if side == 'left' else 2]
+  sign = -1. if side == 'left' else 1.
+  line.y = [sign * .1] * 33
+  tick()
+  line.y = [sign * 1.8] * 33
+  tick()
+
+
+def finish_change(helper, tick):
+  for _ in range(11):
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+    tick(0.)
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeFinishing
+  for _ in range(21):
+    if helper.lane_change_state != log.LaneChangeState.laneChangeFinishing:
+      break
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+    tick(0.)
+  assert helper.lane_change_state in (log.LaneChangeState.preLaneChange, log.LaneChangeState.off)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('origin', ['driver', 'app', 'nav'])
+def test_pv5_completion_after_natural_finish(completion, side, origin):
+  helper, car, model, _, tick = completion(side, origin)
+  observe_crossing(model, side, tick)
+  finish_change(helper, tick)
+  done = helper.pv5_auto_lane_change_done_mono_time
+  assert done > 0
+  assert helper.pv5_auto_lane_change_done_direction == getattr(log.LaneChangeDirection, side)
+  for _ in range(9):
+    tick()
+    assert helper.pv5_auto_lane_change_done_mono_time == done
+  tick()
+  assert helper.pv5_auto_lane_change_done_mono_time == 0
+  assert helper.pv5_auto_lane_change_done_direction == log.LaneChangeDirection.none
+
+
+def test_pv5_completion_waits_for_last_queued_change(completion):
+  helper, car, model, _, tick = completion()
+  observe_crossing(model, 'right', tick)
+  car.rightBlinkerStalkCount += 1
+  tick()
+  finish_change(helper, tick)
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  assert helper.pv5_auto_lane_change_done_mono_time == 0
+  tick()
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+  observe_crossing(model, 'right', tick)
+  finish_change(helper, tick)
+  assert helper.pv5_auto_lane_change_done_mono_time > 0
+
+
+@pytest.mark.parametrize('fault', ['no-crossing', 'low-confidence-crossing', 'sensor', 'model-frame', 'gap', 'clock-reversal',
+                                  'lat-inactive', 'timeout', 'opposite-torque', 'steering-fault',
+                                  'brake', 'cruise-cancel', 'hazard', 'stale-atc', 'canceled-atc',
+                                  'new-app'])
+def test_pv5_completion_withholds_on_unverified_or_aborted_change(completion, fault):
+  helper, car, model, nav, tick = completion(origin='nav' if fault in ('stale-atc', 'canceled-atc') else 'driver')
+  if fault == 'low-confidence-crossing':
+    model.laneLineProbs[2] = 0.
+  if fault != 'no-crossing':
+    observe_crossing(model, 'right', tick)
+  model.laneLineProbs[2] = .99
+  for _ in range(11):
+    tick(0.)
+  assert helper.lane_change_state == log.LaneChangeState.laneChangeFinishing
+  if fault == 'opposite-torque':
+    car.steeringPressed, car.steeringTorque = True, 1.
+  elif fault == 'timeout':
+    helper.lane_change_timer = desire_helper.LANE_CHANGE_TIME_MAX + .01
+  elif fault == 'steering-fault':
+    car.steerFaultTemporary = True
+  elif fault == 'brake':
+    car.brakePressed = True
+  elif fault == 'cruise-cancel':
+    car.cruiseCancelState = True
+  elif fault == 'hazard':
+    car.leftBlinker = car.rightBlinker = True
+  elif fault == 'canceled-atc':
+    nav.atcType = 'fork right canceled'
+  elif fault == 'new-app':
+    nav.carrotCmd, nav.carrotArg, nav.carrotCmdIndex = 'LANECHANGE', 'LEFT', 2
+  for _ in range(30):
+    tick(0., sensors_valid=fault != 'sensor', indicator_valid=fault != 'model-frame',
+         frame_gap_ns=-1 if fault == 'clock-reversal' else 200_000_000 if fault == 'gap' else 50_000_000,
+         active=fault != 'lat-inactive', atc_valid=fault != 'stale-atc')
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+
+
+def test_other_vehicle_completion_fields_stay_clear(completion):
+  helper, _, model, _, tick = completion(pv5=False)
+  observe_crossing(model, 'right', tick)
+  finish_change(helper, tick)
+  assert helper.pv5_auto_lane_change_done_mono_time == 0
+  assert helper.pv5_auto_lane_change_done_direction == log.LaneChangeDirection.none
 
 
 @pytest.mark.parametrize('side', ['left', 'right'])

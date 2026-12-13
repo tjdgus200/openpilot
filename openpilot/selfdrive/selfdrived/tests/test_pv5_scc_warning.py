@@ -228,7 +228,7 @@ def test_alert_levels_are_warning_only_and_do_not_mask_other_safety_alerts():
 
 
 def sound_engine():
-  from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_TYPE, can_play_lane_change_chime
+  from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_TYPE, COMPLETE_CUE, can_play_lane_change_chime
 
   source = ast.parse((ROOT / 'openpilot/selfdrive/ui/soundd.py').read_text(encoding='utf-8'))
   definition = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Soundd')
@@ -248,6 +248,7 @@ def sound_engine():
     'SELFDRIVE_STATE_TIMEOUT': 5.0,
     'MODEL_LDW_ALERT': MODEL_LDW_ALERT,
     'CHIME_TYPE': CHIME_TYPE,
+    'COMPLETE_CUE': COMPLETE_CUE,
     'can_play_lane_change_chime': can_play_lane_change_chime,
     'OEM_LDW_ALERT': OEM_LDW_ALERT,
     'OEM_LDW_BSD_CRITICAL_ALERT': OEM_LDW_BSD_CRITICAL_ALERT,

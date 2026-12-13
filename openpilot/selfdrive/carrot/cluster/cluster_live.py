@@ -49,6 +49,7 @@ if OPENPILOT_ROOT is not None:
 from openpilot.common.hud_driving_feedback import (
     angle_steering_demand, driving_notice_events, lead_brake_sample, lane_line_probabilities, pv5_steering_warning,
 )
+from openpilot.common.hud_lane_change_complete import is_lane_change_complete_alert, lane_change_complete_fresh
 from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.carrot.deceleration_source import (
@@ -627,7 +628,7 @@ class OpenpilotLiveSource:
             lead_brake_sample=braking,
             driving_lane_change_direction=lane_change_direction,
             curve_approach_speed_kph=curve_speed,
-            alert=self._live_cluster_alert(state.alert, onroad),
+            alert=self._live_cluster_alert(state.alert, onroad, is_real_pv5, steering_warning),
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
@@ -655,8 +656,15 @@ class OpenpilotLiveSource:
             posted_speed_limit_kph=posted_speed_limit_kph,
         )
 
-    def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool) -> ClusterAlert | None:
+    def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool,
+                            is_real_pv5: bool = False, steering_warning: int = 0) -> ClusterAlert | None:
         now = time.monotonic()
+        if is_lane_change_complete_alert(current_alert):
+            source_now_ns = round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            if (not onroad or not is_real_pv5 or steering_warning
+                    or not self._service_is_fresh("selfdriveState", now, .5)
+                    or not lane_change_complete_fresh(self._service_data("selfdriveState"), source_now_ns)):
+                current_alert = None
         was_onroad = bool(getattr(self, "_alert_onroad", False))
         if not onroad:
             self._alert_onroad = False

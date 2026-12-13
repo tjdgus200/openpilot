@@ -9,7 +9,7 @@ from openpilot.cereal import car, log
 from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
 )
-from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_REST_MS, CHIME_TYPE, can_play_lane_change_chime
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_REST_MS, CHIME_TYPE, COMPLETE_CUE, can_play_lane_change_chime
 
 
 def _checks():
@@ -33,7 +33,7 @@ def _checks():
   sounds.value.keys, sounds.value.values = map(list, zip(*entries, strict=True))
   namespace = dict(np=np, time=time, car=car, log=log,
                    AudibleAlert=car.CarControl.HUDControl.AudibleAlert, SimpleNamespace=SimpleNamespace,
-                   CHIME_REST_MS=CHIME_REST_MS, CHIME_TYPE=CHIME_TYPE,
+                   CHIME_REST_MS=CHIME_REST_MS, CHIME_TYPE=CHIME_TYPE, COMPLETE_CUE=COMPLETE_CUE,
                    can_play_lane_change_chime=can_play_lane_change_chime,
                    MODEL_LDW_ALERT=MODEL_LDW_ALERT, OEM_LDW_ALERT=OEM_LDW_ALERT,
                    OEM_LDW_BSD_CRITICAL_ALERT=OEM_LDW_BSD_CRITICAL_ALERT,

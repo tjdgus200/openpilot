@@ -16,7 +16,9 @@ from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
 )
 from openpilot.common.hud_driving_feedback import wheel_slip_audio_state
-from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, can_play_lane_change_chime
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
+  CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, COMPLETE_CUE, COMPLETE_CUE_MS, can_play_lane_change_chime,
+)
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import OFFICIAL_SOUND_FILES, load_official_sound_pack
 
@@ -46,6 +48,8 @@ def production_class(text=None):
     'CHIME_TYPE': CHIME_TYPE,
     'CHIME_DURATION_MS': CHIME_DURATION_MS,
     'CHIME_REST_MS': CHIME_REST_MS,
+    'COMPLETE_CUE': COMPLETE_CUE,
+    'COMPLETE_CUE_MS': COMPLETE_CUE_MS,
     'can_play_lane_change_chime': can_play_lane_change_chime,
     'OEM_LDW_BSD_CRITICAL_ALERT': OEM_LDW_BSD_CRITICAL_ALERT,
     'oem_ldw_bsd_critical_fresh': oem_ldw_bsd_critical_fresh,
@@ -618,13 +622,16 @@ def test_ding_gain_uses_original_level_with_a_stale_native_registry():
 
 
 @pytest.mark.parametrize('kind', ['missing', 'invalid_header', 'wrong_duration', 'truncated'])
-def test_optional_ding_failure_keeps_official_and_legacy_warnings(tmp_path, kind):
+@pytest.mark.parametrize('cue,duration_ms', [(CHIME_TYPE, CHIME_DURATION_MS), (COMPLETE_CUE, COMPLETE_CUE_MS)])
+def test_optional_ding_failure_keeps_official_and_legacy_warnings(tmp_path, kind, cue, duration_ms):
   sound = engine()
   legacy_prompt = sound.legacy_sounds[A.prompt]
   official_prompt = sound.pv5_sounds[A.prompt]
   helpers = sound.load_sounds.__globals__
   read_ding = helpers['read_maneuver_ding']
-  file = tmp_path / 'pv5_maneuver_ding.wav'
+  filename = helpers['sound_list'][cue][0]
+  file = tmp_path / filename
+  expected_frames = 48 * duration_ms
   if kind == 'invalid_header':
     file.write_bytes(b'invalid WAV')
   elif kind in ('wrong_duration', 'truncated'):
@@ -632,17 +639,17 @@ def test_optional_ding_failure_keeps_official_and_legacy_warnings(tmp_path, kind
       wav.setnchannels(1)
       wav.setsampwidth(2)
       wav.setframerate(48000)
-      wav.writeframes(b'\x01\x00' * (19_200 if kind == 'truncated' else 19_199))
+      wav.writeframes(b'\x01\x00' * (expected_frames if kind == 'truncated' else expected_frames - 1))
     if kind == 'truncated':
       file.write_bytes(file.read_bytes()[:-2])
   with pytest.raises((OSError, EOFError, ValueError, wave.Error)):
-    read_ding(str(file))
+    read_ding(str(file), duration_ms)
 
-  helpers['read_maneuver_ding'] = lambda _path: read_ding(str(file))
+  helpers['read_maneuver_ding'] = lambda path, duration: read_ding(str(file) if path.endswith(filename) else path, duration)
   sound.load_sounds()
   sound.update_sound_profile(ProfileSM())
   assert sound.pv5_pack_ready and sound.pv5_profile
-  assert CHIME_TYPE not in sound.legacy_sounds and CHIME_TYPE not in sound.pv5_sounds
+  assert cue not in sound.legacy_sounds and cue not in sound.pv5_sounds
   np.testing.assert_array_equal(sound.legacy_sounds[A.prompt], legacy_prompt)
   np.testing.assert_array_equal(sound.pv5_sounds[A.prompt], official_prompt)
   sound.update_alert(A.prompt)

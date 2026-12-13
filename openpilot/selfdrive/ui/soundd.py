@@ -17,7 +17,10 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
-from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, CHIME_WINDOW_NS, can_play_lane_change_chime
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
+  CHIME_DURATION_MS, CHIME_REST_MS, CHIME_TYPE, CHIME_WINDOW_NS, can_play_lane_change_chime,
+  COMPLETE_CUE, COMPLETE_CUE_MS, COMPLETE_EVENT, COMPLETE_HOLD_NS,
+)
 from openpilot.selfdrive.ui.pv5_manual_bsd import ManualBsd
 from openpilot.selfdrive.ui.pv5_sound_assets import load_official_sound_pack
 
@@ -51,6 +54,7 @@ sound_list: dict[int | str, tuple[str, int | None, float]] = {
 
   AudibleAlert.prompt: ("prompt.wav", 1, MAX_VOLUME),
   CHIME_TYPE: ("pv5_maneuver_ding.wav", 1, MAX_VOLUME),
+  COMPLETE_CUE: ("pv5_lane_change_complete.wav", 1, MAX_VOLUME),
   AudibleAlert.promptRepeat: ("prompt.wav", None, MAX_VOLUME),
   AudibleAlert.promptDistracted: ("prompt_distracted.wav", None, MAX_VOLUME),
 
@@ -140,8 +144,8 @@ def resolve_sound_path(sound_dir: str, fallback_dir: str, filename: str) -> str:
 
   raise FileNotFoundError(f"soundd missing assets: {path}, {fallback_path}, and {prompt_path}")
 
-def read_maneuver_ding(path):
-  frames = SAMPLE_RATE * CHIME_DURATION_MS // 1000
+def read_maneuver_ding(path, duration_ms=CHIME_DURATION_MS):
+  frames = SAMPLE_RATE * duration_ms // 1000
   with wave.open(path, 'rb') as wav:
     if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) != (1, 2, SAMPLE_RATE, frames):
       raise ValueError('Invalid PV5 maneuver ding format or duration')
@@ -203,6 +207,7 @@ class Soundd:
   _frames_to_next_ding = 0
   _pv5_live_engage_gain = False
   _engage_gain_alerts = frozenset((AudibleAlert.engage, AudibleAlert.disengage, AudibleAlert.reverseGear))
+  _maneuver_cues = frozenset((CHIME_TYPE, COMPLETE_CUE))
   lane_change_chime_gain = MAX_VOLUME
   manual_bsd_type = 'pv5ManualBsd'
   wheel_slip_type = 'pv5WheelSlip'
@@ -218,6 +223,7 @@ class Soundd:
     self._oem_ldw_episode = 0
     self._oem_ldw_bsd_until = 0
     self._lane_change_chime_start = 0
+    self._lane_change_complete_start = time.monotonic_ns()
     self.soundVolumeAdjust = 1.0
     self._startup_engage_gain = self.params.get_int('SoundVolumeAdjustEngage') / 100.0
     self.engage_gain = self._startup_engage_gain
@@ -243,12 +249,13 @@ class Soundd:
     # Load all sounds
     for sound in sound_list:
       filename, play_count, volume = sound_list[sound]
-      if sound == CHIME_TYPE:
-        # One language-independent cue. Never substitute the multi-strike warning.
+      if sound in self._maneuver_cues:
+        # Optional, language-independent cues have no warning-sound fallback.
+        duration = COMPLETE_CUE_MS if sound == COMPLETE_CUE else CHIME_DURATION_MS
         try:
-          loaded_sounds[sound] = read_maneuver_ding(os.path.join(fallback_dir, filename))
+          loaded_sounds[sound] = read_maneuver_ding(os.path.join(fallback_dir, filename), duration)
         except (OSError, EOFError, ValueError, MemoryError, wave.Error):
-          cloudlog.exception('PV5 maneuver ding unavailable')
+          cloudlog.exception(f'PV5 maneuver cue unavailable: {filename}')
         continue
       path = resolve_sound_path(sound_dir, fallback_dir, filename)
       wavefile = wave.open(path, 'r')
@@ -323,7 +330,7 @@ class Soundd:
       self.engage_gain = read_pv5_chime_gain(self.params, 'SoundVolumeAdjustEngage', fallback=10)
     self.lane_change_chime_gain = read_pv5_chime_gain(self.params, 'Pv5LaneChangeChimeVolume', fallback=100)
     lang = read_sound_language_setting(self.params)
-    if lang == self.lang or self.current_alert == CHIME_TYPE:
+    if lang == self.lang or self.current_alert in self._maneuver_cues:
       return
     self.lang = lang
     self.load_sounds()
@@ -386,7 +393,7 @@ class Soundd:
       return ret * gain
     if alert_type == self.manual_bsd_type:
       gain = self.manual_bsd.gain
-    elif alert == CHIME_TYPE:
+    elif alert in self._maneuver_cues:
       gain = self.lane_change_chime_gain
     else:
       if engage_gain is not None:
@@ -516,7 +523,7 @@ class Soundd:
   def update_manual_bsd_audio(self, state, edge):
     quiet = state.alertSound.raw == AudibleAlert.none and state.alertStatus != log.SelfdriveState.AlertStatus.critical
     if edge and quiet and (self.current_alert == AudibleAlert.none or
-                           self.current_alert_type in (self.wheel_slip_type, OEM_LDW_ALERT, CHIME_TYPE)):
+                           self.current_alert_type in (self.wheel_slip_type, OEM_LDW_ALERT, *self._maneuver_cues)):
       self.update_alert(AudibleAlert.prompt, self.manual_bsd_type)
     elif self.current_alert_type == self.manual_bsd_type and (not quiet or not self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
@@ -532,7 +539,7 @@ class Soundd:
     self._wheel_slip_episode = episode
     if (state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.normal
         and state.alertSound.raw == AudibleAlert.none
-        and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE)):
+        and (self.current_alert == AudibleAlert.none or self.current_alert_type in self._maneuver_cues)):
       self.update_alert(AudibleAlert.prompt, self.wheel_slip_type)
 
   def update_oem_ldw_audio(self, sm, now):
@@ -547,7 +554,7 @@ class Soundd:
     self._oem_ldw_episode = episode
     if (state.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT) and state.alertStatus == log.SelfdriveState.AlertStatus.userPrompt
         and state.alertSound.raw == AudibleAlert.none
-        and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE)):
+        and (self.current_alert == AudibleAlert.none or self.current_alert_type in self._maneuver_cues)):
       self.update_alert(AudibleAlert.prompt, OEM_LDW_ALERT)
 
   def update_lane_change_audio(self, sm, now_ns):
@@ -566,6 +573,26 @@ class Soundd:
         and (self.current_alert == AudibleAlert.none or self.current_alert_type == CHIME_TYPE) and not self.manual_bsd.eligible):
       # A late audio callback may still own the previous pulse when the next one is due.
       self.update_alert(CHIME_TYPE, CHIME_TYPE, restart=True)
+
+  def update_lane_change_complete_audio(self, sm, now_ns, *, steering_warning=0):
+    state, cp = sm['selfdriveState'], sm['carParams']
+    event, stamp = state.pv5LaneChangeCompleteMonoTime, sm.logMonoTime['selfdriveState']
+    fresh = sm.valid['selfdriveState'] and 0 < event <= stamp <= now_ns and now_ns - stamp <= CHIME_WINDOW_NS
+    allowed = (fresh and not steering_warning and sm.valid['carParams'] and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5'
+               and not (cp.notCar or cp.passive) and state.active and not state.parkedDashcamBlocking
+               and state.alertType == COMPLETE_EVENT and state.alertStatus == 'normal' and state.alertSound.raw == AudibleAlert.none
+               and now_ns - event < COMPLETE_HOLD_NS)
+    if self.current_alert == COMPLETE_CUE and (not allowed or self.manual_bsd.eligible):
+      self.current_alert = AudibleAlert.none
+      self.current_alert_type = ""
+    if not (sm.updated['selfdriveState'] and fresh and event > self._lane_change_complete_start):
+      return
+    # A masked cue is consumed and cannot play later when the warning clears.
+    self._lane_change_complete_start = event
+    if (allowed and now_ns - event <= CHIME_WINDOW_NS
+        and self.lane_change_chime_gain > 0 and COMPLETE_CUE in self.loaded_sounds
+        and self.current_alert == AudibleAlert.none and not self.manual_bsd.eligible):
+      self.update_alert(COMPLETE_CUE, COMPLETE_CUE)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
@@ -613,6 +640,7 @@ class Soundd:
         self.update_wheel_slip_audio(sm, now)
         self.update_oem_ldw_audio(sm, now)
         self.update_lane_change_audio(sm, int(now * 1e9))
+        self.update_lane_change_complete_audio(sm, int(now * 1e9), steering_warning=steering_warning)
         rk.keep_time()
 
         assert stream.active

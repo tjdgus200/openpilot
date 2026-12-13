@@ -25,6 +25,8 @@ from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT
 STALK_QUEUE_GUARD_S = 0.3
 # An accepted App action may wait for interlocks, but must not start unexpectedly much later.
 AUTO_APP_WAIT_S = 10.0
+PV5_LANE_CHANGE_DONE_HOLD_NS = 500_000_000
+PV5_LANE_CHANGE_DONE_MAX_FRAME_GAP_NS = 150_000_000
 
 
 class DesireHelper:
@@ -74,6 +76,13 @@ class DesireHelper:
     self.pv5_atc_dashed_since = None
     self.pv5_atc_dashed_last = None
     self.pv5_initial_boundary = None
+    self.pv5_auto_lane_change_done_mono_time = 0
+    self.pv5_auto_lane_change_done_direction = LaneChangeDirection.none
+    self._pv5_completion_candidate = LaneChangeDirection.none
+    self._pv5_completion_atc_type = ''
+    self._pv5_completion_from_app = False
+    self._pv5_completion_last_ns = 0
+    self._pv5_completion_crossing = None
 
     # turn-signal lever presses (carState.*BlinkerStalkCount): an explicit request for the next lane change
     self.stalk_counts = None
@@ -391,7 +400,8 @@ class DesireHelper:
   # main update
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *, indicator_valid=False, indicator_curvature=None,
-             pv5_lane_codes: tuple[int, int] | None = None, pv5_sensors_valid=False, pv5_atc_valid=False, pv5_bsd_valid=False):
+             pv5_lane_codes: tuple[int, int] | None = None, pv5_sensors_valid=False, pv5_atc_valid=False, pv5_bsd_valid=False,
+             pv5_completion_now_ns=0):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -419,6 +429,7 @@ class DesireHelper:
     trailer_maneuver_blocked = carstate.trailerConnected
 
     prev_lane_change_state = self.lane_change_state
+    natural_lane_change_finish = False
     lever_decided_turn = False
     lever_undecided = False
     pv5_torque_pending = False
@@ -446,6 +457,8 @@ class DesireHelper:
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
       driver_enabled = driver_changed = False  # one-touch request timed out: ignore the lamp until it goes dark
+    new_app_command = (pv5_completion_now_ns > 0 and carrotMan.carrotCmd == "LANECHANGE" and
+                       carrotMan.carrotCmdIndex != self.carrot_cmd_index_last)
     if self.tesla_auto_signals:
       self._update_auto_app_request(carstate, lateral_active, carrotMan, driver_st, stalk_press)
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st)
@@ -730,6 +743,7 @@ class DesireHelper:
             self.queued_lane_change = stalk_press
           self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
           if self.lane_change_ll_prob > 0.99:
+            natural_lane_change_finish = True
             self.lane_change_direction = LaneChangeDirection.none
             if desire_enabled:
               self.lane_change_state = LaneChangeState.preLaneChange
@@ -772,6 +786,14 @@ class DesireHelper:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+
+    if pv5_lane_codes is not None:
+      from_app = not driver_enabled and bool(self.carrot_lane_change_count or self._auto_app_direction)
+      atc_origin = self.atc_type if atc_lane_change_only and not from_app else ''
+      self._observe_pv5_lane_change_completion(
+        carstate, modeldata, lateral_active, lane_change_prob, pv5_sensors_valid, pv5_atc_valid,
+        pv5_completion_now_ns, prev_lane_change_state, natural_lane_change_finish,
+        steering_pressed_cancel, driver_st, stalk_press, atc_origin, from_app, new_app_command)
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
@@ -862,6 +884,65 @@ class DesireHelper:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
     return self.desire
+
+  def _observe_pv5_lane_change_completion(self, carstate, modeldata, lateral_active, lane_change_prob, sensors_valid, atc_valid,
+                                          now_ns, previous_state, natural_finish, steering_cancel, driver_st, stalk_press,
+                                          atc_origin, from_app, new_app_command):
+    # This observer runs after the steering FSM and before it discards crossing/queue evidence.
+    valid = (now_ns > 0 and sensors_valid and lateral_active and math.isfinite(lane_change_prob) and lane_change_prob >= 0 and
+             not (carstate.trailerConnected or getattr(carstate, 'canTimeout', False) or getattr(carstate, 'brakePressed', False)
+                  or getattr(carstate, 'cruiseCancelState', False) or carstate.steerFaultTemporary or carstate.steerFaultPermanent))
+    starting = previous_state == LaneChangeState.preLaneChange and self.lane_change_state == LaneChangeState.laneChangeStarting
+    if (not valid or starting or stalk_press or new_app_command or steering_cancel or driver_st == 3 or
+        not 0 <= now_ns - self.pv5_auto_lane_change_done_mono_time < PV5_LANE_CHANGE_DONE_HOLD_NS):
+      self.pv5_auto_lane_change_done_mono_time = 0
+      self.pv5_auto_lane_change_done_direction = LaneChangeDirection.none
+    if starting:
+      # A stalk or torque request may start a software-controlled change. A manual
+      # crossing with no admitted lane-change maneuver never reaches this edge.
+      self._pv5_completion_candidate = (self.lane_change_direction
+                                        if valid and (atc_valid or not (atc_origin or from_app))
+                                        else LaneChangeDirection.none)
+      self._pv5_completion_atc_type = atc_origin
+      self._pv5_completion_from_app = from_app
+      self._pv5_completion_last_ns = now_ns
+      self._pv5_completion_crossing = None
+      return
+
+    direction = self._pv5_completion_candidate
+    if direction == LaneChangeDirection.none:
+      return
+    side = BLINKER_LEFT if direction == LaneChangeDirection.left else BLINKER_RIGHT
+    wrong_torque = carstate.steeringPressed and (carstate.steeringTorque < 0 if side == BLINKER_LEFT else carstate.steeringTorque > 0)
+    tracking_atc = self._pv5_completion_atc_type
+    canceled = (not valid or steering_cancel or wrong_torque or driver_st not in (BLINKER_NONE, side) or
+                (tracking_atc and (not atc_valid or tracking_atc != self.atc_type)) or
+                (self._pv5_completion_from_app and not atc_valid) or
+                not 0 < now_ns - self._pv5_completion_last_ns <= PV5_LANE_CHANGE_DONE_MAX_FRAME_GAP_NS)
+    if not canceled and not new_app_command:
+      # The queue's crossing detector also runs on low-confidence lines. Keep
+      # notification evidence independent so reacquisition cannot act as a crossing.
+      crossed = self._pv5_completion_crossing is not None and self._pv5_completion_crossing.since >= 0
+      probs = modeldata.laneLineProbs
+      lines = modeldata.laneLines
+      trusted_lines = (len(probs) >= 3 and len(lines) >= 3 and
+                       all(0.7 <= probs[i] <= 1.0 and len(lines[i].y) and math.isfinite(lines[i].y[0]) for i in (1, 2)))
+      if not crossed:
+        if not trusted_lines:
+          self._pv5_completion_crossing = None
+        else:
+          if self._pv5_completion_crossing is None:
+            self._pv5_completion_crossing = LaneCrossing()
+          crossed = self._pv5_completion_crossing.update(modeldata, side == BLINKER_LEFT) >= 0
+      if self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+        self._pv5_completion_last_ns = now_ns
+        return
+      if (natural_finish and crossed and trusted_lines and self.queued_lane_change == BLINKER_NONE and
+          (self.lane_change_state == LaneChangeState.off or self.next_lane_change) and stalk_press in (BLINKER_NONE, side)):
+        self.pv5_auto_lane_change_done_mono_time = now_ns
+        self.pv5_auto_lane_change_done_direction = direction
+    self._pv5_completion_candidate = LaneChangeDirection.none
+    self._pv5_completion_crossing = None
 
   def _update_auto_turn_geometry(self, carstate, modeldata):
     if self._auto_turn_direction == LaneChangeDirection.none:

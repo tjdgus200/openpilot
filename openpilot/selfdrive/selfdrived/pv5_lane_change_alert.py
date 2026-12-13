@@ -1,4 +1,4 @@
-"""Text for the existing lane-change warning selected by AlertManager."""
+"""PV5 lane-change notices and their display-only priority rules."""
 from openpilot.cereal import log
 
 
@@ -8,6 +8,10 @@ CHIME_TYPE = 'pv5LaneChangeStart'
 CHIME_WINDOW_NS = 200_000_000
 CHIME_DURATION_MS = 400
 CHIME_REST_MS = 800
+COMPLETE_EVENT = 'pv5LaneChangeComplete/warning'
+COMPLETE_CUE = 'pv5LaneChangeComplete'
+COMPLETE_CUE_MS = 480
+COMPLETE_HOLD_NS = 1_500_000_000
 LANE_CHANGE_EVENTS = frozenset((*WAIT_EVENTS, ACTIVE_EVENT))
 DIRECTIONS = {'left': '왼쪽', 'right': '오른쪽'}
 WAIT_REASONS = {
@@ -23,6 +27,53 @@ WAIT_REASONS = {
   'steeringTorqueRequired': '변경 방향으로 핸들 조작 대기',
   'leverUndecided': '깜빡이 레버 입력 확인 중',
 }
+
+
+class LaneChangeCompleteNotice:
+  def __init__(self, start_ns):
+    self._accept_after = start_ns
+    self._last_event = 0
+    self._visible_event = 0
+    self._retained_wait_side = None
+
+  def update(self, ss, meta, now, stamp, *, valid):
+    # The model retains the ID briefly. Consume a blocked event immediately.
+    event = meta.pv5AutoLaneChangeDoneMonoTime
+    fresh_event = self._last_event < event <= stamp <= now
+    if fresh_event:
+      self._last_event = event
+    if not valid:
+      self._accept_after = max(self._accept_after, now)
+    phase = str(meta.laneChangeState)
+    done_side = str(meta.pv5AutoLaneChangeDoneDirection)
+    ready_event = (fresh_event and event > max(self._accept_after, ss.pv5ParkedResumeMonoTime)
+                   and now - event <= CHIME_WINDOW_NS and done_side in ('left', 'right'))
+    retained_side = done_side if ready_event else self._retained_wait_side
+    # Finishing with a held signal can leave a passive torque wait in the FSM.
+    # A confirmed final completion may cover that wait, but never a blocker
+    # or a wait opened by another maneuver after the original signal cleared.
+    retained_wait = (phase == 'preLaneChange' and retained_side is not None
+                     and str(meta.laneChangeDirection) in ('none', retained_side)
+                     and meta.laneChangeWaitReason in ('', 'checkingLaneChange', 'steeringTorqueRequired'))
+    idle = phase == 'off' and meta.desire == 'none'
+    quiet = can_play_lane_change_chime(ss, allow_wait=idle or retained_wait)
+    if (not valid or not (idle or retained_wait) or ss.parkedDashcamBlocking
+        or not quiet or ss.alertSound != 'none'):
+      self._visible_event = 0
+      self._retained_wait_side = None
+      return
+    if ready_event:
+      self._visible_event = event
+    self._retained_wait_side = retained_side if retained_wait else None
+    if 0 <= now - self._visible_event < COMPLETE_HOLD_NS and self._visible_event > 0:
+      ss.pv5LaneChangeCompleteMonoTime = self._visible_event
+      ss.alertType = COMPLETE_EVENT
+      ss.alertSize = log.SelfdriveState.AlertSize.small
+      ss.alertText1 = '자동 차선변경 완료'
+      ss.alertText2 = '추가 차선변경 없음'
+    else:
+      self._visible_event = 0
+      self._retained_wait_side = None
 
 
 def can_play_lane_change_chime(state, *, allow_wait=False):

@@ -442,3 +442,28 @@ def test_live_lane_sensor_wait_alert_respects_freshness_and_existing_alert_prior
   assert source._live_cluster_alert(critical, True) is critical
   source.sm.recv_time["modelV2"] = 99.49
   assert source._live_cluster_alert(None, True) is None
+
+
+@pytest.mark.parametrize('receive_age,stamp_age,onroad,real_pv5,active,warning,visible', [
+  (.1, .3, True, True, True, 0, True),
+  (.5, 1.5, True, True, True, 0, True),
+  (.6, .3, True, True, True, 0, False),
+  (.1, 1.51, True, True, True, 0, False),
+  (.1, -.01, True, True, True, 0, False),
+  (.1, .3, False, True, True, 0, False),
+  (.1, .3, True, False, True, 0, False),
+  (.1, .3, True, True, False, 0, False),
+  (.1, .3, True, True, True, 2, False),
+])
+def test_live_lane_change_complete_requires_valid_recent_pv5_alert(
+    monkeypatch, receive_age, stamp_age, onroad, real_pv5, active, warning, visible):
+  from openpilot.common.hud_lane_change_complete import LANE_CHANGE_COMPLETE_ALERT
+
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = SimpleNamespace(recv_time={'selfdriveState': 100. - receive_age}, source_monotonic_offset_ns=21_000_000_000)
+  source._service_updated = lambda service: service == 'selfdriveState'
+  source._service_alive = source._service_valid = lambda service: service in source.sm.recv_time
+  source._service_data = lambda _: SimpleNamespace(active=active, pv5LaneChangeCompleteMonoTime=round((121. - stamp_age) * 1e9))
+  monkeypatch.setattr(cluster_live.time, 'monotonic', lambda: 100.)
+  done = ClusterAlert('자동 차선변경 완료', '추가 차선변경 없음', size=1, status=0, alert_type=LANE_CHANGE_COMPLETE_ALERT)
+  assert source._live_cluster_alert(done, onroad, real_pv5, warning) is (done if visible else None)

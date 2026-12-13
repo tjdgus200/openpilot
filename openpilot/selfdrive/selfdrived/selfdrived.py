@@ -27,6 +27,7 @@ from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
 from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
   ACTIVE_EVENT, LANE_CHANGE_EVENTS, apply_lane_change_popup, can_play_lane_change_chime, carried_lane_change_wait_direction,
+  LaneChangeCompleteNotice,
 )
 from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
@@ -73,6 +74,7 @@ IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 class SelfdriveD:
   pv5_scc_supported = False
   scc_warning = None
+  lane_change_complete = None
 
   def __init__(self, CP=None):
     self.params = Params()
@@ -153,6 +155,8 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.lane_change_chime = LaneChangeChime() if self.pv5_oem_ldw_supported and not self.CP.passive else None
+    if self.lane_change_chime is not None and not (REPLAY or SIMULATION):
+      self.lane_change_complete = LaneChangeCompleteNotice(time.monotonic_ns())
     self.oem_ldw_side = 0
     self.oem_ldw_episode = 0
     self.oem_ldw_escalated = False
@@ -992,6 +996,17 @@ class SelfdriveD:
         now, CS, self.sm['modelV2'], self.sm['carControl'], stamp=self.sm.logMonoTime['modelV2'], valid=valid, quiet=quiet,
         carried_pre_direction=carried_lane_change_wait_direction(ss), active_alert=ss.alertType == ACTIVE_EVENT,
         turn_side=intersection_direction(self.sm, now, CS.vEgo))
+      if self.lane_change_complete is not None:
+        stamp = self.sm.logMonoTime['modelV2']
+        complete_valid = (valid and self.initialized and self.state_machine.state == State.enabled
+                          and self.sm['deviceState'].started and self.sm['carControl'].latActive
+                          and CS.canValid and not CS.canTimeout and CS.gearShifter == 'drive'
+                          and not (CS.steeringPressed or CS.brakePressed or CS.regenBraking)
+                          and pv5_parked_dashcam.fresh(self.sm.valid['modelV2'], stamp, now)
+                          and self.car_state_mono_time > ss.pv5ParkedResumeMonoTime
+                          and self.sm.logMonoTime['carControl'] > ss.pv5ParkedResumeMonoTime
+                          and stamp > ss.pv5ParkedResumeMonoTime)
+        self.lane_change_complete.update(ss, self.sm['modelV2'].meta, now, stamp, valid=complete_valid)
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start

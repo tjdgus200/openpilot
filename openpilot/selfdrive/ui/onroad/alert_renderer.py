@@ -3,11 +3,15 @@ from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh,
   OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
 )
+from openpilot.common.hud_lane_change_complete import (
+  draw_lane_change_complete, is_lane_change_complete_alert, lane_change_complete_fresh,
+)
 from openpilot.common.hud_scc_popup import draw_scc_info_popup
 import pyray as rl
 from dataclasses import dataclass
 from openpilot.cereal import messaging, log
 from openpilot.common.hud_attention_icon import DriverAttentionIcon, draw_driver_attention_icon
+from openpilot.common.hud_driving_feedback import pv5_steering_warning
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.hardware import TICI
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
@@ -142,9 +146,18 @@ class AlertRenderer(Widget):
     if recv_frame < ui_state.started_frame:
       return None
 
-    # Return current alert
-    return Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
-                 alert_type=ss.alertType)
+    alert = Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+                  alert_type=ss.alertType)
+    if is_lane_change_complete_alert(alert):
+      now = time.monotonic()
+      cp = ui_state.CP
+      if (not ui_state.started or cp is None or cp.notCar or cp.carFingerprint != 'KIA_PV5'
+          or not sm.alive['selfdriveState'] or not sm.valid['selfdriveState']
+          or not 0. <= now - sm.recv_time['selfdriveState'] <= .5
+          or not lane_change_complete_fresh(ss, round(now * 1e9))
+          or pv5_steering_warning(sm, now, cp=cp, started_frame=ui_state.started_frame)):
+        return None
+    return alert
 
   def _render(self, rect: rl.Rectangle):
     alert = self.get_alert(ui_state.sm)
@@ -153,6 +166,8 @@ class AlertRenderer(Widget):
     if not alert:
       return
 
+    if draw_lane_change_complete(alert, rect, self._draw_lane_change_complete_text):
+      return
     if draw_scc_info_popup(alert, rect, self._draw_scc_popup_text):
       return
 
@@ -186,6 +201,10 @@ class AlertRenderer(Widget):
     self._draw_text(text_rect, alert, fit_width=avoid_speed_panel)
     if alert.status == AlertStatus.critical:
       ui_state.critical_alert_rendered_frame = gui_app.frame
+
+  def _draw_lane_change_complete_text(self, box, text, title):
+    font = self.font_bold if title else self.font_regular
+    self._draw_centered(text, box, font, box.height * .80, fit_width=True)
 
   def _draw_scc_popup_text(self, box, text):
     padding = box.width * 0.04

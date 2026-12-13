@@ -554,6 +554,7 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
     return namespace[name]
 
   from openpilot.common import pv5_lane_departure_alert as ldw
+  from openpilot.common.hud_lane_change_complete import is_lane_change_complete_alert
   from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import LANE_CHANGE_EVENTS
   ldw_names = dict(OEM_LDW_BSD_CRITICAL_ALERT=ldw.OEM_LDW_BSD_CRITICAL_ALERT,
                    MODEL_LDW_ALERT=ldw.MODEL_LDW_ALERT, OEM_LDW_ALERT=ldw.OEM_LDW_ALERT)
@@ -562,7 +563,8 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
   publish = method('selfdrived/selfdrived.py', 'publish_selfdriveState',
                    dict(messaging=messaging, ET=events.ET, DT_CTRL=0.01, LANE_CHANGE_EVENTS=LANE_CHANGE_EVENTS))
   get_alert = method('ui/onroad/alert_renderer.py', 'get_alert',
-                     dict(messaging=messaging, Alert=NS, ui_state=NS(started_frame=1), **ldw_names))
+                   dict(messaging=messaging, Alert=NS, ui_state=NS(started_frame=1),
+                        is_lane_change_complete_alert=is_lane_change_complete_alert, **ldw_names))
   sm.updated = {'selfdriveState': True}
   sm.recv_frame = {'selfdriveState': 1}
   publish(state, None)
