@@ -1,8 +1,10 @@
+import math
 from types import SimpleNamespace
 
 import pytest
 
 from openpilot.cereal import car
+from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import ButtonType, VCruiseCarrot, is_hold_interlock_active
 from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels
 
@@ -111,6 +113,149 @@ def make_physical_button_helper(enabled=False):
   CS.canValid = CS.cruiseState.available = True
   CS.gearShifter = 'drive'
   return helper, CS, CC
+
+
+def make_pv5_imperial_button_helper():
+  helper, CS, CC = make_physical_button_helper(enabled=True)
+  helper.CP = car.CarParams(brand="hyundai", carFingerprint="KIA_PV5", notCar=False)
+  helper.is_metric = False
+  CS.gearShifter = 'drive'
+  return helper, CS, CC
+
+
+def apply_long_cruise_press(helper, CS, CC, speed, button):
+  CS.buttonEvents = [{'type': button, 'pressed': True}]
+  speed = helper._update_cruise_buttons(CS, CC, speed)
+  CS.buttonEvents = []
+  for _ in range(helper.button_long_time):
+    speed = helper._update_cruise_buttons(CS, CC, speed)
+  CS.buttonEvents = [{'type': button, 'pressed': False}]
+  speed = helper._update_cruise_buttons(CS, CC, speed)
+  assert helper.button_cnt == 0
+  return speed
+
+
+@pytest.mark.parametrize('button,start_mph,expected_mph', [
+  ('accelCruise', 60.0 - 0.01, [60.0, 70.0]),
+  ('accelCruise', 60.0, [70.0, 80.0]),
+  ('accelCruise', 60.0 + 0.01, [70.0, 80.0]),
+  ('decelCruise', 60.0 - 0.01, [50.0, 40.0]),
+  ('decelCruise', 60.0, [50.0, 40.0]),
+  ('decelCruise', 60.0 + 0.01, [60.0, 50.0]),
+])
+def test_pv5_imperial_long_holds_follow_direction_at_boundary(button, start_mph, expected_mph):
+  helper, CS, CC = make_pv5_imperial_button_helper()
+  speed = start_mph * CV.MPH_TO_KPH
+  button_type = getattr(ButtonType, button)
+
+  for expected in expected_mph:
+    speed = apply_long_cruise_press(helper, CS, CC, speed, button_type)
+    assert math.isclose(speed, expected * CV.MPH_TO_KPH, rel_tol=0.0, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize('button,expected_mph', [('accelCruise', 61.0), ('decelCruise', 59.0)])
+def test_pv5_imperial_short_press_keeps_existing_one_mph_step(button, expected_mph):
+  helper, CS, CC = make_pv5_imperial_button_helper()
+  CS.buttonEvents = [{'type': button, 'pressed': True}]
+  speed = helper._update_cruise_buttons(CS, CC, 60 * CV.MPH_TO_KPH)
+  CS.buttonEvents = [{'type': button, 'pressed': False}]
+  speed = helper._update_cruise_buttons(CS, CC, speed)
+  assert math.isclose(speed, expected_mph * CV.MPH_TO_KPH, rel_tol=0.0, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize("button,start_mph,expected_mph", [
+  (ButtonType.accelCruise, 55.0, 60.0),
+  (ButtonType.accelCruise, 60.0, 70.0),
+  (ButtonType.decelCruise, 55.0, 50.0),
+  (ButtonType.decelCruise, 60.0, 50.0),
+])
+def test_pv5_imperial_latched_big_step_uses_same_boundary(button, start_mph, expected_mph):
+  helper, CS, CC = make_pv5_imperial_button_helper()
+  CS.cruiseSpeedBigStep = True
+  CS.buttonEvents = [{'type': button, 'pressed': True}]
+  speed = helper._update_cruise_buttons(CS, CC, start_mph * CV.MPH_TO_KPH)
+  CS.cruiseSpeedBigStep = False
+  CS.buttonEvents = [{'type': button, 'pressed': False}]
+  speed = helper._update_cruise_buttons(CS, CC, speed)
+  assert math.isclose(speed, expected_mph * CV.MPH_TO_KPH, rel_tol=0.0, abs_tol=1e-9)
+
+
+def make_pv5_imperial_update_harness(monkeypatch, initial_kph):
+  values = {
+    "CruiseButtonLongDelay": 40,
+    "CruiseButtonMode": 0,
+    "CruiseSpeedUnit": 10,
+    "CruiseSpeedUnitBasic": 1,
+  }
+  params = SimpleNamespace(
+    get_bool=lambda _key: False,
+    get_int=lambda key: values.get(key, 0),
+    get_float=lambda _key: 0.0,
+    put_int_nonblocking=lambda *_args: None,
+  )
+  monkeypatch.setattr("openpilot.selfdrive.car.cruise.Params", lambda *args: params)
+  helper = VCruiseCarrot(car.CarParams(brand="hyundai", carFingerprint="KIA_PV5", notCar=False))
+  helper.v_cruise_kph = initial_kph
+  helper.cruise_state_available_last = True
+  helper.enabled_last = True
+  helper._cruise_speed_initialized = True
+  helper._update_cruise_state = lambda _CS, _CC, speed: speed
+  CS = car.CarState(
+    canValid=True, gearShifter="drive", vEgoCluster=5,
+    cruiseState={"available": True, "standstill": False},
+  )
+  CC = car.CarControl(enabled=True)
+
+  class Messages(dict):
+    seen = {"carrotMan": False}
+    alive = dict.fromkeys(("longitudinalPlan", "radarState", "drivingModelData"), False)
+
+  sm = Messages(carControl=CC)
+  return helper, CS, CC, sm
+
+
+def apply_update_long_press(helper, CS, sm, button):
+  CS.buttonEvents = [{"type": button, "pressed": True}]
+  helper.update_v_cruise(CS, sm, is_metric=False)
+  CS.buttonEvents = []
+  for _ in range(helper.button_long_time):
+    helper.update_v_cruise(CS, sm, is_metric=False)
+  CS.buttonEvents = [{"type": button, "pressed": False}]
+  helper.update_v_cruise(CS, sm, is_metric=False)
+  assert helper.button_cnt == 0
+  return helper.v_cruise_kph
+
+
+@pytest.mark.parametrize("button,expected_mph", [
+  (ButtonType.accelCruise, [70.0, 80.0]),
+  (ButtonType.decelCruise, [50.0, 40.0]),
+])
+def test_pv5_imperial_repeated_physical_holds_store_each_boundary(monkeypatch, button, expected_mph):
+  helper, CS, _CC, sm = make_pv5_imperial_update_harness(monkeypatch, 60 * CV.MPH_TO_KPH)
+  for expected in expected_mph:
+    speed = apply_update_long_press(helper, CS, sm, button)
+    assert math.isclose(speed, expected * CV.MPH_TO_KPH, rel_tol=0.0, abs_tol=1e-9)
+
+
+def test_pv5_imperial_full_update_keeps_existing_caps(monkeypatch):
+  helper, CS, _CC, sm = make_pv5_imperial_update_harness(monkeypatch, 100 * CV.MPH_TO_KPH)
+  assert apply_update_long_press(helper, CS, sm, ButtonType.accelCruise) == 161
+  helper, CS, _CC, sm = make_pv5_imperial_update_harness(monkeypatch, 8)
+  assert apply_update_long_press(helper, CS, sm, ButtonType.decelCruise) == 5
+
+
+@pytest.mark.parametrize("fingerprint,brand,not_car,is_metric,speed,up,down", [
+  ("KIA_PV5", "hyundai", False, True, 60 * CV.MPH_TO_KPH, 100, 90),
+  ("KIA_EV9", "hyundai", False, False, 63, 70, 60),
+  ("KIA_PV5", "mock", False, False, 63, 70, 60),
+  ("KIA_PV5", "hyundai", True, False, 63, 70, 60),
+])
+def test_imperial_mph_snap_is_limited_to_real_pv5(fingerprint, brand, not_car, is_metric, speed, up, down):
+  helper = VCruiseCarrot.__new__(VCruiseCarrot)
+  helper.CP = car.CarParams(brand=brand, carFingerprint=fingerprint, notCar=not_car)
+  helper.is_metric = is_metric
+  assert helper._long_button_speed(speed, ButtonType.accelCruise) == up
+  assert helper._long_button_speed(speed, ButtonType.decelCruise) == down
 
 
 @pytest.mark.parametrize('physical', ['setCruise', 'resumeCruise', 'accelCruise', 'decelCruise'])

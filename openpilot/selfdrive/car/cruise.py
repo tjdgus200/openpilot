@@ -535,8 +535,19 @@ class VCruiseCarrot:
           return button_kph, b.type, False
     return button_kph, button_type, self.long_pressed
 
-  @staticmethod
-  def _long_button_speed(speed, button):
+  def _long_button_speed(self, speed, button):
+    if (not self.is_metric and getattr(self.CP, "brand", "") == "hyundai" and
+        getattr(self.CP, "carFingerprint", "") == "KIA_PV5" and getattr(self.CP, "notCar", None) is False):
+      # Cruise state is retained in km/h. Snap imperial long presses to mph tens,
+      # then move one more step when the retained value is already on that edge.
+      mph = round(speed / CV.MPH_TO_KPH, -1)
+      boundary_kph = mph * CV.MPH_TO_KPH
+      if button == ButtonType.accelCruise and speed >= boundary_kph:
+        mph += 10
+      elif button == ButtonType.decelCruise and speed <= boundary_kph:
+        mph -= 10
+      return mph * CV.MPH_TO_KPH
+
     step = 10
     remainder = speed % step
     return speed + step - remainder if button == ButtonType.accelCruise else speed - step + (-remainder % step)
