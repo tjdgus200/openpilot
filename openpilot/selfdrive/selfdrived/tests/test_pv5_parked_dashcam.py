@@ -58,6 +58,34 @@ def test_immediate_entry_requires_explicit_opt_in_and_fresh_tick():
   assert not immediate.update(True, TICK + TICK + park.FRESH_NS, immediate=True)
 
 
+def test_registration_publication_deadline_expires_without_settings_poll(monkeypatch):
+  if not hasattr(park.time, 'CLOCK_BOOTTIME'):
+    pytest.skip('CLOCK_BOOTTIME is unavailable')
+  gate = park.ParkedDashcamRequest()
+  assert gate.update(True, TICK, immediate=True)
+  state_msg = NS()
+  clock_calls = []
+  monkeypatch.setattr(park.time, 'clock_gettime_ns', lambda clock: clock_calls.append(clock) or 1_000)
+
+  gate.publish_state(state_msg, 0)
+  assert state_msg.parkedDashcamRequested
+  assert not clock_calls  # Normal/null deadline path performs no clock work.
+  gate.requested = False
+  gate.publish_state(state_msg, 0)
+  assert not state_msg.parkedDashcamRequested
+  assert not clock_calls
+  gate.requested = True
+
+  deadline = 2_000
+  gate.publish_state(state_msg, deadline)
+  assert not state_msg.parkedDashcamRequested
+  monkeypatch.setattr(park.time, 'clock_gettime_ns', lambda clock: 2_000)
+  gate.publish_state(state_msg, deadline)  # No settings-thread refresh occurred.
+  assert state_msg.parkedDashcamRequested
+  assert state_msg.parkedDashcamBlocking
+  assert len(clock_calls) == 1
+
+
 def test_scheduler_stall_cannot_count_as_park_evidence():
   gate = park.ParkedDashcamRequest()
   assert not gate.update(True, TICK)
@@ -490,6 +518,7 @@ def test_steering_wait_notice_reaches_korean_c3x_alert_and_yields_to_critical(mo
   sm.frame = 1
   state = NS(sm=sm, AM=manager, events=current, events_prev=[], enabled=False, active=False,
              state_machine=NS(state='disabled'), parked_dashcam=park.ParkedDashcamRequest(start_after=1),
+             parked_registration_deadline=0,
              experimental_mode=False, personality=1, distance_traveled=0., atc_turn_start=0, atc_turn_direction=0,
              oem_ldw_episode=0, oem_ldw_bsd_until=0, oem_ldw_side=0, model_ldw_overlap=False, lane_change_chime=None,
              pm=NS(send=lambda k, msg: holder.update({k:msg.to_bytes()})))

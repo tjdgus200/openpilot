@@ -1,6 +1,9 @@
 """Transfer an already-qualified manager lease to an independent Park witness."""
 from openpilot.common import pv5_parked_dashcam as dashcam
+from openpilot.common.pv5_park_ssh import MAX_WINDOW_NS, registration_deadline
 from openpilot.system.manager.park_telemetry import _parked_panda_ready
+
+_WAKE_POLL_NS = 500_000_000
 
 
 def _open_witness(params):
@@ -18,13 +21,23 @@ def _open_witness(params):
 
 
 class ParkOffroad:
-  def __init__(self, open_witness=_open_witness):
+  def __init__(self, open_witness=_open_witness, wake_reader=registration_deadline):
     self._open = open_witness
+    self._wake_reader = wake_reader
     self.receiver = self.admission = None
     self.active = False
     self.await_clear = False
     self.teardown_since = self.teardown_boot = self.panda_count = 0
     self.clear_stamp = self.release_after = self.opened = self.last_boot = 0
+    self._wake_checked_boot = 0
+    self._wake_deadline = None
+
+  def _registration_wake_active(self, boot):
+    if (not self._wake_checked_boot or not 0 <= boot - self._wake_checked_boot < _WAKE_POLL_NS):
+      self._wake_deadline = self._wake_reader(boot)
+      self._wake_checked_boot = boot
+    deadline = self._wake_deadline
+    return deadline is not None and 0 < deadline - boot <= MAX_WINDOW_NS
 
   def wake_pending(self, sm, params, ignition, now, boot):
     if not self.teardown_since:
@@ -68,6 +81,13 @@ class ParkOffroad:
       self.clear_stamp = stamp
     request = (fresh_manager and not self.await_clear and stamp > self.clear_stamp
                and sm['managerState'].pv5ParkTelemetryOnly)
+    # Read only while a current Park request is being considered or a witness
+    # is active. A valid owner-created enrollment window revokes an existing
+    # deep lease through the ordinary wake_pending teardown path.
+    if (request or self.receiver is not None) and self._registration_wake_active(boot):
+      if self.receiver is not None:
+        return self._release(now)
+      return False
     if self.receiver is None and not request:
       return False
     if (not running_allowed or not _parked_panda_ready(sm, boot)

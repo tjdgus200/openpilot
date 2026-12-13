@@ -298,6 +298,20 @@ The PC client release is recorded separately as `conditional_remote.client_code_
 
 Use this procedure on a PV5 whose detached-home guard is already qualified. It keeps the enrolled SSH host identity and gives Park its own Tailscale node, runtime directory, systemd unit and PC verification receipt. The PC receiver must support the Park bootstrap and qualification endpoints before registration. Keep the existing Home verification pin and configure `conditional_remote.park_code_root` on the PC to point to the matching verified release.
 
+### First registration from deep Park power saving
+
+Keep the PV5 stationary in Park with driving assistance disengaged. On the updated comma, open its local CarrotWeb terminal in the openpilot checkout and run:
+
+```sh
+sudo -n python3 -m tools.pv5_remote.register_park
+```
+
+Complete the Tailscale sign-in using the link shown on the local terminal. Keep the terminal open and tell the PC operator when sign-in finishes. The operator confirms the new Park node belongs to this device and performs step 3 below. The local tool completes the existing enable step only after the PC verification. The separate **P단 자동 원격 SSH** preference stays under the owner's control.
+
+The tool temporarily releases deep Park power saving so that the existing guard can read live vehicle and process data. It still requires two continuous seconds of eligible readings. The 15-minute limit includes setup, sign-in and PC verification. Completion or ordinary cancellation releases the wake request. If the tool is interrupted, the request expires on the device clock. The comma can return to deep Park after the ordinary Park conditions qualify again.
+
+### Manual registration with live producers
+
 1. From the local CarrotWeb terminal run the release's `tools/pv5_remote/conditional_remote.py --install-park-sidecar` using the comma's openpilot Python environment and local sudo. The installer verifies the enrolled keys and binaries and starts the 15-minute trial without waiting for vehicle signals. Its `qualified_mode` is null at this point. The guard waits for two continuous seconds of eligible vehicle data before it starts either SSH or Tailscale. Keep Park selected, both speeds zero and driving assistance disengaged for the next steps. The trial clock includes this waiting time.
 2. Authenticate the new Park node on the owner's tailnet from the local terminal. Select its socket explicitly so this operation applies only to Park.
 

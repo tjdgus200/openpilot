@@ -1,5 +1,6 @@
 """Opt-in PV5 parked recording admission and model restart checks."""
 import os
+import time
 
 PARAM = 'PV5ParkedDashcamTrial'
 SCREEN_OFF_PARAM = 'Pv5DashcamScreenOff10Min'
@@ -150,6 +151,15 @@ class ParkedDashcamRequest:
       self.last_resume = self.resume_after
     self.requested = requested
     return self.requested
+
+  def publish_state(self, state, registration_deadline):
+    # Enrollment temporarily needs live producers. Keep the normal driver engagement block.
+    registration_active = False
+    if registration_deadline and hasattr(time, 'CLOCK_BOOTTIME'):
+      registration_active = time.clock_gettime_ns(time.CLOCK_BOOTTIME) < registration_deadline
+    state.parkedDashcamRequested = self.requested and not registration_active
+    state.parkedDashcamBlocking = self.blocking
+    state.pv5ParkedResumeMonoTime = self.last_resume
 
   @property
   def blocking(self):

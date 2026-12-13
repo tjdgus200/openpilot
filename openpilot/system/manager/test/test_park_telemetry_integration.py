@@ -76,7 +76,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.selfdrived._parked_camera_stop_expected = MethodType(namespace['_parked_camera_stop_expected'], self.selfdrived)
 
   def tick(self, *, model_running=True, live_can=True, live_panda=True, continuity_fault=False,
-           device_stage=None):
+           device_stage=None, registration_wake=False):
     self.now += TICK_NS
     sm = self.messages
     if self.now == TICK_NS or self.now % (5 * TICK_NS) == 0:
@@ -105,11 +105,16 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.events.names[:] = ['existing_alert']
     self.update_request(self.selfdrived, sm['carState'])
     request = self.selfdrived.parked_dashcam
-    sm['selfdriveState'].parkedDashcamRequested = request.requested
-    sm['selfdriveState'].parkedDashcamBlocking = request.blocking
+    if registration_wake:
+      boot = self.now + self.boot_offset
+      clock = SimpleNamespace(CLOCK_BOOTTIME=7, clock_gettime_ns=lambda _: boot)
+      with patch.object(dashcam, 'time', clock):
+        request.publish_state(sm['selfdriveState'], boot + TICK_NS)
+    else:
+      request.publish_state(sm['selfdriveState'], 0)
     sm.logMonoTime['selfdriveState'] = self.now
     if model_running:
-      sm['parkedDashcamState'].inferencePaused = request.requested
+      sm['parkedDashcamState'].inferencePaused = dashcam.recording_requested(sm, self.now)
       sm.logMonoTime['parkedDashcamState'] = self.now
     active = self.gate.update(sm, self.params, self.now, self.now + self.boot_offset)
     sm['managerState'].pv5ParkTelemetryOnly = active
@@ -127,6 +132,30 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.assertTrue(self.tick())
     self.assertEqual(self.now, 2 * TICK_NS)
     self.assertTrue(self.messages['managerState'].pv5ParkTelemetryOnly)
+
+  def test_registration_resumes_producers_in_park_and_requires_a_new_pause_ack_on_exit(self):
+    self.enter()
+    for _ in range(3):
+      self.assertFalse(self.tick(registration_wake=True))
+      self.assertFalse(self.messages['parkedDashcamState'].inferencePaused)
+      self.assertTrue(self.messages['selfdriveState'].parkedDashcamBlocking)
+      self.assertFalse(self.messages['selfdriveState'].enabled)
+      self.assertIn('initializing', self.events.names)
+    self.assertFalse(self.tick(model_running=False))
+    self.assertTrue(self.messages['selfdriveState'].parkedDashcamRequested)
+    # A previous deep lease requires five continuous seconds of fresh Park data.
+    for _ in range(49):
+      self.assertFalse(self.tick())
+    self.assertTrue(self.tick())
+
+  def test_shifting_out_of_park_during_registration_keeps_the_recovery_gate(self):
+    self.enter()
+    self.assertFalse(self.tick(registration_wake=True))
+    self.messages['carState'].gearShifter = 'drive'
+    self.assertFalse(self.tick(registration_wake=True))
+    self.assertEqual(self.messages['selfdriveState'].pv5ParkedResumeMonoTime, self.now)
+    self.assertTrue(self.messages['selfdriveState'].parkedDashcamBlocking)
+    self.assertIn('initializing', self.events.names)
 
   def test_telemetry_opt_out_does_not_enter_deep_park(self):
     self.settings[dashcam.TELEMETRY_ONLY_PARAM] = False

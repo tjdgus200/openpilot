@@ -1,7 +1,9 @@
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from openpilot.common import pv5_parked_dashcam as dashcam
+from openpilot.common.pv5_park_ssh import MAX_WINDOW_NS, registration_deadline
 from openpilot.system.hardware.pv5_park_offroad import ParkOffroad
 
 
@@ -31,7 +33,8 @@ class TestParkOffroad(unittest.TestCase):
     for sm in (self.adm, self.sm):
       sm.valid = dict.fromkeys(sm, True)
       sm.logMonoTime = dict.fromkeys(sm, self.now)
-    self.lease = ParkOffroad(lambda p: (self.rx, self.adm))
+    self.wake_deadline = None
+    self.lease = ParkOffroad(lambda p: (self.rx, self.adm), lambda boot: self.wake_deadline)
 
   def tick(self, delta=100_000_000, running=True):
     self.now += delta
@@ -201,3 +204,84 @@ class TestParkOffroad(unittest.TestCase):
     self.assertFalse(self.lease.wake_pending(self.sm, self.provider, False, self.now, self.now + self.boot_offset))
     self.assertFalse(self.lease.wake_pending(self.sm, self.provider, True, self.now, self.now + self.boot_offset))
     self.assertFalse(ParkOffroad().wake_pending(self.sm, self.provider, True, self.now, self.now + self.boot_offset))
+
+  def test_registration_window_withholds_not_yet_deep_handoff_then_requalifies(self):
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
+    self.rx.ready = True
+    self.wake_deadline = self.now + self.boot_offset + MAX_WINDOW_NS
+    self.assertFalse(self.tick())
+    self.assertIsNone(self.lease.receiver)
+    self.now = self.wake_deadline - self.boot_offset
+    self.wake_deadline = None
+    self.assertTrue(self.tick())
+
+  def test_registration_window_releases_deep_lease_through_wake_pending(self):
+    self.enter()
+    self.wake_deadline = self.now + self.boot_offset + 10_000_000_000
+    # Refresh all ordinary leases on every <=100ms tick. The release must be
+    # caused by the registration marker, not by a stale manager/Panda lease.
+    for _ in range(7):
+      if not self.tick(100_000_000):
+        break
+      self.assertTrue(self.lease.active)
+    self.assertFalse(self.lease.active)
+    self.assertTrue(self.rx.closed)
+    self.assertTrue(self.lease.wake_pending(self.sm, self.provider, True, self.now, self.now + self.boot_offset))
+    # The enrollment marker does not weaken the ordinary teardown acknowledgement.
+    self.sm['managerState'].pv5ParkTelemetryOnly = False
+    self.sm['managerState'].processes = [NS(name=n, running=False, shouldBeRunning=False)
+                                         for n in ('card', 'controlsd', 'selfdrived')]
+    self.params['IsOnroad'] = False
+    self.sm.logMonoTime['managerState'] = self.now
+    self.sm.logMonoTime['pandaStates'] = self.now + self.boot_offset
+    self.assertFalse(self.lease.wake_pending(self.sm, self.provider, True, self.now, self.now + self.boot_offset))
+
+  def test_registration_window_expiry_and_stale_deadline_do_not_admit(self):
+    self.sm['managerState'].pv5ParkTelemetryOnly = True
+    self.rx.ready = True
+    self.wake_deadline = self.now + self.boot_offset + MAX_WINDOW_NS + 100_000_001
+    self.assertTrue(self.tick())  # Overlong marker is invalid; original qualification applies.
+
+  def test_registration_marker_validation_and_fifo_does_not_block(self):
+    import os
+    import tempfile
+    from pathlib import Path
+
+    now = 9_000_000_000
+    with tempfile.TemporaryDirectory() as directory:
+      marker = Path(directory) / 'marker'
+      marker.write_text(str(now + MAX_WINDOW_NS), encoding='ascii')
+      marker.chmod(0o644)
+      if hasattr(os, 'O_NOFOLLOW') and marker.stat().st_uid == 0:
+        self.assertEqual(registration_deadline(now, str(marker)), now + MAX_WINDOW_NS)
+      else:
+        self.assertIsNone(registration_deadline(now, str(marker)))
+      self.assertIsNone(registration_deadline(now + MAX_WINDOW_NS, str(marker)))
+      fifo = Path(directory) / 'fifo'
+      if hasattr(os, 'mkfifo'):
+        os.mkfifo(fifo)
+        self.assertIsNone(registration_deadline(now, str(fifo)))
+        link = Path(directory) / 'link'
+        link.symlink_to(marker)
+        self.assertIsNone(registration_deadline(now, str(link)))
+        alias = Path(directory) / 'alias'
+        os.link(marker, alias)
+        self.assertIsNone(registration_deadline(now, str(marker)))
+
+  def test_registration_keeps_engagement_block_and_releases_the_manager_request(self):
+    request = dashcam.ParkedDashcamRequest()
+    self.assertTrue(request.update(True, self.now, immediate=True))
+    clock = NS(CLOCK_BOOTTIME=7, clock_gettime_ns=lambda _: self.now + self.boot_offset)
+    with patch.object(dashcam, 'time', clock):
+      for deadline, expected in ((0, True), (self.now + self.boot_offset + MAX_WINDOW_NS, False), (0, True)):
+        with self.subTest(deadline=deadline):
+          request.publish_state(self.adm['selfdriveState'], deadline)
+          self.assertEqual(dashcam.recording_requested(self.adm, self.now), expected)
+          self.assertTrue(self.adm['selfdriveState'].parkedDashcamBlocking)
+          self.assertTrue(request.block_engagement(False, 0, 0, False))
+    self.now += 10_000_000
+    self.assertFalse(request.update(False, self.now))
+    request.publish_state(self.adm['selfdriveState'], 0)
+    self.assertFalse(self.adm['selfdriveState'].parkedDashcamRequested)
+    self.assertTrue(self.adm['selfdriveState'].parkedDashcamBlocking)
+    self.assertEqual(self.adm['selfdriveState'].pv5ParkedResumeMonoTime, self.now)

@@ -12,6 +12,7 @@ from msgq.visionipc import VisionIpcClient, VisionStreamType
 from openpilot.common.params import Params
 from openpilot.common.impact_dashcam import ImpactDashcam
 from openpilot.common import pv5_parked_dashcam
+from openpilot.common.pv5_park_ssh import registration_deadline
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.runtime_diagnostics import communication_snapshot
@@ -91,6 +92,7 @@ class SelfdriveD:
     self.parked_dashcam = None
     self.parked_dashcam_enabled = False
     self.parked_telemetry_only_enabled = False
+    self.parked_registration_deadline = 0
     if pv5_parked_dashcam.supported_for(self.CP, REPLAY or SIMULATION):
       self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
       self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
@@ -965,9 +967,7 @@ class SelfdriveD:
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     if self.parked_dashcam is not None:
-      ss.parkedDashcamRequested = self.parked_dashcam.requested
-      ss.parkedDashcamBlocking = self.parked_dashcam.blocking
-      ss.pv5ParkedResumeMonoTime = self.parked_dashcam.last_resume
+      self.parked_dashcam.publish_state(ss, self.parked_registration_deadline)
     ss.experimentalMode = self.experimental_mode
     ss.personality = self.personality
 
@@ -1082,6 +1082,13 @@ class SelfdriveD:
       if self.parked_dashcam is not None:
         self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
         self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
+        # Keep marker I/O in this existing settings thread, and only inspect it
+        # for a real configured PV5 after the existing Park confirmation.
+        if self.parked_dashcam_enabled and self.parked_dashcam.requested and hasattr(time, 'CLOCK_BOOTTIME'):
+          now_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+          self.parked_registration_deadline = registration_deadline(now_boot) or 0
+        else:
+          self.parked_registration_deadline = 0
       time.sleep(0.1)
 
   def run(self):
