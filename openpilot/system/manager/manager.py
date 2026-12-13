@@ -24,7 +24,10 @@ from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
 from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
-from openpilot.system.parkview.camera import camera_lease_lens
+from openpilot.system.manager.park_view import park_view_deadline
+from openpilot.system.parkview.admission import ParkViewAdmissionLease
+from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
+from openpilot.system.parkview.config import configured as park_view_configured
 from openpilot.system.manager.process import PythonProcess, ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.manager.update_status import UpdateStatus
@@ -153,6 +156,10 @@ def manager_init() -> UpdateStatus:
 
 
 def manager_cleanup() -> None:
+  park_view = managed_processes.get('pv5_park_view')
+  had_park_view = park_view is not None and park_view.proc is not None
+  if park_view is not None and park_view.enabled:
+    ParkViewAdmissionLease().revoke()
   # send signals to kill all procs
   for p in managed_processes.values():
     p.stop(block=False)
@@ -160,6 +167,8 @@ def manager_cleanup() -> None:
   # ensure all are killed
   for p in managed_processes.values():
     p.stop(block=True)
+  if had_park_view:
+    clear_camera_lease()
 
   cloudlog.info("everything is dead")
 
@@ -261,11 +270,13 @@ def _reconcile_park_camera_profile(lens):
 
 
 def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None,
-                                    retain_full_camera=False, only_if_running=()):
+                                    retain_full_camera=False, only_if_running=(), park_view_allowed=False):
   """Apply a Park View profile while preserving manager enable and block gates."""
   _reconcile_park_camera_profile(park_camera_lens)
   retain_running = tuple(retain_running) + (('camerad',) if retain_full_camera else ())
   extra_running = ('camerad',) if park_camera_lens is not None else ()
+  if park_view_allowed:
+    extra_running += ('pv5_park_view',)
   conditional = {'only_if_running': only_if_running} if only_if_running else {}
   return ensure_running(managed_processes.values(), started, params=params, CP=CP, not_run=not_run,
                         retain_running=retain_running, extra_running=extra_running,
@@ -306,6 +317,11 @@ def manager_thread(update_status: UpdateStatus) -> None:
   xiaoge_startup = XiaogeStartupGate()
   park_telemetry = ParkTelemetry()
   park_camera_retry = ParkCameraRetryGate()
+  park_view = managed_processes.get('pv5_park_view')
+  supervise_park_view = park_view is not None and park_view.enabled and park_view.name not in ignore
+  view_lease = ParkViewAdmissionLease() if park_view is not None and park_view.enabled else None
+  if view_lease is not None:
+    view_lease.revoke()
 
   write_onroad_params(False, params)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
@@ -317,21 +333,44 @@ def manager_thread(update_status: UpdateStatus) -> None:
   supervised_at = 0.0
 
   while True:
-    sm.update(100 if park_telemetry.watching else 1000)
+    park_view_live = (supervise_park_view and park_view.proc is not None
+                      and park_view.proc.exitcode is None and not park_view.shutting_down)
+    watch_park_view = park_view_live or (view_lease is not None and view_lease.deadline is not None)
+    sm.update(100 if park_telemetry.watching or watch_park_view else 1000)
     now_ns = time.monotonic_ns()
     now = now_ns / 1e9
+    # Check an active grant or an ordinary supervision tick that can start
+    # the child. The listener needs no duplicate subscribers.
+    supervise_due = sm.updated['deviceState'] or now - supervised_at >= 1.0
+    park_view_allowed = False
+    if supervise_park_view and (watch_park_view or supervise_due):
+      deadline = park_view_deadline(sm, now_ns) if park_view_configured() else None
+      if deadline is not None:
+        park_view_allowed = view_lease.publish(deadline)
+      if not park_view_allowed and view_lease.deadline is not None:
+        view_lease.revoke()
+    park_view_revoked = park_view_live and not park_view_allowed
+    if park_view_revoked:
+      # Signal before normal supervision, which can wait for other children.
+      # The viewer has no detached media processes. Its sockets die with it.
+      park_view.stop(block=False)
+      clear_camera_lease()
     was_park_telemetry = park_telemetry.active
     telemetry_only = park_telemetry.update(sm, params, now_ns)
     # Observe the parked lease faster than deviceState, while keeping regular
     # supervision and publication on the existing deviceState cadence.
-    if not sm.updated['deviceState'] and now - supervised_at < 1.0 and telemetry_only == was_park_telemetry:
+    if not supervise_due and telemetry_only == was_park_telemetry and not park_view_revoked:
       continue
     supervised_at = now
+    if park_view_allowed and not park_view_live:
+      # Revoke an earlier child's camera lease before admitting a replacement.
+      clear_camera_lease()
 
     started = sm['deviceState'].started
     device = sm['deviceState']
     parked_offroad = not started and (device.pv5ParkOffroad or device.pv5ParkWakePending)
-    requested_camera_lens = camera_lease_lens() if parked_offroad or telemetry_only else None
+    requested_camera_lens = (camera_lease_lens()
+                             if park_view_live and park_view_allowed and (parked_offroad or telemetry_only) else None)
     park_camera_lens = None
     if parked_offroad and requested_camera_lens is not None:
       if park_camera_admitted(device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns,
@@ -411,7 +450,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
                                               ('dmonitoringd',) if parked_offroad else (), park_camera_lens,
                                               retain_full_camera=retain_full_camera,
-                                              only_if_running=only_if_running)
+                                              only_if_running=only_if_running, park_view_allowed=park_view_allowed)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)

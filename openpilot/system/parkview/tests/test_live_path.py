@@ -32,7 +32,8 @@ def test_low_power_http_video_and_gear_exit(tmp_path, monkeypatch):
       now = time.monotonic_ns()
       return {"now_ns": now, "services": {"deviceState": {"valid": True, "log_mono_time": now,
               "data": NS(started=False, pv5ParkOffroad=parked, pv5ParkWakePending=not parked)}}}
-    viewer = server.Viewer(lambda: status.StatusReader(sample), lambda: camera.CameraReader(vipc_name=ipc_name))
+    viewer = server.Viewer(lambda: status.StatusReader(sample), lambda: camera.CameraReader(vipc_name=ipc_name),
+                           connection_allowed=lambda: True)  # Model the current manager grant while the source revokes Park.
     owner = config.OwnerStore(tmp_path / "owner")
     origin = "https://park.unit.ts.net:8443"
     with owner.locked():
@@ -184,22 +185,43 @@ def test_current_car_params_arrive_after_first_phone_poll(monkeypatch):
 
 
 def test_wait_for_private_address_on_startup(monkeypatch):
-  from contextlib import nullcontext
   import errno
 
-  options = {"bind": "192.168.1.21", "transport": "direct", "origin": "https://192.168.1.21:8443", "owner": ""}
-  monkeypatch.setattr(config, "OwnerStore", lambda: NS(root=server.Path("/test"), read=lambda: options))
-  monkeypatch.setattr(server.ssl, "SSLContext", lambda _: NS(load_cert_chain=lambda path: None))
-  monkeypatch.setattr(camera, "clear_camera_lease", lambda: None)
-  attempts, delays, serving = [], [], []
-  def create(address):
-    attempts.append(address)
-    if len(attempts) == 1:
-      raise OSError(errno.EADDRNOTAVAIL, "interface starting")
-    return nullcontext()
-  monkeypatch.setattr(server.socket, "create_server", create)
-  monkeypatch.setattr(server.time, "sleep", delays.append)
-  monkeypatch.setattr(server.web, "run_app", lambda app, **kwargs: serving.append(kwargs))
-  server.main()
-  assert attempts == [(options["bind"], config.PUBLIC_PORT)] * 2 and delays == [5]
-  assert len(serving) == 1 and serving[0]["ssl_context"] is not None
+  async def run():
+    options = {"bind": "192.168.1.21", "transport": "direct", "origin": "https://192.168.1.21:8443", "owner": ""}
+    store = NS(root=server.Path("/test"), read=lambda: options)
+    monkeypatch.setattr(server.ssl, "SSLContext", lambda _: NS(load_cert_chain=lambda path: None))
+    monkeypatch.setattr(camera, "clear_camera_lease", lambda: None)
+    attempts, delays = [], []
+    listening = asyncio.Event()
+    original_sleep = asyncio.sleep
+
+    class Site:
+      def __init__(self, _runner, bind, port, ssl_context):
+        assert ssl_context is not None
+        attempts.append((bind, port))
+
+      async def start(self):
+        if len(attempts) == 1:
+          raise OSError(errno.EADDRNOTAVAIL, "interface starting")
+        listening.set()
+
+      async def stop(self):
+        pass
+
+    async def sleep(delay):
+      delays.append(delay)
+      await original_sleep(0)
+
+    monkeypatch.setattr(server.web, "TCPSite", Site)
+    monkeypatch.setattr(server.asyncio, "sleep", sleep)
+    viewer = server.Viewer(connection_allowed=lambda: True)
+    task = asyncio.create_task(server.run_owner(store, viewer))
+    try:
+      await asyncio.wait_for(listening.wait(), timeout=2)
+      assert attempts == [(options["bind"], config.PUBLIC_PORT)] * 2 and delays == [5]
+    finally:
+      task.cancel()
+      await asyncio.gather(task, return_exceptions=True)
+
+  asyncio.run(run())

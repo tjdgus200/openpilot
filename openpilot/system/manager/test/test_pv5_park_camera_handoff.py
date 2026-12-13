@@ -22,9 +22,10 @@ class FakeSubMaster(dict):
     self.updated = {'deviceState': True}
     self.valid = {'deviceState': device_valid, 'carParams': True}
     self.logMonoTime = {'deviceState': NOW - (1 if device_fresh else 1_500_000_000)}
+    self.timeouts = []
 
-  def update(self, _timeout):
-    return None
+  def update(self, timeout):
+    self.timeouts.append(timeout)
 
 
 class FakeProcess:
@@ -51,7 +52,7 @@ class FakeProcess:
 def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, camerad_running=True,
                       blocked=False, device_valid=True, device_fresh=True, wake_pending=False,
                       camerad_shutting_down=False, camerad_exitcode=None, initial_cmdline=None,
-                      memory_percent=50):
+                      memory_percent=50, view_allowed=True, view_running=True, view_configured=True, view_blocked=False):
   started = stage in ('telemetry', 'normal')
   device = NS(started=started, pv5ParkOffroad=stage == 'deep', pv5ParkWakePending=wake_pending,
               thermalStatus=0, startedMonoTime=1, memoryUsagePercent=memory_percent)
@@ -62,13 +63,20 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
                        cmdline=initial_cmdline, shutting_down=camerad_shutting_down,
                        exitcode=camerad_exitcode)
   selfdrived = FakeProcess('selfdrived', running=selfdrived_running)
-  processes = {'camerad': camera, 'selfdrived': selfdrived}
-  telemetry = NS(active=stage == 'telemetry', watching=True,
+  viewer = FakeProcess('pv5_park_view', running=view_running)
+  processes = {'camerad': camera, 'selfdrived': selfdrived, viewer.name: viewer}
+  telemetry = NS(active=stage == 'telemetry', watching=stage == 'telemetry',
                  update=lambda *_args: stage == 'telemetry')
   supervisor_calls = []
+  clear_camera_lease = Mock()
+  view_lease = Mock(deadline=None)
+  view_lease.publish.side_effect = lambda deadline: setattr(view_lease, 'deadline', deadline) or True
 
   def fake_supervisor(_processes, _started, **kwargs):
     if 'extra_running' not in kwargs:
+      assert not _started
+      view_lease.revoke.assert_called_once_with()
+      view_lease.publish.assert_not_called()
       return []  # manager_thread's initial cold start
     supervisor_calls.append((_started, kwargs))
     blocked_camera = 'camerad' in kwargs['not_run']
@@ -77,8 +85,17 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
     retained = 'camerad' in kwargs.get('retain_running', ()) and live
     existing_ok = 'camerad' not in kwargs.get('only_if_running', ()) or live
     wanted = not blocked_camera and existing_ok and (_started or retained or 'camerad' in kwargs['extra_running'])
+    viewer_allowed = view_allowed and view_configured and not view_blocked
+    assert ('pv5_park_view' in kwargs['extra_running']) is viewer_allowed
+    revoked = view_running and not view_blocked and not viewer_allowed
+    assert viewer.stop_calls == ([False] if revoked else [])
+    if revoked or (viewer_allowed and not view_running):
+      clear_camera_lease.assert_called_once_with()
+    else:
+      clear_camera_lease.assert_not_called()
     raise StopSupervision((wanted, tuple(camera.cmdline), tuple(kwargs['not_run']),
-                           tuple(kwargs.get('retain_running', ())), tuple(kwargs['extra_running']),
+                           tuple(kwargs.get('retain_running', ())),
+                           tuple(name for name in kwargs['extra_running'] if name != 'pv5_park_view'),
                            tuple(kwargs.get('only_if_running', ()))))
 
   monkeypatch.setattr(manager, 'Params', lambda *_args: params)
@@ -89,17 +106,27 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
   monkeypatch.setattr(manager, 'ParkTelemetry', lambda: telemetry)
   monkeypatch.setattr(manager, 'XiaogeStartupGate', lambda: NS(update=lambda *_args: True))
   monkeypatch.setattr(manager, 'ensure_running', fake_supervisor)
+  monkeypatch.setattr(manager, 'park_view_configured', lambda: view_configured)
+  monkeypatch.setattr(manager, 'park_view_deadline', lambda *_args: (NOW + 1, NOW + 1) if view_allowed else None)
+  monkeypatch.setattr(manager, 'ParkViewAdmissionLease', lambda: view_lease)
   monkeypatch.setattr(manager, 'camera_lease_lens', lambda: lens)
+  monkeypatch.setattr(manager, 'clear_camera_lease', clear_camera_lease)
   monkeypatch.setattr(manager, 'time', NS(monotonic_ns=lambda: NOW))
   monkeypatch.setattr(manager, 'cloudlog', Mock())
   monkeypatch.setattr(manager, 'write_onroad_params', Mock())
   monkeypatch.setattr(manager, 'clear_ignition_on_params', Mock())
-  monkeypatch.setenv('BLOCK', 'camerad' if blocked else '')
+  monkeypatch.setenv('BLOCK', ','.join(name for name, is_blocked in (('camerad', blocked), (viewer.name, view_blocked))
+                                      if is_blocked))
   monkeypatch.delenv('NOBOARD', raising=False)
 
   with pytest.raises(StopSupervision) as stop:
     manager.manager_thread(NS(update=lambda *_args: False))
   assert len(supervisor_calls) == 1
+  assert sm.timeouts == [100 if stage == 'telemetry' or (view_running and not view_blocked) else 1000]
+  if view_allowed and view_configured and not view_blocked:
+    view_lease.publish.assert_called_once_with((NOW + 1, NOW + 1))
+  else:
+    view_lease.publish.assert_not_called()
   return stop.value.args[0]
 
 
@@ -304,3 +331,81 @@ def test_return_onroad_restores_normal_full_camera_profile(monkeypatch):
   assert wanted and cmdline == ('./camerad',)
   assert 'camerad' not in not_run
   assert extra == ()
+
+
+def test_old_camera_lease_cannot_keep_a_camera_running_without_view_admission(monkeypatch):
+  wanted, cmdline, not_run, _retain, extra, _only = run_manager_cycle(
+    monkeypatch, 'deep', 'wide', selfdrived_running=False, view_allowed=False)
+  assert not wanted and cmdline == ('./camerad',)
+  assert 'camerad' in not_run and extra == ()
+
+
+@pytest.mark.parametrize('view_configured,view_blocked', [(True, False), (False, False), (True, True)])
+def test_cold_viewer_admission_is_scoped_and_clears_old_lease(monkeypatch, view_configured, view_blocked):
+  wanted, cmdline, not_run, _retain, extra, _only = run_manager_cycle(
+    monkeypatch, 'deep', 'wide', selfdrived_running=False, view_running=False,
+    view_configured=view_configured, view_blocked=view_blocked)
+  assert not wanted and cmdline == ('./camerad',)
+  assert 'camerad' in not_run and extra == ()
+
+
+def test_shift_revokes_live_grant_without_waiting_for_device_state(monkeypatch):
+  device = NS(started=True, pv5ParkOffroad=False, pv5ParkWakePending=False)
+  sm = FakeSubMaster(device)
+  camera = FakeProcess('camerad', running=False)
+  viewer = FakeProcess('pv5_park_view', running=False)
+  camera.get_process_state_msg = viewer.get_process_state_msg = Mock()
+  events = []
+  view_lease = NS(deadline=(NOW + 1, NOW + 1))
+
+  def poll(timeout):
+    sm.timeouts.append(timeout)
+    sm.updated['deviceState'] = len(sm.timeouts) == 1
+
+  def publish(deadline):
+    view_lease.deadline = deadline
+    events.append('grant')
+    return True
+
+  def revoke():
+    view_lease.deadline = None
+    events.append('revoke')
+
+  def supervise(_processes, _started, **kwargs):
+    if 'extra_running' not in kwargs:
+      assert events == ['revoke']  # A stale grant is gone before cold supervision.
+      return []
+    if kwargs['extra_running'] == (viewer.name,):
+      assert view_lease.deadline is not None
+      assert viewer.proc is None
+      viewer.proc = NS(exitcode=None, is_alive=lambda: True)
+      return [viewer]
+    assert view_lease.deadline is None
+    assert viewer.stop_calls == [False]
+    assert events == ['revoke', 'grant', 'clear_camera', 'revoke', 'clear_camera']
+    raise StopSupervision
+
+  sm.update = poll
+  view_lease.publish = publish
+  view_lease.revoke = revoke
+  params = NS(get=lambda _key: 'test-dongle', get_bool=lambda _key: False, clear_all=Mock())
+  monkeypatch.setattr(manager, 'Params', lambda *_args: params)
+  monkeypatch.setattr(manager, 'messaging', NS(SubMaster=lambda *_args, **_kwargs: sm,
+                                               PubMaster=lambda *_args: NS(send=Mock()),
+                                               new_message=lambda *_args, **_kwargs: NS(managerState=NS())))
+  monkeypatch.setattr(manager, 'managed_processes', {camera.name: camera, viewer.name: viewer})
+  monkeypatch.setattr(manager, 'ParkTelemetry', lambda: NS(active=False, watching=False, update=lambda *_args: False))
+  monkeypatch.setattr(manager, 'XiaogeStartupGate', lambda: NS(update=lambda *_args: False))
+  monkeypatch.setattr(manager, 'ensure_running', supervise)
+  monkeypatch.setattr(manager, 'park_view_configured', lambda: True)
+  monkeypatch.setattr(manager, 'park_view_deadline', lambda *_args: (NOW + 300_000_000,) * 2 if sm.updated['deviceState'] else None)
+  monkeypatch.setattr(manager, 'ParkViewAdmissionLease', lambda: view_lease)
+  monkeypatch.setattr(manager, 'clear_camera_lease', lambda: events.append('clear_camera'))
+  monkeypatch.setattr(manager, 'time', NS(monotonic_ns=lambda: NOW + len(sm.timeouts) * 100_000_000))
+  monkeypatch.setattr(manager, 'cloudlog', Mock())
+  monkeypatch.setattr(manager, 'write_onroad_params', Mock())
+  monkeypatch.setenv('BLOCK', '')
+
+  with pytest.raises(StopSupervision):
+    manager.manager_thread(NS(update=lambda *_args: False))
+  assert sm.timeouts == [1000, 100]

@@ -6,6 +6,7 @@ import secrets
 import socket
 import ssl
 import stat
+from types import SimpleNamespace
 
 import aiohttp
 from aiohttp import web
@@ -102,7 +103,8 @@ class Source:
       reader = FakeAudioReader(self, mode)
       self.audio_readers.append(reader)
       return reader
-    return server.Viewer(lambda: self, lambda: self, self.renew, self.clear, lambda: self.now, audio_factory)
+    return server.Viewer(lambda: self, lambda: self, self.renew, self.clear, lambda: self.now, audio_factory,
+                         connection_allowed=lambda: self.parked)
 
 
 def test_pairing_and_api(tmp_path):
@@ -126,6 +128,10 @@ def test_pairing_and_api(tmp_path):
       assert source.status_count == source.leases == 0
       assert (await http.post("/api/pair", json={"key": key}, headers=identity)).status == 403
       assert (await http.post("/api/pair", json={"key": "x"}, headers=headers)).status == 401
+      source.parked = False
+      assert (await http.get("/", headers=identity)).status == 409
+      assert (await http.post("/api/pair", json={"key": key}, headers=headers)).status == 409
+      source.parked = True
       paired = await http.post("/api/pair", json={"key": key}, headers=headers)
       assert paired.status == 200
       ck = paired.cookies[server.COOKIE]
@@ -157,12 +163,70 @@ def test_pairing_and_api(tmp_path):
         assert (await http.post("/api/stop", json={"view": token}, headers=headers)).status == 204
         assert (await http.get("/api/frame", params={"view": token}, headers=headers)).status == 409
       source.parked = False
+      assert (await http.get("/api/status?details=1", headers=headers)).status == 409
       assert (await http.post("/api/view", headers=headers, json={"camera": "driver"})).status == 409
       with owner.locked():
         owner.rotate(owner.read())
       assert (await http.get("/api/status", headers=headers)).status == 401
     finally:
       await http.close()
+  asyncio.run(run())
+
+
+def test_owner_revoke_aborts_partial_request_without_opening_status_reader(monkeypatch):
+  async def run():
+    with socket.socket() as probe:
+      probe.bind(("127.0.0.1", 0))
+      port = probe.getsockname()[1]
+    monkeypatch.setattr(config, "PROXY_PORT", port)
+    monkeypatch.setattr(server.camera, "clear_camera_lease", lambda: None)
+    origin = "https://park.unit.ts.net:8443"
+    state = {"transport": "serve", "origin": origin, "owner": "owner"}
+    pair_attempts = []
+    store = SimpleNamespace(read=lambda: state, redeem=lambda *args: pair_attempts.append(args))
+    started = asyncio.Event()
+    original_json = web.Request.json
+
+    async def read_json(request, *args, **kwargs):
+      started.set()
+      return await original_json(request, *args, **kwargs)
+
+    def unexpected_status_reader():
+      pytest.fail("idle listener and pairing should not open a status subscription")
+
+    monkeypatch.setattr(web.Request, "json", read_json)
+    parked = True
+    viewer = server.Viewer(status_factory=unexpected_status_reader, connection_allowed=lambda: parked)
+    worker = asyncio.create_task(server.run_owner(store, viewer))
+    writer = None
+    try:
+      for _ in range(100):
+        try:
+          reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        except OSError:
+          await asyncio.sleep(0.02)
+        else:
+          break
+      assert writer is not None
+      request_head = [
+        "POST /api/pair HTTP/1.1", "Host: localhost", f"Origin: {origin}", "Tailscale-User-Login: owner",
+        "Content-Type: application/json", "Content-Length: 99", "", "{",
+      ]
+      writer.write("\r\n".join(request_head).encode("ascii"))
+      await writer.drain()
+      await asyncio.wait_for(started.wait(), 2)
+      parked = False
+      assert await asyncio.wait_for(reader.read(1), 2) == b""
+      await asyncio.wait_for(worker, 2)
+      assert not pair_attempts and viewer.status is None
+    finally:
+      if writer is not None:
+        writer.close()
+        await writer.wait_closed()
+      if not worker.done():
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
   asyncio.run(run())
 
 
@@ -301,7 +365,7 @@ def test_cancel_during_direct_audio_open_closes_created_input():
       release.wait(1)
       return reader
     viewer = server.Viewer(lambda: source, lambda: source, source.renew, source.clear,
-                           lambda: source.now, factory)
+                           lambda: source.now, factory, connection_allowed=lambda: source.parked)
     view = viewer.start("driver", "paired")
     pending = asyncio.create_task(viewer.audio(view, "paired"))
     assert await asyncio.wait_for(asyncio.to_thread(opened.wait), 1)
@@ -527,7 +591,8 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
 def test_hotspot_discovery_is_narrow_and_nonce_bound():
   async def run():
     loop = asyncio.get_running_loop()
-    protocol = server.HotspotDiscovery("b" * 32, ipaddress.ip_network("127.0.0.0/8"))
+    parked = False
+    protocol = server.HotspotDiscovery("b" * 32, ipaddress.ip_network("127.0.0.0/8"), parked=lambda: parked)
     transport, _ = await loop.create_datagram_endpoint(lambda: protocol, local_addr=("127.0.0.1", 0))
     received = loop.create_future()
     class Capture(asyncio.DatagramProtocol):
@@ -536,6 +601,10 @@ def test_hotspot_discovery_is_narrow_and_nonce_bound():
           received.set_result(data)
     capture, _ = await loop.create_datagram_endpoint(lambda: Capture(), local_addr=("127.0.0.1", 0))
     destination = ("127.0.0.1", transport.get_extra_info("sockname")[1])
+    capture.sendto(f"PV5-PARK/1 {'b' * 32} {'c' * 32}".encode(), destination)
+    await asyncio.sleep(0.03)
+    assert not received.done()
+    parked = True
     capture.sendto(f"PV5-PARK/1 {'d' * 32} {'c' * 32}".encode(), destination)
     await asyncio.sleep(0.03)
     assert not received.done()

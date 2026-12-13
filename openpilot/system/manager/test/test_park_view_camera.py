@@ -129,16 +129,14 @@ def test_manager_admission_requires_fresh_deep_park_without_wake_pending():
   assert not manager.park_camera_admitted(*args)
 
 
-def test_view_server_is_configuration_and_tici_gated(monkeypatch):
+def test_view_server_requires_explicit_manager_admission():
   from openpilot.system.hardware import TICI
   import openpilot.system.manager.process_config as process_config
   process = process_config.managed_processes["pv5_park_view"]
   assert process.enabled is TICI
-  monkeypatch.setattr(process_config, "park_view_configured", lambda: False)
+  assert process.sigkill  # the manager revokes sockets even if the child is busy
   assert not process.should_run(False, FakeParams(), car.CarParams.new_message())
-  monkeypatch.setattr(process_config, "park_view_configured", lambda: True)
-  assert process.should_run(False, FakeParams(), car.CarParams.new_message())
-  assert process.should_run(True, FakeParams(), car.CarParams.new_message())
+  assert not process.should_run(True, FakeParams(), car.CarParams.new_message())
 
 
 def test_real_visionipc_frame_to_jpeg(tmp_path, monkeypatch):

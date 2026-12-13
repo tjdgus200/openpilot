@@ -59,7 +59,8 @@ class SlowSource(Source):
 
   def make_viewer(self):
     return server.Viewer(status_factory=lambda: self, camera_factory=self.new_reader,
-                         renew=self.renew, clear=self.clear, clock=lambda: self.now)
+                         renew=self.renew, clear=self.clear, clock=lambda: self.now,
+                         connection_allowed=lambda: True)
 
   def new_reader(self):
     reader = BlockingReader(self, len(self.readers))
@@ -348,7 +349,7 @@ def test_inflight_request_is_revoked_on_gear_or_owner_change(owner_store, revoca
       if revocation == "gear":
         source.parked = False
         status = await asyncio.wait_for(http.get("/api/status", headers=headers), 1.0)
-        assert status.status == 200
+        assert status.status == 409
       else:
         with owner.locked():
           owner.rotate(owner.read())

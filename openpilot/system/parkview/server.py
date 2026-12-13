@@ -14,6 +14,7 @@ import time
 from aiohttp import web
 
 from openpilot.system.parkview import audio, camera, config
+from openpilot.system.parkview.admission import park_view_connection_allowed
 from openpilot.system.parkview.status import StatusReader
 
 STATIC = Path(__file__).with_name("static")
@@ -34,11 +35,13 @@ SECURITY = {
 # camera crash retry cooldown, so a wedged publisher cannot be kept awake by
 # repeated empty frame polls.
 DEEP_PARK_NO_FRAME_SECONDS = 12.0
+PARK_CHECK_SECONDS = 0.1
 
 
 class Viewer:
   def __init__(self, status_factory=StatusReader, camera_factory=camera.CameraReader, renew=camera.renew_camera_lease,
-               clear=camera.clear_camera_lease, clock=time.monotonic, audio_factory=audio.reader_for_mode):
+               clear=camera.clear_camera_lease, clock=time.monotonic, audio_factory=audio.reader_for_mode,
+               connection_allowed=None):
     self.status_factory, self.camera_factory = status_factory, camera_factory
     self.renew, self.clear, self.clock = renew, clear, clock
     self.audio_factory = audio_factory
@@ -55,12 +58,29 @@ class Viewer:
     self.detail_deadline = 0.
     self.detail_owner = None
     self.timer = None
+    self._connection_allowed = park_view_connection_allowed if connection_allowed is None else connection_allowed
+    self.park_lost = None
 
   def snapshot(self, details=False):
     if self.status is None:
       self.status = self.status_factory()
     self.last_status = self.clock()
     return self.status.snapshot(details=True) if details else self.status.snapshot()
+
+  def connection_allowed(self):
+    if self.park_lost is not None and self.park_lost.is_set():
+      return False
+    if self._connection_allowed():
+      return True
+    if self.park_lost is not None:
+      self.park_lost.set()
+    return False
+
+  def require_parked(self):
+    if not self.connection_allowed():
+      self.detail_owner = None
+      self.stop()
+      raise web.HTTPConflict()
 
   def stop(self):
     if self.view:
@@ -86,6 +106,8 @@ class Viewer:
 
   def close(self):
     self.stop()
+    self.detail_owner = None
+    self.detail_deadline = 0.
     if self.micd_audio_reader is not None:
       self.micd_audio_reader.close()
       self.micd_audio_reader = None
@@ -136,6 +158,7 @@ class Viewer:
 
   def start(self, lens, owner):
     self.stop()
+    self.require_parked()
     state = self.snapshot()
     if not state["parked"]:
       raise web.HTTPConflict()
@@ -157,6 +180,9 @@ class Viewer:
     if not self.view:
       return None
     if self.clock() >= self.expires:
+      self.stop()
+      return None
+    if not self.connection_allowed():
       self.stop()
       return None
     state = self.snapshot()
@@ -279,6 +305,10 @@ class Viewer:
     try:
       while self.status is not None:
         await asyncio.sleep(0.08 if self.detail_owner or self.audio_reader is not None else 0.35 if self.view else 0.8)
+        if not self.connection_allowed():
+          self.detail_owner = None
+          self.stop()
+          return
         if self.detail_owner:
           state = store.read()
           if (self.clock() >= self.detail_deadline or state.get("session") != self.detail_owner or
@@ -347,6 +377,9 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
         raise web.HTTPUnauthorized()
     if hotspot and request.path == "/api/pair":
       raise web.HTTPNotFound()
+    # Media handlers recheck Park before and after obtaining each sample.
+    if request.path not in ("/api/frame", "/api/audio"):
+      viewer.require_parked()
     request["state"] = state
     return await handler(request)
 
@@ -360,9 +393,10 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       obj = await req.json()
       if not isinstance(obj, dict):
         raise ValueError()
-      return obj
     except (ValueError, UnicodeError):
       raise web.HTTPBadRequest() from None
+    viewer.require_parked()
+    return obj
 
   async def pair(req):
     state = req["state"]
@@ -420,10 +454,14 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
   async def status(req):
     details = req.query.get("details") == "1"
     data = viewer.snapshot(details=details)
-    viewer.detail_owner = req["state"]["session"] if details and data["parked"] else None
-    viewer.detail_deadline = viewer.clock() + 3.5 if viewer.detail_owner else 0.
-    if viewer.view and not data["parked"]:
+    if not data["parked"]:
+      viewer.detail_owner = None
       viewer.stop()
+      raise web.HTTPConflict()
+    if details:
+      viewer.require_parked()
+    viewer.detail_owner = req["state"]["session"] if details else None
+    viewer.detail_deadline = viewer.clock() + 3.5 if viewer.detail_owner else 0.
     viewer.watch(store)
     return web.json_response(data)
 
@@ -532,8 +570,9 @@ def default_gateway(interface="wlan0", network=None):
 class HotspotDiscovery(asyncio.DatagramProtocol):
   REQUEST = re.compile(rb"PV5-PARK/1 ([0-9a-f]{32}) ([0-9a-f]{32})\Z")
 
-  def __init__(self, vehicle, network, clock=time.monotonic):
+  def __init__(self, vehicle, network, clock=time.monotonic, parked=None):
     self.vehicle, self.network, self.clock = vehicle, network, clock
+    self.parked = park_view_connection_allowed if parked is None else parked
     self.transport = None
     self.last_reply = {}
 
@@ -554,6 +593,8 @@ class HotspotDiscovery(asyncio.DatagramProtocol):
       return
     now = self.clock()
     if now - self.last_reply.get(str(source), -1e9) < 0.25:
+      return
+    if not self.parked():
       return
     if len(self.last_reply) >= 64 and str(source) not in self.last_reply:
       # Bound attacker-controlled per-source state.
@@ -595,10 +636,50 @@ def hotspot_offer(store, pair):
 
 async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
   store = store or config.HotspotStore()
+  if not store.read_pair():
+    return
+  viewer = viewer or Viewer()
+  await _run_parked(viewer, lambda: _serve_hotspot(store, viewer, interface, poll))
+
+
+async def _run_parked(viewer, serve):
+  try:
+    # Only the existing manager subscriptions can attest Park for networking.
+    if not viewer.connection_allowed():
+      return
+    viewer.park_lost = asyncio.Event()
+    lost = asyncio.create_task(viewer.park_lost.wait())
+    service = asyncio.create_task(serve())
+    try:
+      while not service.done():
+        done, _ = await asyncio.wait((service, lost), timeout=PARK_CHECK_SECONDS)
+        if done or not viewer.connection_allowed():
+          break
+    finally:
+      lost.cancel()
+      service.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await service
+  finally:
+    viewer.park_lost = None
+    await viewer._release_audio_wait()
+    viewer.close()
+
+
+async def _close_runner(runner):
+  # Graceful HTTP shutdown alone can retain a keepalive, a partial-body
+  # POST, or pending media writes after the Park witness has been lost.
+  if runner.server is not None:
+    for connection in runner.server.connections:
+      if connection.transport is not None:
+        connection.transport.abort()
+  await runner.cleanup()
+
+
+async def _serve_hotspot(store, viewer, interface, poll):
   pair = store.read_pair()
   if not pair:
     return
-  viewer = viewer or Viewer()
   camera.clear_camera_lease()
   runner = udp = tls = None
   bound = None
@@ -625,7 +706,7 @@ async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
       next_gateway = default_gateway(interface, network) if network is not None else None
       if address != bound or (address is not None and runner is None) or identity_changed:
         if runner is not None:
-          await runner.cleanup()
+          await _close_runner(runner)
           runner = None
         if udp is not None:
           udp.close()
@@ -634,18 +715,23 @@ async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
           viewer.stop()
         bound, gateway = address, next_gateway
         if address is not None:
+          if not viewer.connection_allowed():
+            return
           config.make_hotspot_certificate(store, address)
           tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           tls.minimum_version = ssl.TLSVersion.TLSv1_2
           tls.load_cert_chain(store.root / "hotspot-server.pem")
+          if not viewer.connection_allowed():
+            return
           runner = web.AppRunner(app_for(store, viewer, address, close_viewer=False,
-                                          hotspot_port=config.PUBLIC_PORT), access_log=None)
+                                          hotspot_port=config.PUBLIC_PORT), access_log=None,
+                                 handler_cancellation=True, shutdown_timeout=0.2)
           await runner.setup()
           site = web.TCPSite(runner, str(address), config.PUBLIC_PORT, ssl_context=tls)
           try:
             await site.start()
           except OSError as error:
-            await runner.cleanup()
+            await _close_runner(runner)
             runner = None
             if error.errno not in (errno.EADDRNOTAVAIL, errno.EADDRINUSE):
               raise
@@ -656,12 +742,16 @@ async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
           gateway = next_gateway
           last_beacon = 0.
       if runner is not None and udp is None and address is not None:
+        if not viewer.connection_allowed():
+          return
         try:
-          protocol = HotspotDiscovery(pair["vehicle"], network)
+          protocol = HotspotDiscovery(pair["vehicle"], network, parked=viewer.connection_allowed)
           udp = await open_hotspot_udp(loop, address, interface, protocol)
         except OSError:
           udp = None
       if runner is not None and udp is not None and gateway is not None and time.monotonic() - last_beacon >= 3.0:
+        if not viewer.connection_allowed():
+          return
         udp.sendto(f"PV5-PARK/1 HERE {pair['vehicle']} 8443".encode("ascii"), (str(gateway), 38449))
         offer = hotspot_offer(store, pair)
         if offer is not None:
@@ -676,17 +766,15 @@ async def run_hotspot(store=None, viewer=None, interface="wlan0", poll=1.0):
     if udp is not None:
       udp.close()
     if runner is not None:
-      await runner.cleanup()
-    viewer.close()
+      await _close_runner(runner)
 
 
-def main():
-  hotspot = config.HotspotStore()
-  hotspot.recover()
-  if hotspot.read_pair():
-    asyncio.run(run_hotspot(hotspot))
-    return
-  store = config.OwnerStore()
+async def run_owner(store, viewer=None):
+  viewer = viewer or Viewer()
+  await _run_parked(viewer, lambda: _serve_owner(store, viewer))
+
+
+async def _serve_owner(store, viewer):
   state = store.read()
   if not state:
     return
@@ -698,20 +786,38 @@ def main():
     tls.load_cert_chain(store.root / "server.pem")
     bind, port = state["bind"], config.PUBLIC_PORT
   camera.clear_camera_lease()
-  # A private Wi-Fi or VPN address may become available after manager starts.
-  while True:
-    try:
-      listener = socket.create_server((bind, port))
-      break
-    except OSError as error:
-      if error.errno not in (errno.EADDRNOTAVAIL, errno.EADDRINUSE):
-        raise
-      time.sleep(5)
-      current = store.read()
-      if any(current.get(key) != state.get(key) for key in ("transport", "origin", "bind", "owner")):
-        return
-  with listener:
-    web.run_app(app_for(store, Viewer()), sock=listener, ssl_context=tls, access_log=None, print=None)
+  runner = web.AppRunner(app_for(store, viewer, close_viewer=False), access_log=None,
+                        handler_cancellation=True, shutdown_timeout=0.2)
+  await runner.setup()
+  try:
+    # A private Wi-Fi or VPN address may become available after manager starts.
+    while viewer.connection_allowed():
+      site = web.TCPSite(runner, bind, port, ssl_context=tls)
+      try:
+        await site.start()
+      except OSError as error:
+        await site.stop()
+        if error.errno not in (errno.EADDRNOTAVAIL, errno.EADDRINUSE):
+          raise
+        await asyncio.sleep(5)
+        current = store.read()
+        if any(current.get(key) != state.get(key) for key in ("transport", "origin", "bind", "owner")):
+          return
+      else:
+        await asyncio.Future()
+  finally:
+    await _close_runner(runner)
+
+
+def main():
+  hotspot = config.HotspotStore()
+  hotspot.recover()
+  if hotspot.read_pair():
+    asyncio.run(run_hotspot(hotspot))
+    return
+  store = config.OwnerStore()
+  if store.read():
+    asyncio.run(run_owner(store))
 
 
 if __name__ == "__main__":
