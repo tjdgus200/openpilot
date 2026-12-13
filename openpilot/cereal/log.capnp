@@ -872,6 +872,7 @@ struct SelfdriveState {
   pv5OemLaneDepartureEpisode @19 :UInt64;  # First carState boot timestamp of an audible OEM LDW episode, or zero.
   pv5OemLdwBsdUntil @20 :UInt64;  # Monotonic expiry of validated concurrent OEM warnings, or zero.
   pv5LaneChangeChimeMonoTime @21 :UInt64;  # Latest PV5 turn/lane-change cue pulse, or zero when silent.
+  pv5LaneChangeCompleteMonoTime @22 :UInt64;  # Model completion timestamp while the PV5 notice is visible.
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;
@@ -1226,6 +1227,8 @@ struct ModelDataV2 {
     pv5LaneColorMonoTime @43 :UInt64; # Matching source camera SOF, BOOTTIME ns
     pv5LaneConfidenceLeft @44 :Float32;
     pv5LaneConfidenceRight @45 :Float32;
+    pv5AutoLaneChangeDoneMonoTime @46 :UInt64; # CLOCK_MONOTONIC ns, 0 when no fresh completion.
+    pv5AutoLaneChangeDoneDirection @47 :LaneChangeDirection; # Notification only.
 
 
     deprecated :group {

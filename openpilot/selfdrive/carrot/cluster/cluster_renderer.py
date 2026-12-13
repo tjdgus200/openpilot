@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from openpilot.common.hud_lane_change_complete import draw_lane_change_complete
 from openpilot.common.hud_scc_popup import draw_scc_info_popup
 import base64
 import math
@@ -5331,7 +5332,10 @@ class ClusterUiRenderer:
                     self._draw_text_with_stroke(reason, center, 350, reason_size,
                                                 WHITE, WHITE, 1, anchor="center", cache=True)
                 return
-            if draw_scc_info_popup(alert, rl.Rectangle(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT), self._draw_scc_popup_text):
+            viewport = rl.Rectangle(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT)
+            if draw_lane_change_complete(alert, viewport, self._draw_lane_change_complete_text):
+                return
+            if draw_scc_info_popup(alert, viewport, self._draw_scc_popup_text):
                 return
             panel_x = self._driving_panel_offset_design_x()
             panel_w = CAMERA_BACKGROUND_W
@@ -5388,6 +5392,11 @@ class ClusterUiRenderer:
                 )
         finally:
             rl.rl_pop_matrix()
+
+    def _draw_lane_change_complete_text(self, box, text, title):
+        text, size = self._fit_alert_text(text, box.height * (.86 if title else .80), box.width, 12.)
+        self._draw_text(text, box.x + box.width / 2, box.y + box.height / 2,
+                        size, WHITE, anchor="center")
 
     def _draw_scc_popup_text(self, box, text):
         text, size = self._fit_alert_text(text, box.height * .36, box.width * .92, 20.)
