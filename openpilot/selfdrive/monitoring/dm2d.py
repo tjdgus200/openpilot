@@ -20,6 +20,17 @@ INPUT_FRESHNESS_SECONDS = 0.25
 SESSION_DISABLED_PARAM = "DriverMonitoringSessionDisabled"
 
 
+def is_real_pv5(cp):
+  return (cp is not None and cp.brand == "hyundai" and cp.carFingerprint == "KIA_PV5" and
+          not getattr(cp, "notCar", True))
+
+
+def pv5_session_reenable_allowed(cp, setting_enabled, session_disabled, disable_pending, gear, stationary_pause):
+  """Only a real PV5 may use the physical CANCEL gesture to resume this session's DM."""
+  return (is_real_pv5(cp) and setting_enabled and (session_disabled or disable_pending) and
+          gear != car.CarState.GearShifter.park and not stationary_pause)
+
+
 def traffic_observations(radar):
   leads = [radar.leadOne, radar.leadTwo, radar.leadLeft, radar.leadRight]
   for name in ("leadsCenter", "leadsLeft", "leadsRight", "leadsLeft2", "leadsRight2", "leadsCutIn"):
@@ -228,8 +239,13 @@ def run_dm2(params, experimental, initial_car_params=None):
   allow_speed_buttons = False
   demo_mode = params.get_bool("IsDriverViewEnabled")
   rhd_saved = params.get_bool("IsRhdDetected")
-  monitoring_enabled = params.get_bool("DriverMonitoringEnabled") and not params.get_bool(SESSION_DISABLED_PARAM)
+  setting_enabled = params.get_bool("DriverMonitoringEnabled")
+  session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
+  monitoring_enabled = setting_enabled and not session_disabled
   disable_write_pending = False
+  enable_write_pending = False
+  enable_wait_for_disable_commit = False
+  current_car_params = initial_car_params
   last_fresh_car_state = -math.inf
   parked_previous = False
   deep_idle = False
@@ -281,18 +297,41 @@ def run_dm2(params, experimental, initial_car_params=None):
     if mode_now >= next_mode_check:
       dm.set_experimental(experimental_mode(params))
       next_mode_check = mode_now + 0.5
-    if disable_write_pending or rk.frame % 40 == 0:
+    if disable_write_pending or enable_write_pending or rk.frame % 40 == 0:
       setting_enabled = params.get_bool("DriverMonitoringEnabled")
       session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
       requested_enabled = setting_enabled and not session_disabled
       if disable_write_pending:
-        # Keep the local gate closed until the asynchronous session marker is
-        # observable, retrying at the ordinary two-second settings cadence.
+        # A completed disable write is the barrier before any pending resume clear.
         if session_disabled:
           disable_write_pending = False
         elif rk.frame % 40 == 0:
           params.put_bool_nonblocking(SESSION_DISABLED_PARAM, True)
         requested_enabled = False
+      if enable_write_pending:
+        # A persistent Web OFF setting always wins. A queued session-marker clear may finish, but
+        # this worker never creates or keeps a monitor active while the persistent switch is OFF.
+        if not setting_enabled:
+          enable_write_pending = False
+          enable_wait_for_disable_commit = False
+          requested_enabled = False
+        elif disable_write_pending:
+          # Let the pending True write finish first. Params writes use a FIFO queue; after observing
+          # True, this branch appends False and stops all further True retries.
+          requested_enabled = True
+        elif session_disabled:
+          if enable_wait_for_disable_commit:
+            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+            enable_wait_for_disable_commit = False
+          elif rk.frame % 40 == 0:
+            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+          # Resume promptly after the recognized physical gesture. Retry the marker clear in the
+          # background; the local monitor state is initialized once below, not on each retry.
+          requested_enabled = True
+        else:
+          enable_write_pending = False
+          enable_wait_for_disable_commit = False
+          requested_enabled = True
       if requested_enabled and not monitoring_enabled:
         dm = new_driver_monitor(params, experimental_mode(params))
         traffic, inputs = TrafficContext(), InteractionEdges()
@@ -307,12 +346,12 @@ def run_dm2(params, experimental, initial_car_params=None):
       demo_mode = params.get_bool("IsDriverViewEnabled")
       rhd_saved = params.get_bool("IsRhdDetected")
     if sm.updated['carParams']:
-      cp = sm['carParams']
-      covered = side_coverage(params, cp)
+      current_car_params = sm['carParams']
+      covered = side_coverage(params, current_car_params)
       # Stock-ACC speed button injection can be indistinguishable from driver
       # input after a gateway echo. Do not grant credit on that configuration.
-      allow_speed_buttons = cp.openpilotLongitudinalControl or params.get_int("SpeedFromPCM") == 0
-      new_filter_automatic_cancel = cancel_echo_filter_required(cp)
+      allow_speed_buttons = current_car_params.openpilotLongitudinalControl or params.get_int("SpeedFromPCM") == 0
+      new_filter_automatic_cancel = cancel_echo_filter_required(current_car_params)
       if new_filter_automatic_cancel != filter_automatic_cancel:
         automatic_cancel = AutomaticCancelFilter()
       filter_automatic_cancel = new_filter_automatic_cancel
@@ -321,6 +360,11 @@ def run_dm2(params, experimental, initial_car_params=None):
     valid = sm.all_checks(state_services) and cs.canValid
     if replay:
       valid = valid and replay_services_fresh(sm, state_services, now)
+    pv5_stationary_pause = (not monitoring_enabled and
+                            pv5_session_reenable_allowed(current_car_params, setting_enabled, session_disabled,
+                                                         disable_write_pending,
+                                                         cs.gearShifter, stationary_pause=False) and
+                            stationary_pause_eligible(sm, now, demo_mode))
     response = False
     record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel, last_deep_wake_ns)
     state_packets = messaging.drain_sock(input_sock, wait_for_one=False)
@@ -349,10 +393,35 @@ def run_dm2(params, experimental, initial_car_params=None):
         # The disable gesture is deliberately conservative: every received
         # non-CANCEL button event breaks consecutiveness, even where stock-ACC
         # speed-button echoes cannot be distinguished from physical input.
-        if monitoring_enabled and cancel_sequence.update(event_time, physical_buttons):
-          monitoring_enabled = False
-          disable_write_pending = True
-          params.put_bool_nonblocking(SESSION_DISABLED_PARAM, True)
+        if monitoring_enabled:
+          if cancel_sequence.update(event_time, physical_buttons):
+            monitoring_enabled = False
+            disable_write_pending = True
+            enable_write_pending = False
+            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, True)
+        elif (not enable_write_pending and pv5_session_reenable_allowed(
+            current_car_params, setting_enabled, session_disabled, disable_write_pending,
+            sample.gearShifter, pv5_stationary_pause)):
+          if cancel_sequence.update(event_time, physical_buttons):
+            # Re-read both gates at the gesture edge. If a disable write is pending, resume locally
+            # but wait for its True marker before enqueueing False so a late write cannot undo resume.
+            setting_enabled = params.get_bool("DriverMonitoringEnabled")
+            session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
+            if pv5_session_reenable_allowed(current_car_params, setting_enabled, session_disabled,
+                                            disable_write_pending,
+                                            sample.gearShifter, pv5_stationary_pause):
+              if disable_write_pending and session_disabled:
+                disable_write_pending = False
+              enable_write_pending = True
+              enable_wait_for_disable_commit = disable_write_pending and not session_disabled
+              if not enable_wait_for_disable_commit:
+                params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+            else:
+              cancel_sequence.reset_input_stream()
+        elif is_real_pv5(current_car_params):
+          # Do not carry a partial PV5 resume gesture through persistent OFF, P, or an existing
+          # stationary DM pause. Other vehicles retain their original disabled-state behavior.
+          cancel_sequence.reset_input_stream()
         response |= inputs.update(event_time, sample.gasPressed, sample.brakePressed, sample.steeringPressed, buttons)
       else:
         cancel_sequence.reset_input_stream()
