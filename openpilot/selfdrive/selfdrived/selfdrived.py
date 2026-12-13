@@ -249,14 +249,32 @@ class SelfdriveD:
     return loading or time.monotonic() < self.big_model_ready_t + 5.0
 
   def _parked_camera_stop_expected(self, CS) -> bool:
-    if self.parked_dashcam is None or not self.parked_dashcam.requested or not self.parked_dashcam_enabled:
+    if self.parked_dashcam is None or not self.parked_dashcam_enabled:
       return False
     sm = self.sm
+    requested = self.parked_dashcam.requested
+    if not requested and (not self.parked_telemetry_only_enabled or sm['deviceState'].started):
+      return False
+
     now = time.monotonic_ns()
     stamp = sm.logMonoTime['managerState']
-    return (sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS
-            and sm['managerState'].pv5ParkTelemetryOnly
-            and not self.enabled and not self.active and self.state_machine.state == State.disabled
+    if not (sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS):
+      return False
+    manager = sm['managerState']
+    if requested != manager.pv5ParkTelemetryOnly:
+      return False
+    if not requested:
+      # The Park request has cleared during offroad teardown. Only the outgoing
+      # supervisor cycle may still see the intentionally stopped road cameras.
+      if sm['deviceState'].pv5ParkWakePending or not pv5_parked_dashcam.offroad_park_requested(sm, now):
+        return False
+      worker = next((p for p in manager.processes if p.name == 'selfdrived'), None)
+      camera = next((p for p in manager.processes if p.name == 'camerad'), None)
+      if (worker is None or not worker.running or worker.shouldBeRunning
+          or camera is None or camera.shouldBeRunning or camera.exitCode != 0):
+        return False
+
+    return (not self.enabled and not self.active and self.state_machine.state == State.disabled
             and pv5_parked_dashcam.telemetry_stationary(CS)
             and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
             and pv5_parked_dashcam.fresh(sm.valid['carControl'], sm.logMonoTime['carControl'], now)

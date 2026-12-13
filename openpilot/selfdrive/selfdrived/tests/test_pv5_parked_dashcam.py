@@ -369,11 +369,13 @@ def test_camera_loss_is_expected_only_with_live_park_and_manager_approval():
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), ns)
   camera_stop_expected = ns[method.name]
 
-  sm = UserDict(carControl=control(), managerState=NS(pv5ParkTelemetryOnly=True))
+  sm = UserDict(carControl=control(), managerState=NS(pv5ParkTelemetryOnly=True, processes=[]),
+                deviceState=NS(started=False, pv5ParkOffroad=False, pv5ParkWakePending=False))
   sm.valid = dict.fromkeys(sm, True)
   sm.logMonoTime = dict.fromkeys(sm, now)
   ss = NS(sm=sm, enabled=False, active=False, state_machine=NS(state='disabled'),
-          parked_dashcam=NS(requested=True), parked_dashcam_enabled=True, car_state_valid=True, car_state_mono_time=now)
+          parked_dashcam=NS(requested=True), parked_dashcam_enabled=True, parked_telemetry_only_enabled=True,
+          car_state_valid=True, car_state_mono_time=now)
   assert camera_stop_expected(ss, state())
   assert not camera_stop_expected(ss, state(gearShifter='drive'))
   assert not camera_stop_expected(ss, state(vEgoRaw=0.01))
@@ -385,6 +387,70 @@ def test_camera_loss_is_expected_only_with_live_park_and_manager_approval():
   sm.logMonoTime['managerState'] = now
   sm['managerState'].pv5ParkTelemetryOnly = False
   assert not camera_stop_expected(ss, state())
+
+
+def test_camera_loss_expected_during_confirmed_deep_park_camera_reap_only():
+  import ast
+  from collections import UserDict
+  from pathlib import Path
+
+  path = Path(__file__).resolve().parents[1] / 'selfdrived.py'
+  tree = ast.parse(path.read_text())
+  method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_parked_camera_stop_expected')
+  now = 30*TICK
+  ns = dict(time=NS(monotonic_ns=lambda: now), pv5_parked_dashcam=park, State=NS(disabled='disabled'))
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), ns)
+  expected = ns[method.name]
+
+  proc = lambda name, running, desired, exit_code=0: NS(name=name, running=running, shouldBeRunning=desired, exitCode=exit_code)
+  sm = UserDict(carControl=control(), managerState=NS(pv5ParkTelemetryOnly=False, processes=[
+                  proc('selfdrived', True, False), proc('camerad', False, False)]),
+                deviceState=NS(started=False, pv5ParkOffroad=True, pv5ParkWakePending=False))
+  sm.valid = dict.fromkeys(sm, True)
+  sm.logMonoTime = dict.fromkeys(sm, now)
+  ss = NS(sm=sm, enabled=False, active=False, state_machine=NS(state='disabled'),
+          parked_dashcam=NS(requested=False), parked_dashcam_enabled=True, parked_telemetry_only_enabled=True,
+          car_state_valid=True, car_state_mono_time=now)
+  assert expected(ss, state())  # camera has cleanly exited after manager stop request
+
+  sm['managerState'].processes = [proc('selfdrived', True, False)]
+  assert not expected(ss, state())  # missing camerad state is unknown, not a clean stop
+  sm['managerState'].processes = [proc('camerad', False, False)]
+  assert not expected(ss, state())  # selfdrived must positively attest the outgoing session
+  sm['managerState'].processes = [proc('selfdrived', True, False), proc('camerad', False, False)]
+  sm.logMonoTime['managerState'] = now - park.MANAGER_LEASE_NS
+  assert not expected(ss, state())
+  sm.logMonoTime['managerState'] = now
+
+  for device_change in (dict(started=True), dict(pv5ParkOffroad=False), dict(pv5ParkWakePending=True)):
+    sm['deviceState'] = NS(**(dict(started=False, pv5ParkOffroad=True, pv5ParkWakePending=False) | device_change))
+    assert not expected(ss, state())
+  sm['deviceState'] = NS(started=False, pv5ParkOffroad=True, pv5ParkWakePending=False)
+  sm.valid['deviceState'] = False
+  assert not expected(ss, state())
+  sm.valid['deviceState'] = True
+  sm.logMonoTime['deviceState'] = now - park.OFFROAD_PARK_LEASE_NS
+  assert not expected(ss, state())
+  sm.logMonoTime['deviceState'] = now
+  ss.parked_telemetry_only_enabled = False
+  assert not expected(ss, state())
+  ss.parked_telemetry_only_enabled = True
+
+  sm['managerState'].processes = [proc('selfdrived', True, True), proc('camerad', False, False)]
+  assert not expected(ss, state())
+  sm['managerState'].processes = [proc('selfdrived', True, False), proc('camerad', False, True)]
+  assert not expected(ss, state())
+  sm['managerState'].processes = [proc('selfdrived', True, False), proc('camerad', False, False, 1)]
+  assert not expected(ss, state())
+  sm['managerState'].processes = [proc('selfdrived', True, False), proc('camerad', False, False)]
+  sm['managerState'].pv5ParkTelemetryOnly = True
+  assert not expected(ss, state())
+  sm['managerState'].pv5ParkTelemetryOnly = False
+
+  assert not expected(ss, state(gearShifter='drive'))
+  assert not expected(ss, state(vEgoRaw=.01))
+  sm['carControl'].longActive = True
+  assert not expected(ss, state())
 
 
 def test_park_ignores_sustained_motion_signals_on_entry_and_hold():
