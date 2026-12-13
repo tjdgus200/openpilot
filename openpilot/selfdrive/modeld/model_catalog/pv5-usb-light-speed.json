@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-lcd-light-speed-20261213-4a77f2e7-84e400",
-  "source_commit": "4a77f2e70652205f8b51648677a3809d3d82bb50",
+  "profile": "jetson-pv5-hud-nav-light-speed-20261214-2db97869-7fadf3",
+  "source_commit": "2db97869fdd2495e7cd99654c369c9077a89b559",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-lcd-light-speed-20261213-4a77f2e7-84e400/host.tar.gz",
-    "size": 70397040,
-    "sha256": "84e400e9627cc62a2477e77fce46b53303c0780a1ab9bb4d975ba0b0cea3f2cc"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-nav-light-speed-20261214-2db97869-7fadf3/host.tar.gz",
+    "size": 70402313,
+    "sha256": "7fadf34e178cd687abe68d17cdea76088bb353d04f6478141ccd97877b5a6d87"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
