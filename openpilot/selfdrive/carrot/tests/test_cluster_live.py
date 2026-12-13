@@ -19,6 +19,7 @@ from cluster_live import (
 )
 import cluster_live
 from cluster_models import ClusterAlert
+from cluster_models import RadarPoint
 
 
 @pytest.mark.parametrize('gear,shown,condition,expected', [
@@ -78,6 +79,49 @@ def test_live_lane_probabilities_require_fresh_onroad_model(onroad, fresh, monke
     decorated = source._with_live_hud_state(replace(standby_state(), left_lane_probability=1., right_lane_probability=1.))
     assert decorated.left_lane_probability == (.95 if onroad and fresh else None)
     assert decorated.right_lane_probability == (.82 if onroad and fresh else None)
+
+
+def test_live_source_applies_traffic_projection_and_clears_front_layer_when_unknown(monkeypatch):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "battery"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  source._live_cluster_alert = lambda *_args: None
+  source._vehicle_navi_turn = lambda _now: None
+  messages = {
+    "deviceState": SimpleNamespace(started=True),
+    "carParams": SimpleNamespace(carFingerprint="KIA_PV5", notCar=False),
+    "carState": SimpleNamespace(canValid=True, canTimeout=False, gearShifter="drive", vEgo=0.0),
+    "modelV2": SimpleNamespace(laneLineProbs=[1.0, .9, .9, 1.0]),
+    "liveTracks": SimpleNamespace(),
+  }
+  source._service_data = messages.get
+  source._service_alive = lambda service: service == "deviceState"
+  source._service_valid = lambda service: service in messages
+  source._service_is_fresh = lambda service, *_args: service in messages
+  source._service_source_stamp = lambda service: {"modelV2": 100, "liveTracks": 110}.get(service, 0)
+  source._service_receive_time = lambda _service: None
+  source._service_updated = lambda _service: False
+  source.sm = SimpleNamespace(steering_warning=0, source_monotonic_offset_ns=0)
+  front = RadarPoint("T34", 24.0, 1.0, "liveTracks", front_track_id=34, radar_track_id=34)
+  corner = RadarPoint("CR235_01", 20.0, -2.0, "cornerRadar", radar_track_id=235)
+  input_state = replace(standby_state(), radar_points=(front, corner))
+  calls = []
+  monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_args: ())
+  monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_args: None)
+  monkeypatch.setattr(cluster_live, "lane_line_probabilities", lambda *_args: (None, None))
+  monkeypatch.setattr(cluster_live, "pv5_nav_advisory", lambda *_args, **_kwargs: None)
+  monkeypatch.setattr(cluster_live.HudLaneTrafficCache, "project", lambda self, *args, **kwargs: (
+    calls.append((args, kwargs)) or SimpleNamespace(status="unknown", tracks=())))
+
+  result = source._with_live_hud_state(input_state)
+
+  assert result.is_real_pv5
+  assert result.radar_points == (corner,)
+  assert calls and calls[0][1]["model_event_ns"] == 100
+  assert calls[0][1]["tracks_event_ns"] == 110
+  assert calls[0][1]["suppress_outside_road"] is True
 
 
 @pytest.mark.parametrize(

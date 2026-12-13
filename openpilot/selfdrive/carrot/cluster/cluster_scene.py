@@ -2462,6 +2462,11 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
         return False
     if abs(point.lateral_m) > lane_width_m * RADAR_VEHICLE_MAX_LATERAL_LANES:
         return False
+    if state.is_real_pv5 and point.lane_relation is not None:
+        # The perspective classifier can only promote a uniquely measured
+        # front track when current lane geometry qualifies. Unknown remains a
+        # point marker and never inherits motion-based promotion heuristics.
+        return point.lane_relation in ("ego", "left_adjacent", "right_adjacent")
     pv5_corner = state.is_real_pv5 and radar_point_is_raw_corner(point)
     if pv5_corner and (point.followed or point.cut_in_stage or point.traffic_caution):
         return True
@@ -2536,6 +2541,50 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
     if radar_point_is_moving_raw_vehicle(point, state, lane_width_m):
         return True
     return False
+
+
+def apply_traffic_projection(state: ClusterUiState, projection) -> ClusterUiState:
+    """Apply fresh PV5 front-track lane relations to the existing radar layer.
+
+    Raw front points are replaced as one display layer on every update. This
+    intentionally clears them when projection is invalid/expired, while
+    preserving native corner radar and semantic detections (L1/L2/cutin/BSD).
+    Existing RadarPoint records supply kinematics and source identity.
+    """
+    if not state.is_real_pv5:
+        return state
+
+    projected = {}
+    if getattr(projection, "status", None) == "projected":
+        for track in getattr(projection, "tracks", ()):
+            track_id = getattr(track, "track_id", None)
+            relation = getattr(track, "lane_relation", "unknown")
+            forward = getattr(track, "forward_m", None)
+            lateral = getattr(track, "lateral_m", None)
+            if (type(track_id) is int and track_id >= 0 and relation in
+                    ("ego", "left_adjacent", "right_adjacent", "unknown", "outside_road")
+                    and isinstance(forward, (int, float)) and math.isfinite(forward)
+                    and isinstance(lateral, (int, float)) and math.isfinite(lateral)):
+                projected[track_id] = (float(forward), float(lateral), relation)
+
+    updated_points = []
+    for point in state.radar_points:
+        if point.unmeasured_front_radar:
+            continue
+        # front_track_id is assigned only to measured frontRadar sources by
+        # the native liveTracks decoder; corner and reconstructed legacy data
+        # keep their existing path.
+        if point.source == "liveTracks" and point.front_track_id is not None:
+            item = projected.get(point.front_track_id)
+            if item is None:
+                continue
+            forward, lateral, relation = item
+            updated_points.append(replace(point, longitudinal_m=forward, lateral_m=lateral, lane_relation=relation))
+        else:
+            updated_points.append(point)
+    if tuple(updated_points) == state.radar_points and state.traffic_projection_active:
+        return state
+    return replace(state, radar_points=tuple(updated_points), traffic_projection_active=True)
 
 
 def radar_point_is_confirmed_vehicle_source(point: RadarPoint) -> bool:
@@ -3789,6 +3838,7 @@ SCENE_STATE_FIELDS = (
     "detected_vehicles",
     "hud_track_vehicles",
     "is_real_pv5",
+    "traffic_projection_active",
     "hud_model_leads",
     "radar_points",
     "radar_display_mode",
@@ -4097,6 +4147,21 @@ def build_cluster_scene(
     radar_associations: HudRadarAssociations | None = None,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
+    if state.is_real_pv5 and state.traffic_projection_active and labeled_front_points:
+        # HUD role labels are a fallback source for front points hidden by a
+        # native VehicleBox. Require the same fresh point to remain in the
+        # current PV5 projection, while retaining points owned by a semantic
+        # lead detection. This prevents the label cache from reviving an
+        # expired/invalid raw front track after apply_traffic_projection.
+        current_points = {
+            point.front_track_id: point for point in state.radar_points
+            if point.source == "liveTracks" and point.front_track_id is not None
+        }
+        labeled_front_points = tuple(
+            replace(current_points[point.front_track_id], label=point.label)
+            for point in labeled_front_points
+            if point.front_track_id is not None and point.front_track_id in current_points
+        )
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
     longitudinal_scale = longitudinal_render_distance_scale(state)
     show_track_roles = show_track_roles or show_road_surface

@@ -558,6 +558,60 @@ def _cluster_state(**changes) -> ClusterUiState:
   return replace(state, **changes)
 
 
+@pytest.mark.parametrize("relation, expected_vehicle", [
+  ("ego", True), ("left_adjacent", True), ("right_adjacent", True),
+  ("unknown", False), ("outside_road", False),
+])
+def test_pv5_projected_front_track_uses_native_vehicle_candidate_gate(relation, expected_vehicle):
+  point = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34,
+                     radar_track_id=34, relative_speed_mps=-2.0, lateral_speed_mps=0.3,
+                     lane_relation=relation)
+  state = _cluster_state(is_real_pv5=True)
+  assert cluster_scene.radar_point_is_vehicle_candidate(point, state, 3.6) is expected_vehicle
+
+
+def test_traffic_projection_replaces_only_fresh_front_layer_and_keeps_native_semantics():
+  front = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34,
+                     radar_track_id=34, relative_speed_mps=-2.0, lateral_speed_mps=0.3,
+                     absolute_speed_kph=75.0)
+  corner = RadarPoint("CR235_01", 28.0, -2.2, "cornerRadar", radar_track_id=235)
+  lead = DetectedVehicle("L1", 22.0, 0.1, source="radarState", primary=True, front_track_id=34)
+  state = _cluster_state(is_real_pv5=True, radar_points=(front, corner), detected_vehicles=(lead,))
+  projection = SimpleNamespace(status="projected", tracks=(SimpleNamespace(
+    track_id=34, forward_m=24.5, lateral_m=2.2, lane_relation="right_adjacent"),))
+
+  updated = cluster_scene.apply_traffic_projection(state, projection)
+  assert len(updated.radar_points) == 2
+  projected, kept_corner = updated.radar_points
+  assert (projected.longitudinal_m, projected.lateral_m, projected.lane_relation) == (24.5, 2.2, "right_adjacent")
+  assert (projected.relative_speed_mps, projected.lateral_speed_mps, projected.source) == (-2.0, 0.3, "liveTracks")
+  assert kept_corner == corner
+  assert updated.detected_vehicles == (lead,)
+
+  expired = cluster_scene.apply_traffic_projection(updated, SimpleNamespace(status="unknown", tracks=()))
+  assert expired.radar_points == (corner,)
+  assert expired.detected_vehicles == (lead,)
+
+
+def test_pv5_projection_clears_only_explicit_unmeasured_front_radar_points():
+  unmeasured_front = RadarPoint("T34", 24.0, 1.0, "liveTracks", radar_track_id=34,
+                                unmeasured_front_radar=True)
+  unmeasured_scc = RadarPoint("T35", 25.0, 0.5, "liveTracks", radar_track_id=35)
+  unmeasured_corner = RadarPoint("CR235_01", 26.0, -2.0, "cornerRadar", radar_track_id=235)
+  state = _cluster_state(is_real_pv5=True, radar_points=(unmeasured_front, unmeasured_scc, unmeasured_corner))
+
+  updated = cluster_scene.apply_traffic_projection(state, SimpleNamespace(status="unknown", tracks=()))
+
+  assert updated.radar_points == (unmeasured_scc, unmeasured_corner)
+
+
+def test_traffic_projection_is_real_pv5_only():
+  front = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34)
+  state = _cluster_state(is_real_pv5=False, radar_points=(front,))
+  projection = SimpleNamespace(status="projected", tracks=())
+  assert cluster_scene.apply_traffic_projection(state, projection) is state
+
+
 def _max_scene_forward_m(strips) -> float:
   return max(
     point.y
@@ -750,6 +804,20 @@ def test_classified_front_points_use_exact_scene_anchors_and_cache():
 
   renderer.hud_labeled_radar_points = ()
   assert renderer._scene_for_state(state, True, LIGHT_CLUSTER_THEME) == base
+
+
+def test_pv5_expired_front_point_cannot_be_revived_by_labeled_fallback():
+  renderer = ClusterUiRenderer()
+  front = RadarPoint("T34", 27.0, 2.0, "liveTracks", front_track_id=34)
+  corner = RadarPoint("CR235_01", 27.0, -1.8, "cornerRadar", radar_track_id=235)
+  stale_state = cluster_scene.apply_traffic_projection(
+    _cluster_state(is_real_pv5=True, radar_points=(front, corner)), SimpleNamespace(status="unknown", tracks=()),
+  )
+  renderer.hud_labeled_radar_points = (front,)
+
+  scene = renderer._scene_for_state(stale_state, True, LIGHT_CLUSTER_THEME)
+
+  assert all(point.front_track_id != 34 for point in scene.radar_points)
 
 
 def test_geometry_merge_keeps_front_id_only_on_the_original_anchor():

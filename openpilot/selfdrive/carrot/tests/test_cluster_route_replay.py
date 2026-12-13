@@ -10,6 +10,7 @@ sys.path.insert(0, str(CLUSTER_DIR))
 from cluster_live import OpenpilotLiveSource
 from cluster_models import ClusterAlert, ModelPathPoint
 from cluster_route_replay import (
+  CORNER_OBJECT_TRACK_ID_OFFSET,
   ROUTE_SCHEMA_CACHE_ENV,
   RawCornerObject,
   RouteLogParser,
@@ -19,10 +20,32 @@ from cluster_route_replay import (
   car_state_corner_detections,
   corner_track_label,
   frame_to_state,
+  live_track_to_radar_point,
   model_lead_detections_from_model_v2,
   prepare_schema_copy,
   route_video_path_for_stream,
 )
+
+
+def test_live_track_decoder_marks_only_unmeasured_front_radar_provenance():
+  front = live_track_to_radar_point(SimpleNamespace(
+    dRel=24.0, yRel=1.0, trackId=34, radarSource="frontRadar", measured=False,
+  ), 0, 60.0)
+  scc = live_track_to_radar_point(SimpleNamespace(
+    dRel=25.0, yRel=0.5, trackId=35, radarSource="scc", measured=False,
+  ), 1, 60.0)
+  corner = live_track_to_radar_point(SimpleNamespace(
+    dRel=26.0, yRel=-2.0, trackId=235, radarSource="corner235", measured=False,
+  ), 2, 60.0)
+  legacy_corner = live_track_to_radar_point(SimpleNamespace(
+    dRel=27.0, yRel=-2.0, trackId=CORNER_OBJECT_TRACK_ID_OFFSET, radarSource="frontRadar", measured=False,
+  ), 3, 60.0, allow_legacy_corner_ids=True)
+
+  assert front is not None and front.unmeasured_front_radar
+  assert scc is not None and not scc.unmeasured_front_radar
+  assert corner is not None and not corner.unmeasured_front_radar
+  assert legacy_corner is not None and legacy_corner.source == "cornerRadar"
+  assert not legacy_corner.unmeasured_front_radar
 
 
 def test_schema_copy_honors_process_private_cache_directory(

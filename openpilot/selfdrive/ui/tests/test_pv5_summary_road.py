@@ -291,3 +291,55 @@ def test_hud_road_reuses_projection_on_equal_input(scene):
   assert view._draw_strips is initial_strips
   view._sample(rl.Rectangle(rect.x, rect.y, rect.width / 2, rect.height), ui, 10.)
   assert view._draw_strips is not initial_strips
+
+
+def test_real_pv5_projects_front_with_corner_and_keeps_native_lead(scene):
+  _, _, ui = scene
+  ui.CP = SimpleNamespace(notCar=False, carFingerprint='KIA_PV5')
+  sm = ui.sm
+  model, tracks = sm['modelV2'], sm['liveTracks']
+  model.timestampEof = tracks.pv5FrontScanMonoTime = sm.logMonoTime['liveTracks']
+  model.laneLineStds = [.1] * 4
+  model.laneLineProbs = [.9] * 4
+  model.roadEdgeStds = [1., 1.]
+  model.init('roadEdges', 2)
+  tracks.points = [
+    {'trackId': 32, 'dRel': 13., 'yRel': -3., 'radarSource': 'frontRadar', 'measured': True},
+    {'trackId': 33, 'dRel': 14., 'yRel': 1.8, 'radarSource': 'frontRadar', 'measured': True},
+    {'trackId': 70, 'dRel': 2., 'yRel': -2., 'radarSource': 'corner235', 'measured': True},
+  ]
+  state, _, follow = hud._scene_input(ui, 10.)
+  assert state.is_real_pv5 and follow == 'L1'
+  front = {p.front_track_id: p for p in state.radar_points if p.front_track_id is not None}
+  assert front[32].lane_relation == 'right_adjacent' and front[32].lateral_m == 3.
+  assert front[33].lane_relation == 'unknown'
+  assert any(p.source == 'cornerRadar' for p in state.radar_points)
+  scene_objects = hud.build_cluster_scene(state)
+  assert any(v.front_track_id == 32 and v.lateral_m == 3. for v in scene_objects.vehicles)
+  assert any(p.front_track_id == 33 for p in scene_objects.radar_points)
+  assert all(v.front_track_id != 33 for v in scene_objects.vehicles)
+  tracks.pv5FrontScanMonoTime -= 201_000_000
+  state, _, follow = hud._scene_input(ui, 10.)
+  assert [p.source for p in state.radar_points] == ['cornerRadar'] and follow == 'L1'
+
+
+@pytest.mark.parametrize('width', (480, 960, 1920))
+def test_real_pv5_ego_body_uses_native_faces_inside_tile(scene, monkeypatch, width):
+  _, _, ui = scene
+  ui.CP = SimpleNamespace(notCar=False, carFingerprint='KIA_PV5')
+  view = hud.Pv5HudRoadView()
+  rect = rl.Rectangle(20, 10, width, 480)
+  ego = []
+  original = view._add_vehicle
+  def capture(project, vehicle):
+    bounds = original(project, vehicle)
+    if not vehicle.source and not vehicle.label:
+      ego.append(bounds)
+    return bounds
+  monkeypatch.setattr(view, '_add_vehicle', capture)
+  view._sample(rect, ui, 10.)
+  assert len(ego) == 1
+  box = ego[0]
+  assert 0 < box.width < rect.width and 0 < box.height < rect.height
+  assert rect.x < box.x < box.x + box.width < rect.x + rect.width
+  assert rect.y + rect.height * .5 < box.y < box.y + box.height < rect.y + rect.height

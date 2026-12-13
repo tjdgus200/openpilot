@@ -341,6 +341,12 @@ class RadarPoint:
     followed: bool = False
     cut_in_stage: str = ""
     traffic_caution: str = ""
+    # PV5-only, display-time lane relation from measured front radar plus a
+    # fresh model frame. None retains the established legacy classification.
+    lane_relation: str | None = None
+    # True only for an unmeasured frontRadar liveTracks point. This provenance
+    # lets PV5 projection mode clear it without touching SCC or corner returns.
+    unmeasured_front_radar: bool = False
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3
@@ -563,6 +569,7 @@ class ClusterUiState:
     hud_track_vehicles: tuple[DetectedVehicle, ...] | None = None
     hud_model_leads: tuple[DetectedVehicle, ...] | None = None
     is_real_pv5: bool = False
+    traffic_projection_active: bool = False
     lead_braking: bool = False
     lead_braking_distance_m: float | None = None
     lead_braking_lateral_m: float | None = None

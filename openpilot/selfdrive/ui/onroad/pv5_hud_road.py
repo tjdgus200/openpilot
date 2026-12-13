@@ -8,6 +8,7 @@ import sys
 import pyray as rl
 
 from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
+from openpilot.common.pv5_hud_lane_traffic import HudLaneTrafficCache, project_hud_lane_traffic
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import fresh_sample
 from openpilot.selfdrive.ui.onroad.pv5_summary_road import _radar_ok, _road_caption
@@ -28,7 +29,7 @@ try:
     car_state_corner_detections, front_lead_label_track_id, live_track_to_radar_point, model_lead_detections_from_model_v2,
     model_line_points, model_path_points_from_model_v2, road_edge_confidence_from_std, safe_optional_float,
   )
-  from cluster_scene import PATH_BODY_LAYER_M, RADAR_STATIC_OBJECT_SPEED_KPH, Vec3, VehicleBox, build_cluster_scene
+  from cluster_scene import PATH_BODY_LAYER_M, RADAR_STATIC_OBJECT_SPEED_KPH, Vec3, VehicleBox, apply_traffic_projection, build_cluster_scene
 finally:
   sys.path.pop(0)
 
@@ -199,7 +200,7 @@ def _cut_in_vehicles(radar, radar_ns, tracks_ns, now_ns, measured):
   return candidates
 
 
-def _radar_inputs(sample, stamps, now_ns, speed_kph, history, valid_car):
+def _radar_inputs(sample, stamps, now_ns, speed_kph, history, valid_car, tracks, show_front):
   leads = []
   radar = sample('radarState', .35)
   radar_ok = radar is not None and _radar_ok(radar.radarErrors)
@@ -215,7 +216,6 @@ def _radar_inputs(sample, stamps, now_ns, speed_kph, history, valid_car):
 
   points = []
   measured = {}
-  tracks = sample('liveTracks', .2)
   if tracks is not None and _radar_ok(tracks.errors):
     tracks_ns = stamps['liveTracks']
     fresh_measurements = radar_ok and 0 <= now_ns - tracks_ns <= CUT_IN_MAX_AGE_NS
@@ -236,7 +236,10 @@ def _radar_inputs(sample, stamps, now_ns, speed_kph, history, valid_car):
   vehicle_ids = {vehicle.radar_track_id for vehicle in vehicles if vehicle.radar_track_id is not None}
   # Keep the HUD's corner stream precedence before removing duplicate identities.
   corner_points = [item for item in points if item[0].source == 'cornerRadar']
-  display_points = tuple(point for point, track_id in (corner_points or points) if track_id not in vehicle_ids)
+  selected = corner_points or points
+  if show_front and corner_points:
+    selected = [item for item in points if item[0].source == 'cornerRadar' or item[0].front_track_id is not None]
+  display_points = tuple(point for point, track_id in selected if track_id not in vehicle_ids)
   return vehicles, display_points, follow_label
 
 
@@ -251,7 +254,7 @@ def _early_bsd_sides(ui, now):
   return bool(left), bool(right)
 
 
-def _scene_input(ui, now, radar_history=None, early=(False, False)):
+def _scene_input(ui, now, radar_history=None, early=(False, False), traffic_project=project_hud_lane_traffic):
   def sample(name, age):
     return fresh_sample(ui.sm, name, ui.started_frame, now, age)
 
@@ -265,12 +268,16 @@ def _scene_input(ui, now, radar_history=None, early=(False, False)):
   lanes, path, width = _model_geometry(model, codes)
   (left_edge, left_distance, left_confidence), (right_edge, right_distance, right_confidence) = _road_edges(model)
   speed_kph = car.vEgo * 3.6 if valid_car and math.isfinite(car.vEgo) else 0.
-  leads, points, follow_label = _radar_inputs(sample, ui.sm.logMonoTime, now_ns, speed_kph, radar_history, valid_car)
+  cp = getattr(ui, 'CP', None)
+  real_pv5 = cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5'
+  tracks = sample('liveTracks', .2)
+  stamps = ui.sm.logMonoTime
+  leads, points, follow_label = _radar_inputs(sample, stamps, now_ns, speed_kph, radar_history, valid_car, tracks, real_pv5)
   model_leads = model_lead_detections_from_model_v2(model) if model is not None else ()
   corner_detections = car_state_corner_detections(car) if valid_car else ()
   state = replace(
     EMPTY_ROAD, lanes=lanes, model_path=path, lane_width_m=width,
-    speed_kph=speed_kph,
+    speed_kph=speed_kph, is_real_pv5=real_pv5,
     left_road_edge_points=left_edge, right_road_edge_points=right_edge,
     left_road_edge_offset=left_edge[0].lateral_m / width if left_edge else None,
     right_road_edge_offset=right_edge[0].lateral_m / width if right_edge else None,
@@ -281,6 +288,11 @@ def _scene_input(ui, now, radar_history=None, early=(False, False)):
     right_blindspot=valid_car and (car.rightBlindspot or early[1]),
     detected_vehicles=(*leads, *model_leads, *corner_detections), radar_points=points,
   )
+  if real_pv5:
+    projection = traffic_project(model, tracks, now_ns=now_ns, model_event_ns=stamps['modelV2'],
+                                          tracks_event_ns=stamps['liveTracks'], tracks_valid=valid_car and tracks is not None,
+                                          suppress_outside_road=True)
+    state = apply_traffic_projection(state, projection)
   return state, _road_caption(ui, now, car), follow_label
 
 
@@ -310,6 +322,7 @@ class Pv5HudRoadView:
     self._theme = DARK_CLUSTER_THEME
     self._settings = {}
     self._radar_history = RadarLeadHistory()
+    self._traffic_cache = HudLaneTrafficCache()
 
   def close(self):
     self._tile = None
@@ -341,7 +354,7 @@ class Pv5HudRoadView:
 
   def _sample(self, rect, ui, now, early=(False, False)):
     self._read_settings(ui, now)
-    state, self._caption, following_label = _scene_input(ui, now, self._radar_history, early)
+    state, self._caption, following_label = _scene_input(ui, now, self._radar_history, early, self._traffic_cache.project)
     state = replace(state, **self._settings)
     projection_input = (rect.x, rect.y, rect.width, rect.height, ui.is_metric,
                         state, self._theme, following_label)
@@ -365,8 +378,15 @@ class Pv5HudRoadView:
     focal = rect.height / (2. * math.tan(math.radians(camera.fovy_deg) / 2.))
     # Raise the virtual camera until the path origin projects onto the bonnet.
     # Keep the HUD bottom view's lens angle, pitch and ground distances.
-    bumper_ray = (.5 - BUMPER_SCREEN_Y) * rect.height / focal
-    cz = PATH_BODY_LAYER_M - (EGO_FORWARD_M - cy) * (pitch_z + bumper_ray * pitch_y) / (pitch_y - bumper_ray * pitch_z)
+    if not state.is_real_pv5:
+      bumper_ray = (.5 - BUMPER_SCREEN_Y) * rect.height / focal
+      cz = PATH_BODY_LAYER_M - (EGO_FORWARD_M - cy) * (pitch_z + bumper_ray * pitch_y) / (pitch_y - bumper_ray * pitch_z)
+    else:
+      # Back up along the optical axis to keep the existing HUD ego body fully visible.
+      rear = min((v.center.y - .5 * v.length_m for v in scene.vehicles if not v.source and not v.label),
+                 default=EGO_FORWARD_M)
+      ray = (.5 - .92) * rect.height / focal
+      cy = rear + cz * (pitch_y - ray * pitch_z) / (pitch_z + ray * pitch_y)
     center_x, center_y = rect.x + rect.width / 2., rect.y + rect.height / 2.
     shift_x = scene.scene_shift_x_m - cx
 
@@ -385,7 +405,7 @@ class Pv5HudRoadView:
 
     for obj in sorted((*scene.radar_points, *scene.vehicles), key=lambda item: item.center.y, reverse=True):
       if isinstance(obj, VehicleBox):
-        if not obj.source and not obj.label:
+        if not state.is_real_pv5 and not obj.source and not obj.label:
           front_x = obj.center.x + .5 * obj.length_m * obj.forward_x
           self._add_bonnet(project(Vec3(front_x, EGO_FORWARD_M, PATH_BODY_LAYER_M)), rect)
           continue
