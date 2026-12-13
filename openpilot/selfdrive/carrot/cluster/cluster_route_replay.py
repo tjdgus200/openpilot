@@ -4878,6 +4878,7 @@ def live_track_to_radar_point(
         return None
     track_id = safe_optional_int(track, "trackId")
     radar_source = safe_get(track, "radarSource", "frontRadar")
+    radar_source_name = str(radar_source).rsplit(".", 1)[-1]
     is_corner_object = is_corner_radar_source(radar_source) or (
         allow_legacy_corner_ids
         and str(radar_source) == "frontRadar"
@@ -4918,6 +4919,7 @@ def live_track_to_radar_point(
         relative_accel_mps2=safe_optional_float(track, "aRel"),
         probability=0.72 if measured else 0.38,
         valid=1 if measured else 0,
+        unmeasured_front_radar=(not measured and not is_corner_object and radar_source_name == "frontRadar"),
     )
 
 

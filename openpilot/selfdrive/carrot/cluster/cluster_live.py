@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cluster_config import BLUE, DEFAULT_LANE_WIDTH_M, SHOW_PLOT_MODE_PARAM
+from cluster_scene import apply_traffic_projection
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -52,6 +53,7 @@ from openpilot.common.hud_driving_feedback import (
 from openpilot.common.hud_lane_change_complete import is_lane_change_complete_alert, lane_change_complete_fresh
 from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
+from openpilot.common.pv5_hud_lane_traffic import HudLaneTrafficCache
 from openpilot.common.pv5_nav_advisory import RoadEdgeEstimateStability, pv5_nav_advisory
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text, deceleration_source_presentation, external_navigation_connected,
@@ -634,7 +636,7 @@ class OpenpilotLiveSource:
                         carrot_man, state.speed_kph, state.cruise_kph, plan_target, safe_optional_float(plan, "aTarget"),
                     )
 
-        return replace(
+        decorated = replace(
             state,
             onroad=onroad,
             road_edges_fresh=state.road_edges_fresh and self._service_is_fresh("modelV2", now, .25),
@@ -683,6 +685,30 @@ class OpenpilotLiveSource:
             pv5_cruise_target_kph=pv5_cruise_target_kph,
             posted_speed_limit_kph=posted_speed_limit_kph,
         )
+        # The remote renderer consumes complete event snapshots here. Keep the
+        # projection in this display producer so comma and Jetson share the
+        # same VehicleBox/neutral-point decision, and clear raw front points
+        # whenever the model/radar source is invalid or expired.
+        if not is_real_pv5:
+            return decorated
+        source_now_ns = round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+        car_fresh = (self._service_is_fresh("carState", now, .5) and safe_get(car_state, "canValid", False)
+                     and not safe_get(car_state, "canTimeout", True) and str(safe_get(car_state, "gearShifter", "")) != "reverse")
+        model_fresh = self._service_is_fresh("modelV2", now, .25)
+        tracks_fresh = self._service_is_fresh("liveTracks", now, .2)
+        if not hasattr(self, "_traffic_cache"):
+            self._traffic_cache = HudLaneTrafficCache()
+        projection = self._traffic_cache.project(
+            self._service_data("modelV2"),
+            self._service_data("liveTracks"),
+            now_ns=source_now_ns,
+            model_event_ns=self._service_source_stamp("modelV2"),
+            tracks_event_ns=self._service_source_stamp("liveTracks"),
+            model_valid=model_fresh,
+            tracks_valid=car_fresh and tracks_fresh,
+            suppress_outside_road=True,
+        )
+        return apply_traffic_projection(decorated, projection)
 
     def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool,
                             is_real_pv5: bool = False, steering_warning: int = 0) -> ClusterAlert | None:
