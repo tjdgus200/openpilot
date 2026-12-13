@@ -83,6 +83,8 @@ class DesireHelper:
     self._pv5_completion_from_app = False
     self._pv5_completion_last_ns = 0
     self._pv5_completion_crossing = None
+    self._pv5_atc_execution_direction = LaneChangeDirection.none
+    self._pv5_atc_execution_origin = ''
 
     # turn-signal lever presses (carState.*BlinkerStalkCount): an explicit request for the next lane change
     self.stalk_counts = None
@@ -389,6 +391,48 @@ class DesireHelper:
     self.lane_change_available_left = self.left.lane_change_available
     self.lane_change_available_right = self.right.lane_change_available
 
+  def _update_pv5_atc_execution_latch(self, previous_state, atc_origin, from_app, driver_enabled, pv5_lane_codes):
+    """Latch driving ownership only at the admitted PV5 ATC start edge."""
+    if (pv5_lane_codes is None or
+        self.lane_change_state not in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)):
+      self._pv5_atc_execution_direction = LaneChangeDirection.none
+      self._pv5_atc_execution_origin = ''
+    elif previous_state == LaneChangeState.preLaneChange and self.lane_change_state == LaneChangeState.laneChangeStarting:
+      if atc_origin in ("fork left", "fork right", "atc left", "atc right") and not from_app:
+        self._pv5_atc_execution_direction = self.lane_change_direction
+        self._pv5_atc_execution_origin = atc_origin
+      else:
+        self._pv5_atc_execution_direction = LaneChangeDirection.none
+        self._pv5_atc_execution_origin = ''
+    elif from_app or driver_enabled:
+      # A concurrent app or explicit driver signal owns the active maneuver.
+      self._pv5_atc_execution_direction = LaneChangeDirection.none
+      self._pv5_atc_execution_origin = ''
+
+  def _pv5_atc_cancel_requested(self, carstate, previous_state, pv5_lane_codes, pv5_atc_valid):
+    """Whether current driver input or a fresh fork cancel vetoes a latched PV5 ATC change."""
+    if (pv5_lane_codes is None or
+        previous_state not in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)):
+      return False
+
+    origin = self._pv5_atc_execution_origin
+    direction = self._pv5_atc_execution_direction
+    if origin not in ("fork left", "fork right", "atc left", "atc right"):
+      return False
+    if direction == LaneChangeDirection.none or direction != self.lane_change_direction:
+      return False
+
+    # Driver countersteer is authoritative even when the navigation cue is stale or absent.
+    if direction == LaneChangeDirection.left:
+      if carstate.steeringPressed and carstate.steeringTorque < 0:
+        return True
+      return pv5_atc_valid and origin == "fork left" and self.atc_type == "fork left canceled"
+    if direction == LaneChangeDirection.right:
+      if carstate.steeringPressed and carstate.steeringTorque > 0:
+        return True
+      return pv5_atc_valid and origin == "fork right" and self.atc_type == "fork right canceled"
+    return False
+
   def _get_selected_side(self, blinker_state: int) -> SideState:
     return self.left if blinker_state == BLINKER_LEFT else self.right
 
@@ -544,8 +588,16 @@ class DesireHelper:
       self.auto_lane_change_enable = False
       self.next_lane_change = False
 
+    # Only a latched PV5 navigation-origin change can use this cancellation.
+    # Driver and app requests keep their existing independent ownership.
+    pv5_atc_cancel = self._pv5_atc_cancel_requested(carstate, prev_lane_change_state, pv5_lane_codes, pv5_atc_valid)
+    if pv5_atc_cancel:
+      self.atc_active = 2
+      self.blinker_ignore = True
+      self.lane_change_ll_prob = 1.0
+
     # ───────────────────────── FSM ─────────────────────────
-    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or trailer_maneuver_blocked:
+    if pv5_atc_cancel or not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or trailer_maneuver_blocked:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.turn_direction = TurnDirection.none
@@ -787,13 +839,14 @@ class DesireHelper:
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
 
+    from_app = not driver_enabled and bool(self.carrot_lane_change_count or self._auto_app_direction)
+    atc_origin = self.atc_type if pv5_lane_codes is not None and atc_lane_change_only and not from_app else ''
+    self._update_pv5_atc_execution_latch(prev_lane_change_state, atc_origin, from_app, driver_enabled, pv5_lane_codes)
     if pv5_lane_codes is not None:
-      from_app = not driver_enabled and bool(self.carrot_lane_change_count or self._auto_app_direction)
-      atc_origin = self.atc_type if atc_lane_change_only and not from_app else ''
       self._observe_pv5_lane_change_completion(
         carstate, modeldata, lateral_active, lane_change_prob, pv5_sensors_valid, pv5_atc_valid,
         pv5_completion_now_ns, prev_lane_change_state, natural_lane_change_finish,
-        steering_pressed_cancel, driver_st, stalk_press, atc_origin, from_app, new_app_command)
+        steering_pressed_cancel or pv5_atc_cancel, driver_st, stalk_press, atc_origin, from_app, new_app_command)
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
