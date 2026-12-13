@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-nav-light-speed-2-20261214-e284030d-89352e",
-  "source_commit": "e284030db33454978951534f608fc62906277663",
+  "profile": "jetson-pv5-radar-lane-light-speed-2-1214-06c5974d-f311a4",
+  "source_commit": "06c5974d2728e46c90fc0b581ddcba484249caf7",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-nav-light-speed-2-20261214-e284030d-89352e/host.tar.gz",
-    "size": 70402348,
-    "sha256": "89352e11c6b3a3db4e7705f5cb57a8f1a9e30e69bb20643c8eebacea909a4166"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-radar-lane-light-speed-2-1214-06c5974d-f311a4/host.tar.gz",
+    "size": 70411005,
+    "sha256": "f311a48b2e26ca859946cf8cc7a102efe2fe039072974a2af599a9e22fcb8383"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",
