@@ -335,6 +335,8 @@ class SelfdriveD:
     """Compute onroadEvents from carState"""
 
     self.events.clear()
+    pv5_park_shutdown = (self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5'
+                         and not self.CP.notCar)
     from openpilot.selfdrive.modeld.jetlink.link import fault_active
     if fault_active():
       self.events.add(EventName.commIssue)
@@ -354,6 +356,8 @@ class SelfdriveD:
 
     # Don't add any more events if not initialized
     if not self.initialized:
+      if pv5_park_shutdown:
+        self.car_events.reset_park_cancel()
       self.events.add(EventName.selfdriveInitializing)
       return
 
@@ -368,6 +372,8 @@ class SelfdriveD:
 
     # Don't add any more events while in dashcam mode
     if self.CP.passive:
+      if pv5_park_shutdown:
+        self.car_events.reset_park_cancel()
       return
 
     if self.pv5_scc_supported:
@@ -454,6 +460,16 @@ class SelfdriveD:
     self.events.add_from_msg(self.sm['longitudinalPlan'].events)  ## carrot
 
     # Add car events, ignore if CAN isn't valid
+    if pv5_park_shutdown:
+      if CS.canValid:
+        now_ns = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+        car_state_fresh = pv5_parked_dashcam.fresh(
+          self.car_state_valid and not CS.canTimeout, self.car_state_mono_time, now_ns,
+        )
+        self.car_events.observe_park_cancel(CS, fresh=car_state_fresh,
+                                            stamp_ns=self.car_state_mono_time, now_ns=now_ns)
+      else:
+        self.car_events.reset_park_cancel()
     if CS.canValid:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       self.events.add_from_msg(car_events)
