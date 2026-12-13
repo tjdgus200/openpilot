@@ -270,7 +270,9 @@ class TestParkOffroad(unittest.TestCase):
 
   def test_registration_keeps_engagement_block_and_releases_the_manager_request(self):
     request = dashcam.ParkedDashcamRequest()
-    self.assertTrue(request.update(True, self.now, immediate=True))
+    for now in range(self.now - dashcam.PARK_STANDBY_DELAY_NS, self.now, 100_000_000):
+      self.assertFalse(request.update(True, now, standby=True, stationary=True))
+    self.assertTrue(request.update(True, self.now, standby=True, stationary=True))
     clock = NS(CLOCK_BOOTTIME=7, clock_gettime_ns=lambda _: self.now + self.boot_offset)
     with patch.object(dashcam, 'time', clock):
       for deadline, expected in ((0, True), (self.now + self.boot_offset + MAX_WINDOW_NS, False), (0, True)):

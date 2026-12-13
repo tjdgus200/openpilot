@@ -1018,9 +1018,12 @@ class SelfdriveD:
                and pv5_parked_dashcam.parked(CS, self.sm['carControl']))
     parked_gas = (self.parked_dashcam_enabled and current_car and CS.canValid and not CS.canTimeout
                   and str(CS.gearShifter) == 'park' and CS.gasPressed)
-    immediate = (self.parked_dashcam_enabled and self.parked_telemetry_only_enabled
-                 and pv5_parked_dashcam.telemetry_stationary(CS))
-    requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas, immediate=immediate)
+    standby = self.parked_telemetry_only_enabled
+    stationary = standby and allowed and pv5_parked_dashcam.telemetry_stationary(CS)
+    # MONOTONIC stops across suspend. Require continuous BOOTTIME observations
+    # as well while the opt-in standby interval is being measured.
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if stationary and hasattr(time, 'CLOCK_BOOTTIME') else None
+    requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas, standby=standby, stationary=stationary, boot_ns=boot_ns)
     if (not requested and 0 < self.parked_dashcam.last_resume < self.sm.logMonoTime['controlsState'] and
         pv5_parked_dashcam.fresh(self.sm.valid['controlsState'], self.sm.logMonoTime['controlsState'], now) and
         self.sm['controlsState'].pv5SteeringZeroWaiting):

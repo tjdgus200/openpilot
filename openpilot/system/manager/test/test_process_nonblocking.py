@@ -187,6 +187,7 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
   import os
   import time
   from unittest.mock import Mock
+  from openpilot.system.manager.park_view import ParkViewAdmission
   path = Path(__file__).parents[1] / 'manager.py'
   node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'manager_thread')
   p = SimpleNamespace(proc=SimpleNamespace(is_alive=lambda: True), name='owned', shutting_down=False)
@@ -217,6 +218,7 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
         'UNREGISTERED_DONGLE_ID': 'fake', 'messaging': messaging,
         'XiaogeStartupGate': lambda: SimpleNamespace(update=lambda *_: False),
         'ParkTelemetry': lambda: SimpleNamespace(active=False, watching=False, update=lambda *_: False),
+        'ParkViewAdmission': ParkViewAdmission,
         # Manager now owns a park-camera retry gate; no park lease is admitted here.
         'ParkCameraRetryGate': lambda: SimpleNamespace(defer=lambda *_: False),
         'write_onroad_params': lambda *_: None, 'managed_processes': {'owned': p},

@@ -31,6 +31,9 @@ class ParkTelemetry:
     self.watching = False
     self._observing = False
     self._qualification_started_ns = 0
+    self._pause_after_ns = 0
+    self._recovery_since_ns = None
+    self._leased_in_interval = False
     self._last_ns = self._last_boot_ns = self._session = 0
     self._stamps = ()
     self._park_reentry = False
@@ -93,35 +96,50 @@ class ParkTelemetry:
                                     and dashcam.fresh(sm.valid['selfdriveState'], sm.logMonoTime['selfdriveState'], now_ns))
     if (not _parked_panda_ready(sm, boot_ns)
         or any(sm.logMonoTime[k] <= session for k in ('carState', 'carControl', 'selfdriveState'))
-        or not dashcam.recording_requested(sm, now_ns) or not dashcam.telemetry_stationary(sm['carState'])
-        or not state.parkedDashcamBlocking or str(state.alertStatus) == 'critical'
+        or not dashcam.recording_allowed(sm, now_ns) or not dashcam.telemetry_stationary(car)
+        or str(state.alertStatus) == 'critical'
         or params.get_bool('IsDriverViewEnabled') or params.get_bool('CarrotVisionActive')):
       return self._reset()
 
-    # In the deep stage modeld is stopped. A live selfdrived request, a live
-    # disabled carControl, live ignition and a fresh parked CAN state retain the lease.
-    if self.active and self._continuous(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES):
-      self._observe(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
-      return True
-
-    self.active = False
+    # Qualify alongside selfdrived while the full stack is still running.
+    # Waiting for its pause before observing would add a second Park dwell.
+    self.watching = True
     continuous = self._continuous(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
     if not continuous:
+      self.active = False
       self._observing = True
       self._qualification_started_ns = now_ns
+      self._pause_after_ns = now_ns
+      self._recovery_since_ns = now_ns
+      self._leased_in_interval = False
     self._observe(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
-    # The opt-in mode enters as soon as the existing selfdrived/model pause
-    # handshake is fresh. There is no separate parked dwell in the manager.
-    if (sm.logMonoTime['parkedDashcamState'] <= max(session, self._qualification_started_ns)
+
+    if not (state.parkedDashcamRequested and state.parkedDashcamBlocking):
+      self.active = False
+      self._pause_after_ns = now_ns
+      # Enrollment can wake the stack without interrupting safe Park evidence.
+      # Require the original stable recovery interval after it requests pause again.
+      if self._leased_in_interval:
+        self._recovery_since_ns = None
+      return False
+
+    # In the deep stage modeld is stopped. A live selfdrived request, a live
+    # disabled carControl, live ignition and a fresh parked CAN state retain the lease.
+    if self.active:
+      return True
+
+    if self._recovery_since_ns is None:
+      self._recovery_since_ns = now_ns
+    if (now_ns - self._qualification_started_ns < dashcam.PARK_STANDBY_DELAY_NS
+        or sm.logMonoTime['parkedDashcamState'] <= self._pause_after_ns
         or not dashcam.monitoring_pause_allowed(sm, now_ns)):
       return False
-    if not continuous:
-      return False
     if self._park_reentry:
-      if now_ns - self._qualification_started_ns < _RECOVERY_STABLE_NS:
+      if now_ns - self._recovery_since_ns < _RECOVERY_STABLE_NS:
         return False
     self.active = True
     self._park_reentry = True
+    self._leased_in_interval = True
     return self.active
 
   def _continuous(self, sm, now_ns, boot_ns, session, services):
@@ -141,5 +159,8 @@ class ParkTelemetry:
   def _reset(self):
     self._observing = False
     self._qualification_started_ns = 0
+    self._pause_after_ns = 0
+    self._recovery_since_ns = None
+    self._leased_in_interval = False
     self.active = False
     return False

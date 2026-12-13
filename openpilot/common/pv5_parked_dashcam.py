@@ -10,7 +10,8 @@ OFFROAD_PARK_LEASE_NS = 1_500_000_000  # deviceState is normally published at 2 
 FRESH_NS = 250_000_000
 PARK_ENTRY_DELAY_NS = 10_000_000_000
 PEDAL_REARM_NS = 2_000_000_000
-SCREEN_OFF_DELAY_NS = 600_000_000_000
+PARK_STANDBY_DELAY_NS = 600_000_000_000
+SCREEN_OFF_DELAY_NS = PARK_STANDBY_DELAY_NS
 
 
 def supported(replay=False):
@@ -42,12 +43,16 @@ def parked(car, control):
           and not control.enabled and not control.latActive and not control.longActive)
 
 
-def recording_requested(sm, now):
+def recording_allowed(sm, now):
   if not all(fresh(sm.valid[k], sm.logMonoTime[k], now) for k in ('carState', 'carControl', 'selfdriveState')):
     return False
   state = sm['selfdriveState']
-  return (state.parkedDashcamRequested and not state.enabled and not state.active and str(state.state) == 'disabled'
+  return (not state.enabled and not state.active and str(state.state) == 'disabled'
           and parked(sm['carState'], sm['carControl']))
+
+
+def recording_requested(sm, now):
+  return recording_allowed(sm, now) and sm['selfdriveState'].parkedDashcamRequested
 
 
 def monitoring_pause_allowed(sm, now):
@@ -124,6 +129,8 @@ class ParkedDashcamRequest:
   def __init__(self, start_after=0):
     self.last = None
     self._park_since = None
+    self._standby_since = None
+    self._standby_last_boot = None
     self.entry_pending = False
     self.requested = False
     self.resume_after = start_after
@@ -131,20 +138,29 @@ class ParkedDashcamRequest:
     self.last_resume = start_after
     self.pause_again_after = 0
 
-  def update(self, allowed, now, *, parked_gas=False, immediate=False):
+  def update(self, allowed, now, *, parked_gas=False, standby=False, stationary=False, boot_ns=None):
     discontinuity = self.last is not None and not 0 <= now - self.last < FRESH_NS
     previously_qualified = self._park_since is not None and self.last - self._park_since >= PARK_ENTRY_DELAY_NS
     if discontinuity or (not allowed and not (parked_gas and previously_qualified)):
       self._park_since = None
     elif allowed and self._park_since is None:
       self._park_since = now
+    standby_allowed = standby and allowed and stationary
+    boot_discontinuity = (boot_ns is not None and self._standby_last_boot is not None
+                          and not 0 <= boot_ns - self._standby_last_boot < FRESH_NS)
+    if discontinuity or boot_discontinuity or not standby_allowed:
+      self._standby_since = None
+    elif self._standby_since is None:
+      self._standby_since = now
+    self._standby_last_boot = boot_ns if standby_allowed else None
     self.last = now
 
     # Keep inference running through short releases between pedal taps in Park.
     if parked_gas:
       self.pause_again_after = now + PEDAL_REARM_NS
     eligible = allowed and not discontinuity and now >= self.pause_again_after
-    requested = eligible and self._park_since is not None and (immediate or now - self._park_since >= PARK_ENTRY_DELAY_NS)
+    since, delay = (self._standby_since, PARK_STANDBY_DELAY_NS) if standby else (self._park_since, PARK_ENTRY_DELAY_NS)
+    requested = eligible and since is not None and now - since >= delay
     self.entry_pending = eligible and not requested
     if self.requested and not requested:
       self.resume_after = max(self.resume_after, now)

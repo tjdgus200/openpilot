@@ -47,22 +47,40 @@ def test_entry_restarts_on_any_interruption_and_exit_needs_new_camera_and_plan()
   enter(gate, release + TICK)
 
 
-def test_immediate_entry_requires_explicit_opt_in_and_fresh_tick():
+def test_standby_requires_ten_minutes_after_switching_from_ordinary_park_pause():
   gate = park.ParkedDashcamRequest()
-  assert not gate.update(True, TICK)  # Existing default retains its delay.
-  immediate = park.ParkedDashcamRequest()
-  assert immediate.update(True, TICK, immediate=True)
-  assert immediate.block_engagement(True, TICK, TICK, True)
-  assert not immediate.update(False, TICK + TICK, immediate=True)
-  assert immediate.last_resume == TICK + TICK
-  assert not immediate.update(True, TICK + TICK + park.FRESH_NS, immediate=True)
+  switched = enter(gate) + TICK
+  for now in range(switched, switched + park.PARK_STANDBY_DELAY_NS, TICK):
+    assert not gate.update(True, now, standby=True, stationary=True)
+    assert gate.block_engagement(True, now, now, True)
+  assert gate.last_resume == switched
+  boundary = switched + park.PARK_STANDBY_DELAY_NS
+  assert not gate.update(True, boundary - 1, standby=True, stationary=True)
+  assert gate.update(True, boundary, standby=True, stationary=True)
+  assert gate.update(True, boundary + TICK)  # Returning to ordinary Park preserves its policy.
+
+
+@pytest.mark.parametrize('fault', ['motion', 'gas', 'clock_gap', 'clock_reversed', 'suspend'])
+def test_standby_restarts_continuous_stationary_dwell(fault):
+  gate = park.ParkedDashcamRequest()
+  for now in range(TICK, TICK + park.PARK_STANDBY_DELAY_NS, TICK):
+    assert not gate.update(True, now, standby=True, stationary=True, boot_ns=now)
+  fault_time = now + {'clock_gap': park.FRESH_NS, 'clock_reversed': -1}.get(fault, TICK)
+  boot_offset = 2_000_000_000 if fault == 'suspend' else 0
+  assert not gate.update(fault != 'gas', fault_time, standby=True, stationary=fault != 'motion', parked_gas=fault == 'gas',
+                         boot_ns=fault_time + boot_offset)
+  restored = fault_time + TICK
+  for now in range(restored, restored + park.PARK_STANDBY_DELAY_NS, TICK):
+    assert not gate.update(True, now, standby=True, stationary=True, boot_ns=now + boot_offset)
+  boundary = restored + park.PARK_STANDBY_DELAY_NS
+  assert gate.update(True, boundary, standby=True, stationary=True, boot_ns=boundary + boot_offset)
 
 
 def test_registration_publication_deadline_expires_without_settings_poll(monkeypatch):
   if not hasattr(park.time, 'CLOCK_BOOTTIME'):
     pytest.skip('CLOCK_BOOTTIME is unavailable')
   gate = park.ParkedDashcamRequest()
-  assert gate.update(True, TICK, immediate=True)
+  enter(gate)
   state_msg = NS()
   clock_calls = []
   monkeypatch.setattr(park.time, 'clock_gettime_ns', lambda clock: clock_calls.append(clock) or 1_000)
@@ -314,7 +332,13 @@ def test_selfdrived_enters_park_before_models_are_ready_and_requires_fresh_plan_
   assert events.names == ['existing_alert']
 
   st.parked_dashcam_enabled = True
-  entry = 2*TICK + (0 if telemetry_only and not rolling else park.PARK_ENTRY_DELAY_NS)
+  if telemetry_only and rolling:
+    for now in range(2*TICK, 2*TICK + park.PARK_STANDBY_DELAY_NS + TICK, TICK):
+      tick(now)
+      assert not st.parked_dashcam.requested
+      assert 'initializing' in events.names
+    return
+  entry = 2*TICK + (park.PARK_STANDBY_DELAY_NS if telemetry_only else park.PARK_ENTRY_DELAY_NS)
   for now in range(2*TICK, entry, TICK):
     tick(now)
     assert not st.parked_dashcam.requested

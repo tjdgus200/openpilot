@@ -4,7 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from openpilot.system.manager import manager
+from openpilot.common.pv5_parked_dashcam import PARK_STANDBY_DELAY_NS
+from openpilot.system.manager import manager, park_view
 
 
 NOW = 20_000_000_000
@@ -107,7 +108,8 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
   monkeypatch.setattr(manager, 'XiaogeStartupGate', lambda: NS(update=lambda *_args: True))
   monkeypatch.setattr(manager, 'ensure_running', fake_supervisor)
   monkeypatch.setattr(manager, 'park_view_configured', lambda: view_configured)
-  monkeypatch.setattr(manager, 'park_view_deadline', lambda *_args: (NOW + 1, NOW + 1) if view_allowed else None)
+  monkeypatch.setattr(manager, 'ParkViewAdmission',
+                      lambda: NS(watching=False, update=lambda *_args: (NOW + 1, NOW + 1) if view_allowed else None))
   monkeypatch.setattr(manager, 'ParkViewAdmissionLease', lambda: view_lease)
   monkeypatch.setattr(manager, 'camera_lease_lens', lambda: lens)
   monkeypatch.setattr(manager, 'clear_camera_lease', clear_camera_lease)
@@ -349,20 +351,47 @@ def test_cold_viewer_admission_is_scoped_and_clears_old_lease(monkeypatch, view_
   assert 'camerad' in not_run and extra == ()
 
 
-def test_shift_revokes_live_grant_without_waiting_for_device_state(monkeypatch):
-  device = NS(started=True, pv5ParkOffroad=False, pv5ParkWakePending=False)
+@pytest.mark.parametrize('late_enrollment', [False, True])
+def test_manager_grants_after_park_dwell_then_revokes_before_next_device_state(monkeypatch, late_enrollment):
+  tick = 100_000_000
+  boot_offset = 20_000_000_000
+  threshold_index = 1 + PARK_STANDBY_DELAY_NS // tick
+  # Routine deviceState ticks are at indices divisible by 5. The dwell
+  # threshold occurs between those ticks and must be able to start the viewer.
+  grant_index = threshold_index + 4 if late_enrollment else threshold_index
+  device = NS(started=True, startedMonoTime=1, pv5ParkOffroad=False, pv5ParkWakePending=False)
   sm = FakeSubMaster(device)
+  sm['carState'] = NS(gearShifter='drive', canValid=True, canTimeout=False, standstill=True, vEgo=0., vEgoRaw=0., gasPressed=False)
+  sm['carControl'] = NS(enabled=False, latActive=False, longActive=False)
+  sm['selfdriveState'] = NS(enabled=False, active=False, state='disabled')
+  sm['pandaStates'] = [NS(pandaType='redPanda', ignitionLine=True, ignitionCan=False)]
+  sm.valid = dict.fromkeys(sm, True)
+  sm.logMonoTime['carParams'] = 1
   camera = FakeProcess('camerad', running=False)
   viewer = FakeProcess('pv5_park_view', running=False)
   camera.get_process_state_msg = viewer.get_process_state_msg = Mock()
   events = []
-  view_lease = NS(deadline=(NOW + 1, NOW + 1))
+  view_lease = NS(deadline=(NOW + 1, NOW + boot_offset + 1))
+
+  def poll_index():
+    return len(sm.timeouts) - 1
+
+  def now_ns():
+    return NOW + poll_index() * tick
 
   def poll(timeout):
     sm.timeouts.append(timeout)
-    sm.updated['deviceState'] = len(sm.timeouts) == 1
+    index = poll_index()
+    sm.updated['deviceState'] = index % 5 == 0 or index == 1
+    if sm.updated['deviceState']:
+      sm.logMonoTime['deviceState'] = now_ns() - 1
+    for service in ('carState', 'carControl', 'selfdriveState'):
+      sm.logMonoTime[service] = now_ns() - 1
+    sm.logMonoTime['pandaStates'] = now_ns() + boot_offset - 1
+    sm['carState'].gearShifter = 'park' if 1 <= index <= grant_index else 'drive'
 
   def publish(deadline):
+    assert poll_index() == grant_index
     view_lease.deadline = deadline
     events.append('grant')
     return True
@@ -380,6 +409,10 @@ def test_shift_revokes_live_grant_without_waiting_for_device_state(monkeypatch):
       assert viewer.proc is None
       viewer.proc = NS(exitcode=None, is_alive=lambda: True)
       return [viewer]
+    if poll_index() <= grant_index:
+      assert events == ['revoke']
+      return []
+    assert not sm.updated['deviceState']
     assert view_lease.deadline is None
     assert viewer.stop_calls == [False]
     assert events == ['revoke', 'grant', 'clear_camera', 'revoke', 'clear_camera']
@@ -397,15 +430,16 @@ def test_shift_revokes_live_grant_without_waiting_for_device_state(monkeypatch):
   monkeypatch.setattr(manager, 'ParkTelemetry', lambda: NS(active=False, watching=False, update=lambda *_args: False))
   monkeypatch.setattr(manager, 'XiaogeStartupGate', lambda: NS(update=lambda *_args: False))
   monkeypatch.setattr(manager, 'ensure_running', supervise)
-  monkeypatch.setattr(manager, 'park_view_configured', lambda: True)
-  monkeypatch.setattr(manager, 'park_view_deadline', lambda *_args: (NOW + 300_000_000,) * 2 if sm.updated['deviceState'] else None)
+  monkeypatch.setattr(manager, 'park_view_configured', lambda: not late_enrollment or poll_index() > threshold_index)
+  monkeypatch.setattr(park_view, '_boot_time_ns', lambda now: now + boot_offset)
   monkeypatch.setattr(manager, 'ParkViewAdmissionLease', lambda: view_lease)
   monkeypatch.setattr(manager, 'clear_camera_lease', lambda: events.append('clear_camera'))
-  monkeypatch.setattr(manager, 'time', NS(monotonic_ns=lambda: NOW + len(sm.timeouts) * 100_000_000))
+  monkeypatch.setattr(manager, 'time', NS(monotonic_ns=now_ns))
   monkeypatch.setattr(manager, 'cloudlog', Mock())
   monkeypatch.setattr(manager, 'write_onroad_params', Mock())
+  monkeypatch.setattr(manager, 'clear_ignition_on_params', Mock())
   monkeypatch.setenv('BLOCK', '')
 
   with pytest.raises(StopSupervision):
     manager.manager_thread(NS(update=lambda *_args: False))
-  assert sm.timeouts == [1000, 100]
+  assert sm.timeouts == [1000, 1000] + [100] * grant_index

@@ -24,7 +24,7 @@ from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
 from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
-from openpilot.system.manager.park_view import park_view_deadline
+from openpilot.system.manager.park_view import ParkViewAdmission
 from openpilot.system.parkview.admission import ParkViewAdmissionLease
 from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
 from openpilot.system.parkview.config import configured as park_view_configured
@@ -319,6 +319,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
   park_camera_retry = ParkCameraRetryGate()
   park_view = managed_processes.get('pv5_park_view')
   supervise_park_view = park_view is not None and park_view.enabled and park_view.name not in ignore
+  view_admission = ParkViewAdmission()
   view_lease = ParkViewAdmissionLease() if park_view is not None and park_view.enabled else None
   if view_lease is not None:
     view_lease.revoke()
@@ -331,25 +332,28 @@ def manager_thread(update_status: UpdateStatus) -> None:
   started_prev = False
   ignition_prev = False
   supervised_at = 0.0
+  park_view_ready = False
 
   while True:
     park_view_live = (supervise_park_view and park_view.proc is not None
                       and park_view.proc.exitcode is None and not park_view.shutting_down)
     watch_park_view = park_view_live or (view_lease is not None and view_lease.deadline is not None)
-    sm.update(100 if park_telemetry.watching or watch_park_view else 1000)
+    sm.update(100 if park_telemetry.watching or watch_park_view or view_admission.watching else 1000)
     now_ns = time.monotonic_ns()
     now = now_ns / 1e9
-    # Check an active grant or an ordinary supervision tick that can start
-    # the child. The listener needs no duplicate subscribers.
     supervise_due = sm.updated['deviceState'] or now - supervised_at >= 1.0
     park_view_allowed = False
-    if supervise_park_view and (watch_park_view or supervise_due):
-      deadline = park_view_deadline(sm, now_ns) if park_view_configured() else None
-      if deadline is not None:
+    if supervise_park_view and (view_admission.watching or watch_park_view or supervise_due):
+      # Observe P before enrollment, without adding any subscribers. Recheck
+      # owner configuration on maturity, normal supervision or an active grant.
+      deadline = view_admission.update(sm, now_ns)
+      if deadline is not None and (not park_view_ready or watch_park_view or supervise_due) and park_view_configured():
         park_view_allowed = view_lease.publish(deadline)
+      park_view_ready = deadline is not None
       if not park_view_allowed and view_lease.deadline is not None:
         view_lease.revoke()
     park_view_revoked = park_view_live and not park_view_allowed
+    park_view_new_grant = park_view_allowed and not watch_park_view
     if park_view_revoked:
       # Signal before normal supervision, which can wait for other children.
       # The viewer has no detached media processes. Its sockets die with it.
@@ -359,7 +363,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     telemetry_only = park_telemetry.update(sm, params, now_ns)
     # Observe the parked lease faster than deviceState, while keeping regular
     # supervision and publication on the existing deviceState cadence.
-    if not supervise_due and telemetry_only == was_park_telemetry and not park_view_revoked:
+    if not supervise_due and telemetry_only == was_park_telemetry and not park_view_revoked and not park_view_new_grant:
       continue
     supervised_at = now
     if park_view_allowed and not park_view_live:
