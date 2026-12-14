@@ -9,7 +9,6 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import car, log
 from openpilot.cereal.messaging import PubMaster, SubMaster
 from msgq.visionipc import VisionIpcClient, VisionStreamType, VisionBuf
-from opendbc.car.car_helpers import get_demo_car_params
 from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld.egpu_events import log_event
@@ -468,9 +467,16 @@ def main(demo=False):
 
 
   if demo:
+    from opendbc.car.car_helpers import get_demo_car_params
+
     CP = get_demo_car_params()
   elif CP is None:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+  # A persisted selection cannot authorize the external KR graph on a different car.
+  if not USBGPU and hasattr(model, 'pv5_warp_cache_enabled'):
+    from openpilot.common.big_model_catalog import effective_id
+    if effective_id() == 'n16-kr-v8' and (demo or SIMULATION or CP.notCar or CP.brand != 'hyundai' or CP.carFingerprint != 'KIA_PV5'):
+      model = model.small
   reset_parked_history = None
   if not demo and not USBGPU and pv5_parked_dashcam.supported_for(CP, SIMULATION):
     if hasattr(model, 'pv5_warp_cache_enabled'):
@@ -509,7 +515,7 @@ def main(demo=False):
   lane_observer = JetsonLaneObservation() if lane_offload else None
   xiaoge_enabled = False
   lane_threshold = .25
-  nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION))
+  nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION), params=params)
 
 
   frame = 0
@@ -783,9 +789,12 @@ def main(demo=False):
                 pv5_sensors_valid=pv5_sensor_now > 0 and pv5_lane_change_sensors_valid(sm, pv5_sensor_now),
                 pv5_bsd_valid=pv5_sensor_now > 0 and pv5_oem_bsd_valid(sm['carState'], pv5_sensor_now),
                 pv5_atc_valid=pv5_lane_source and sm.valid['carrotMan'] and sm.alive['carrotMan']
-                and 0 <= indicator_now - sm.recv_time['carrotMan'] < .35)
+                and 0 <= indicator_now - sm.recv_time['carrotMan'] < .35,
+                pv5_completion_now_ns=modelv2_send.logMonoTime if pv5_lane_source and indicator_valid else 0)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
+      modelv2_send.modelV2.meta.pv5AutoLaneChangeDoneMonoTime = DH.pv5_auto_lane_change_done_mono_time
+      modelv2_send.modelV2.meta.pv5AutoLaneChangeDoneDirection = DH.pv5_auto_lane_change_done_direction
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot
       modelv2_send.modelV2.meta.laneChangeBlinkerHold = DH.blinker_hold_direction
       modelv2_send.modelV2.meta.leverTurn = DH.lever_turn

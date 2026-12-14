@@ -143,7 +143,14 @@ def main():
         elif v.name == 'new_img':
           data[v.name] = images[frame].astype(typ)
         elif v.name == 'nav_map':
-          data[v.name] = (np.arange(np.prod(shape), dtype=np.float32) % 256 / 255).astype(typ).reshape(shape)
+          pixels = np.arange(np.prod(shape), dtype=np.float32) % 256
+          # KR v8 divides by 255 inside the ONNX graph. Exercise the wire range and map loss.
+          if key == 'n16-kr-v8':
+            if frame in (4, 5):
+              pixels.fill(0)
+          else:
+            pixels /= 255
+          data[v.name] = pixels.astype(typ).reshape(shape)
         else:
           data[v.name] = np.zeros(shape, typ)
           if v.name in ('traffic_convention', 'desire'): data[v.name].flat[0] = 1

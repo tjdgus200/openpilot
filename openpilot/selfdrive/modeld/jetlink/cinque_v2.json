@@ -1,24 +1,16 @@
 {
-  "sha256": "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec",
-  "nbytes": 766040736,
+  "sha256": "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e",
+  "nbytes": 814591107,
   "frame_skip": 4,
-  "checkpoint": "b9facbcc-4d47-410e-b3ce-dfcbad12ba92/56320/1a421175-db71-4e3d-9d62-e2166421b02b/12864",
+  "checkpoint": "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182",
   "input_shapes": {
-    "img": [
-      1,
-      12,
+    "new_img": [
+      2,
+      6,
       128,
       256
     ],
-    "big_img": [
-      1,
-      12,
-      128,
-      256
-    ],
-    "desire_pulse": [
-      1,
-      33,
+    "desire": [
       8
     ],
     "traffic_convention": [
@@ -29,17 +21,75 @@
       1,
       2
     ],
-    "features_buffer": [
+    "nav_map": [
       1,
-      32,
-      32,
-      512
+      1,
+      256,
+      256
+    ],
+    "navigation": [
+      1,
+      47
+    ],
+    "state_img_q": [
+      2,
+      5,
+      6,
+      128,
+      256
+    ],
+    "state_desire_q": [
+      132,
+      1,
+      8
+    ],
+    "state_feat_q": [
+      128,
+      1,
+      16384
+    ],
+    "state_map_features_q": [
+      128,
+      1,
+      64
+    ],
+    "state_navigation_features_q": [
+      128,
+      1,
+      64
     ]
   },
   "output_shapes": {
     "outputs": [
       1,
-      18452
+      18580
+    ],
+    "next_state_img_q": [
+      2,
+      5,
+      6,
+      128,
+      256
+    ],
+    "next_state_desire_q": [
+      132,
+      1,
+      8
+    ],
+    "next_state_feat_q": [
+      128,
+      1,
+      16384
+    ],
+    "next_state_map_features_q": [
+      128,
+      1,
+      64
+    ],
+    "next_state_navigation_features_q": [
+      128,
+      1,
+      64
     ]
   },
   "output_slices": {
@@ -99,9 +149,17 @@
       2066,
       18450
     ],
-    "pad": [
+    "map_features": [
       18450,
-      18452
+      18514
+    ],
+    "navigation_features": [
+      18514,
+      18578
+    ],
+    "pad": [
+      18578,
+      18580
     ]
   }
 }

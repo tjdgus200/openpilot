@@ -482,7 +482,7 @@ import sys
 from pathlib import Path
 from openpilot.common import big_model_catalog as C
 key=sys.argv[1]
-assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1'}
+assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8'}
 C.select(key)
 assert C.freeze_boot() == key
 original=Path.is_file

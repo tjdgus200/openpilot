@@ -98,5 +98,13 @@
       "url": "https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/e62c2ae933bd6d3e7a4b3c548a8b6b90ebf9aee7420bb9cbafbd2b2e1e9379bc"
     },
     "jetson_spec": "fairy-tale-v1-1.json"
+  },
+  "n16-kr-v8": {
+    "name": "N16 KR v8 (Jetson)",
+    "display_name": "N16 KR v8 (82c9330e)",
+    "jetson_spec": "n16-kr-v8.json",
+    "requires_pv5_usb": true,
+    "source_ref": "bin9208/jetlink@af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32",
+    "offline_only": true
   }
 }

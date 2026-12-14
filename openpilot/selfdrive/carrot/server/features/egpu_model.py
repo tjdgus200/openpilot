@@ -71,7 +71,7 @@ def build_status_payload(params: Any | None = None) -> dict[str, Any]:
 
   from openpilot.common.big_model_catalog import catalog
   displayed_sha = status.get('sha256') if status else (manifest.sha256 if manifest is not None else None)
-  entry = next((row for row in catalog().values() if row['egpu']['sha256'] == displayed_sha), None)
+  entry = next((row for row in catalog().values() if 'egpu' in row and row['egpu']['sha256'] == displayed_sha), None)
   return {
     "ok": True,
     "available": True,
