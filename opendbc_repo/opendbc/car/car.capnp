@@ -332,6 +332,8 @@ struct CarState {
   pv5VehicleTbtIcon @141 :UInt8; # accepted 0x2A3 icon byte
   pv5VehicleTbtValid @142 :Bool;
   pv5VehicleTbtMonoTime @143 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5CameraLineCountCandidate @144 :UInt8; # display-only bus 1 0x230 candidate (0..6), valid only with timestamp
+  pv5CameraLineCountMonoTime @145 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock

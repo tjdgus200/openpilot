@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from openpilot.common.hud_lane_change_complete import draw_lane_change_complete
+from openpilot.common.pv5_nav_advisory import lane_count_label
 from openpilot.common.hud_scc_popup import draw_scc_info_popup
 import base64
 import math
@@ -6966,16 +6967,21 @@ class ClusterUiRenderer:
             return
         parts = []
         if state.pv5_map_lane_count is not None:
-            parts.append(f"지도상 {state.pv5_map_lane_count}차로")
+            parts.append(lane_count_label(state.pv5_map_lane_count, state.pv5_estimated_lane))
         if state.pv5_tbt_turn_label and state.pv5_tbt_distance_m is not None:
             parts.append(f"{state.pv5_tbt_turn_label} {self._format_navi_distance(state.pv5_tbt_distance_m)}")
-        if state.pv5_visual_edge_side in ("left", "right"):
+        if state.pv5_estimated_lane is None and state.pv5_visual_edge_side in ("left", "right"):
             side = "왼쪽" if state.pv5_visual_edge_side == "left" else "오른쪽"
             parts.append(f"{side} 도로 경계 추정")
         text = "  ·  ".join(parts)
         if not text:
             return
         font_size = 23.0
+        if (state.pv5_estimated_lane is not None and len(parts) > 1
+                and self._measure_text(text, font_size)[0] > 468.0):
+            # Preserve the original turn and distance when the estimate would crowd them out.
+            parts[0] = lane_count_label(state.pv5_map_lane_count, None)
+            text = "  ·  ".join(parts)
         text = self._ellipsize_text(text, font_size, 468.0)
         text_width = self._measure_text(text, font_size)[0]
         width = min(500.0, text_width + 32.0)

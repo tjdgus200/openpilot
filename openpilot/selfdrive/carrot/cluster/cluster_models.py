@@ -535,6 +535,7 @@ class ClusterUiState:
     vehicle_navi_turn: VehicleNaviTurn | None = None
     # Independent PV5 OEM display advisory. These values never feed control.
     pv5_map_lane_count: int | None = None
+    pv5_estimated_lane: int | None = None
     pv5_tbt_turn_label: str | None = None
     pv5_tbt_distance_m: float | None = None
     pv5_visual_edge_side: str | None = None

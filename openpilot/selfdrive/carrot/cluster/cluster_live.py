@@ -662,6 +662,7 @@ class OpenpilotLiveSource:
             road_warning_fallback=road_warning_fallback,
             vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
             pv5_map_lane_count=nav_advisory.map_lane_count if nav_advisory is not None else None,
+            pv5_estimated_lane=nav_advisory.estimated_lane if nav_advisory is not None else None,
             pv5_tbt_turn_label=nav_advisory.turn_label if nav_advisory is not None else None,
             pv5_tbt_distance_m=nav_advisory.turn_distance_m if nav_advisory is not None else None,
             pv5_visual_edge_side=nav_advisory.road_edge_side if nav_advisory is not None else None,
