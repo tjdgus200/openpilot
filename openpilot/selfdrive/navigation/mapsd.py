@@ -173,6 +173,8 @@ def main():
             result = renderer.render(Position(lat, lon, bearing), render_route) if pose is not None else None
             valid = result is not None and result.valid
             reason = 'ready' if valid else 'route_position' if pose is None else tile_reason
+            if use_vehicle_route and pose is None and vehicle_route.last_failure == 'tiles':
+              reason = tile_reason
             if valid:
               image = result.image
         except (OSError, ValueError, RuntimeError) as e:
@@ -209,7 +211,8 @@ def main():
           map_source = 'mapbox' if mapbox_token else 'local' if basemap_revision is not None else 'official'
           diagnostics.record(render_ms=(finished - started) * 1000, cpu_ms=cpu * 1000,
                              context={'map_valid': valid, 'route_points': len(route), 'interval': render_interval(cpu),
-                                      'parked_position_hold': position.held, 'map_source': map_source})
+                                      'parked_position_hold': position.held, 'map_source': map_source,
+                                      'synth_failure': vehicle_route.last_failure if use_vehicle_route else None})
       was_ready = ready
       rk.keep_time()
   finally:

@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.navigation.map_client import MapInput
+from openpilot.selfdrive.navigation.renderer import EARTH_CIRCUMFERENCE
 from openpilot.selfdrive.navigation.source import RouteSource, vehicle_route_status
 from openpilot.selfdrive.navigation.vector_tile import Road, _oneway
-from openpilot.selfdrive.navigation.vehicle_navi_route import _LocalRoadGraph
+from openpilot.selfdrive.navigation.vehicle_navi_route import _LocalRoadGraph, VehicleNaviRouteSynthesizer
 
 
 def test_vehicle_source_priority_and_invalidation():
@@ -87,3 +88,42 @@ def test_model_vehicle_pair_and_raster_are_independently_fresh(monkeypatch):
   sm['navInstructionCarrot'].pv5VehicleMonoTime = 9_800_000_000
   sm.recv_time['navInstructionCarrot'] = 8.
   assert client.update(model, sm, 0.) == {}
+
+
+def _stock_route(synth, *lines, complete=True):
+  gps = NS(longitude=0., latitude=0., bearing=0., speed=10., time=10.)
+  instruction = NS(maneuverType='continue', maneuverModifier='straight', maneuverDistance=300.)
+  roads = []
+  for line in lines:
+    points = np.array(line, dtype=float)
+    merc = 0.5 + points * [1., -1.] / EARTH_CIRCUMFERENCE
+    roads.append((merc, Road(points, 'major_road', 4096, oneway=1)))
+  return synth.synthesize(gps, instruction, NS(view_roads=lambda lon, lat: (roads, complete)), now=10.)
+
+
+def test_stock_route_unbranched_vertices_and_failure_reset():
+  synth = VehicleNaviRouteSynthesizer()
+  assert _stock_route(synth, complete=False) is None
+  assert synth.last_failure == 'tiles'
+  assert _stock_route(synth) is None
+  assert synth.last_failure == 'no_roads'
+  assert _stock_route(synth, [(-1.5, -150), (-1.5, -3), (-1.5, 2.8), (-1.2, 8), (-1., 350)]) is not None
+  assert synth.last_failure is None
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_stock_route_rejects_merge_or_fork(direction):
+  synth = VehicleNaviRouteSynthesizer()
+  junction = (-1.5, 2.8 * direction)
+  main = [(-1.5, -150), junction, (-1.5, 350)]
+  branch = [junction, (5, 350 * direction)][::direction]
+  assert _stock_route(synth, main, branch) is None
+  assert synth.last_failure == 'match_ego'
+
+
+def test_stock_route_rejects_distinct_parallel_roads():
+  synth = VehicleNaviRouteSynthesizer()
+  assert _stock_route(synth, [(-4, -150), (-4, 350)], [(4, -150), (4, 350)]) is None
+  assert synth.last_failure == 'match_ego'
+  synth.reset()
+  assert synth.last_failure is None
