@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
   ACCENT, CAR_STATE_AGE, CONTROL_PAUSED_INK, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
-  CommaControlFeedback, CommaHealth, ControlStatus, bottom_bar_y,
+  CommaControlFeedback, CommaHealth, ControlStatus, DrivingView, bottom_bar_y,
   comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
   vehicle_voltage_text,
 )

@@ -627,9 +627,13 @@ def test_date_text_formats_only_when_minute_key_changes(hud_module, monkeypatch)
   assert len(draw_calls) == 8
 
 
+@pytest.mark.parametrize("real_pv5", (False, True))
 @pytest.mark.parametrize("reuse", (False, True))
-def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, reuse):
-  module, _ = hud_module
+def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, reuse, real_pv5):
+  module, state = hud_module
+  if real_pv5:
+    state.CP = SimpleNamespace(carFingerprint="KIA_PV5", notCar=False)
+    state.is_onroad = lambda: True
   renderer = object.__new__(module.HudRenderer)
   renderer._mounting_angle = module.MountingAngleDisplay()
   renderer._driving_feedback = SimpleNamespace(draw=lambda *a, **k: None, draw_popup=lambda *a, **k: None)
