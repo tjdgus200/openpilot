@@ -1,0 +1,23 @@
+{
+  "format": 2,
+  "delivery": "usb",
+  "integrity": "sha256",
+  "profile": "jetson-pv5-n16-kr-v8-local-83f8f9aabd",
+  "source_commit": "83f8f9aabd39a2cd9e423c9a774a720070741693",
+  "runtime": {
+    "arch": "aarch64",
+    "l4t": "36.4.7",
+    "tensorrt": "10.3.0"
+  },
+  "storage_format": 1,
+  "bundle": {
+    "url": "https://offline.invalid/8396ffa1666b20a464a3b9f76ff62eb899484f9b32854bb418c956182135ad95",
+    "sha256": "8396ffa1666b20a464a3b9f76ff62eb899484f9b32854bb418c956182135ad95",
+    "size": 70338620
+  },
+  "model": {
+    "url": "https://offline.invalid/82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e",
+    "sha256": "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e",
+    "size": 814591107
+  }
+}

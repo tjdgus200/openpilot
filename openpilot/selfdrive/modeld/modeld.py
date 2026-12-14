@@ -472,6 +472,11 @@ def main(demo=False):
     CP = get_demo_car_params()
   elif CP is None:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+  # A persisted selection cannot authorize the external KR graph on a different car.
+  if not USBGPU and hasattr(model, 'pv5_warp_cache_enabled'):
+    from openpilot.common.big_model_catalog import effective_id
+    if effective_id() == 'n16-kr-v8' and (demo or SIMULATION or CP.notCar or CP.brand != 'hyundai' or CP.carFingerprint != 'KIA_PV5'):
+      model = model.small
   reset_parked_history = None
   if not demo and not USBGPU and pv5_parked_dashcam.supported_for(CP, SIMULATION):
     if hasattr(model, 'pv5_warp_cache_enabled'):

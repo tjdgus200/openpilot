@@ -111,6 +111,7 @@ def collect(system_stats=None):
 def model_name(sha):
   # Independent of the optional checkout/import environment on the boot display.
   return {
+    '82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e': 'N16 KR v8',
     '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a': 'N16 Nav',
     '35976b11be3904eb78e32f7dc55a6abf8e9433ac5aa391a1998f1e9ce001b199': 'Flip Flop',
     '404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4': 'CTV3M',

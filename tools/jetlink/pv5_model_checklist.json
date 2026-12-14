@@ -6,6 +6,9 @@
       "preserve": "Keep all model choices, N16 default, boot-frozen selection, exact per-model package/hash/size and rollback checks.",
       "tests": [
         "tools/jetlink/test_model_library.py",
+        "tools/jetlink/test_pv5_kr_v8_outputs.py",
+        "openpilot/selfdrive/navigation/tests/test_pv5_n16_noo.py",
+        "openpilot/selfdrive/navigation/tests/test_route_position.py",
         "tools/jetlink/test_signed_nav_bundle.py",
         "tools/jetlink/test_park_update.py",
         "tools/jetlink/test_internal_update.py",

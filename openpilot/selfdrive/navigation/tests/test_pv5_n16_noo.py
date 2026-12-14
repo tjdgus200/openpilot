@@ -105,3 +105,76 @@ class TestPv5N16Noo(unittest.TestCase):
     result = self.map_input().update(n16_model('jetson'), self.sm, 0)
     self.assertEqual(result['navigation'][10], 1)
     self.assertTrue(result['nav_map'].any())
+
+
+class TestPv5KrV8Navigation(unittest.TestCase):
+  def setUp(self):
+    self.now = 10.
+    clock = patch.object(map_client.time, 'monotonic', side_effect=lambda: self.now)
+    clock.start()
+    self.addCleanup(clock.stop)
+    self.sm = RouteMessages()
+    self.params = Mock()
+    self.params.get.return_value = True
+    self.v8_sha = 'b' * 64
+    self.specs = {
+      'n16': {'sha256': 'a' * 64, 'checkpoint': 'shared/checkpoint'},
+      'n16-kr-v8': {'sha256': self.v8_sha, 'checkpoint': 'shared/checkpoint'},
+    }
+
+  def make_client(self, *, pv5=True):
+    client = map_client.MapInput(pv5=pv5, params=self.params)
+    client.client = NS(is_connected=lambda: True, recv=Mock(return_value=None))
+    client.image = np.ones((256, 256), np.uint8)
+    client.image_time, client.image_time_ns, client.route_time = 9.95, 9_950_000_000, 123
+    return client
+
+  def make_model(self, sha):
+    return NS(views={'nav_map': None, 'navigation': None}, spec=NS(sha256=sha), set_nav_metadata=Mock())
+
+  def patches(self, *, effective='n16-kr-v8'):
+    return (patch.object(map_client, 'model_spec', side_effect=lambda key: self.specs[key]),
+            patch('openpilot.common.big_model_catalog.effective_id', return_value=effective))
+
+  def test_selected_kr_v8_zeros_commands_and_retains_map_input(self):
+    model_spec_patch, effective_patch = self.patches()
+    with model_spec_patch, effective_patch as effective_mock:
+      client = self.make_client()
+      model = self.make_model(self.v8_sha)
+      result = client.update(model, self.sm, 0.)
+      client.update(model, self.sm, 0.)
+    effective_mock.assert_called_once_with()
+    self.assertEqual(result['navigation'].shape, (47,))
+    self.assertFalse(result['navigation'].any())
+    self.assertIs(result['nav_map'], client.image)
+    self.params.get.assert_called_once_with(map_client.N16_NOO_PARAM, return_default=True)
+
+  def test_selected_kr_v8_sha_mismatch_fails_closed(self):
+    model_spec_patch, effective_patch = self.patches()
+    with model_spec_patch, effective_patch:
+      client = self.make_client()
+      model = self.make_model('c' * 64)
+      model.checkpoint = 'shared/checkpoint/12800'
+      result = client.update(model, self.sm, 0.)
+    self.assertEqual(result, {})
+    self.assertIsNone(client.image)
+
+  def test_n16_noo_killswitch_disables_kr_v8_map_and_commands(self):
+    self.params.get.return_value = False
+    model_spec_patch, effective_patch = self.patches()
+    with model_spec_patch, effective_patch:
+      client = self.make_client()
+      model = self.make_model(self.v8_sha)
+      result = client.update(model, self.sm, 0.)
+    self.assertEqual(result, {})
+    self.assertIsNone(client.image)
+    model.set_nav_metadata.assert_called_with(None)
+
+  def test_stock_path_does_not_apply_kr_v8_command_zeroing(self):
+    model_spec_patch, effective_patch = self.patches()
+    with model_spec_patch, effective_patch:
+      client = self.make_client(pv5=False)
+      model = self.make_model(self.v8_sha)
+      result = client.update(model, self.sm, 0.)
+    self.assertTrue(result['navigation'].any())
+    self.assertIs(result['nav_map'], client.image)

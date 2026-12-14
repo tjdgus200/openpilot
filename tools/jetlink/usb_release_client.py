@@ -53,6 +53,8 @@ def asset(item, cache, allowed, progress=None):
     digest, count = hash_file(path)
     if count == size and digest.hexdigest() == item['sha256']:
       return path
+  if item['url'].startswith('https://offline.invalid/'):
+    raise ValueError('Missing or corrupt offline Jetson asset')
   partial = path.with_suffix('.part')
   if partial.is_symlink():
     raise ValueError('Invalid partial USB update asset')

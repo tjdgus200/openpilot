@@ -108,6 +108,8 @@ def parse_outputs(parser, spec, result):
       raise ValueError('Invalid projected Jetlink output contract')
     return validate_parsed_outputs(parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
                                                         if name not in projection.OMITTED}))
+  if result.shape != (spec.output_nelem,):
+    raise ValueError('Invalid full Jetlink output contract')
   outputs = {name: result[None, at] for name, at in spec.output_slices.items()}
   # Older queued exports use five plan hypotheses; publishing still consumes
   # the selected 33 x 15 plan, as it does for the direct-plan exports.

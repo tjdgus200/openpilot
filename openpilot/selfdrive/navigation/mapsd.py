@@ -69,6 +69,13 @@ def main():
   server.start_listener()
   params = Params()
   demand_checked, demand, preview_demand = 0., False, False
+  kr_v8_map_heading = False
+  try:
+    from openpilot.common.big_model_catalog import effective_id
+    kr_v8_boot_model = effective_id() == 'n16-kr-v8'
+  except (OSError, ValueError, KeyError, TypeError) as exc:
+    kr_v8_boot_model = False
+    cloudlog.error('mapsd: unable to resolve boot model identity (%s)', type(exc).__name__)
   mapbox_token = ''
   basemap_revision = None
   tile_reason = 'tiles'
@@ -111,6 +118,9 @@ def main():
           basemap_revision = revision
           tile_reason = 'tiles' if revision is None else 'local_tiles'
         pv5 = current_pv5
+        # KR v8 boot selection is immutable for this process; do not poll or
+        # read unregistered map-heading parameters in the render loop.
+        kr_v8_map_heading = kr_v8_boot_model and demand and (pv5 or is_pv5(params.get('CarParams')))
         demand_checked = now + 1.
       use_vehicle_route = vehicle_paired and pv5 and not position.held and sm.valid['navRoute']
       if vehicle_claimed:
@@ -146,6 +156,17 @@ def main():
                 render_route, pose = matched
             else:
               pose = tracker.update_pose(gps.longitude, gps.latitude, gps.speed * (now - gps.time))
+            if pose is not None and kr_v8_map_heading:
+              lon, lat, tangent = pose
+              bearing = gps.bearing if gps.speed >= 3.0 else tangent
+              if use_vehicle_route:
+                # The OEM synthesizer already matched the route. Keep its progress independent.
+                aligned = RouteTracker(render_route)
+                center = aligned.project(lon, lat)
+              else:
+                aligned, center = tracker, tracker.center
+              pose = (lon, lat, bearing)
+              render_route = aligned.aligned_window(center, bearing)
             # Fetch only the current view; do not prefetch a whole country/route.
             if pose is not None:
               lon, lat, bearing = pose

@@ -12,12 +12,14 @@ from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, 
 
 N16_NOO_PARAM = 'Pv5N16Noo'
 N16_NOO_POLL_INTERVAL = .25
+KR_V8_ID = 'n16-kr-v8'
 
 
 class MapInput:
   def __init__(self, *, pv5: bool = False, params=None):
     self.n16_onnx_sha = self.n16_egpu_checkpoint = None
     self.params = params
+    self.pv5 = bool(pv5)
     self.n16_noo_enabled = True
     self.next_noo_poll = 0.
     if pv5:
@@ -37,6 +39,23 @@ class MapInput:
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
+    self.kr_v8_sha256 = None
+    self.kr_v8_selected = False
+    self.kr_v8_invalid_logged = False
+    if pv5:
+      try:
+        from openpilot.common.big_model_catalog import effective_id
+        self.kr_v8_selected = effective_id() == KR_V8_ID
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).error('Unable to resolve boot model identity (%s)', type(exc).__name__)
+    if self.kr_v8_selected:
+      try:
+        sha = model_spec(KR_V8_ID)['sha256']
+        if not isinstance(sha, str) or re.fullmatch('[0-9a-f]{64}', sha) is None:
+          raise ValueError('invalid KR v8 model identity')
+        self.kr_v8_sha256 = sha
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
 
   def update(self, model, sm, speed):
     if 'nav_map' not in getattr(model, 'views', {}):
@@ -50,7 +69,17 @@ class MapInput:
     pv5_n16 = self.n16_onnx_sha is not None and (
       getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
       or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
-    if pv5_n16:
+    kr_v8_model = bool(self.kr_v8_sha256) and getattr(getattr(model, 'spec', None), 'sha256', None) == self.kr_v8_sha256
+    if self.kr_v8_selected and (not kr_v8_model or not self.pv5):
+      if not self.kr_v8_invalid_logged:
+        logging.getLogger(__name__).error('KR v8 navigation input identity mismatch; refusing navigation inputs')
+        self.kr_v8_invalid_logged = True
+      self.image = None
+      return {}
+    kr_v8 = self.pv5 and self.kr_v8_selected and kr_v8_model
+    if kr_v8:
+      self.kr_v8_invalid_logged = False
+    if pv5_n16 or kr_v8:
       if self.params is not None and now >= self.next_noo_poll:
         self.next_noo_poll = now + N16_NOO_POLL_INTERVAL
         try:
@@ -91,14 +120,15 @@ class MapInput:
                      and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
       instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
       if vehicle_claimed:
-        if not (pv5_n16 and vehicle_paired and sm.valid['navRoute']):
+        if not ((pv5_n16 or kr_v8) and vehicle_paired and sm.valid['navRoute']):
           return result
         instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now))
         if not instruction_deadline:
           return result
-      result['navigation'] = navigation_input(instruction.allManeuvers,
-                                             max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
-                                             filter_n16_maneuvers=pv5_n16)
+      result['navigation'] = (np.zeros(47, dtype=np.float32) if kr_v8 else
+                              navigation_input(instruction.allManeuvers,
+                                               max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
+                                               filter_n16_maneuvers=(pv5_n16 or kr_v8)))
       if fresh_image:
         result['nav_map'] = self.image
         if note_map is not None:

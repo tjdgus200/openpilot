@@ -44,6 +44,26 @@ def catalog():
   return json.loads((DIRECTORY / 'catalog.json').read_text(encoding='utf-8'))
 
 
+USB_CACHE = Path('/data/jetson-usb-cache')
+
+
+def offline_ready(release):
+  """Admission for an unpublished pair. USB delivery rehashes both assets before use."""
+  try:
+    from openpilot.selfdrive.navigation.local_tiles import is_pv5, MAX_CAR_PARAMS_BYTES
+    with Path('/data/params/d/CarParamsPersistent').open('rb') as stream:
+      if not is_pv5(stream.read(MAX_CAR_PARAMS_BYTES + 1)):
+        return False
+    for kind in ('bundle', 'model'):
+      asset = release[kind]
+      path = USB_CACHE / asset['sha256']
+      if path.is_symlink() or not path.is_file() or path.stat().st_size != asset['size']:
+        return False
+    return True
+  except Exception:
+    return False
+
+
 def available():
   """Curator-owned choices; retired metadata stays for safe cache cleanup."""
   models = {key: entry for key, entry in catalog().items() if entry.get('retired') is not True and
@@ -57,7 +77,8 @@ def available():
     # commit. Same-commit model variants would be mistaken for the active model.
     if len({value['source_commit'] for value in releases.values()}) != len(releases):
       raise ValueError('PV5 model packages require distinct source commits')
-    models = {key: entry for key, entry in models.items() if key in releases}
+    models = {key: entry for key, entry in models.items() if key in releases and
+              (not entry.get('offline_only') or not Path('/TICI').is_file() or offline_ready(releases[key]))}
   if DEFAULT not in models:
     raise ValueError('catalog must retain an available default model')
   return models
