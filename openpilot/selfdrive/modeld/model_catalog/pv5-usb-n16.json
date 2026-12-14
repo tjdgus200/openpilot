@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-radar-lane-n16-1214-6b32446f-16ba9d",
-  "source_commit": "6b32446fbeebe5d2de8957832fadb3c445635951",
+  "profile": "jetson-pv5-hud-lane-track-n16-20261214-ac2e6f-2d318c",
+  "source_commit": "ac2e6fefd4457efd2aa5e836b4265a0daf14d2f4",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-radar-lane-n16-1214-6b32446f-16ba9d/host.tar.gz",
-    "size": 70411914,
-    "sha256": "16ba9d1e1132af09f92dde916411ca0e30323b99907290f8297879836bddf691"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-lane-track-n16-20261214-ac2e6f-2d318c/host.tar.gz",
+    "size": 70414057,
+    "sha256": "2d318c571b7f080e89e1bc0f8926b572dd20de8ea5070fd00211c8164174b21e"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

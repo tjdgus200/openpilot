@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-radar-lane-ctv3m-1214-7ddbe7f1-0829c0",
-  "source_commit": "7ddbe7f14238ac7b9a133d4801e248f686b35ee7",
+  "profile": "jetson-pv5-hud-lane-track-ctv3m-20261214-d76a99-25e8f5",
+  "source_commit": "d76a9951be748dd49e6861b6930c43ee32c37d52",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-radar-lane-ctv3m-1214-7ddbe7f1-0829c0/host.tar.gz",
-    "size": 70410990,
-    "sha256": "0829c0517d1aba574fd7782c97364ab5f9eed367ac0dbe13c9f1cf53d92726ec"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-lane-track-ctv3m-20261214-d76a99-25e8f5/host.tar.gz",
+    "size": 70413492,
+    "sha256": "25e8f568bfc0fde030e3ef8f189c373f2bc841347b2a89bd4151e4bb5bf2d52c"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/84c72ed5381a64b8630890b861cddb5adf5ae8aa/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx",

@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-radar-lane-light-speed-1214-3cf81f0a-da74ed",
-  "source_commit": "3cf81f0a36c4ccbe8d0a3411eb713f21703a7d15",
+  "profile": "jetson-pv5-hud-lane-track-light-speed-20261214-1653f0-a57288",
+  "source_commit": "1653f0698516db01a88707da9ce73863286fe084",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-radar-lane-light-speed-1214-3cf81f0a-da74ed/host.tar.gz",
-    "size": 70410991,
-    "sha256": "da74ed21b43d70cea8f3d42eb6920fc9e653a4f7dafd3f692170e679940519be"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-lane-track-light-speed-20261214-1653f0-a57288/host.tar.gz",
+    "size": 70413515,
+    "sha256": "a57288fdbe5852e78985745a6cab4793cf367cc318916f13f231ab252ed826f3"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",
