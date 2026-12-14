@@ -38,7 +38,7 @@ def test_usb_snapshot_to_cluster_nav_advisory_preserves_source_time(tmp_path, mo
   monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_: ())
   monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_: None)
 
-  services = ("carState", "carParams", "deviceState")
+  services = ("carState", "carParams", "deviceState", "modelV2")
   remote = hud.RemoteSubMaster(services)
   source = object.__new__(OpenpilotLiveSource)
   source.sm = remote
@@ -49,7 +49,7 @@ def test_usb_snapshot_to_cluster_nav_advisory_preserves_source_time(tmp_path, mo
   source._live_cluster_alert = lambda *_: None
   source._pv5_edge_stability = RoadEdgeEstimateStability()
 
-  def publish(sent, source_stamp, car_fields, *, include_car_event=True):
+  def publish(sent, source_stamp, car_fields, *, include_car_event=True, model=None):
     clock[0] = sent
     events = {
       "carParams": _event("carParams", source_stamp, {"carFingerprint": "KIA_PV5", "notCar": False}),
@@ -57,6 +57,8 @@ def test_usb_snapshot_to_cluster_nav_advisory_preserves_source_time(tmp_path, mo
     }
     if include_car_event:
       events["carState"] = _event("carState", source_stamp, car_fields)
+    if model is not None:
+      events["modelV2"] = _event("modelV2", source_stamp, model)
     record = {
       "version": 1, "sent": sent, "params": {},
       "events": {name: base64.b64encode(raw).decode() for name, raw in events.items()},
@@ -109,3 +111,23 @@ def test_usb_snapshot_to_cluster_nav_advisory_preserves_source_time(tmp_path, mo
   expired = publish(111.1, source_stamp, {}, include_car_event=False)
   assert expired.pv5_map_lane_count is None
   assert expired.pv5_tbt_turn_label is None
+
+  # The new count and actual model geometry must arrive on the same live path.
+  def line(y):
+    return {"x": list(range(12)), "y": [y] * 12}
+
+  md = {"laneLineProbs": [.9, .95, .95, .9], "laneLineStds": [.12] * 4,
+        "laneLines": [line(y) for y in (-5.25, -1.75, 1.75, 5.25)],
+        "roadEdges": [line(-5.75), line(9.25)], "roadEdgeStds": [.2, .2]}
+  for i in range(9):
+    stamp = 120_000_000_000 + i * 125_000_000
+    current = publish(stamp / 1e9, stamp, {
+      **healthy, "gearShifter": "drive", "vEgo": 16.,
+      "pv5VehicleMapLaneCountCode": 4, "pv5VehicleMapLaneCountValid": True,
+      "pv5VehicleMapLaneCountMonoTime": stamp, "pv5CameraLineCountCandidate": 4,
+      "pv5CameraLineCountMonoTime": stamp,
+    }, model=md)
+  assert current.pv5_estimated_lane == 2
+  repeated = publish(121.16, stamp, {}, include_car_event=False, model=md)
+  assert repeated.pv5_estimated_lane is None
+  assert repeated.pv5_map_lane_count == 4

@@ -14,6 +14,8 @@ HDA_ADDRESS = 0x364
 HDA_MESSAGE = "CANFD_HDA_INFO_364"
 HDA_MAX_AGE_NS = 1_000_000_000
 CONTROLLED_ACCESS_LINK_CLASSES = (1, 2, 3)  # Freeway, IC, JC
+CAMERA_LINE_COUNT_ADDRESS = 0x230
+CAMERA_LINE_COUNT_MAX_AGE_NS = 150_000_000
 
 # Stock ccNC icon mappings from the upstream 24-byte TBT decoder.
 # Unknown icons, route reset and compass modes have no usable turn.
@@ -100,14 +102,22 @@ class Pv5OemNavi:
     self._display_tbt_sample = None
     self._display_map_time = 0
     self._display_map_count = None
+    self._clear_camera_line()
 
   def _clear_display(self):
     self._display_tbt_time = 0
     self._display_tbt_sample = None
     self._display_map_time = 0
     self._display_map_count = None
+    self._clear_camera_line()
 
   def _publish_display(self, now, ret):
+    if self._camera_line_time and not 0 <= now - self._camera_line_time <= CAMERA_LINE_COUNT_MAX_AGE_NS:
+      self._clear_camera_line()
+    if self._camera_line_count is not None:
+      ret.pv5CameraLineCountCandidate = self._camera_line_count
+      ret.pv5CameraLineCountMonoTime = self._camera_line_time
+
     if (self._display_map_count is not None and self._display_map_time > 0 and
         0 <= now - self._display_map_time <= DISPLAY_MAP_MAX_AGE_NS):
       ret.pv5VehicleMapLaneCountCode = self._display_map_count
@@ -128,6 +138,22 @@ class Pv5OemNavi:
     elif self._display_tbt_sample is not None:
       self._display_tbt_sample = None
       self._display_tbt_time = 0
+
+  def _clear_camera_line(self):
+    self._camera_line_time = 0
+    self._camera_line_count = None
+    self._camera_line_counter = None
+
+  def _observe_camera_line(self, data, timestamp):
+    if len(data) != 16 or not _checksum_valid(CAMERA_LINE_COUNT_ADDRESS, data) or (data[4] & 7) == 7:
+      self._clear_camera_line()
+      return
+    # Require a fresh pair of contiguous observations, including across update calls.
+    contiguous = (self._camera_line_counter is not None and data[2] == (self._camera_line_counter + 1) % 256
+                  and 0 < timestamp - self._camera_line_time <= CAMERA_LINE_COUNT_MAX_AGE_NS)
+    self._camera_line_time = timestamp
+    self._camera_line_counter = data[2]
+    self._camera_line_count = (data[4] & 7) if contiguous else None
 
   def update(self, can_packets, pt_parser, ret):
     if not can_packets:
@@ -168,6 +194,8 @@ class Pv5OemNavi:
 
           # Bad-length and checksum-invalid position frames are transient
           # corruption: they neither clear nor refresh the last good sample.
+        elif address == CAMERA_LINE_COUNT_ADDRESS and bus == pt_parser.bus + 1:
+          self._observe_camera_line(data, timestamp)
     batch_now = self._last_batch_time
     display_now = max(batch_now, getattr(pt_parser, "_last_update_nanos", 0) or 0)
     if newest is not None:

@@ -7,8 +7,6 @@ from opendbc.car import Bus, structs
 from opendbc.car.hyundai.pv5_oem_navi import (DISPLAY_MAP_MAX_AGE_NS, DISPLAY_TBT_MAX_AGE_NS, HDA_ADDRESS,
                                                HDA_MESSAGE, POSITION_ADDRESS, TBT_ADDRESS, TBT_MAX_AGE_NS,
                                                Pv5OemNavi, decode_pv5_oem_navi)
-
-
 from opendbc.car.hyundai.tests.test_pv5_gear import make_state as make_state
 from opendbc.car.hyundai.values import CAR
 
@@ -23,6 +21,84 @@ def checked(data, address=TBT_ADDRESS):
   xor = 0x819D if len(data) == 24 else 0x041D
   crc = crc_hqx(data[2:] + address.to_bytes(2, "little"), 0) ^ xor
   return crc.to_bytes(2, "little") + data[2:]
+
+
+def camera_line_frame(counter, byte4):
+  # Explicit wire bytes keep signal and counter offsets independent of decoder.
+  data = bytearray(16)
+  data[2] = counter
+  data[4] = byte4
+  return checked(bytes(data), 0x230)
+
+
+def test_camera_line_count_requires_two_contiguous_good_bus1_frames():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={})
+
+  def read(stamp, counter, count):
+    ret = structs.CarState.new_message()
+    observer.update([(stamp, [(0x230, camera_line_frame(counter, count), 1)])], pt, ret)
+    return ret
+
+  assert read(START, 0x10, 0x05).pv5CameraLineCountMonoTime == 0
+  ret = read(START + 20_000_000, 0x11, 0x05)
+  assert ret.pv5CameraLineCountCandidate == 5
+  assert ret.pv5CameraLineCountMonoTime == START + 20_000_000
+  # The same identifier on the pt bus is ignored.
+  ret = structs.CarState.new_message()
+  observer.update([(START + 30_000_000, [(0x230, camera_line_frame(0x12, 0x06), 0)])], pt, ret)
+  assert ret.pv5CameraLineCountCandidate == 5
+  assert ret.pv5CameraLineCountMonoTime == START + 20_000_000
+
+
+@pytest.mark.parametrize("frames", [
+  [(0x10, 0x02), (0x21, 0x02)],  # low-nibble continuity is not full counter continuity
+  [(0x10, 0x02), (0x11, 0x07)],  # out-of-range candidate
+])
+def test_camera_line_count_fails_closed_on_counter_reset_or_bad_candidate(frames):
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={})
+  ret = structs.CarState.new_message()
+  observer.update([(START + i * 10_000_000, [(0x230, camera_line_frame(counter, byte4), 1)])
+                   for i, (counter, byte4) in enumerate(frames)], pt, ret)
+  assert ret.pv5CameraLineCountMonoTime == 0
+  assert ret.pv5CameraLineCountCandidate == 0
+
+
+def test_camera_line_count_bad_crc_staleness_and_timestamp_reversal_clear():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={}, _last_update_nanos=START)
+  first, second = camera_line_frame(0x10, 0x01), camera_line_frame(0x11, 0x01)
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(0x230, first, 1)]), (START + 10_000_000, [(0x230, second, 1)])], pt, ret)
+  assert ret.pv5CameraLineCountMonoTime == START + 10_000_000
+
+  damaged = bytes([second[0] ^ 1]) + second[1:]
+  ret = structs.CarState.new_message()
+  observer.update([(START + 20_000_000, [(0x230, damaged, 1)])], pt, ret)
+  assert ret.pv5CameraLineCountMonoTime == 0
+
+  observer = Pv5OemNavi()
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(0x230, first, 1)]), (START + 10_000_000, [(0x230, second, 1)])], pt, ret)
+  pt._last_update_nanos = START + 160_000_001
+  ret = structs.CarState.new_message()
+  observer.update([], pt, ret)
+  assert ret.pv5CameraLineCountMonoTime == 0
+
+  ret = structs.CarState.new_message()
+  observer.update([(START - 1, [(0x230, first, 1)])], pt, ret)
+  assert ret.pv5CameraLineCountMonoTime == 0
+
+
+def test_camera_line_counter_wraps_at_full_byte_boundary():
+  observer = Pv5OemNavi()
+  pt = SimpleNamespace(bus=0, ts_nanos={}, dat={})
+  ret = structs.CarState.new_message()
+  observer.update([(START, [(0x230, camera_line_frame(0xFF, 0x05), 1)]),
+                   (START + 10_000_000, [(0x230, camera_line_frame(0x00, 0x05), 1)])], pt, ret)
+  assert ret.pv5CameraLineCountCandidate == 5
+  assert ret.pv5CameraLineCountMonoTime == START + 10_000_000
 
 
 @pytest.mark.parametrize("data,distance", [
@@ -263,8 +339,6 @@ def test_schema_roundtrip_and_defaults():
             decoded.vehicleNaviTurnDisplayType, decoded.vehicleNaviTurnMonoTime, decoded.vehicleNaviTurnValid) == (4, 900, 30, 0x42, START, True)
 
 
-
-
 @pytest.mark.parametrize("candidate,not_car,expected", [
   (CAR.KIA_PV5, False, True),
   (CAR.KIA_PV5, True, False),
@@ -273,7 +347,10 @@ def test_schema_roundtrip_and_defaults():
 def test_interface_publishes_only_for_real_pv5(make_state, candidate, not_car, expected):
   ci, _, stamp = make_state(candidate, not_car=not_car)
   bus = ci.can_parsers[Bus.pt].bus
-  ret = ci.update([(stamp, [(TBT_ADDRESS, RECORDED_RIGHT_900, bus)])])
+  ci.update([(stamp, [(0x230, camera_line_frame(23, 3), bus + 1)])])
+  stamp += 30_000_000
+  ret = ci.update([(stamp, [(TBT_ADDRESS, RECORDED_RIGHT_900, bus), (0x230, camera_line_frame(24, 3), bus + 1)])])
+  assert ret.pv5CameraLineCountMonoTime == (stamp if expected else 0)
   assert ret.vehicleNaviTurnValid == expected
   assert ret.vehicleNaviTurnMonoTime == (stamp if expected else 0)
   assert ret.vehicleNaviTurnNextDistance == 0

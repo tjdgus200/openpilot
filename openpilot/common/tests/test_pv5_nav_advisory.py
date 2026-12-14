@@ -153,4 +153,97 @@ def test_missing_confidence_arrays_hide_edge_without_raising():
                                                 laneChangeDirection='none', laneChangeState='off'))
   result = sample(car(pv5VehicleTbtValid=False), md=md, stability=RoadEdgeEstimateStability())
   assert result.left_lane_probability is None and result.right_lane_probability is None
+
+
+def tracking_model(lane, total):
+  def line(y):
+    return NS(x=tuple(float(i) for i in range(12)), y=(y,) * 12)
+
+  return model(
+    laneLineProbs=(.9 if lane > 1 else .1, .95, .95, .9 if lane < total else .1),
+    laneLineStds=(.12,) * 4,
+    laneLines=tuple(line(y) for y in (-5.25, -1.75, 1.75, 5.25)),
+    roadEdges=(line(-2.25 - (lane - 1) * 3.5), line(2.25 + (total - lane) * 3.5)),
+    roadEdgeStds=(.2, .2),
+  )
+
+
+def tracking_sample(history, tick, lane=2, total=4, *, md=None, stamp=None, **changes):
+  now = 10_000_000_000 + tick * 125_000_000
+  fields = dict(gearShifter="drive", vEgo=16., pv5VehicleTbtValid=False,
+                pv5VehicleMapLaneCountCode=total, pv5VehicleMapLaneCountMonoTime=now,
+                pv5CameraLineCountCandidate=3 if lane in (1, total) else 4, pv5CameraLineCountMonoTime=now)
+  fields.update(changes)
+  return sample(car(**fields), md or tracking_model(lane, total), now, now if stamp is None else stamp, history)
+
+
+@pytest.mark.parametrize("lane,total", [(1, 2), (2, 2), (2, 3), (2, 4), (3, 4), (4, 4), (6, 7)])
+def test_lane_tracking_needs_stable_independent_evidence(lane, total):
+  history = RoadEdgeEstimateStability()
+  for tick in range(6):
+    assert tracking_sample(history, tick, lane, total).estimated_lane is None
+  confirmed = tracking_sample(history, 6, lane, total)
+  assert confirmed.estimated_lane == lane
+  assert advisory_text(confirmed) == f"현재 {lane}차로 추정 · 전체 {total}차로"
+
+
+def test_long_advisory_prioritizes_the_turn_and_distance():
+  history = RoadEdgeEstimateStability()
+  for tick in range(7):
+    result = tracking_sample(history, tick, pv5VehicleTbtValid=True, pv5VehicleTbtIcon=0x11, pv5VehicleTbtDistanceM=400.,
+                             pv5VehicleTbtMonoTime=10_000_000_000 + tick * 125_000_000)
+  assert advisory_text(result) == "우측 출구 400 m  ·  현재 2차로 추정 · 전체 4차로"
+
+
+@pytest.mark.parametrize("changes", [
+  dict(pv5CameraLineCountCandidate=3), dict(pv5CameraLineCountCandidate=6),
+  dict(pv5CameraLineCountMonoTime=0), dict(pv5CameraLineCountMonoTime=10_724_999_999),
+  dict(pv5CameraLineCountMonoTime=10_875_000_001), dict(pv5VehicleMapLaneCountMonoTime=9_874_999_999),
+  dict(pv5VehicleMapLaneCountCode=3), dict(leftBlinker=True), dict(rightBlinker=True),
+  dict(canValid=False), dict(canTimeout=True), dict(gearShifter="reverse"), dict(vEgo=7.99),
+  dict(pv5VehicleTbtValid=True, pv5VehicleTbtDistanceM=70., pv5VehicleTbtMonoTime=10_875_000_000),
+])
+def test_lane_tracking_resets_on_mismatch_or_loss(changes):
+  history = RoadEdgeEstimateStability()
+  for tick in range(7):
+    result = tracking_sample(history, tick)
+  assert result.estimated_lane == 2
+  assert tracking_sample(history, 7, **changes).estimated_lane is None
+  assert tracking_sample(history, 8).estimated_lane is None
+
+
+def test_lane_tracking_reacquires_after_change_and_rejects_repeated_model():
+  history = RoadEdgeEstimateStability()
+  for tick in range(9):
+    assert tracking_sample(history, tick, stamp=10_000_000_000).estimated_lane is None
+  for tick in range(9, 16):
+    result = tracking_sample(history, tick)
+  assert result.estimated_lane == 2
+  moving = tracking_model(2, 4)
+  moving.meta.laneChangeState = 'laneChangeStarting'
+  assert tracking_sample(history, 16, md=moving).estimated_lane is None
+  for tick in range(17, 23):
+    assert tracking_sample(history, tick, lane=3).estimated_lane is None
+  assert tracking_sample(history, 23, lane=3).estimated_lane == 3
+  assert tracking_sample(history, 24, lane=3, stamp=1).estimated_lane is None
+
+
+def test_two_lane_map_without_reliable_opposite_edge_is_ambiguous():
+  history = RoadEdgeEstimateStability()
+  md = tracking_model(2, 2)
+  md.roadEdgeStds = (.66, .25)
+  for tick in range(12):
+    assert tracking_sample(history, tick, 2, 2, md=md).estimated_lane is None
+
+
+@pytest.mark.parametrize("bad", [dict(laneLineStds=()), dict(roadEdgeStds=(.2, float('nan'))),
+                                dict(roadEdges=()), dict(laneLines=()), dict(laneLineProbs=(.9, .2, .9, .8))])
+def test_incomplete_or_weak_tracking_inputs_keep_map_only(bad):
+  history = RoadEdgeEstimateStability()
+  md = tracking_model(2, 4)
+  for name, value in bad.items():
+    setattr(md, name, value)
+  for tick in range(9):
+    result = tracking_sample(history, tick, md=md)
+    assert advisory_text(result) == "지도상 4차로"
   assert result.road_edge_side is None
