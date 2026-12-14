@@ -389,7 +389,7 @@ class HealthRenderer(ClusterUiRenderer):
 
   def render(self, state, signal_lights=None):
     from hud_protocol import read_snapshot
-    from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, warning_sides, WarningPulse
+    from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, side_object_mask, warning_sides, WarningPulse
     snapshot = read_snapshot()
     now = time.monotonic()
     self._offroad_park_display = offroad_park_display(snapshot, now)
@@ -423,6 +423,7 @@ class HealthRenderer(ClusterUiRenderer):
     if not hasattr(self, '_lane_departure_pulse'):
       self._lane_departure_pulse = WarningPulse()
     lane_departure = lane_departure_sides(snapshot, now)
+    self._side_object_mask = 0
     self._lane_departure_alpha = self._lane_departure_pulse.update(lane_departure, lane_departure, now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
@@ -432,6 +433,9 @@ class HealthRenderer(ClusterUiRenderer):
     self._hud_radar_source_times = (hud_radar_source_times(snapshot, now)
                                     if vehicle_current and getattr(state, 'is_real_pv5', False) else ())
     self._nav_drive_vehicle_ready = vehicle_current
+    if (vehicle_current and getattr(state, 'is_real_pv5', False) and getattr(state, 'onroad', False)
+        and not any(lane_departure) and not any(self._bsd_warning)):
+      self._side_object_mask = side_object_mask(snapshot, now)
     if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
       from cluster_nav_traffic import traffic_for_hud
       state = replace(state, nav_drive_traffic=traffic_for_hud(snapshot, state.navi_live, now) if vehicle_current else None)
@@ -635,6 +639,13 @@ class HealthRenderer(ClusterUiRenderer):
       # Physical screen sides stay left/right even when the panels are swapped.
       for side, bsd in enumerate((left, right)):
         alpha = alphas[side] if bsd else lane_departure_alpha[side]
+        if (getattr(self, '_side_object_mask', 0) & (1 << side) and not getattr(alert, 'size', 0)
+            and not getattr(alert, 'status', 0) and not bsd and not alpha):
+          x = 0 if side == 0 else int(DESIGN_WIDTH) - 82
+          ink = (106, 231, 245)
+          rl.draw_rectangle(x, 218, 82, 44, rl_color((6, 30, 45), 230))
+          rl.draw_rectangle(x if side == 0 else x + 77, 218, 5, 44, rl_color(ink, 255))
+          self._draw_text('옆 물체' if self.language == 'ko' else 'SIDE', x + 41, 240, 19, ink, anchor='center')
         if bsd or alpha:
           # One constant, translucent native quad per side. No image buffers,
           # shader, thread or timer. The center third remains untinted.

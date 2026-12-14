@@ -50,6 +50,7 @@
         "tools/jetlink/test_hud.py",
         "tools/jetlink/test_hud_health.py",
         "tools/jetlink/test_hud_bsd.py",
+        "tools/jetlink/test_pv5_side_object.py",
         "tools/jetlink/test_hud_rate.py",
         "tools/jetlink/test_hud_fps_transition.py",
         "tools/jetlink/test_hud_hotplug.py",

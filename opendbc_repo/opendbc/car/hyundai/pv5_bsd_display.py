@@ -1,7 +1,9 @@
 """Early PV5 BSD evidence for display only, bounded by the OEM reference."""
+import math
 import time
 
 from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS
+from opendbc.car.hyundai.rear_gap import REAR_INPUT_MAX_AGE_NS
 
 MIRROR_MSG = "PV5_BSD_EVENT_MIRROR"
 MIRROR_ADDR = 0x328
@@ -64,3 +66,13 @@ class EarlyBsdDisplay:
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else mono_now
     mask = int(ret.pv5OemBlindspotLeft) | (int(ret.pv5OemBlindspotRight) << 1)
     ret.pv5HudBsdLeftUntil, ret.pv5HudBsdRightUntil = self.update(parser, ret.pv5OemBlindspotMonoTime, mask, now, mono_now)
+
+
+def side_object_mask(parser, now, accepted_stamp, drive_valid, speed):
+  # Called with the stamp just validated by pv5_oem_bsd_inputs on this parser.
+  # The same 0x1BA frame carries separate presence bits 128 and 130.
+  if (not drive_valid or not 0. <= speed <= 1.5 or not math.isfinite(speed)
+      or parser.bus != 0 or not 0 < accepted_stamp <= now or now - accepted_stamp >= REAR_INPUT_MAX_AGE_NS):
+    return 0
+  data = parser.dat[0x1BA]
+  return (data[16] & 1) | ((data[16] & 4) >> 1)

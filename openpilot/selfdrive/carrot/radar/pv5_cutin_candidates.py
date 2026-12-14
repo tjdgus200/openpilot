@@ -7,6 +7,7 @@ NOMINATION_MAX_AGE_NS = 100_000_000
 SCC_CORROBORATION_MAX_AGE_NS = 75_000_000
 SCC_MAX_DISTANCE_DELTA_M = 1.4
 SCC_MAX_SPEED_DELTA_MPS = 0.7
+SAME_SCAN_MAX_DELTA_NS = 50_000_000
 
 
 def _fresh_front_point(point, radar_ns, decision_ns):
@@ -44,7 +45,39 @@ def _radar_lead_id(lead):
   return lead['radarTrackId'] if lead and lead['status'] and lead['radar'] else None
 
 
-def pv5_cutin_candidates(points, car_state, car_ns, radar_ns, decision_ns, output):
+def _evidence_class(point):
+  substate = getattr(point, 'pv5Substate', 255)
+  misses = getattr(point, 'pv5MissCount', 255)
+  state = getattr(point, 'trackState', 0)
+  if state == 2 and substate == 3 and misses == 0:
+    return 'measured'
+  if state == 3 and substate == 4 and 1 <= misses <= 15:
+    return 'estimated'
+  return 'unknown'
+
+
+def _possible_linked_duplicate(point, points, radar_ns, decision_ns, front_scan_ns):
+  related_id = getattr(point, 'pv5RelatedTrackId', 0)
+  slot = getattr(point, 'pv5RelatedSlot', 255)
+  if not 0 < front_scan_ns <= radar_ns or not 1 <= slot <= 32 or related_id != slot + 31 or related_id == point.trackId:
+    return False
+  point_scan_offset = point.pv5InMyLaneMonoTime - front_scan_ns
+  if not 0 <= point_scan_offset < SAME_SCAN_MAX_DELTA_NS:
+    return False
+  for linked in points:
+    if linked.trackId != related_id or not _fresh_front_point(linked, radar_ns, decision_ns):
+      continue
+    linked_scan_offset = linked.pv5InMyLaneMonoTime - front_scan_ns
+    if not 0 <= linked_scan_offset < SAME_SCAN_MAX_DELTA_NS:
+      continue
+    closer_by = point.dRel - linked.dRel
+    if (1.0 <= closer_by <= 16.0 and abs(point.yRel - linked.yRel) < 1.5
+        and abs(point.vRel - linked.vRel) < 1.5):
+      return True
+  return False
+
+
+def pv5_cutin_candidates(points, car_state, car_ns, radar_ns, decision_ns, output, front_scan_ns=0):
   candidates = None
   for point in points:
     if (point.pv5InMyLane == 2 and _fresh_front_point(point, radar_ns, decision_ns)
@@ -61,5 +94,9 @@ def pv5_cutin_candidates(points, car_state, car_ns, radar_ns, decision_ns, outpu
   existing_cutin_ids = {_radar_lead_id(lead) for lead in output.leads_cutin}
   return [dict(radarTrackId=p.trackId, sourceMonoTime=p.pv5InMyLaneMonoTime, dRel=p.dRel, yRel=p.yRel, vRel=p.vRel,
                matchesLeadOne=p.trackId == lead_one_id, matchesLeadTwo=p.trackId == lead_two_id,
-               matchesSccTarget=p.trackId == scc_track_id, matchesExistingCutIn=p.trackId in existing_cutin_ids)
+               matchesSccTarget=p.trackId == scc_track_id, matchesExistingCutIn=p.trackId in existing_cutin_ids,
+               evidenceClass=_evidence_class(p), inMyLaneSubstate=getattr(p, 'pv5Substate', 255),
+               inMyLaneMissCount=getattr(p, 'pv5MissCount', 255), relatedSlot=getattr(p, 'pv5RelatedSlot', 255),
+               relatedTrackId=getattr(p, 'pv5RelatedTrackId', 0),
+               possibleLinkedDuplicate=_possible_linked_duplicate(p, points, radar_ns, decision_ns, front_scan_ns))
           for p in candidates]

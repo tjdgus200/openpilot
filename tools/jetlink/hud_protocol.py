@@ -12,7 +12,7 @@ import sys
 import time
 from hud_rate import PARAM as FPS_PARAM, rate, selection, RATES, FrameRate
 from openpilot.common import pv5_parked_dashcam
-from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
+from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, SIDE_MAX_AGE_NS, remaining_ns as bsd_remaining_ns, side_observation
 from openpilot.common.pv5_lane_departure_alert import (
   OEM_LDW_BSD_CRITICAL_ALERT, OEM_LDW_MAX_AGE_NS, oem_ldw_bsd_critical_fresh,
 )
@@ -168,7 +168,7 @@ class Publisher:
         child.healthy()
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       self.park_offroad_packet = b'"pv5_park_offroad_ns":' in body
-      if (b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
+      if (b'"pv5_side_object":' in body or b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
           or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body
           or b'"can_regen_limits":' in body or b'"pv5_stop_motion":' in body or self.park_telemetry_only):
@@ -488,6 +488,14 @@ class SnapshotBuilder:
     if self.parked_screen_timeout.update(boot_now, remaining):
       return boot_now + remaining
 
+  def side_object(self, sent, boot_ns):
+    if not (self.sm.valid.get('carParams') and self.sm.valid.get('carState') and getattr(self.sm['carState'], 'pv5SideObjectMask', 0)):
+      return None
+    cp = self.sm['carParams']
+    if cp.carFingerprint != 'KIA_PV5' or cp.notCar or not self.snapshot_source_fresh('carState', sent, round(sent * 1e9), .15):
+      return None
+    return side_observation(self.sm['carState'], boot_ns)
+
   def early_bsd(self, sent):
     if not (self.sm.valid.get('carState') and self.sm.alive.get('carState') and self.sm.valid.get('carParams')):
       return None
@@ -718,6 +726,9 @@ class SnapshotBuilder:
           record['radar_labels'] = marker
       except (AttributeError, ImportError, KeyError, ValueError, TypeError, OSError):
         pass
+    side = self.side_object(record['sent'], source_now)
+    if side is not None:
+      record['pv5_side_object'] = side
     early_bsd = self.early_bsd(record['sent'])
     if early_bsd is not None:
       record['pv5_early_bsd_ns'] = early_bsd
@@ -749,6 +760,11 @@ def age_warning_packet(body, now):
     left = tuple(value - age_ns if type(value) is int and age_ns < value <= EARLY_MAX_AGE_NS else 0 for value in remaining)
     if any(left):
       record['pv5_early_bsd_ns'] = left
+  hint = record.pop('pv5_side_object', None)
+  if isinstance(hint, list) and len(hint) == 2:
+    mask, ttl = hint
+    if type(mask) is int and mask in (1, 2, 3) and type(ttl) is int and 0 <= age_ns < ttl <= SIDE_MAX_AGE_NS:
+      record['pv5_side_object'] = (mask, ttl - age_ns)
   lane_departure = record.pop('pv5_ldw', None)
   if age_ns >= 0 and isinstance(lane_departure, list) and len(lane_departure) == 2:
     sides, remaining_ns = lane_departure
@@ -803,6 +819,9 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
+  if 'pv5_side_object' in record:
+    record.pop('pv5_side_object')
+    return encode_snapshot(record)
   if 'hud_radar_refs' in record:
     record.pop('hud_radar_refs')
     return encode_snapshot(record)

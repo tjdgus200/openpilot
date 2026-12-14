@@ -15,7 +15,7 @@ from opendbc.car.hyundai.collision_warning import SccRiskSource, write_inputs as
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
-from opendbc.car.hyundai.pv5_bsd_display import EarlyBsdDisplay, MIRROR_MSG
+from opendbc.car.hyundai.pv5_bsd_display import EarlyBsdDisplay, MIRROR_MSG, side_object_mask
 from opendbc.car.hyundai.pv5_lane_departure import Pv5LaneDeparture
 from opendbc.car.hyundai.pv5_oem_navi import Pv5OemNavi
 from opendbc.car.hyundai.rear_gap import pv5_oem_bsd_inputs, tbt_bsd_inputs
@@ -1628,6 +1628,11 @@ class CarState(CarStateBase):
         ret.pv5OemBlindspotLeft = left
         ret.pv5OemBlindspotRight = right
         ret.pv5OemBlindspotMonoTime = stamp
+        if stamp and self.cp_bsm is cp and not self.CP.notCar:
+          drive = self.pv5_gear_valid and ret.gearShifter == GearShifter.drive
+          ret.pv5SideObjectMask = side_object_mask(cp, now, stamp, drive, ret.vEgoRaw)
+          if ret.pv5SideObjectMask:
+            ret.pv5SideObjectMonoTime = stamp
         if self.pv5_bsd_display is not None and cp.bus == 0 and self.cp_bsm is cp:
           self.pv5_bsd_display.publish(cp, ret)
 

@@ -774,6 +774,18 @@ struct RadarState @0x9a185389d6fdd05f {
     matchesLeadTwo @6 :Bool;
     matchesSccTarget @7 :Bool; # unique distance/speed match to a fresh OEM target observation
     matchesExistingCutIn @8 :Bool; # already in leadsCutIn through the existing classifier
+    evidenceClass @9 :EvidenceClass = unknown; # diagnostic heuristic only, not sensor truth
+    inMyLaneSubstate @10 :UInt8 = 255;
+    inMyLaneMissCount @11 :UInt8 = 255;
+    relatedSlot @12 :UInt8 = 255;
+    relatedTrackId @13 :UInt64;
+    possibleLinkedDuplicate @14 :Bool; # geometry hypothesis; never merges or suppresses candidates
+
+    enum EvidenceClass {
+      unknown @0;
+      measured @1;
+      estimated @2;
+    }
   }
 
   struct LeadData {

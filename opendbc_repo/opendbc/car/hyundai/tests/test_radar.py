@@ -40,6 +40,7 @@ from opendbc.car.hyundai.radar_interface import (
   BoschRawTrackingConfig,
   CornerObjectTrackIdManager,
   RadarInterface,
+  pv5_group2_raw_evidence,
   bosch_append_points,
   bosch_fill_point,
   bosch_to_native_radar_data,
@@ -49,6 +50,16 @@ from opendbc.car.hyundai.radar_interface import (
 )
 from opendbc.car.radar_tracks import MyTrack
 from opendbc.car.hyundai.values import BOSCH_MRREVO14F_CAR, CAR, HyundaiExtFlags, HyundaiFlags, bosch_mrrevo14f_bus
+
+
+def test_pv5_group2_raw_evidence_requires_complete_frame_and_maps_slots():
+  raw = bytearray(24)
+  raw[6] = 0x3A
+  raw[16] = 17 << 2
+  assert pv5_group2_raw_evidence(raw) == (3, 10, 17, 48)
+  assert pv5_group2_raw_evidence(raw[:23]) is None
+  raw[16] = 33 << 2
+  assert pv5_group2_raw_evidence(raw) == (3, 10, 255, 0)
 
 
 class TestBoschRectangularCertificate:
@@ -197,6 +208,7 @@ class TestCanfdGroup2Radar:
     point, = result.points
     assert (point.trackId, point.trackState) == (39, 2)
     assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (flag, stamp)
+    assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (3, 0, 255, 0)
 
   def test_pv5_lane_evidence_clears_on_missing_malformed_or_invalid_slot(self, monkeypatch):
     interface = self.make_interface(monkeypatch)
@@ -211,15 +223,18 @@ class TestCanfdGroup2Radar:
     point, = interface.update([stamp + 50_000_000, [trigger]]).points
     assert point.measured
     assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+    assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (255, 255, 255, 0)
 
     point, = interface.update([stamp + 100_000_000, [(0x3AC, active_frame + b'\x00', bus), trigger]]).points
     assert point.measured
     assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+    assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (255, 255, 255, 0)
 
     invalid_frame = active_frame[:5] + b'\x00' + active_frame[6:]
     assert not interface.update([stamp + 150_000_000, [(0x3AC, invalid_frame, bus), trigger]]).points
     point = interface.pts[39]
     assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+    assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (255, 255, 255, 0)
 
   def test_non_pv5_group2_lane_fields_keep_schema_defaults(self, monkeypatch):
     interface = self.make_interface(monkeypatch, CAR.KIA_EV6)
@@ -230,6 +245,7 @@ class TestCanfdGroup2Radar:
       point, = decoded.points
       assert (point.trackId, point.trackState, point.measured) == (39, 2, True)
       assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
+      assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (255, 255, 255, 0)
 
   def test_pv5_scan_stamp_only_after_a_complete_current_sweep(self, monkeypatch):
     settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))

@@ -142,17 +142,21 @@ def test_pv5_scan_time_and_hazards_are_forwarded_together():
 
 def _front_point(track_id, stamp, **updates):
   return dict(dict(trackId=track_id, measured=True, radarSource='frontRadar', dRel=20., yRel=1.5, vRel=-4.,
-                   pv5InMyLane=2, pv5InMyLaneMonoTime=stamp), **updates)
+                   pv5InMyLane=2, pv5InMyLaneMonoTime=stamp, pv5Substate=255, pv5MissCount=255,
+                   pv5RelatedSlot=255, pv5RelatedTrackId=0, trackState=0), **updates)
 
 
 def _candidate_fixture():
   radar, output, sm, rr, empty_lead = publisher_fixture()
   radar.is_pv5 = True
   sm['carState'] = car.CarState.new_message(vEgo=10., canValid=True)
+  output.pv5_lane_radar_blocked = None
+  output.pv5_lane_radar_occupied = None
   stamp = sm.logMonoTime['liveTracks']
   target = sm['carState'].pv5CollisionWarning
   target.version, target.sourceValid, target.targetValid = 1, True, True
   target.sourceMonoTime, target.distance, target.relativeSpeed = stamp, 20., -4.
+  rr.pv5FrontScanMonoTime = stamp
   output.lead_one = dict(empty_lead(), status=True, radar=True, radarTrackId=32)
   output.lead_two = dict(empty_lead(), status=True, radar=True, radarTrackId=33)
   output.leads_cutin = [output.lead_two]
@@ -175,10 +179,75 @@ def test_pv5_candidate_roundtrip_preserves_existing_radar_outputs():
     assert values == baseline
     assert result == [
       dict(radarTrackId=32, sourceMonoTime=stamp, dRel=20., yRel=1.5, vRel=-4., matchesLeadOne=True,
-           matchesLeadTwo=False, matchesSccTarget=True, matchesExistingCutIn=False),
+           matchesLeadTwo=False, matchesSccTarget=True, matchesExistingCutIn=False, evidenceClass='unknown',
+           inMyLaneSubstate=255, inMyLaneMissCount=255, relatedSlot=255, relatedTrackId=0,
+           possibleLinkedDuplicate=False),
       dict(radarTrackId=33, sourceMonoTime=stamp, dRel=25., yRel=1.5, vRel=-4., matchesLeadOne=False,
-           matchesLeadTwo=True, matchesSccTarget=False, matchesExistingCutIn=True),
+           matchesLeadTwo=True, matchesSccTarget=False, matchesExistingCutIn=True, evidenceClass='unknown',
+           inMyLaneSubstate=255, inMyLaneMissCount=255, relatedSlot=255, relatedTrackId=0,
+           possibleLinkedDuplicate=False),
     ]
+
+
+def test_pv5_linked_duplicate_is_only_a_same_scan_geometry_hypothesis():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.pv5FrontScanMonoTime = stamp - 10_000_000
+  rr.points = [
+    _front_point(32, stamp, dRel=20., yRel=1.0, vRel=-2., pv5Substate=3, pv5MissCount=0,
+                 pv5RelatedSlot=2, pv5RelatedTrackId=33, trackState=2),
+    _front_point(33, stamp - 10_000_000, dRel=12., yRel=1.5, vRel=-2.5,
+                 pv5Substate=4, pv5MissCount=1, trackState=3),
+  ]
+  radar.update(sm, rr)
+  candidates = radar.radar_state.pv5CutInCandidates
+  assert [candidate.radarTrackId for candidate in candidates] == [32, 33]
+  assert candidates[0].evidenceClass == 'measured'
+  assert candidates[1].evidenceClass == 'estimated'
+  assert candidates[0].possibleLinkedDuplicate
+  # Still within the nomination window, but before the start of the current scan.
+  rr.points[1].pv5InMyLaneMonoTime = stamp - 20_000_000
+  radar.update(sm, rr)
+  assert [candidate.radarTrackId for candidate in radar.radar_state.pv5CutInCandidates] == [32, 33]
+  assert not radar.radar_state.pv5CutInCandidates[0].possibleLinkedDuplicate
+
+
+def test_pv5_evidence_class_requires_consistent_state_substate_and_misses():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.points = [
+    _front_point(32, stamp, pv5Substate=3, pv5MissCount=0, trackState=2),
+    _front_point(33, stamp, pv5Substate=4, pv5MissCount=1, trackState=3),
+    _front_point(34, stamp, pv5Substate=4, pv5MissCount=1, trackState=2),
+    _front_point(35, stamp, pv5Substate=3, pv5MissCount=0, trackState=3),
+    _front_point(36, stamp, pv5Substate=3, pv5MissCount=1, trackState=2),
+    _front_point(37, stamp, pv5Substate=4, pv5MissCount=0, trackState=3),
+    _front_point(38, stamp, pv5Substate=3, pv5MissCount=0, trackState=1),
+    _front_point(39, stamp, pv5Substate=4, pv5MissCount=16, trackState=3),
+  ]
+  radar.update(sm, rr)
+  candidates = radar.radar_state.pv5CutInCandidates
+  assert [candidate.radarTrackId for candidate in candidates] == list(range(32, 40))
+  assert [candidate.evidenceClass for candidate in candidates] == [
+    'measured', 'estimated', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown',
+  ]
+
+
+def test_pv5_linked_duplicate_requires_scan_anchor_and_in_range_relation():
+  radar, _, sm, rr, stamp = _candidate_fixture()
+  rr.points = [
+    _front_point(32, stamp, dRel=20., yRel=1., vRel=-2., pv5RelatedSlot=33, pv5RelatedTrackId=64),
+    _front_point(33, stamp - 10_000_000, dRel=12., yRel=1.5, vRel=-2.5),
+  ]
+  rr.pv5FrontScanMonoTime = 0
+  radar.update(sm, rr)
+  candidates = radar.radar_state.pv5CutInCandidates
+  assert [candidate.radarTrackId for candidate in candidates] == [32, 33]
+  assert not candidates[0].possibleLinkedDuplicate
+
+  rr.pv5FrontScanMonoTime = stamp - 10_000_000
+  radar.update(sm, rr)
+  candidates = radar.radar_state.pv5CutInCandidates
+  assert [candidate.radarTrackId for candidate in candidates] == [32, 33]
+  assert not candidates[0].possibleLinkedDuplicate
 
 
 def test_pv5_nomination_rejects_old_missing_future_wrong_type_and_invalid_radar_samples():

@@ -334,6 +334,8 @@ struct CarState {
   pv5VehicleTbtMonoTime @143 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
   pv5CameraLineCountCandidate @144 :UInt8; # display-only bus 1 0x230 candidate (0..6), valid only with timestamp
   pv5CameraLineCountMonoTime @145 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5SideObjectMask @146 :UInt8; # low-speed observation only, left 1 right 2, no clearance semantics
+  pv5SideObjectMonoTime @147 :UInt64; # corresponding source CAN CLOCK_BOOTTIME ns or zero
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
@@ -517,6 +519,10 @@ struct RadarData @0x888ad6581cf0aacb {
     trackState @11 :UInt8; # radar-native object state; 0 when unavailable
     pv5InMyLane @12 :UInt8 = 255; # raw PV5 Group 2 IN_MYLANE (0..3); 255 when unavailable
     pv5InMyLaneMonoTime @13 :UInt64; # matching CAN frame monotonic time (ns); 0 when unavailable
+    pv5Substate @14 :UInt8 = 255; # raw Group 2 byte 6 high nibble; 255 when unavailable
+    pv5MissCount @15 :UInt8 = 255; # raw Group 2 byte 6 low nibble; 255 when unavailable
+    pv5RelatedSlot @16 :UInt8 = 255; # raw Group 2 byte 16 >> 2; 1..32 when usable
+    pv5RelatedTrackId @17 :UInt64; # slot+31 for slots 1..32; 0 when unavailable
 
     enum RadarSource {
       frontRadar @0;

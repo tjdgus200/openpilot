@@ -3,6 +3,8 @@ import time
 import numpy as np
 import pyray as rl
 from openpilot.cereal import car, log, messaging
+from openpilot.common.pv5_bsd_display import side_observation
+from openpilot.common.pv5_charge_display import charge_source_now_ns
 from msgq.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.carrot_param_cache import BorderParamSnapshot, TimedSnapshotCache, read_border_params
@@ -279,6 +281,12 @@ class AugmentedRoadView(CameraView):
       dashboard_rect = rl.Rectangle(content.x, content.y, content.width, content.height - clean_footer) if clean_footer else content
       render_dashboard(dashboard_rect, onroad=True, alert=alert_visible)
     timing.call('hud', self._hud_renderer.render, self._content_rect)  # includes plot when enabled
+    if model_nav_visible and quick_available and not self.quick_settings_visible and not self._pv5_layout.selector_pinned:
+      cs = fresh_sample(sm, 'carState', ui_state.started_frame, now, .15)
+      if getattr(cs, 'pv5SideObjectMask', 0):
+        hint = side_observation(cs, charge_source_now_ns())
+        if hint and max(cs.pv5HudBsdLeftUntil, cs.pv5HudBsdRightUntil) <= round(now * 1e9):
+          self._draw_side_observation(hint[0])
     hud_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     _t = time.monotonic() if timing.enabled else 0.0
     if self._using_pv5_layout and not self._hud_renderer.clean_layout_visible:
@@ -325,6 +333,17 @@ class AugmentedRoadView(CameraView):
     ud.recording = gui_app.is_recording()
     self._pm.send('uiDebug', msg)
     timing.finish()
+
+  def _draw_side_observation(self, mask):
+    rect = self._content_rect
+    scale = layout_scale(rect)
+    ink = rl.Color(106, 231, 245, 255)
+    y = rect.y + .5 * rect.height
+    for bit, x in ((1, rect.x + 14 * scale), (2, rect.x + rect.width - 166 * scale)):
+      if mask & bit:
+        rl.draw_rectangle_rec(rl.Rectangle(x, y - 30 * scale, 152 * scale, 60 * scale), rl.Color(6, 30, 45, 230))
+        rl.draw_rectangle_rec(rl.Rectangle(x if bit == 1 else x + 145 * scale, y - 30 * scale, 7 * scale, 60 * scale), ink)
+        layout_label('옆 물체', x + 76 * scale, y, 32 * scale, self._pv5_font, ink)
 
   def _use_pv5_layout(self, now: float) -> bool:
     if not self._pv5_comma_device:

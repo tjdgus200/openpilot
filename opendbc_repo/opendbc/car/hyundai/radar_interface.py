@@ -31,6 +31,7 @@ RADAR_START_ADDR_CANFD1 = 0x210
 RADAR_MSG_COUNT1 = 16
 RADAR_START_ADDR_CANFD2 = 0x3A5  # Group 2; Group 1 uses two 0x210 messages. Pending validation.
 RADAR_MSG_COUNT2 = 32
+PV5_GROUP2_MESSAGE_SIZE = 24
 RADAR_START_ADDR_CANFD3 = 0x400
 RADAR_MSG_COUNT3 = 30
 CORNER_OBJECT_235_START_ADDR = 0x235
@@ -53,6 +54,18 @@ CORNER_OBJECT_430_DBC = 'hyundai_canfd_corner_radar_430_generated'
 def canfd_group2_track_status(msg):
   """Return the existing age gate and the radar-native object state."""
   return msg['VALID_CNT'] > 10, int(msg['VALID'])
+
+
+def pv5_group2_raw_evidence(data):
+  """Decode observational Group 2 metadata from a complete 24-byte frame."""
+  if len(data) != PV5_GROUP2_MESSAGE_SIZE:
+    return None
+  substate, miss_count = (data[6] >> 4) & 0xF, data[6] & 0xF
+  related_slot = data[16] >> 2
+  related_track_id = related_slot + 31 if 1 <= related_slot <= 32 else 0
+  if not 1 <= related_slot <= 32:
+    related_slot = 255
+  return substate, miss_count, related_slot, related_track_id
 
 
 CORNER_OBJECT_430_EMPTY_RAW_VALUES = (0x010d1f40, 0x00010d1f)
@@ -977,12 +990,20 @@ class RadarInterface(RadarInterfaceBase):
         point = self.pts[t_id]
         point.pv5InMyLane = 255
         point.pv5InMyLaneMonoTime = 0
+        point.pv5Substate = 255
+        point.pv5MissCount = 255
+        point.pv5RelatedSlot = 255
+        point.pv5RelatedTrackId = 0
         if valid and addr in updated_messages:
           stamp = self.rcp_tracks.ts_nanos[addr]['IN_MYLANE']
           state = self.rcp_tracks.message_states[addr]
-          if stamp > state.last_invalid_nanos and not state.counter_fail and len(self.rcp_tracks.dat[addr]) == state.size:
+          raw = self.rcp_tracks.dat[addr]
+          raw_evidence = pv5_group2_raw_evidence(raw) if state.size == PV5_GROUP2_MESSAGE_SIZE else None
+          if stamp > state.last_invalid_nanos and not state.counter_fail and raw_evidence is not None:
             point.pv5InMyLane = int(msg['IN_MYLANE'])
             point.pv5InMyLaneMonoTime = stamp
+            (point.pv5Substate, point.pv5MissCount,
+             point.pv5RelatedSlot, point.pv5RelatedTrackId) = raw_evidence
 
       self.pts[t_id].measured = bool(valid)
       if not valid:

@@ -175,7 +175,7 @@ class DPathRadarD:
       # uses the recorded stream clock instead of the playback machine's clock.
       decision_ns = latest_ns if self.candidate_clock is None else self.candidate_clock()
       if 0 < min(model_ns, radar_ns, car_ns) and latest_ns <= decision_ns:
-        candidates = pv5_cutin_candidates(radar_points, car_state, car_ns, radar_ns, decision_ns, output)
+        candidates = pv5_cutin_candidates(radar_points, car_state, car_ns, radar_ns, decision_ns, output, rr.pv5FrontScanMonoTime)
         if candidates:
           self.radar_state.pv5CutInCandidates = candidates
     scan_ns = rr.pv5FrontScanMonoTime
