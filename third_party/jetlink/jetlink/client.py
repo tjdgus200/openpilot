@@ -117,6 +117,8 @@ class JetlinkClient:
     self.last_request_bytes = 0
     self._allow_request_chunks = allow_request_chunks
     self._allow_output_projection = allow_output_projection
+    self._kr_projection = False
+    self._kr_map = False
     self._projection_negotiated = False
     self._projection_spec = None
     self._projection_spec_ok = False
@@ -128,8 +130,8 @@ class JetlinkClient:
   def output_projection_available(self) -> bool:
     if self.spec is not self._projection_spec:
       self._projection_spec = self.spec
-      self._projection_spec_ok = projection.eligible(self.spec)
-    return self._projection_negotiated and self._projection_spec_ok
+      self._projection_spec_ok = projection.negotiated(self.spec, self._projection_negotiated, self._kr_projection)
+    return self._projection_spec_ok
 
   # -- construction ---------------------------------------------------------
 
@@ -252,6 +254,8 @@ class JetlinkClient:
     self._nav_u8 = False
     self._lz4 = False
     self._deferred_map = False
+    self._kr_projection = False
+    self._kr_map = False
     self.map_sender = None
     for layer in _transport_layers(self.t):
       if hasattr(type(layer), '_send_bounded_request'):
@@ -268,8 +272,10 @@ class JetlinkClient:
     from jetlink import deferred_map
     if version == 2:
       client[deferred_map.CAPABILITY] = deferred_map.descriptor()
+      client[deferred_map.KR_CAPABILITY] = deferred_map.descriptor(kr=True)
     if version == 2 and self._allow_output_projection:
       client[projection.CAPABILITY] = projection.descriptor()
+      client[projection.KR_CAPABILITY] = projection.descriptor(kr=True)
     if version == 3:
       link = self._link_info()
       if link:
@@ -300,6 +306,9 @@ class JetlinkClient:
     from jetlink.packed_codec import CAPABILITY
     self._nav_u8 = self._stateful_v2 and response.get(CAPABILITY) is True
     self._deferred_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.CAPABILITY))
+    self._kr_projection = (self._allow_output_projection and self._stateful_v2 and
+                           projection.matches(response.get(projection.KR_CAPABILITY), kr=True))
+    self._kr_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.KR_CAPABILITY), kr=True)
     from jetlink.block_codec import CAPABILITY as LZ4_CAPABILITY, library
     self._lz4 = (self._allow_block_compression and self._stateful_v2 and
                  response.get(LZ4_CAPABILITY) is True and library() is not None)
@@ -449,7 +458,7 @@ class JetlinkClient:
 
   @property
   def deferred_map_available(self):
-    return bool(getattr(self, '_deferred_map', False) and projection.eligible(self.spec))
+    return projection.negotiated(self.spec, getattr(self, '_deferred_map', False), self._kr_map)
 
   def flush_map(self):
     sender = getattr(self, 'map_sender', None)
@@ -508,9 +517,9 @@ class JetlinkClient:
       self.last_map_used = False
       if nav_metadata is not None:
         from jetlink.deferred_map import Sender
-        if not self.deferred_map_available or version != 2:
+        if version != 2 or not self.deferred_map_available:
           raise LinkError('deferred map was not negotiated')
-        if getattr(self, 'map_sender', None) is None:
+        if getattr(self, 'map_sender', None) is None or self.map_sender.spec is not self.spec:
           self.map_sender = Sender(self.spec, retain_pixels=getattr(self, 'retain_nav_pixels', False))
         packed, map_flags = self.map_sender.prepare(packed, frame_id, reset, nav_metadata)
         flags |= map_flags

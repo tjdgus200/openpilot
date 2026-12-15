@@ -1,4 +1,4 @@
-"""Exact N16 mapped uint8 staging, qualified before serving any real frame.
+"""Exact N16/KR v8 mapped uint8 staging, qualified before serving any real frame.
 
 Both CUDA graphs retain fixed bindings and the same recurrence/finite checks.
 The extra pinned allocation is384KiB; unsupported/probe failures retain CPU.
@@ -30,13 +30,14 @@ extern "C" __global__ void cast_image(const unsigned char *src, unsigned short *
 
 
 def configure(engine, spec):
-  """Default-attempt only on reviewed N16+Orin; never broaden other layouts."""
-  from jetlink.output_projection import eligible
+  """Attempt only on explicitly staged N16 identities and reviewed Orin hardware."""
+  from jetlink.output_projection import staging_eligible
   engine.image_fusion_reason = 'unsupported'
   if os.getenv('CARROT_TRT_IMAGE_FUSION', '1') == '0':
     engine.image_fusion_reason = 'disabled'
     return None
-  if not eligible(spec) or not Path('/etc/nv_tegra_release').is_file() or engine.device_state is None:
+  if (not staging_eligible(spec) or not Path('/etc/nv_tegra_release').is_file()
+      or engine.device_state is None):
     return None
   candidate = None
   try:

@@ -133,6 +133,7 @@ class CarrotSession(Session):
     self.request_chunks = request_chunks.Receiver()
     self.deferred_maps = deferred_map.Receiver()
     self.deferred_negotiated = False
+    self.kr_map_negotiated = False
     # Restore the bounded USB display receiver. The new capability is separate
     # from old HUD support so a Wi-Fi-only comma never starts USB accidentally.
     self.usb_display = True
@@ -181,6 +182,8 @@ class CarrotSession(Session):
         obj[BLINKER_CAPABILITY] = True
       if self.deferred_negotiated:
         obj[deferred_map.CAPABILITY] = deferred_map.descriptor()
+      if getattr(self, 'kr_map_negotiated', False):
+        obj[deferred_map.KR_CAPABILITY] = deferred_map.descriptor(kr=True)
       if host == 'jetson':
         if getattr(self, '_lane_review', None) is not None and self.t.protocol_version == 2:
           obj[P.LANE_REVIEW_CAPABILITY] = True
@@ -252,11 +255,14 @@ class CarrotSession(Session):
       self.request_chunks.clear()
       self.deferred_maps.clear()
       self.deferred_negotiated = False
+      self.kr_map_negotiated = False
       rust_abi = None
       try:
         offer = json.loads(bytes(msg.payload)).get('client') or {}
         rust_abi = offer.get('pv5_rust_abi')
         self.deferred_negotiated = self.t.protocol_version == 2 and deferred_map.matches(offer.get(deferred_map.CAPABILITY))
+        self.kr_map_negotiated = (self.t.protocol_version == 2 and
+                                  deferred_map.matches(offer.get(deferred_map.KR_CAPABILITY), kr=True))
       except (ValueError, AttributeError):
         pass
       if getattr(self, 'hud_inference_timing', False):
@@ -399,7 +405,8 @@ class CarrotSession(Session):
           review.set_side(1 if request == P.LANE_LEFT_FLAG else 2 if request == P.LANE_RIGHT_FLAG else 0, frame)
       if flags & deferred_map.FLAG:
         from jetlink.block_codec import FLAG as LZ4_FLAG
-        if (not self.deferred_negotiated or self.t.protocol_version != 2 or
+        if (self.t.protocol_version != 2 or not output_projection.negotiated(
+            loaded.spec, self.deferred_negotiated, getattr(self, 'kr_map_negotiated', False)) or
             not flags & packed_codec.FLAG or flags & (LZ4_FLAG | P.Flag.RESET_QUEUES)):
           raise ValueError('unnegotiated map reference')
         if msg.payload.nbytes < P.INFER_REQ_SIZE + loaded.spec.warped_nbytes:

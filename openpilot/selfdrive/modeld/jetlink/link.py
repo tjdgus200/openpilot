@@ -167,11 +167,13 @@ class Client:
       self.last_lane_review = None
       self.last_color_review = None
       self.wide_yolo_preview_available = self.wide_labels_available and hello.get(WIDE_YOLO_PREVIEW_CAPABILITY) is True
+      kr = projection.kr_eligible(self.spec)
+      supported = kr or projection.eligible(self.spec)
       self.project_output = (os.getenv('JETLINK_COMPACT_REPLY', '1') != '0' and
-                             not os.getenv('SEND_RAW_PRED') and projection.eligible(self.spec) and
-                             projection.matches(hello.get(projection.IPC_CAPABILITY)))
-      self.deferred_nav = (os.getenv('JETLINK_DEFER_NAV', '1') == '1' and projection.eligible(self.spec) and
-                           deferred_map.matches(hello.get(deferred_map.IPC_CAPABILITY)))
+                             not os.getenv('SEND_RAW_PRED') and supported and
+                             projection.matches(hello.get(projection.IPC_CAPABILITY), kr=kr))
+      self.deferred_nav = (os.getenv('JETLINK_DEFER_NAV', '1') == '1' and supported and
+                           deferred_map.matches(hello.get(deferred_map.IPC_CAPABILITY), kr=kr))
       if os.getenv('JETLINK_RAM_INPUT', '1') == '1' and shared_input.supported() and hello.get(shared_input.CAPABILITY) is True:
         deadline = time.monotonic() + timeout
         send_parts(self.sock, shared_input.SETUP, deadline=deadline)

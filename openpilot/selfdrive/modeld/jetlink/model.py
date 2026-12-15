@@ -350,7 +350,10 @@ class JoiningModel:
           self.next_status = 0
         # As in the generic eGPU runtime, run the full recurrent graph for each
         # received pair. Camera gaps still propagate unchanged into pose validity.
-        parsed = parse_outputs(self.parser, self.spec, result)
+        if getattr(self.client, 'project_output', False):
+          parsed = parse_outputs(self.parser, self.spec, result, kr_projected=True)
+        else:
+          parsed = parse_outputs(self.parser, self.spec, result)
         if lane_request and getattr(self.client, 'last_lane_review', None) is not None:
           parsed['_pv5_lane_review'] = self.client.last_lane_review
         if lane_request and getattr(self.client, 'last_color_review', None) is not None:

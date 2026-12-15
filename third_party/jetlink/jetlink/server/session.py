@@ -506,10 +506,9 @@ class EngineHost:
     if spec.stateful and hasattr(engine, 'configure_state_feedback'):
       engine.configure_state_feedback(spec.state_pairs)
     host_inputs = {n: engine.host_input(n) for n in engine.inputs}
-    # Only the reviewed N16 model AND full tensor contract default to the new
+    # Only the reviewed N16 identities AND full tensor contracts default to the new
     # staging paths. Explicit 0 retains the original diagnostic path.
-    from jetlink.output_projection import eligible
-    staging_default = '1' if eligible(spec) else '0'
+    staging_default = '1' if projection.staging_eligible(spec) else '0'
     queues = make_queues(spec, host_inputs, getattr(engine, 'device_state', None),
                          direct_map=os.getenv('CARROT_TRT_DIRECT_MAP', staging_default) == '1'
                          and spec.stateful and 'nav_map' in spec.packed_shapes,
@@ -623,6 +622,7 @@ class Session:
     self.request: Request | None = None
     self.frames = 0
     self._projection_negotiated = False
+    self._kr_projection = False
     self._projection_spec = None
     self._projection_spec_ok = False
 
@@ -721,9 +721,11 @@ class Session:
     """Start the session over for whoever just said hello."""
     who = ''
     offered_projection = None
+    offered_kr = None
     try:
       d = json.loads(bytes(msg.payload) or b'{}').get('client') or {}
       offered_projection = d.get(projection.CAPABILITY)
+      offered_kr = d.get(projection.KR_CAPABILITY)
       who = f"{d.get('name') or 'client'}/{d.get('nonce') or '?'}"
     except (ValueError, AttributeError):
       pass
@@ -732,6 +734,7 @@ class Session:
     self.client = who
     self._reset(msg.seq)
     self._projection_negotiated = (self.t.protocol_version == 2 and projection.matches(offered_projection))
+    self._kr_projection = self.t.protocol_version == 2 and projection.matches(offered_kr, kr=True)
     log.info("hello from %s (seq %d)", who or 'an unnamed client', msg.seq)
 
   def on_hello(self, msg: Message) -> None:
@@ -760,6 +763,8 @@ class Session:
       resp['trt_version'] = info['runtime_version']
     if self._projection_negotiated:
       resp[projection.CAPABILITY] = projection.descriptor()
+    if self._kr_projection:
+      resp[projection.KR_CAPABILITY] = projection.descriptor(kr=True)
     self._send_json(P.Msg.HELLO_RESP, msg.seq, resp)
 
   def on_engine_req(self, msg: Message) -> None:
@@ -844,8 +849,8 @@ class Session:
       if projected:
         if spec is not self._projection_spec:
           self._projection_spec = spec
-          self._projection_spec_ok = projection.eligible(spec)
-        if not (self._projection_negotiated and self.t.protocol_version == 2 and self._projection_spec_ok):
+          self._projection_spec_ok = projection.negotiated(spec, self._projection_negotiated, self._kr_projection)
+        if not (self.t.protocol_version == 2 and self._projection_spec_ok):
           raise ValueError('Unnegotiated driving-output projection')
       frame = msg.payload[P.INFER_REQ_SIZE:]
       if flags & (FLAG | LZ4_FLAG) and (not spec.stateful or self.t.protocol_version != 2):

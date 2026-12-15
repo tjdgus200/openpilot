@@ -44,8 +44,9 @@ def test_kr_v8_identity_and_complete_n16_io_temporal_contract(specs):
   assert len(v8.state_pairs) == 5
   assert v8.input_shapes['nav_map'] == (1, 1, 256, 256)
   assert v8.input_shapes['navigation'] == (1, 47)
-  # The optimizations negotiated only for the original N16 identity must stay
-  # off for KR v8 until separately qualified; it still accepts full replies.
+  # The legacy descriptor must never authorize a KR v8 compact reply.
+  assert output_projection.kr_eligible(v8)
+  assert not output_projection.kr_eligible(n16)
   assert not output_projection.eligible(v8)
   assert output_projection.eligible(n16)
 
@@ -98,8 +99,7 @@ def test_kr_v8_rejects_bad_complete_output(fault, specs):
 
 def test_kr_v8_rejects_n16_compact_prefix_instead_of_fabricating_state(specs):
   _, v8 = specs
-  # Compact projection omits graph-owned recurrent/map/navigation outputs and
-  # is only valid for the pinned legacy N16 contract.
+  # A short prefix without explicit KR negotiation must still be rejected.
   with pytest.raises(ValueError, match='projected Jetlink output contract'):
     parse_outputs(Parser(), v8, np.zeros(output_projection.COUNT, np.float32))
 

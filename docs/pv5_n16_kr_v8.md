@@ -12,7 +12,28 @@ The GitHub host archive includes the optional Rust library. The Rust switch is i
 
 * Preserve the two production NV12 crops and all five graph-owned state pairs. Map pixels are float32 in the range 0 to 255. The graph divides by 255. The 47 navigation command values remain zero. The existing PV5 N16 navigation switch disables both inputs.
 * Align the route segment from 30 m behind to 260 m ahead by rotating its first 10 m toward the vehicle heading. Use the route tangent below 3 m/s. Preserve route pairing, age limits and the existing renderer.
-* Parse the complete 18,580-value reply. The original N16 compact output path and model-specific precision optimizations remain restricted to their original identity.
+* Keep the full 18,580-value reply for legacy peers and raw prediction capture. The source changes below require a matching rebuilt Jetson host. The previously published host pin is unchanged.
 * Validate on a prepared PC with tools/jetlink/check_pv5_models.py, validate_pv5_model_cpu.py and check_pv5_bundle.py. Inputs are synthetic. Equivalent CPU outputs before and after graph patching do not establish road performance, native camera timing, hardware TensorRT engine construction or USB latency.
 
 This release does not redistribute the KR v8 weights or change ATC policy, steering limits or vehicle actuation.
+
+## KR v8 transport candidate
+
+The USB v2 hello carries separate KR v8 capabilities for compact outputs and exact map reuse. Each checks the graph and full serialized spec digests. The local IPC hello also binds each feature to its model. An original N16 descriptor alone authorizes neither KR feature. Reconnect resets negotiation. The Rust switch controls native kernels independently.
+
+* Validate the complete output and recurrent feedback on Jetson before returning the first 2,066 floats. Never manufacture omitted features. The model output payload goes from 74,320 to 8,264 bytes. Disable with `JETLINK_COMPACT_REPLY=0`.
+* A new map travels inline with a 24-byte seed header. The host checks its CRC and owns an immutable pixel copy. The sender retains one 256 KiB snapshot and compares every source bit before reusing the cached image. Only identical, unexpired images on the same route and source timestamp with consecutive frames can use a 16-byte reference. Resets, cancellation, gaps and changed pixels cannot reuse an earlier map. Invalid references fail the request. There is no previous-frame map substitution or second map transfer. Disable with `JETLINK_DEFER_NAV=0`.
+* Scatter canonical map bytes directly into host input bindings. Keep the original full input fallback for noncanonical float maps. The mapped GPU image conversion requires supported Orin hardware, device recurrence and a successful comparison of both CUDA graphs over four frames including all feedback tensors. A failed comparison restores the original graph. The existing `CARROT_TRT_DIRECT_MAP`, `CARROT_TRT_NATIVE_IMAGE` and `CARROT_TRT_IMAGE_FUSION` overrides each accept 0 to disable that stage.
+
+## Offline checks
+
+With the repository root, third_party/jetlink and tools/jetlink on PYTHONPATH, run `tools/jetlink/validate_kr_transport.py --onnx LOCAL_MODEL` using Python with pytest, ONNX and ONNX Runtime. It checks the model digest, runs the CPU graph twice per synthetic frame and compares model inputs, full outputs, five state pairs and parsed driving values. Twelve frames include map refresh, cancellation and reset. The transport uses loopback.
+
+Run `tools/jetlink/bench_kr_transport.py` for synthetic map processing. Each of three Linux PC trials used 2,000 timed frames per case, one new map every four frames and float32 scalar and map bindings. Median trial results in microseconds follow.
+
+| Native Rust | Inline mean | KR mean | Inline p99 | KR p99 |
+|---|---:|---:|---:|---:|
+| Enabled | 84.53 | 52.66 | 145.86 | 123.30 |
+| Disabled | 251.20 | 74.80 | 406.29 | 175.35 |
+
+These times cover map packing, reconstruction, input validation and binding copies. With one new map every four frames the packed context averages 16,638 bytes versus 65,772 inline, excluding images and USB framing. When the image changes every frame the seed adds 24 bytes each time. Earlier experiments that re-encoded unchanged maps increased CPU cost with Rust enabled. The final implementation skips that conversion. Verify actual TensorRT graph qualification, USB round trips, camera frame gaps and calls above 50 ms separately on hardware. PC results do not establish on-device latency.

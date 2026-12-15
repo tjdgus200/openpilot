@@ -1,15 +1,18 @@
-"""Negotiated N16 map staging during the preceding inference, bounded by age.
+"""Negotiated N16 map staging and exact KR v8 inline cache, bounded by age.
 
 Only the map image is staged. Camera, navigation vector and recurrent controls
-remain current. Missing/changed routes, resets and gaps use the inline input.
+remain current. KR v8 also preserves the exact current map on every frame.
 """
 import struct
 import time
 import zlib
 
+import numpy as np
+
 from jetlink import output_projection, packed_codec
 
 CAPABILITY = 'carrot_n16_deferred_map_v1'
+KR_CAPABILITY = 'carrot_n16_kr_v8_exact_map_v1'
 IPC_CAPABILITY = 'carrot_n16_deferred_map_ipc_v1'
 IPC_FLAG = 4
 FLAG = 64
@@ -22,14 +25,17 @@ TRANSIT_RESERVE_NS = 150_000_000
 USE_RESERVE_NS = 50_000_000
 
 
-def descriptor():
+def descriptor(*, kr=False):
+  if kr:
+    return {'version': 1, 'model': output_projection.KR_MODEL_SHA256, 'spec': output_projection.KR_SPEC_SHA256,
+            'pixels': 65536, 'max_ttl_ms': MAX_TTL_MS, 'mode': 'inline-seed-exact'}
   return {'version': 1, 'model': output_projection.MODEL_SHA256,
           'spec': output_projection.SPEC_SHA256, 'pixels': 65536, 'max_ttl_ms': MAX_TTL_MS}
 
 
-def matches(value):
+def matches(value, *, kr=False):
   try:
-    return type(value) is dict and output_projection.canonical(value) == output_projection.canonical(descriptor())
+    return type(value) is dict and output_projection.canonical(value) == output_projection.canonical(descriptor(kr=kr))
   except (TypeError, ValueError):
     return False
 
@@ -50,7 +56,8 @@ def metadata(value, now=None):
 
 class Sender:
   def __init__(self, spec, *, clock=time.monotonic_ns, retain_pixels=False):
-    if not output_projection.eligible(spec):
+    self.kr = output_projection.kr_eligible(spec)
+    if not self.kr and not output_projection.eligible(spec):
       raise ValueError('deferred map requires the exact N16 contract')
     self.spec, self.clock = spec, clock
     self.offset = packed_codec._layout(spec)
@@ -77,6 +84,8 @@ class Sender:
     self.previous_frame = frame
     self.pending = None
     self.used = bool(self.cached and now + USE_RESERVE_NS < min(self.cached['until'], expiry - TRANSIT_RESERVE_NS))
+    if self.kr:
+      return self._prepare_exact(raw, frame, reset, meta, now)
     if self.used:
       # Hold this synchronous input slot until flush(), after camera submission.
       # Do not convert the new image before the GPU has begun this frame.
@@ -89,6 +98,32 @@ class Sender:
     if route and encoded:
       self.pending = (compact, meta, True)
     return compact, packed_codec.FLAG if encoded else 0
+
+  def _prepare_exact(self, raw, frame, reset, meta, now):
+    # The KR model must see the current image even on a map refresh. Seed the
+    # cache in-band once, then reference it only for byte-identical pixels.
+    route, image, expiry = meta
+    ttl = min(MAX_TTL_MS, (expiry - now - TRANSIT_RESERVE_NS) // 1_000_000)
+    end = self.offset + 4 * packed_codec.MAP_PIXELS
+    # Compare every source bit before skipping conversion, including signed
+    # zero. Never retain a view into the reusable shared input slot.
+    words = np.frombuffer(raw[self.offset:end], dtype=np.uint64)
+    if self.used and self.cached['meta'][:2] == (route, image) and np.array_equal(words, self.cached['words']):
+      ref = REF.pack(self.cached['sequence'], route)
+      return bytes(raw[:self.offset]) + ref + bytes(raw[end:]), FLAG | packed_codec.FLAG
+    compact, encoded = packed_codec.encode(raw, self.spec)
+    if reset or not route or not encoded or ttl <= USE_RESERVE_NS // 1_000_000:
+      self.used = False
+      self.cached = None
+      return compact, packed_codec.FLAG if encoded else 0
+    pixels = memoryview(compact)[self.offset:self.offset + packed_codec.MAP_PIXELS]
+    self.used = False
+    key = frame + 1  # nonzero across uint32 wrap
+    header = UPDATE.pack(key, route, ttl, zlib.crc32(pixels))
+    self.cached = {'sequence': key, 'meta': meta, 'until': now + ttl * 1_000_000, 'words': words.copy()}
+    if self.retain_pixels:
+      self.cached['pixels'] = bytes(pixels)
+    return header + compact, FLAG | packed_codec.FLAG
 
   def flush(self, next_seq, send, timeout):
     pending, self.pending = self.pending, None
@@ -119,6 +154,7 @@ class Sender:
 class Receiver:
   def __init__(self, *, clock=time.monotonic_ns):
     self.clock = clock
+    self._spec = None
     self.clear()
 
   def clear(self):
@@ -134,9 +170,24 @@ class Receiver:
     self.cached = (key, route, self.clock() + ttl * 1_000_000, pixels)
 
   def expand(self, packed, spec):
-    if not output_projection.eligible(spec):
-      raise ValueError('deferred map model changed')
+    # Validate the frozen model contract once per binding, not per frame.
+    if spec is None or spec is not self._spec:
+      kr = output_projection.kr_eligible(spec)
+      if not kr and not output_projection.eligible(spec):
+        raise ValueError('deferred map model changed')
+      if self._spec is not None:
+        self.clear()
+      self._spec, self._kr = spec, kr
     offset = packed_codec._layout(spec)
+    if self._kr and len(packed) == UPDATE.size + spec.packed_nbytes - 3 * packed_codec.MAP_PIXELS:
+      self.clear()
+      key, route, ttl, crc = UPDATE.unpack_from(packed)
+      context = memoryview(packed)[UPDATE.size:]
+      pixels = bytes(context[offset:offset + packed_codec.MAP_PIXELS])
+      if not key or not route or not 0 < ttl <= MAX_TTL_MS or zlib.crc32(pixels) != crc:
+        raise ValueError('invalid inline map seed')
+      self.cached = (key, route, self.clock() + ttl * 1_000_000, pixels)
+      return context
     if len(packed) != spec.packed_nbytes - 65536 * 4 + REF.size:
       raise ValueError('invalid deferred reference size')
     key, route = REF.unpack_from(packed, offset)

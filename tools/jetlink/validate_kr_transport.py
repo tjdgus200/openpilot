@@ -1,0 +1,99 @@
+"""PC-only A/B comparison using the locally supplied, pinned KR v8 ONNX model.
+
+Replay synthetic images and changing maps through the real codecs and host
+session with a CPU engine. No hardware timing is measured.
+"""
+import argparse
+import hashlib
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+
+def main():
+  if not __debug__ or Path('/TICI').exists() or Path('/etc/nv_tegra_release').exists():
+    raise RuntimeError('Use a PC with Python assertions enabled')
+  args = argparse.ArgumentParser(description=__doc__)
+  args.add_argument('--onnx', type=Path, required=True)
+  source = args.parse_args().onnx
+  import onnxruntime as ort
+  from jetlink import deferred_map, output_projection, packed_codec
+  from jetlink.onnx_patch import patch_file
+  from jetlink.queues import make_queues
+  from test_kr_transport import SPEC, kr_pair
+  from openpilot.selfdrive.modeld.jetlink.contracts import parse_outputs
+  from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+
+  with source.open('rb') as stream:
+    assert source.stat().st_size == SPEC.nbytes
+    assert hashlib.file_digest(stream, 'sha256').hexdigest() == SPEC.sha256
+  opts = ort.SessionOptions()
+  opts.intra_op_num_threads = 2
+  opts.inter_op_num_threads = 1
+  opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+  with tempfile.TemporaryDirectory() as tmp:
+    patched = Path(tmp) / 'model.onnx'
+    patch_file(str(source), str(patched))
+    session = ort.InferenceSession(str(patched), sess_options=opts, providers=['CPUExecutionProvider'])
+
+  now = 1_000_000_000
+
+  def clock():
+    return now
+
+  def create_path(active):
+    client, server, loaded, _ = kr_pair(direct=active)
+    client.project_output = active
+    client.deadline = 30.0  # CPU loopback only
+    client.map_sender = deferred_map.Sender(SPEC, clock=clock)
+    server.deferred_maps = deferred_map.Receiver(clock=clock)
+    types = {'tensor(float16)': np.float16, 'tensor(float)': np.float32}
+    inputs = {v.name: np.zeros(v.shape, types[v.type]) for v in session.get_inputs()}
+    loaded.host_inputs = inputs
+    loaded.queues = make_queues(SPEC, inputs, direct_map=active, native_image=active)
+
+    def run():
+      loaded.outputs = dict(zip([v.name for v in session.get_outputs()], session.run(None, inputs), strict=True))
+      return loaded.outputs
+
+    loaded.engine.run = run
+    loaded.engine.last_gpu_us = 0
+    return client, loaded
+
+  paths = [create_path(False), create_path(True)]
+  baseline, candidate = [loaded for _, loaded in paths]
+  rng = np.random.default_rng(1234)
+  references = 0
+  for frame in range(12):
+    if frame % 4 == 0:
+      stamp = now
+      pixels = rng.integers(0, 256, 65536, dtype=np.uint8)
+    image = rng.integers(0, 256, SPEC.warped_shape, dtype=np.uint8)
+    context = np.zeros(SPEC.packed_nelem, np.float32)
+    context[8], context[10] = 1, .1
+    offset = packed_codec._layout(SPEC) // 4
+    if frame != 7:
+      context[offset:offset + 65536] = pixels
+    meta = (8, stamp, stamp + 500_000_000) if frame != 7 else (0, 0, 0)
+    results = []
+    for active, (client, _) in enumerate(paths):
+      seq = client.infer_begin(image, context, frame, reset=frame in (0, 10), nav_metadata=meta if active else None)
+      assert client.flush_map() == 0
+      result = client.infer_end(seq)
+      assert result.size == (output_projection.COUNT if active else output_projection.FULL_COUNT)
+      results.append(parse_outputs(Parser(), SPEC, result, kr_projected=bool(active)))
+    for name in candidate.host_inputs:
+      assert baseline.host_inputs[name].tobytes() == candidate.host_inputs[name].tobytes(), (frame, name)
+    for name in candidate.outputs:
+      assert baseline.outputs[name].tobytes() == candidate.outputs[name].tobytes(), (frame, name)
+    assert set(results[1]) == set(results[0]) - output_projection.OMITTED
+    assert all(results[0][k].tobytes() == v.tobytes() for k, v in results[1].items())
+    references += paths[1][0].last_map_used
+    now += 50_000_000
+  assert references == 5
+  print(f'12 matched frames, {references} exact map references, {len(SPEC.state_pairs)} state pairs')
+
+
+if __name__ == '__main__':
+  main()

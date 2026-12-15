@@ -573,9 +573,9 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         if wide_yolo_preview_available:
           hello[WIDE_YOLO_PREVIEW_CAPABILITY] = True
         if compact_reply:
-          hello[projection.IPC_CAPABILITY] = projection.descriptor()
+          hello[projection.IPC_CAPABILITY] = projection.descriptor(kr=projection.kr_eligible(spec))
         if deferred_available:
-          hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor()
+          hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor(kr=projection.kr_eligible(spec))
         nav_preview = jetson_nav_preview(spec, params, peer)
         if nav_preview is not None:
           client.retain_nav_pixels = True

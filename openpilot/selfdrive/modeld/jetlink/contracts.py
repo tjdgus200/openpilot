@@ -99,12 +99,12 @@ def model_name(spec):
   return 'Cinque v2' if spec.sha256 == DEFAULT_SPEC.sha256 else f'App model {spec.sha256[:12]}'
 
 
-def parse_outputs(parser, spec, result):
+def parse_outputs(parser, spec, result, *, kr_projected=False):
   # Full outputs take precedence even when another model has the N16 prefix length.
   if result.size != spec.output_nelem and result.size == projection.COUNT:
     # Only the negotiated exact N16 prefix may omit graph-owned features.
     # Do not fabricate zero hidden/map/navigation outputs for old consumers.
-    if not projection.eligible(spec) or result.shape != (projection.COUNT,):
+    if not projection.negotiated(spec, True, kr_projected) or result.shape != (projection.COUNT,):
       raise ValueError('Invalid projected Jetlink output contract')
     return validate_parsed_outputs(parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
                                                         if name not in projection.OMITTED}))
