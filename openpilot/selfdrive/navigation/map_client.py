@@ -2,6 +2,7 @@
 import logging
 import re
 import time
+from typing import NamedTuple
 
 import numpy as np
 
@@ -13,6 +14,17 @@ from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, 
 N16_NOO_PARAM = 'Pv5N16Noo'
 N16_NOO_POLL_INTERVAL = .25
 KR_V8_ID = 'n16-kr-v8'
+KR_MAP_FRAMES = 4  # 20 Hz camera, 5 Hz map selection
+KR_MAP_PERIOD_NS = 200_000_000
+
+
+class _MapSlot(NamedTuple):
+  pixels: np.ndarray
+  route: int
+  source_ns: int
+  selected_ns: int
+  frame: int
+  link: object
 
 
 class MapInput:
@@ -39,6 +51,7 @@ class MapInput:
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
+    self._kr_slot = None
     self.kr_v8_sha256 = None
     self.kr_v8_selected = False
     self.kr_v8_invalid_logged = False
@@ -57,7 +70,22 @@ class MapInput:
       except (OSError, ValueError, KeyError, TypeError) as exc:
         logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
 
-  def update(self, model, sm, speed):
+  def _select_kr_map(self, previous, link, frame, now_ns):
+    # The latest received image stays in self.image. Only the selected map
+    # enters the model. Never move its render timestamp forward on reuse.
+    if previous is not None and previous.link is link and previous.route == self.route_time:
+      elapsed = now_ns - previous.selected_ns
+      frames = (frame - previous.frame) & 0xffffffff
+      if (0 <= now_ns - previous.source_ns < 500_000_000 and 0 <= elapsed and
+          (previous.pixels is self.image or
+           (previous.source_ns < self.image_time_ns and frames < KR_MAP_FRAMES and elapsed < KR_MAP_PERIOD_NS))):
+        # If no new image was ready at the boundary, take the next arrival
+        # immediately instead of starting another four-frame wait.
+        return previous
+    return _MapSlot(self.image, self.route_time, self.image_time_ns, now_ns, frame, link)
+
+  def update(self, model, sm, speed, *, camera_frame=None):
+    previous, self._kr_slot = self._kr_slot, None
     if 'nav_map' not in getattr(model, 'views', {}):
       self.image = None
       return {}
@@ -77,6 +105,8 @@ class MapInput:
       self.image = None
       return {}
     kr_v8 = self.pv5 and self.kr_v8_selected and kr_v8_model
+    link = getattr(model, 'client', None)
+    cadence = kr_v8 and camera_frame is not None and getattr(link, 'deferred_nav', False)
     if kr_v8:
       self.kr_v8_invalid_logged = False
     if pv5_n16 or kr_v8:
@@ -108,6 +138,10 @@ class MapInput:
           self.image_time_ns = int(self.client.timestamp_eof)
           self.image_time = self.image_time_ns * 1e-9
           self.route_time = self.client.timestamp_sof
+          if cadence and not self.image.any():  # mapsd also signals unavailable tiles with a blank image
+            self.image = None
+    elif cadence:
+      self.image = None
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
       instruction = sm['navInstructionCarrot']
@@ -116,22 +150,36 @@ class MapInput:
       except KeyError:
         route = None
       vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
-      fresh_image = (self.image is not None and 0 <= now - self.image_time < .5
+      # Compare like clocks after recv. Two floating-point conversions of
+      # the same timestamp can otherwise make a new image appear future-dated.
+      if cadence:
+        now_ns = time.monotonic_ns()
+        in_time = 0 <= now_ns - self.image_time_ns < 500_000_000
+      else:
+        in_time = 0 <= now - self.image_time < .5
+      fresh_image = (self.image is not None and in_time
                      and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
       instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
       if vehicle_claimed:
-        if not ((pv5_n16 or kr_v8) and vehicle_paired and sm.valid['navRoute']):
-          return result
-        instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now))
+        paired = (pv5_n16 or kr_v8) and vehicle_paired and sm.valid['navRoute']
+        instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now)) if paired else 0
         if not instruction_deadline:
+          if cadence:
+            self.image = None
           return result
       result['navigation'] = (np.zeros(47, dtype=np.float32) if kr_v8 else
                               navigation_input(instruction.allManeuvers,
                                                max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
                                                filter_n16_maneuvers=(pv5_n16 or kr_v8)))
       if fresh_image:
-        result['nav_map'] = self.image
+        pixels, stamp = self.image, self.image_time_ns
+        if cadence:
+          self._kr_slot = self._select_kr_map(None if getattr(model, 'reset', False) else previous,
+                                             link, int(camera_frame), now_ns)
+          pixels, stamp = self._kr_slot.pixels, self._kr_slot.source_ns
+        result['nav_map'] = pixels
         if note_map is not None:
-          note_map((int(self.route_time), self.image_time_ns,
-                    min(self.image_time_ns + 500_000_000, instruction_deadline)))
+          note_map((int(self.route_time), stamp, min(stamp + 500_000_000, instruction_deadline)))
+    if cadence and self._kr_slot is None:
+      self.image = None
     return result

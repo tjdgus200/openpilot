@@ -7,6 +7,8 @@ import argparse
 import hashlib
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import numpy as np
 
@@ -22,8 +24,10 @@ def main():
   from jetlink.onnx_patch import patch_file
   from jetlink.queues import make_queues
   from test_kr_transport import SPEC, kr_pair
+  from test_kr_map_cadence import Messages
   from openpilot.selfdrive.modeld.jetlink.contracts import parse_outputs
   from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+  from openpilot.selfdrive.navigation import map_client
 
   with source.open('rb') as stream:
     assert source.stat().st_size == SPEC.nbytes
@@ -64,6 +68,17 @@ def main():
   paths = [create_path(False), create_path(True)]
   baseline, candidate = [loaded for _, loaded in paths]
   rng = np.random.default_rng(1234)
+  # Independent reference below selects a 5 Hz stream. The candidate sees
+  # extra maps between ticks, invalid guidance at 7 and a reset at 10.
+  with patch('openpilot.common.big_model_catalog.effective_id', return_value='n16-kr-v8'):
+    source_map = map_client.MapInput(pv5=True)
+  model = NS(views={'nav_map': None}, spec=SPEC, client=NS(deferred_nav=True))
+  model.set_nav_metadata = lambda v: setattr(model, 'meta', v)
+  source_map.client = NS(is_connected=lambda: True, recv=lambda _: buf, timestamp_sof=8)
+  sm = Messages()
+  sm.recv_time['navInstructionCarrot'] = now * 1e-9
+  sm['navRoute'].carrotRouteId = 8
+  timer = NS(monotonic=lambda: now * 1e-9, monotonic_ns=clock)
   references = 0
   for frame in range(12):
     if frame % 4 == 0:
@@ -75,10 +90,23 @@ def main():
     offset = packed_codec._layout(SPEC) // 4
     if frame != 7:
       context[offset:offset + 65536] = pixels
-    meta = (8, stamp, stamp + 500_000_000) if frame != 7 else (0, 0, 0)
+    buf = None
+    if frame % 4 == 0 or frame in (2, 6):
+      buf = NS(width=256, height=256, data=(pixels if frame % 4 == 0 else 255 - pixels).tobytes())
+      source_map.client.timestamp_eof = now
+    sm.valid['navInstructionCarrot'] = frame != 7
+    model.reset = frame in (0, 10)
+    with patch.object(map_client, 'time', timer):
+      selected = source_map.update(model, sm, 15., camera_frame=frame)
+    assert model.meta == ((8, stamp, stamp + 500_000_000) if frame != 7 else None)
+    # A negotiated IPC link serializes missing metadata as three zeros.
+    wire_meta = deferred_map.META.unpack(deferred_map.META.pack(*deferred_map.metadata(model.meta, now)))
+    scheduled = context.copy()
+    scheduled[offset:offset + 65536] = selected['nav_map'].ravel() if 'nav_map' in selected else 0
     results = []
     for active, (client, _) in enumerate(paths):
-      seq = client.infer_begin(image, context, frame, reset=frame in (0, 10), nav_metadata=meta if active else None)
+      seq = client.infer_begin(image, scheduled if active else context, frame, reset=model.reset,
+                               nav_metadata=wire_meta if active else None)
       assert client.flush_map() == 0
       result = client.infer_end(seq)
       assert result.size == (output_projection.COUNT if active else output_projection.FULL_COUNT)

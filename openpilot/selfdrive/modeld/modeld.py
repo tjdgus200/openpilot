@@ -688,7 +688,7 @@ def main(demo=False):
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
-    inputs.update(nav_input.update(model, sm, v_ego))
+    inputs.update(nav_input.update(model, sm, v_ego, camera_frame=meta_main.frame_id))
 
     inference_started = time.monotonic()
     if lane_observer is not None:
