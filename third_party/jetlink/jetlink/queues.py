@@ -19,6 +19,7 @@ dtype=np.float32 for openpilot's exact intermediates.
 from __future__ import annotations
 
 import numpy as np
+from jetlink import pv5_fast
 
 from jetlink.spec import ModelSpec
 
@@ -68,8 +69,9 @@ class RingQueue:
       # take-with-out, not `dest[:] = lut[src]`: the latter builds a 393 KB
       # temporary, 2.4 ms against 1.4 ms on the Orin (the other way on x86, so
       # measure there). clip skips a bounds check a uint8 index cannot fail.
-      np.take(_U8_TO_F16_BITS, value.reshape(-1),
-              out=dest.reshape(-1).view(np.uint16), mode='clip')
+      if not pv5_fast.image(value, dest):
+        np.take(_U8_TO_F16_BITS, value.reshape(-1),
+                out=dest.reshape(-1).view(np.uint16), mode='clip')
     else:
       dest[...] = value
     self.head = (self.head + 1) % self.n
@@ -200,7 +202,7 @@ class StatefulQueues:
   """
   def __init__(self, spec: ModelSpec, inputs: dict[str, np.ndarray]):
     from jetlink.finite import native_checker
-    self._native_finite = native_checker()
+    self._native_finite = pv5_fast.finite if pv5_fast._finite is not None else native_checker()
     self.spec = spec
     self.direct_map = None
     self.input_cast = None
@@ -227,7 +229,7 @@ class StatefulQueues:
   def step_into(self, warped, packed, dest):
     if warped.shape != self.spec.warped_shape or warped.dtype != np.uint8 or packed.size != self.spec.packed_nelem:
       raise ValueError('Invalid stateful frame shape/type')
-    if not np.isfinite(packed).all():
+    if not pv5_fast.finite(packed):
       self.reset()
       raise ValueError('Non-finite stateful scalar input')
     self._copy_image(warped, dest)
@@ -239,9 +241,11 @@ class StatefulQueues:
   def _copy_image(self, warped, dest):
     image = dest['new_img']
     if image.dtype == np.float16:
+      # The mapped CUDA graph owns staging whenever it installs a hook.
+      # Writing the CPU tensor instead would leave the mapped image stale.
       if self.input_cast is not None:
         self.input_cast(warped, image)
-      else:
+      elif not pv5_fast.image(warped, image):
         np.take(_U8_TO_F16_BITS, warped.reshape(-1), out=image.reshape(-1).view(np.uint16), mode='clip')
     else:
       image[...] = warped
@@ -329,6 +333,19 @@ def make_queues(spec, host_inputs, device_state=None, *, direct_map=False, nativ
     from jetlink.direct_map import DirectMap
     queues.direct_map = DirectMap(spec, host_inputs)
   if native_image and spec.stateful:
-    from jetlink.input_cast import native_u8_to_f16
-    queues.input_cast = native_u8_to_f16()
+    if pv5_fast._image is not None:
+      def convert(source, target):
+        if not pv5_fast.image(source, target):
+          raise ValueError('Invalid native uint8/float16 input buffers')
+      queues.input_cast = convert
+    else:
+      from jetlink.input_cast import native_u8_to_f16
+      cpu_cast = native_u8_to_f16()
+      if cpu_cast is not None:
+        # Engine warm-up can precede HELLO. Keep the original C converter
+        # available across new owners. A CUDA staging hook still replaces it.
+        def convert(source, target):
+          if not pv5_fast.image(source, target):
+            cpu_cast(source, target)
+        queues.input_cast = convert
   return queues

@@ -1,5 +1,6 @@
 """Read-only display snapshots over a negotiated Jetlink extension."""
 import base64
+import ctypes
 import json
 import math
 import os
@@ -11,6 +12,34 @@ import subprocess
 import sys
 import time
 from hud_rate import PARAM as FPS_PARAM, rate, selection, RATES, FrameRate
+
+# Optional native acceleration. The default path remains Python unless the
+# shared loader explicitly enables a compatible PV5 Rust ABI.
+try:
+  from openpilot.common.pv5_fast import bind as _pv5_bind
+  _DISPLAY_B64_ENCODE = _pv5_bind('pv5_display_b64_encode', ctypes.c_ssize_t,
+    ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+except (ImportError, AttributeError, OSError, TypeError):
+  _DISPLAY_B64_ENCODE = None
+
+
+def _native_bytes(function, value, capacity):
+  if function is None:
+    return None
+  output = ctypes.create_string_buffer(capacity) if capacity else None
+  result = function(value if value else None, len(value),
+                    ctypes.addressof(output) if output is not None else None, capacity)
+  if result < 0 or result > capacity:
+    return None
+  return output.raw[:result] if output is not None else b''
+
+
+def _b64encode(value):
+  value = bytes(value)
+  native = _native_bytes(_DISPLAY_B64_ENCODE, value, ((len(value) + 2) // 3) * 4)
+  return native if native is not None else base64.b64encode(value)
+
+
 from openpilot.common import pv5_parked_dashcam
 from openpilot.common.pv5_bsd_display import EARLY_MAX_AGE_NS, remaining_ns as bsd_remaining_ns
 from openpilot.common.pv5_lane_departure_alert import (
@@ -530,7 +559,7 @@ class SnapshotBuilder:
           # Existing Jetson receivers ignore the sleep lease under visible
           # alerts. Hide only the normal recording label in this HUD copy.
           event.selfdriveState.alertSize = 'none'
-        self.cached[name] = base64.b64encode(event.to_bytes()).decode()
+        self.cached[name] = _b64encode(event.to_bytes()).decode('ascii')
     if now >= self.next_params or deep_park != was_deep_park:
       previous_car_params = self.settings.get('CarParams')
       previous_yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
