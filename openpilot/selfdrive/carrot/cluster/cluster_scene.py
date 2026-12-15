@@ -2463,10 +2463,9 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
     if abs(point.lateral_m) > lane_width_m * RADAR_VEHICLE_MAX_LATERAL_LANES:
         return False
     if state.is_real_pv5 and point.lane_relation is not None:
-        # The perspective classifier can only promote a uniquely measured
-        # front track when current lane geometry qualifies. Unknown remains a
-        # point marker and never inherits motion-based promotion heuristics.
-        return point.lane_relation in ("ego", "left_adjacent", "right_adjacent")
+        # held_vehicle keeps only the shape of a continuously measured track.
+        # It conveys neither a lane assignment nor a control or warning role.
+        return point.lane_relation in ("ego", "left_adjacent", "right_adjacent", "held_vehicle", "moving_vehicle")
     pv5_corner = state.is_real_pv5 and radar_point_is_raw_corner(point)
     if pv5_corner and (point.followed or point.cut_in_stage or point.traffic_caution):
         return True
@@ -2562,10 +2561,10 @@ def apply_traffic_projection(state: ClusterUiState, projection) -> ClusterUiStat
             forward = getattr(track, "forward_m", None)
             lateral = getattr(track, "lateral_m", None)
             if (type(track_id) is int and track_id >= 0 and relation in
-                    ("ego", "left_adjacent", "right_adjacent", "unknown", "outside_road")
+                    ("ego", "left_adjacent", "right_adjacent", "held_vehicle", "moving_vehicle", "unknown", "outside_road")
                     and isinstance(forward, (int, float)) and math.isfinite(forward)
                     and isinstance(lateral, (int, float)) and math.isfinite(lateral)):
-                projected[track_id] = (float(forward), float(lateral), relation)
+                projected[track_id] = (float(forward), float(lateral), relation, getattr(track, "status", None))
 
     updated_points = []
     for point in state.radar_points:
@@ -2578,7 +2577,11 @@ def apply_traffic_projection(state: ClusterUiState, projection) -> ClusterUiStat
             item = projected.get(point.front_track_id)
             if item is None:
                 continue
-            forward, lateral, relation = item
+            forward, lateral, relation, status = item
+            # Avoid filling a weak-lane scene with static roadside dots.
+            if (relation == "unknown" and status == "geometry-unavailable" and abs(lateral) > 2.2
+                    and not radar_point_has_meaningful_motion(point, state)):
+                continue
             updated_points.append(replace(point, longitudinal_m=forward, lateral_m=lateral, lane_relation=relation))
         else:
             updated_points.append(point)
