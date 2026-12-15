@@ -178,7 +178,8 @@ def publish(status, spec=None, **extra):
     LAST_UPDATE_FAILURE = None
   if LAST_UPDATE_FAILURE is not None:
     extra['host_update_failure'] = LAST_UPDATE_FAILURE
-  record = dict(state=status, updated=now, model=model_name(spec) if spec else 'App selection',
+  record = dict(state=status, updated=now, rust=pv5_fast.activity(), model=model_name(spec) if spec else 'App selection',
+                rust_boot=os.getenv('PV5_RUST_MANAGED', 'unknown'),
                 sha256=spec.sha256 if spec else None,
                 transport=SESSION_MODE if TRANSPORT_MODE == 'auto' else TRANSPORT_MODE,
                 configured_transport=TRANSPORT_MODE, **extra)
@@ -960,6 +961,7 @@ def main():
         transport.protocol_version = wire_protocol.version
         client = JetlinkClient(transport, name='carrot-jetlink', allow_output_projection=True,
                                allow_request_chunks=os.getenv('JETLINK_REQUEST_CHUNKS', '1') != '0')
+        client.pv5_rust = os.environ.get('PV5_RUST_MANAGED') == '1' and os.environ.get('PV5_RUST_FAST') == '1'
         if TRANSPORT_MODE == 'auto' and transport is owner and usb_mode is None and not mobile_unavailable:
           usb_probes += 1
           publish('connecting', peer=None, preparation={'stage': 'usb-probe',

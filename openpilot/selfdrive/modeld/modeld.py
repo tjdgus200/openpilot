@@ -519,6 +519,10 @@ def main(demo=False):
   xiaoge_enabled = False
   lane_threshold = .25
   nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION), params=params)
+  traffic_dtype = np.float64
+  if hasattr(model, 'client'):
+    from openpilot.selfdrive.modeld.jetlink.inputs import traffic_convention_dtype
+    traffic_dtype = traffic_convention_dtype(CP, model, demo=demo, simulation=SIMULATION)
 
 
   frame = 0
@@ -652,7 +656,7 @@ def main(demo=False):
         run_count = 0
         parked_paused = False
 
-    traffic_convention = np.zeros(2)
+    traffic_convention = np.zeros(2, dtype=traffic_dtype)
     traffic_convention[int(is_rhd)] = 1
 
     vec_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)

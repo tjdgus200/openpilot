@@ -11,6 +11,7 @@ from openpilot.selfdrive.modeld.jetlink.link import ClientConnection, SPEC, FAUL
 from openpilot.selfdrive.modeld.jetlink.prepare import WarpPreparation
 from openpilot.selfdrive.modeld.jetlink.contracts import model_name, parse_outputs
 from openpilot.selfdrive.modeld.jetlink.inputs import fill_inputs
+from jetlink import pv5_fast
 from openpilot.selfdrive.modeld.model_join import may_join
 
 try:
@@ -202,7 +203,7 @@ class JoiningModel:
     if now >= self.next_status:
       self.ready = state().get('state') == 'ready'
       record = {'active': self.active, 'ready': self.ready, 'model': model_name(self.spec), 'sha256': self.spec.sha256,
-                'nav_model': 'nav_map' in self.spec.input_shapes,
+                'nav_model': 'nav_map' in self.spec.input_shapes, 'rust': pv5_fast.activity(),
                 'error': self.error, 'updated': now, 'warp_preparing': self.preparation is not None,
                 'execution': {'cpu_overlap': os.getenv('JETLINK_CPU_OVERLAP', '1') != '0',
                               'coherent_warp': bool(getattr(self.warp, 'coherent_output', False)),

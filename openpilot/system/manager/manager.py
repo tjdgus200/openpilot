@@ -105,6 +105,10 @@ def manager_init() -> UpdateStatus:
   get_stopping_speed(params, blocking=True)
   configure_wide_camera(params)
 
+  # Freeze before the first Python pre-import, including forked workers.
+  from openpilot.common.pv5_rust_status import configure
+  configure(params)
+
   # Create folders needed for msgq
   try:
     os.mkdir(Paths.shm_path())

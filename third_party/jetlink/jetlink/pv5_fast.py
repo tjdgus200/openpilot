@@ -37,6 +37,45 @@ _transfer = _bind("transfer", C.c_int, P, N, C.c_double, C.c_int)
 _endpoint = _bind("endpoint", C.c_int, P, N, C.c_int) if os.getenv("PV5_RUST_AIO") == "1" else None
 _scalars = _bind("scalars", P, P, P, P, P, P, P)
 
+# A Jetson process serves one owner at a time but retains its engine across
+# handovers. Swap a complete function table at HELLO, never a live buffer.
+_host = None
+_calls = 0
+_last = None
+
+
+def host_session(abi):
+  global _host, _calls, _last
+  selected = {}
+  if type(abi) is int and abi == 3 and np is not None:
+    try:
+      from openpilot.common.pv5_fast import bind, packaged
+      signatures = dict(finite=(P, N, N), image=(P, N, P, N), map=(P, N, N, P, N, U),
+                        prefetch=(P, N), header=(P, H, H, U, U, U, N), parse=(P, N, H, N, P))
+      functions = {k: bind('pv5_jl_' + k, C.c_int, *args, library=packaged) for k, args in signatures.items()}
+      if all(functions.values()):
+        selected = functions
+    except (ImportError, OSError, AttributeError, TypeError):
+      pass
+    selected['requested'] = True
+  _host = selected
+  _calls, _last = 0, None
+
+
+def _used():
+  global _calls, _last
+  _calls += 1
+  _last = time.monotonic()
+
+
+def activity():
+  # Only completed native work counts. Report relative age across devices.
+  requested = _host.get('requested', False) if _host is not None else os.getenv('PV5_RUST_FAST') == '1'
+  ready = _host.get('header') is not None if _host is not None else _header is not None
+  age = None if _last is None else max(0., time.monotonic() - _last)
+  state = 'off' if not requested else 'missing' if not ready else 'ready' if not _calls else 'active' if age <= 4 else 'stale'
+  return {'state': state, 'calls': _calls, 'age': age}
+
 
 class _Span(C.Structure):
   _fields_ = [('base', P), ('length', N)]
@@ -69,7 +108,10 @@ def stage_scalars(views, inputs, prev):
       or any(a.shape not in ((a.size,), (1, a.size)) for a in arrays)
       or any(src.ndim > dst.ndim for src,dst in zip(arrays[1:3], arrays[5:]))):
     return False
-  return _scalars(*(a.ctypes.data for a in arrays)) == 1
+  if _scalars(*(a.ctypes.data for a in arrays)) != 1:
+    return False
+  _used()
+  return True
 
 
 def transfer(sock, views, deadline, write):
@@ -101,23 +143,30 @@ def transfer(sock, views, deadline, write):
 
 
 def finite(value):
-  if (_finite is not None and value.flags.c_contiguous and value.dtype in (np.float32, np.float16)):
-    result = _finite(value.ctypes.data, value.nbytes, value.itemsize)
+  fn = _finite if _host is None else _host.get('finite')
+  if fn is not None and value.flags.c_contiguous and value.dtype in (np.float32, np.float16):
+    result = fn(value.ctypes.data, value.nbytes, value.itemsize)
     if result >= 0:
+      _used()
       return result == 1
   return bool(np.isfinite(value).all())
 
 
 def image(src, dst):
-  if (_image is None or src.dtype != np.uint8 or dst.dtype != np.float16 or
+  fn = _image if _host is None else _host.get('image')
+  if (fn is None or src.dtype != np.uint8 or dst.dtype != np.float16 or
       not src.flags.c_contiguous or not dst.flags.c_contiguous or not dst.flags.writeable or
       src.size != dst.size or np.shares_memory(src, dst)):
     return False
-  return _image(src.ctypes.data, src.nbytes, dst.ctypes.data, dst.nbytes) == 1
+  if fn(src.ctypes.data, src.nbytes, dst.ctypes.data, dst.nbytes) != 1:
+    return False
+  _used()
+  return True
 
 
 def map_bytes(raw, offset, expand):
-  if _map is None:
+  fn = _map if _host is None else _host.get('map')
+  if fn is None:
     return None
   data = np.frombuffer(raw, np.uint8)
   size = data.nbytes + (196608 if expand else -196608)
@@ -130,8 +179,9 @@ def map_bytes(raw, offset, expand):
   if out is None or out.size != size:
     out = np.empty(size, np.uint8)
     setattr(_scratch, key, out)
-  status = _map(data.ctypes.data, data.nbytes, offset, out.ctypes.data, size, int(expand))
+  status = fn(data.ctypes.data, data.nbytes, offset, out.ctypes.data, size, int(expand))
   if status == 1:
+    _used()
     return out.tobytes()
   return False if status == 0 else None
 
@@ -145,20 +195,24 @@ def stage_map(value, target):
 
 
 def wire_header(version, kind, seq, flags, length, align):
-  if (_header is None or not all(isinstance(v, int) for v in (kind, seq, flags))
+  fn = _header if _host is None else _host.get('header')
+  if (fn is None or not all(isinstance(v, int) for v in (kind, seq, flags))
       or not 0 <= kind <= 65535 or not 0 <= seq <= 0xffffffff or not 0 <= flags <= 0xffffffff
       or not 0 <= length <= 16 << 20):
     return None
   out = C.create_string_buffer(32)
-  pad = _header(out, version, kind, seq, flags, length, align)
+  pad = fn(out, version, kind, seq, flags, length, align)
+  if pad >= 0:
+    _used()
   return (out.raw, pad) if pad >= 0 else None
 
 
 def parse_header(view, offset, version, align):
-  if _parse is None:
+  fn = _parse if _host is None else _host.get('parse')
+  if fn is None:
     return None
   row = (U * 4)()
-  pad = _parse(C.byref(C.c_char.from_buffer(view, offset)), len(view)-offset, version, align, row)
+  pad = fn(C.byref(C.c_char.from_buffer(view, offset)), len(view)-offset, version, align, row)
   # Reuse the reference protocol's diagnostic errors and desync latch on rejection.
   return (*row, pad) if pad >= 0 else None
 
@@ -194,12 +248,14 @@ def packets(parts, size, kind, seq, workspace=None):
   else:
     data = np.empty(wire_size, np.uint8)
   if _chunks(spans, len(spans), size, kind, seq, crc, data.ctypes.data, wire_size) == count:
+    _used()
     return Batch(memoryview(data))
   return None
 
 
 def prefetch(payload):
-  if _prefetch is None or not isinstance(payload, memoryview) or not payload.c_contiguous:
+  fn = _prefetch if _host is None else _host.get('prefetch')
+  if fn is None or not isinstance(payload, memoryview) or not payload.c_contiguous:
     return None
   src = np.frombuffer(payload, np.uint8)
-  return _prefetch(src.ctypes.data, src.nbytes)
+  return fn(src.ctypes.data, src.nbytes)

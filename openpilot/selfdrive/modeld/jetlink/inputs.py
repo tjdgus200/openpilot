@@ -3,6 +3,14 @@ import numpy as np
 from jetlink import pv5_fast
 
 
+def traffic_convention_dtype(cp, model, *, demo, simulation):
+  """Choose the scalar staging ABI once before inference starts."""
+  if (not demo and not simulation and not cp.notCar and cp.brand == 'hyundai'
+      and cp.carFingerprint == 'KIA_PV5' and hasattr(model, 'client') and pv5_fast._scalars is not None):
+    return np.dtype(np.float32)
+  return np.dtype(np.float64)
+
+
 def fill_inputs(views, inputs, prev_desire):
   if not pv5_fast.stage_scalars(views, inputs, prev_desire):
     desire = inputs['desire_pulse'].copy()

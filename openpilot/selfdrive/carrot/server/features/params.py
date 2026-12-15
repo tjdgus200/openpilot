@@ -91,7 +91,7 @@ async def api_param_set(request: web.Request) -> web.Response:
   if name in INTERNAL_SESSION_PARAMS:
     return web.json_response({"ok": False, "error": "driver monitoring is controlled by the vehicle CANCEL gesture"}, status=403)
 
-  if name in (pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM):
+  if name in (pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM, "Pv5RustFast"):
     origin = request.headers.get("Origin")
     try:
       if (origin and urlsplit(origin).netloc != request.host) or request.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -102,6 +102,16 @@ async def api_param_set(request: web.Request) -> web.Response:
       return web.json_response({"ok": False, "error": "application/json required"}, status=415)
     if type(value) not in (int, bool) or value not in (0, 1):
       return web.json_response({"ok": False, "error": "setting requires a boolean"}, status=400)
+
+  if name == "Pv5RustFast":
+    if not HAS_PARAMS:
+      return web.json_response({"ok": False, "error": "device Params unavailable"}, status=503)
+    try:
+      from ..services.params import Params
+      if Params().get_bool("IsOnroad") or is_drive_engaged(request):
+        return web.json_response({"ok": False, "error": "change Pv5RustFast only while offroad and disengaged"}, status=409)
+    except Exception:
+      return web.json_response({"ok": False, "error": "offroad state unavailable"}, status=503)
 
   if name == pv5_steer_recovery_params.PARAM and pv5_steer_recovery_params.parse_recovery_mode(value) is None:
     return web.json_response({"ok": False, "error": "steering recovery mode requires 0, 1, or 2"}, status=400)

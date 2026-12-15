@@ -690,6 +690,13 @@
           "params": ["Pv5CommaDrivingView", "Pv5ModelNavMapPreview"]
         },
         {
+          "id": "PV5_PERFORMANCE",
+          "ko": "성능",
+          "en": "Performance",
+          "zh": "性能",
+          "params": ["Pv5RustFast"]
+        },
+        {
           "id": "PV5_MAINTENANCE",
           "ko": "오류 제보",
           "en": "Incident Reports",
@@ -3543,6 +3550,24 @@
       "cgroup": "PV5",
       "ctitle": "PV5 驻车记录试验模式",
       "cdescr": "驾驶辅助已解除时挂入 P 挡，comma 以正常亮度显示本次行程摘要。未启用低功耗待机时，驻车条件持续满足 10 秒后，录像继续，驾驶模型和驾驶员监控推理暂停。确认暂停后，屏幕切换到行车记录模式并采用设置的亮度。退出 P 挡或关闭此选项即恢复推理。在驻车记录模式下踩加速踏板也会恢复推理，最后一次踩踏后至少 2 秒才会再次暂停。 同时启用低功耗待机时，连续确认 P 挡停车 10 分钟后才暂停推理并进入待机。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5RustFast",
+      "title": "PV5 Rust 가속",
+      "descr": "주차 후 주행을 종료하고 설정을 바꾼 뒤 콤마를 재시작하세요. 젯슨은 호환 패키지로 USB 재연결 시 적용됩니다. 페이지를 새로고침해 두 기기의 최근 호출 상태를 확인하세요.",
+      "egroup": "PV5",
+      "etitle": "PV5 Rust Acceleration",
+      "edescr": "Change while parked and offroad, then restart comma. A compatible Jetson host follows on USB reconnect. Reload this page to check recent activity on each device.",
+      "cgroup": "PV5",
+      "ctitle": "PV5 Rust 加速路径",
+      "cdescr": "停车并结束行驶后更改设置，然后重启 comma。安装兼容软件的 Jetson 在 USB 重连时生效。刷新页面可查看两台设备的最近调用状态。",
       "min": 0,
       "max": 1,
       "default": 0,

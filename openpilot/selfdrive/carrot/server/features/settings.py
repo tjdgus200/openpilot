@@ -21,6 +21,62 @@ from ..services.settings import (current_is_pv5_on_c3, current_vehicle_brand, fi
                                  get_settings_cached, settings_cache)
 from ..services.ssh_keys import get_ssh_key_status
 
+PV5_RUST_PARAM = "Pv5RustFast"
+
+
+def _pv5_rust_status() -> dict:
+  """Read the shared runtime snapshot; status collection is best-effort."""
+  try:
+    from openpilot.common.pv5_rust_status import snapshot
+    status = snapshot()
+    if isinstance(status, dict):
+      return status
+  except Exception:
+    pass
+  return {"requested": False, "enabled": False, "comma": "unknown", "jetson": "unknown",
+          "comma_calls": 0, "jetson_calls": 0}
+
+
+def _pv5_rust_status_text(status: dict, lang: str = "ko") -> str:
+  labels = {
+    "ko": {"off": "꺼짐", "missing": "라이브러리 없음", "ready": "준비됨", "active": "사용 중",
+           "stale": "상태 오래됨", "invalid": "상태 오류", "unknown": "확인 필요"},
+    "en": {"off": "off", "missing": "missing", "ready": "ready", "active": "active",
+           "stale": "stale", "invalid": "invalid", "unknown": "unknown"},
+    "zh": {"off": "关闭", "missing": "缺少实现", "ready": "就绪", "active": "运行中",
+           "stale": "状态过期", "invalid": "状态无效", "unknown": "未知"},
+  }
+  names = {"ko": ("comma", "Jetson"), "en": ("comma", "Jetson"), "zh": ("comma", "Jetson")}[lang]
+  words = labels[lang]
+  comma = words.get(str(status.get("comma", "unknown")), words["unknown"])
+  jetson = words.get(str(status.get("jetson", "unknown")), words["unknown"])
+  try:
+    comma_calls = max(0, int(status.get("comma_calls", 0)))
+  except (TypeError, ValueError):
+    comma_calls = 0
+  try:
+    jetson_calls = max(0, int(status.get("jetson_calls", 0)))
+  except (TypeError, ValueError):
+    jetson_calls = 0
+  requested = bool(status.get("requested"))
+  enabled = bool(status.get("enabled"))
+  latched = bool(status.get("latched", enabled))
+  pending = requested != latched
+  if lang == "ko":
+    prefix = "요청 ON" if requested else "요청 OFF"
+    restart = "재시작 대기" if pending else "재시작 대기 없음"
+    fallback = " · 기존 처리로 복귀" if latched and not enabled else ""
+    return f"상태: {prefix} · {restart}{fallback} · JetLink comma {comma} ({comma_calls}회), JetLink Jetson {jetson} ({jetson_calls}회)."
+  if lang == "zh":
+    prefix = "请求开启" if requested else "请求关闭"
+    restart = "等待重启" if pending else "无需重启"
+    fallback = " · 回退到原实现" if latched and not enabled else ""
+    return f"状态：{prefix} · {restart}{fallback} · JetLink comma {comma}（{comma_calls} 次），JetLink Jetson {jetson}（{jetson_calls} 次）。"
+  prefix = "Requested ON" if requested else "Requested OFF"
+  restart = "restart pending" if pending else "no restart pending"
+  fallback = " · legacy fallback" if latched and not enabled else ""
+  return f"Status: {prefix} · {restart}{fallback} · JetLink comma {comma} ({comma_calls} calls), JetLink Jetson {jetson} ({jetson_calls} calls)."
+
 
 def _settings_catalog_payload(cache_parts: tuple | None = None, vehicle_brand: str | None = None) -> dict:
   path = settings_cache["path"]
@@ -40,6 +96,17 @@ def _settings_catalog_payload(cache_parts: tuple | None = None, vehicle_brand: s
     groups["PV5"] = [
       {**item, **{key: prefix + item.get(key, "") for key, prefix in status.items()}}
       if item.get("name") == pv5_park_ssh.PARAM else item
+      for item in groups["PV5"]
+    ]
+  if any(item.get("name") == PV5_RUST_PARAM for item in groups.get("PV5", [])):
+    state = _pv5_rust_status()
+    groups = dict(groups)
+    groups["PV5"] = [
+      {**item,
+       "descr": f"{_pv5_rust_status_text(state)} {item.get('descr', '')}",
+       "edescr": f"{_pv5_rust_status_text(state, 'en')} {item.get('edescr', '')}",
+       "cdescr": f"{_pv5_rust_status_text(state, 'zh')} {item.get('cdescr', '')}"}
+      if item.get("name") == PV5_RUST_PARAM else item
       for item in groups["PV5"]
     ]
   return {
@@ -91,6 +158,7 @@ def _settings_snapshot_payload() -> dict:
     # Shipped with the snapshot so restoring the step multipliers costs no
     # extra round trip on first entry.
     "unit_index": read_setting_unit_index().get("units", {}),
+    "pv5_rust_status": _pv5_rust_status(),
   }
 
 

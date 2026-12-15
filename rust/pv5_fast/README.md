@@ -1,6 +1,18 @@
 # PV5 optional Rust kernels and JetLink transport
 
-Base revision `4ba1bb69c`. Source experiment for Linux x86-64 and little-endian AArch64. No device installation, release pin, model weight, driver policy or control change is included.
+## Managed PV5 installation
+
+Carrot Web → PV5 → Rust acceleration stores `Pv5RustFast` (default OFF). Restart comma while parked after changing the setting. Manager checks the persisted PV5 identity and the bundled AArch64 library before preparing workers. A missing identity on the first boot requires a later restart. No compiler or package manager runs on the car. The paired Jetson host receives the same library with the normal model-specific parked USB update. Its session opts in on a compatible USB HELLO and resets on disconnect. Older hosts cannot confirm acceleration. Keep private offline model caches local.
+
+Reload the settings page to refresh JetLink status. Check each device separately. An ON request, a loaded library and a successful native call are distinct states. Counts sample completed JetLink operations, not frames, control cycles or all UI kernels. They may reset at process or session changes. A stale or absent report cannot demonstrate current acceleration. Fallback preserves the existing implementation when a library is unavailable. PC replay and AArch64 emulation do not validate physical USB, timing, driving or braking.
+
+The packaged binary is built from this directory with the following cross-build steps. Update the loader size and SHA-256 together when rebuilding, and verify the exact artifact in every host archive.
+
+```sh
+rustc --edition=2021 --crate-type staticlib --target aarch64-unknown-linux-gnu -C opt-level=3 -C relocation-model=pic rust/pv5_fast/src/lib.rs -o libpv5_arm.a
+printf '%s\n' '{global: pv5_*; local: *;};' > exports.map
+zig cc -target aarch64-linux-gnu.2.31 -shared -s -funwind-tables -Wl,--gc-sections -lunwind -Wl,--version-script=exports.map -Wl,-soname,libpv5_fast.so -o libpv5_fast.so -Wl,--whole-archive libpv5_arm.a -Wl,--no-whole-archive -ldl -lpthread -lm -lrt -lutil -Wl,-z,defs
+```
 
 ## Scope
 
@@ -14,7 +26,7 @@ Base revision `4ba1bb69c`. Source experiment for Linux x86-64 and little-endian 
 
 This candidate uses ABI 3. The loader rejects the earlier experimental ABI. Receive reassembly, inference reply copy and validation, HUD Base64 decoding, HUD frame packing and reading, web asset JSON and cluster strip generation retain their original implementations. The former display experiment switches have no effect. The regression suite checks that the excluded native symbols are absent.
 
-The native functions use a C ABI. They share a process with their Python callers. An invalid pointer or native crash can terminate that process. Use only a trusted build. No process isolation or road qualification is implied. The environment opt-in is process-wide, with no automatic vehicle detection. Keep it disabled on production hardware.
+The native functions use a C ABI. They share a process with their Python callers. An invalid pointer or native crash can terminate that process. Use only a trusted build. No process isolation or road qualification is implied. Environment overrides are for isolated PC tests. Managed startup discards the custom library path.
 
 Missing, disabled or incompatible libraries preserve the existing Python or C path. A failure after native I/O begins is propagated without replay. The owner must serialize send, poll and close, and stop the reader before cleanup. A writer's reusable pre-framing buffer is separate from AIO-owned slots. The kernel owns those slots until the matching completion or successful destruction. The device graph staging callback takes precedence over the CPU cast. Startup reporting tolerates a missing progress callback so a manifest failure retains its original error.
 

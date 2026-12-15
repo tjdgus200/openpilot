@@ -286,6 +286,53 @@ def test_parked_dashcam_toggle_rejects_cross_origin_and_invalid_writes(monkeypat
   assert writes == [(PARAM, 1), (PARAM, 0)]
 
 
+def test_pv5_rust_toggle_requires_offroad_and_disengaged(monkeypatch):
+  import asyncio
+
+  from aiohttp import web
+  from aiohttp.test_utils import TestClient, TestServer
+  from openpilot.selfdrive.carrot.server.features import params as feature
+
+  writes = []
+  onroad = [True]
+  engaged = [False]
+
+  class NativeParams:
+    def get_bool(self, key):
+      assert key == "IsOnroad"
+      return onroad[0]
+
+  monkeypatch.setattr(feature, "HAS_PARAMS", True)
+  monkeypatch.setattr(params_service, "Params", lambda: NativeParams())
+  monkeypatch.setattr(feature, "set_param_value", lambda *args: writes.append(args[:2]))
+  monkeypatch.setattr(feature, "get_param_values", lambda *args: {"Pv5RustFast": 0})
+  monkeypatch.setattr(feature, "get_settings_cached", lambda: ({}, {}, {"Pv5RustFast": int_setting()}, []))
+  monkeypatch.setattr(feature, "append_param_change", lambda *args, **kwargs: None)
+  monkeypatch.setattr(feature, "is_drive_engaged", lambda request: engaged[0])
+
+  async def run():
+    app = web.Application()
+    feature.register(app)
+    async with TestClient(TestServer(app)) as client:
+      url = "/api/param_set"
+      on = {"name": "Pv5RustFast", "value": 1}
+      for bad in ("1", 2, -1, 1.0, None):
+        assert (await client.post(url, json={**on, "value": bad})).status == 400
+      assert (await client.post(url, json=on)).status == 409
+      assert writes == []
+      onroad[0] = False
+      engaged[0] = True
+      assert (await client.post(url, json=on)).status == 409
+      assert writes == []
+      engaged[0] = False
+      response = await client.post(url, json=on)
+      assert response.status == 200
+      assert (await response.json())["value"] == 1
+
+  asyncio.run(run())
+  assert writes == [("Pv5RustFast", 1)]
+
+
 def test_park_ssh_toggle_checks_qualification_and_persists_only_explicit_requests(monkeypatch):
   import asyncio
 

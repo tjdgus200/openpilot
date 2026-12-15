@@ -340,5 +340,12 @@ def make_queues(spec, host_inputs, device_state=None, *, direct_map=False, nativ
       queues.input_cast = convert
     else:
       from jetlink.input_cast import native_u8_to_f16
-      queues.input_cast = native_u8_to_f16()
+      cpu_cast = native_u8_to_f16()
+      if cpu_cast is not None:
+        # Engine warm-up can precede HELLO. Keep the original C converter
+        # available across new owners. A CUDA staging hook still replaces it.
+        def convert(source, target):
+          if not pv5_fast.image(source, target):
+            cpu_cast(source, target)
+        queues.input_cast = convert
   return queues
