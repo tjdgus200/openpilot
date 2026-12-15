@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-lane-track-flip-flop-20261214-d2767e-0c9951",
-  "source_commit": "d2767ec047e0c67a245b9824c943b88ab7e7de22",
+  "profile": "jetson-pv5-hud-radar-flip-flop-20261215-5f92fe-c17e5c",
+  "source_commit": "5f92fe7ca5b0ec15230ecd24d69d9645f4e58e9a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-lane-track-flip-flop-20261214-d2767e-0c9951/host.tar.gz",
-    "size": 70413505,
-    "sha256": "0c995128c78ed7f17945867e9855b37de973d33e644bde9c7ef7dfa28abb9e85"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-radar-flip-flop-20261215-5f92fe-c17e5c/host.tar.gz",
+    "size": 70415120,
+    "sha256": "c17e5c500e73f3b9b2e9e4882b6aeccf37d5c96531c3dec69923f941d8cc45bf"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx",
