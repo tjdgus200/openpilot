@@ -97,6 +97,14 @@ def usb_release(key):
     path = USB_PIN
   from tools.jetlink.usb_release import validate, identity  # noqa: TID251 -- standalone shared contract
   value = validate(read_json(path))
+  # A private host archive cannot be fetched from a public release. Keep the
+  # previous verified pair usable on devices that only have that cache.
+  if key == 'n16-kr-v8' and Path('/TICI').is_file() and not offline_ready(value):
+    previous = USB_DIRECTORY / 'previous-usb-n16-kr-v8.json'
+    if previous.is_file():
+      prior = validate(read_json(previous))
+      if prior['model'] == value['model'] and offline_ready(prior):
+        value = prior
   spec = model_spec(key)
   if identity(value['model']) != {'sha256': spec['sha256'], 'size': spec['nbytes']}:
     raise ValueError('PV5 USB package does not match selected model')

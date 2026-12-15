@@ -142,6 +142,23 @@ def test_v8_offline_pair_only_on_pv5(tmp_path, monkeypatch):
   assert not catalog.offline_ready(pair)
 
 
+def test_v8_previous_private_cache_remains_usable(monkeypatch):
+  from openpilot.common import big_model_catalog as catalog
+  key = 'n16-kr-v8'
+  current = catalog.read_json(catalog.USB_DIRECTORY / 'pv5-usb-n16-kr-v8.json')
+  previous = catalog.read_json(catalog.USB_DIRECTORY / 'previous-usb-n16-kr-v8.json')
+  assert current['model'] == previous['model'] and current['bundle'] != previous['bundle']
+  is_file = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda path: str(path) == '/TICI' or is_file(path))
+  cached = [previous]
+  monkeypatch.setattr(catalog, 'offline_ready', lambda release: release in cached)
+  assert catalog.usb_release(key) == previous
+  cached.append(current)
+  assert catalog.usb_release(key) == current
+  cached.clear()
+  assert key not in catalog.available()
+
+
 def test_v8_boot_freeze_and_no_egpu(tmp_path, monkeypatch):
   import os
   import subprocess

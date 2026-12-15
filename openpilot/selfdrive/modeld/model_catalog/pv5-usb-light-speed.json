@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-radar-light-speed-20261215-6fc7f7-6b9873",
-  "source_commit": "6fc7f7b869a5a8ab60049fc983124cea77516959",
+  "profile": "jetson-pv5-rust-light-speed-20261215-c3945a-8bcd03",
+  "source_commit": "c3945a7f282723c8887b8321a41c2a3b5f3f2f29",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-radar-light-speed-20261215-6fc7f7-6b9873/host.tar.gz",
-    "size": 70415122,
-    "sha256": "6b9873b93ba4233d8054f846ca2b194fb53e9694ded61ce451df055924ad4fe5"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-rust-light-speed-20261215-c3945a-8bcd03/host.tar.gz",
+    "size": 70593865,
+    "sha256": "8bcd034cd37dcea3e77953fcd3971bcec98caa43cfdcb0dc338ef0f4d0d831f5"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",

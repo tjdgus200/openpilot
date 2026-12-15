@@ -95,11 +95,12 @@ def test_action_insertion_is_before_existing_smoothing_and_longitudinal_is_uncha
     assert getattr(corrected, key) == getattr(baseline, key)
 
 
-def test_retired_blendful_has_no_runtime_injection_and_edge_correction_is_before_smoothing():
+def test_retired_blendful_and_edge_assist_have_no_runtime_injection():
   root = Path(__file__).parents[3]
   modeld = (root/'selfdrive/modeld/modeld.py').read_text(encoding='utf-8')
   controls = (root/'selfdrive/controls/controlsd.py').read_text(encoding='utf-8')
   assert 'lane_center.callback' not in modeld and 'pv5_blendful import' not in modeld
   assert 'lane_center.fill' not in modeld
-  assert controls.count('val += self.pv5_lane_center.update(') == 1
+  assert 'self.pv5_lane_center' not in controls
+  assert 'Pv5LaneBoundaryAssist' not in controls
   assert 'model_curvature += correction' not in controls

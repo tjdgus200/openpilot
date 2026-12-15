@@ -117,3 +117,33 @@ def test_real_hello_and_jetson_session_handover(monkeypatch):
   for abi in (True, '3', 3.0, 2, None):
     fast.host_session(abi)
     assert fast.activity()['state'] == 'off'
+
+
+def test_cached_jetson_queue_switches_after_warmup(monkeypatch):
+  from jetlink import input_cast, queues
+  from jetlink.spec import ModelSpec
+  from openpilot.common.big_model_catalog import model_spec
+  spec = ModelSpec.from_dict(model_spec('n16'))
+  data = {n: np.zeros(shape, np.float16 if n == 'new_img' else np.float32) for n, shape in spec.input_shapes.items()}
+  src = np.arange(spec.warped_nbytes, dtype=np.uint8).reshape(spec.warped_shape)
+  fallback = []
+  def legacy(source, dest):
+    fallback.append(True)
+    dest[:] = source
+  monkeypatch.setattr(kernels, 'packaged', lambda: NATIVE)
+  monkeypatch.setattr(fast, '_image', None)
+  monkeypatch.setattr(input_cast, 'native_u8_to_f16', lambda: legacy)
+  fast.host_session(None)
+  q = queues.make_queues(spec, data, native_image=True)
+  for abi in (None, 3, None, 3):
+    fast.host_session(abi)
+    before = len(fallback)
+    data['new_img'].fill(-1)
+    q._copy_image(src, data)
+    assert len(fallback) == before + int(abi is None)
+    assert fast.activity()['calls'] == int(abi == 3)
+    np.testing.assert_array_equal(data['new_img'], src)
+  # A graph-installed converter must still own image staging.
+  q.input_cast = legacy
+  q._copy_image(src, data)
+  assert len(fallback) == 3 and fast.activity()['calls'] == 1

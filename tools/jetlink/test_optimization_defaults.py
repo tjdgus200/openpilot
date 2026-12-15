@@ -48,7 +48,7 @@ def bindings(runtime, spec):
 
 
 def test_default_gpu_state_graph_image_and_n16_staging(runtime, monkeypatch, spec):
-  from jetlink import input_cast
+  from jetlink import input_cast, pv5_fast
   for name in ('CARROT_TRT_DEVICE_STATE', 'CARROT_TRT_NATIVE_IMAGE', 'CARROT_TRT_DIRECT_MAP'):
     monkeypatch.delenv(name, raising=False)
   native_requests = []
@@ -60,7 +60,11 @@ def test_default_gpu_state_graph_image_and_n16_staging(runtime, monkeypatch, spe
     assert engine.device_state.input_names == set(spec.state_pairs)
     n16 = spec.sha256 == '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a'
     assert projection.eligible(spec) == n16
-    assert bool(native_requests) == n16
+    # An explicitly preloaded PC kernel handles the same N16 conversion.
+    # Managed Jetson starts before HELLO, so it must retain the C fallback.
+    assert bool(native_requests) == (n16 and pv5_fast._image is None)
+    if pv5_fast._image is not None:
+      assert (loaded.queues.input_cast is not None) == n16
     assert (loaded.queues.direct_map is not None) == n16
     pixels = np.arange(spec.warped_nbytes, dtype=np.uint8).reshape(spec.warped_shape)
     loaded.queues.step_into(pixels, np.zeros(spec.packed_nelem, np.float32), loaded.host_inputs)

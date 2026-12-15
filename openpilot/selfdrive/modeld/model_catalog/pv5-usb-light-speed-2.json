@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-radar-light-speed-2-20261215-6b7daa-6629a8",
-  "source_commit": "6b7daa543c07b2b805addf39444e0f9d2a2a8435",
+  "profile": "jetson-pv5-rust-light-speed-2-20261215-325524-cb6afa",
+  "source_commit": "3255247422dd46857e14e87b6f500a01a6c51c56",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-radar-light-speed-2-20261215-6b7daa-6629a8/host.tar.gz",
-    "size": 70415172,
-    "sha256": "6629a8e20789a220ce4a4ceeaf3291ff04f5f0559bb9bbc39cd5e8038c5d881a"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-rust-light-speed-2-20261215-325524-cb6afa/host.tar.gz",
+    "size": 70593856,
+    "sha256": "cb6afa878bdeb9b78e56e988416e5634c5561e3bb4f364aa86f98448481b04bc"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/ea306f534159ac9a3caab0ac3bd4a5f82f9cd805/ea2f516f-f758-42be-a245-913bb818a64f/32768/big_driving_supercombo.onnx",
