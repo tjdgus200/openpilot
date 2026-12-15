@@ -15,7 +15,6 @@ from openpilot.cereal import log
 from openpilot.common import big_model_catalog as catalog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, WIDE_MODEL_DOWN_MAX, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
-from openpilot.selfdrive.controls.lib.pv5_lane_boundary import Pv5LaneBoundary
 from openpilot.selfdrive.modeld.tests.test_blendful import frame as blendful_frame
 from openpilot.selfdrive.modeld.fill_model_msg import PublishState, fill_model_msg
 from openpilot.selfdrive.modeld.jetlink.contracts import parse_outputs
@@ -149,91 +148,24 @@ def eligible_model(spec, offset):
   return event
 
 
-def center_scenario(spec, offset):
-  # All five real parsers produce untouched model messages; correction is now
-  # applied only to the final chosen control path, not injected into modeld.
+def offset_scenario(spec, offset):
   parsed = parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))
   geometry = blendful_frame(center=offset, probs=(.99, .99))
   for key in ('lane_lines', 'lane_lines_stds', 'lane_lines_prob'):
     parsed[key] = geometry[key]
   parsed['plan'][0, :, :3] = geometry['plan'][0]
-  enabled = [True]
-  assist = Pv5LaneBoundary(NS(get_bool=lambda _: enabled[0]))
-  cs_event = log.Event.new_message(carState={'canValid': True, 'gearShifter': 'drive', 'vEgo': 20.})
-  sm = type('Messages', (dict,), {})(carState=cs_event.carState,
-       radarState=log.RadarState.new_message(), driverMonitoringState=log.DriverMonitoringState.new_message(),
-       lateralPlan=log.LateralPlan.new_message(), selfdriveState=log.SelfdriveState.new_message(), modelV2=None)
-  sm.seen = sm.valid = sm.alive = dict.fromkeys(sm, True)
-  sm.recv_frame = {'modelV2': 0}
-  for count in range(120):
-    now = 100. + count*.05
-    event = log.Event.new_message()
-    event.init('modelV2')
-    sm['modelV2'] = event.modelV2
-    action = log.ModelDataV2.Action.new_message(desiredCurvature=0.)
-    fill_model_msg(event, parsed, action, PublishState(), count+1, count+1, count+1, 0., 123, .04, True)
-    sm.recv_time = dict.fromkeys(sm, now)
-    original_action = event.modelV2.action.to_dict()
-    correction = assist.update(sm, cs_event.carState, event.modelV2, now, active=True, curvature=0.)
-    assert event.modelV2.action.to_dict() == original_action
-  assert assist.status == 'correcting'
-  assert np.copysign(1., offset)*correction > 0
-  return assist, enabled, sm, event, cs_event, now, correction
+  event = log.Event.new_message()
+  event.init('modelV2')
+  action = log.ModelDataV2.Action.new_message(desiredCurvature=.001)
+  fill_model_msg(event, parsed, action, PublishState(), 1, 1, 1, 0., 123, .04, True)
+  return event
 
 
 @pytest.mark.parametrize('offset', [-.65, .65])
-def test_each_model_corrects_both_directions_and_obeys_live_off(model_spec, offset):
-  assist, enabled, sm, event, cs_event, now, _ = center_scenario(model_spec, offset)
-  enabled[0] = False
-  now += .26
-  sm.recv_time = dict.fromkeys(sm, now)
-  assert assist.update(sm, cs_event.carState, event.modelV2, now, active=True, curvature=0.) == 0.
-  assert assist.status == 'off' and assist.fraction == 0.
-
-
-@pytest.mark.parametrize('context', ['bsd', 'dm', 'lead'])
-def test_each_model_has_no_added_obstacle_or_dm_policy(model_spec, context):
-  assist, _, sm, event, cs_event, now, _ = center_scenario(model_spec, .65)
-  if context == 'bsd':
-    cs_event.carState.leftBlindspot = True
-  elif context == 'dm':
-    sm['driverMonitoringState'].activePolicy = 'vision'
-    sm['driverMonitoringState'].visionPolicyState.isDistracted = True
-  else:
-    sm['radarState'].leadOne.status = True
-    sm['radarState'].leadOne.dRel = 10.
-  now += .05
-  event.modelV2.frameId += 1
-  sm.recv_time = dict.fromkeys(sm, now)
-  correction = assist.update(sm, cs_event.carState, event.modelV2, now, active=True, curvature=0.)
-  assert .08 < correction*400 <= .30
-  assert assist.status == 'correcting' and assist.accel == pytest.approx(correction*400)
-
-
-@pytest.mark.parametrize('context', ['stale', 'inactive', 'signal'])
-def test_each_model_unapplied_or_stale_gauge_does_not_change_action(model_spec, context):
-  assist, _, sm, event, cs_event, now, _ = center_scenario(model_spec, .65)
-  action = event.modelV2.action.to_dict()
-  now += .05
-  event.modelV2.frameId += 1
-  sm.recv_time = dict.fromkeys(sm, now)
-  if context == 'stale': sm.recv_time['modelV2'] -= .3
-  if context == 'signal': cs_event.carState.leftBlinker = True
-  assist.update(sm, cs_event.carState, event.modelV2, now, active=context != 'inactive', curvature=0.)
-  assert event.modelV2.action.to_dict() == action and assist.fraction == 0.
-
-
-def publish_center(assist, correction, speed):
-  path = ROOT / 'openpilot/selfdrive/controls/controlsd.py'
-  tree = ast.parse(path.read_text(encoding='utf-8'))
-  block = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and
-               'pv5_lane_center is not None' in ast.unparse(n.test) and
-               'cs.pv5LaneCenterFraction' in ast.unparse(n))
-  event = log.Event.new_message(controlsState={})
-  namespace = {'self': NS(pv5_lane_center=assist, pv5_lane_center_accel=correction*speed**2),
-               'cs': event.controlsState, 'unused_scale': 1.}
-  exec(compile(ast.Module(body=[block], type_ignores=[]), str(path), 'exec'), namespace)
-  return event
+def test_offset_lane_geometry_preserves_model_action(model_spec, offset):
+  event = offset_scenario(model_spec, offset)
+  assert event.modelV2.action.desiredCurvature == pytest.approx(.001)
+  assert event.modelV2.laneLines[1].y[0] < event.modelV2.laneLines[2].y[0]
 
 
 def test_each_model_center_and_lanes_survive_hud_wire_and_stale_clear(model_spec, monkeypatch):
@@ -242,8 +174,11 @@ def test_each_model_center_and_lanes_survive_hud_wire_and_stale_clear(model_spec
   from cluster_live import OpenpilotLiveSource, standby_state
   from hud_health import HealthRenderer, ClusterUiRenderer
 
-  assist, _, sm, md, car, now, correction = center_scenario(model_spec, .65)
-  controls = publish_center(assist, correction, 20.)
+  # A pre-retirement recording must still decode in the HUD.
+  now = 106.
+  md = offset_scenario(model_spec, .65)
+  car = log.Event.new_message(carState={'canValid': True, 'gearShifter': 'drive', 'vEgo': 20.})
+  controls = log.Event.new_message(controlsState={'pv5LaneCenterStatus': 'correcting', 'pv5LaneCenterFraction': .5})
   controls.controlsState.lateralControlState.init('angleState')
   controls.controlsState.desiredCurvature = .002
   events = {'modelV2': md, 'carState': car, 'controlsState': controls,
@@ -268,7 +203,7 @@ def test_each_model_center_and_lanes_survive_hud_wire_and_stale_clear(model_spec
   source._live_cluster_alert = lambda *_: None
   state = source._with_live_hud_state(standby_state())
   assert state.pv5_lane_center_status == 'correcting'
-  assert state.pv5_lane_center_fraction == pytest.approx(assist.fraction)
+  assert state.pv5_lane_center_fraction == pytest.approx(.5)
   assert state.left_lane_probability == pytest.approx(.99)
   assert state.right_lane_probability == pytest.approx(.99)
   assert state.steering_output_normalized == pytest.approx(.002 * 20**2 / 3.)

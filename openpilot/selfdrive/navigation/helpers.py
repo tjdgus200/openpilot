@@ -5,6 +5,8 @@ from typing import Any
 
 import numpy as np
 
+from openpilot.common.pv5_nav_advisory import pv5_position
+
 # convert mapbox steps to valhalla enums the model was trained on
 VALHALLA_COMMAND_COUNT = 46
 N16_MAX_MANEUVER_DISTANCE_M = 3000.0
@@ -68,6 +70,9 @@ def navigation_position(sm) -> NavigationPosition | None:
   """Retain Carrot's phone/navigation fusion, bounded by ORIGINAL fix freshness."""
   now = time.monotonic()
   carrot = sm['carrotMan']
+  managed, fix = pv5_position(carrot, now, sm.valid['carrotMan'] and 0 <= now - sm.recv_time['carrotMan'] < .5)
+  if managed:
+    return NavigationPosition(*fix[:4], carrot.positionMonoTime / 1e9, fix[4]) if fix else None
   if (sm.valid['carrotMan'] and 0 <= now - sm.recv_time['carrotMan'] < .5
       and (not getattr(carrot, 'positionSource', '') or carrot.positionHeadingValid)
       and carrot.positionFixMonoTime > 0 and 0 <= now - carrot.positionFixMonoTime / 1e9 < 2

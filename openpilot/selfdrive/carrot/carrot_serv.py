@@ -20,7 +20,8 @@ from openpilot.system.hardware import PC, TICI
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
-from openpilot.selfdrive.carrot.gps_sources import GPSSources
+from openpilot.selfdrive.carrot.gps_sources import Fix, GPSSources
+from openpilot.selfdrive.carrot.pv5_map_gps import BLEND, DEVICE, VEHICLE, MapGPS
 from openpilot.selfdrive.carrot.navigation_turns import nav_type_mapping
 from openpilot.selfdrive.navigation.source import (
   PHONE_GUIDANCE_TTL_NS, PHONE_ROUTE_TTL_NS, VEHICLE_INSTRUCTION_TTL_NS, fresh_navigation_stamp,
@@ -1151,22 +1152,49 @@ class CarrotServ:
   def _update_gps(self, v_ego, sm, gps_service):
     now = time.monotonic()
     sources = self._gps_sources()
-    gps = sm[gps_service]
-    if sm.updated[gps_service]:
-      if sm.valid[gps_service] and gps.hasFix:
-        sources.put('device', gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, sm.recv_time[gps_service])
-      else:
-        sources.remove('device')
-    if not sm.alive[gps_service] or not sm.valid[gps_service]:
-      sources.remove('device')
-    vehicle = sm['carState'].vehicleGps
     ego_speed = v_ego if math.isfinite(v_ego) and 0 <= v_ego <= 90 else 0.
-    if sm.alive['carState'] and sm.valid['carState'] and vehicle.valid:
-      sources.put('vehicle', vehicle.latitude, vehicle.longitude,
-                  vehicle.headingDeg if vehicle.headingValid else None, ego_speed, vehicle.sampleMonoTime / 1e9)
-    else:
+    projected = False
+    self.pv5_position_until = 0
+    if getattr(self, '_pv5_nav_auto', False):
+      if getattr(self, '_pv5_map_gps', None) is None:
+        self._pv5_map_gps = MapGPS()
+      # Keep existing external navigation and phone priority. Both local receivers
+      # keep tracking through handovers, including while the phone is active.
+      local = self._pv5_map_gps.update(sm, gps_service, now)
+      sources.remove('device')
       sources.remove('vehicle')
-    source, fix = sources.select(now)
+      source, fix = sources.select(now)
+      if fix is not None and now - fix.stamp >= 2.:
+        sources.remove(source)
+        source, fix = sources.select(now)
+        if fix is not None and now - fix.stamp >= 2.:
+          source, fix = 'none', None
+      if fix is not None:
+        self.pv5_position_until = int((fix.stamp + 2.) * 1e9)
+      elif local['source'] in (VEHICLE, DEVICE, BLEND):
+        source = {VEHICLE: 'vehicle', DEVICE: 'device', BLEND: 'hybrid'}[local['source']]
+        fix = Fix(local['latitude'], local['longitude'], local['bearing'], local['speed'], local['stamp'] / 1e9)
+        self.pv5_position_until = local['until']
+        projected = True
+      else:
+        self.pv5_position_until = 1
+    else:
+      self._pv5_map_gps = None
+      gps = sm[gps_service]
+      if sm.updated[gps_service]:
+        if sm.valid[gps_service] and gps.hasFix:
+          sources.put('device', gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, sm.recv_time[gps_service])
+        else:
+          sources.remove('device')
+      if not sm.alive[gps_service] or not sm.valid[gps_service]:
+        sources.remove('device')
+      vehicle = sm['carState'].vehicleGps
+      if sm.alive['carState'] and sm.valid['carState'] and vehicle.valid and not getattr(vehicle, 'pv5Can206', False):
+        sources.put('vehicle', vehicle.latitude, vehicle.longitude,
+                    vehicle.headingDeg if vehicle.headingValid else None, ego_speed, vehicle.sampleMonoTime / 1e9)
+      else:
+        sources.remove('vehicle')
+      source, fix = sources.select(now)
     if source != getattr(self, 'position_source', 'none'):
       print(f'[GPS] source={source}', flush=True)
     self.position_source = source
@@ -1181,7 +1209,7 @@ class CarrotServ:
       self.nPosAngle = fix.heading
     self.nPosSpeed = fix.speed * 3.6
     # Unknown direction permits a raw position, never guessed motion.
-    elapsed = now - fix.stamp if fix.heading is not None else 0.
+    elapsed = now - fix.stamp if not projected and fix.heading is not None else 0.
     self.vpPosPointLat, self.vpPosPointLon = self.estimate_position(
       fix.latitude, fix.longitude, ego_speed, self.nPosAngle, elapsed)
     return float(self.nPosAngle)
@@ -1637,6 +1665,8 @@ class CarrotServ:
     msg.carrotMan.positionHeadingValid = getattr(self, 'position_heading_valid', False)
     msg.carrotMan.positionMonoTime = max(0, int(self.position_mono_time * 1e9))
     msg.carrotMan.xPosLon = float(self.vpPosPointLon)
+    if self._pv5_nav_auto:
+      msg.carrotMan.pv5PositionUntil = getattr(self, 'pv5_position_until', 1)
 
     msg.carrotMan.nGoPosDist = self.nGoPosDist
     msg.carrotMan.nGoPosTime = self.nGoPosTime

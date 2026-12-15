@@ -1,6 +1,7 @@
 """Read-only observation of the PV5 ECAN turn-by-turn message."""
 
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+from opendbc.car.hyundai.pv5_convenience import ConvenienceSignals
 
 TBT_ADDRESS = 0x2A3
 TBT_MAX_AGE_NS = 2_000_000_000
@@ -95,6 +96,7 @@ def _road_class(pt_parser, timestamp):
 
 class Pv5OemNavi:
   def __init__(self):
+    self._convenience = ConvenienceSignals()
     self._last_batch_time = 0
     self._sample_time = 0
     self._sample = None
@@ -105,6 +107,7 @@ class Pv5OemNavi:
     self._clear_camera_line()
 
   def _clear_display(self):
+    self._convenience.reset()
     self._display_tbt_time = 0
     self._display_tbt_sample = None
     self._display_map_time = 0
@@ -196,6 +199,8 @@ class Pv5OemNavi:
           # corruption: they neither clear nor refresh the last good sample.
         elif address == CAMERA_LINE_COUNT_ADDRESS and bus == pt_parser.bus + 1:
           self._observe_camera_line(data, timestamp)
+        elif (address == 0x206 and bus == 0) or (address == 0x11A and bus == 2):
+          self._convenience.observe(address, data, timestamp)
     batch_now = self._last_batch_time
     display_now = max(batch_now, getattr(pt_parser, "_last_update_nanos", 0) or 0)
     if newest is not None:
@@ -216,3 +221,4 @@ class Pv5OemNavi:
       ret.vehicleNaviTurnValid = True
 
     self._publish_display(display_now, ret)
+    self._convenience.publish(display_now, ret)

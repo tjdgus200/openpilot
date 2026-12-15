@@ -174,6 +174,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     pv5SteeringZeroChecking @137;
     pv5OemLaneDeparture @138;
     pv5OemLaneDepartureBsd @139;
+    pv5LeadDeparted @140;
 
     soundsUnavailableDEPRECATED @47;
   }

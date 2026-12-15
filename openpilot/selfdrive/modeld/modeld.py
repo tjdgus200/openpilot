@@ -510,6 +510,9 @@ def main(demo=False):
                     boundary_indicator_supported=CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
   pv5_lane_source = CP.carFingerprint == 'KIA_PV5' and not CP.notCar
+  # Latch once at modeld startup. Do not switch coordinate systems mid-maneuver.
+  pv5_lane_height = (pv5_lane_source and CP.brand == 'hyundai' and not (demo or SIMULATION)
+                     and params.get_bool('Pv5LaneHeightCorrection'))
   lane_offload = (pv5_lane_source and use_extra_client
                   and not (main_wide_camera or demo or SIMULATION) and hasattr(model, 'lane_review_request'))
   lane_observer = JetsonLaneObservation() if lane_offload else None
@@ -755,7 +758,8 @@ def main(demo=False):
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen)
+                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
+                     pv5_lane_height=pv5_lane_height)
 
       exponents = model_output.pop('_daylight75_exponents', None)
       if exponents is not None:

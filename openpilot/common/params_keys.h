@@ -369,7 +369,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"UseLaneLineSpeed", {PERSISTENT, INT, "0"}},
     {"UseLaneLineCurveSpeed", {PERSISTENT, INT, "0"}},
     {"Pv5LaneCenterAssist", {PERSISTENT, BOOL, "0"}},
-    {"Pv5LaneBoundaryAssist", {PERSISTENT, BOOL, "0"}},
+    {"Pv5LaneHeightCorrection", {PERSISTENT, BOOL, "0"}},
     {"Pv5SccDecelAssist", {PERSISTENT, BOOL, "0"}},
     {"Pv5ManualBsdSound", {PERSISTENT, BOOL, "1"}},
     {"Pv5ManualBsdVolume", {PERSISTENT, INT, "50"}},

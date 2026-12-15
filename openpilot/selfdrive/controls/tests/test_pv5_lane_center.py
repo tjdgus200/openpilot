@@ -3,17 +3,16 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.controls.lib.pv5_lane_boundary import PARAM, Pv5LaneBoundary
 from openpilot.selfdrive.controls.tests.test_lateral_startup_control import control_fixture
 
 
 def setup_control(offset, selected=1):
   clock = SimpleNamespace(now=100.0)
   control, step = control_fixture(monotonic=lambda: clock.now)
-  settings = {PARAM: selected}
+  control.is_real_pv5 = True
+  settings = {'Pv5LaneBoundaryAssist': selected}
   get_bool = control.params.get_bool
   control.params.get_bool = lambda key: settings[key] == 1 if key in settings else get_bool(key)
-  control.pv5_lane_center = Pv5LaneBoundary(control.params)
   sm = control.sm
   cs = sm['carState']
   cs.canValid = True
@@ -63,101 +62,43 @@ def drive(control, cruise_active=True):
 
 
 @pytest.mark.parametrize('cruise', [False, True])
-def test_default_or_legacy_model_message_matches_unchanged_controls(cruise):
-  control, _, tick = setup_control(.27, 0)
-  other, _, other_tick = setup_control(.27, 0)
-  other.pv5_lane_center = None
+@pytest.mark.parametrize('offset', [-.65, 0., .65])
+@pytest.mark.parametrize('curvature', [-.002, 0., .002])
+def test_stale_boundary_switch_cannot_steer_or_change_model(offset, cruise, curvature):
+  control, settings, tick = setup_control(offset, 1)
+  other, _, other_tick = setup_control(0., 0)
   for item in (control, other):
     drive(item, cruise)
-    item.sm['modelV2'].action.desiredCurvature = .002
-  for _ in range(140):
-    assert tick().to_dict() == other_tick().to_dict()
-  assert control.pv5_lane_center.status == 'off'
-
-
-@pytest.mark.parametrize('offset', [-.65, .65])
-@pytest.mark.parametrize('context', ['ordinary', 'bsd', 'lead', 'dm'])
-def test_controls_applies_inward_edge_correction_without_rewriting_model(offset, context):
-  control, _, tick = setup_control(offset)
-  other, _, other_tick = setup_control(offset)
-  other.pv5_lane_center = None
-  for item in (control, other):
-    drive(item)
-    md = item.sm['modelV2']
-    md.action.desiredCurvature = 0.
-    if context == 'bsd':
-      item.sm['carState'].rightBlindspot = True
-    elif context == 'lead':
-      item.sm['radarState'].leadOne.status = True
-      item.sm['radarState'].leadOne.dRel = 10.
-    elif context == 'dm':
-      item.sm['driverMonitoringState'].activePolicy = 'vision'
-      item.sm['driverMonitoringState'].visionPolicyState.isDistracted = True
-  for _ in range(140):
+    item.sm['modelV2'].action.desiredCurvature = curvature
+  for i in range(140):
+    if i in (55, 95):
+      settings['Pv5LaneBoundaryAssist'] ^= 1
     cc = tick()
-    other_tick()
-    assert control.sm['modelV2'].action.desiredCurvature == 0.
-    assert offset*cc.actuators.curvature >= 0
-  assert control.pv5_lane_center.status == 'correcting'
-  assert abs(control.pv5_lane_center.accel) <= .30
-  assert offset*(control.desired_curvature-other.desired_curvature) > 0
-
-
-@pytest.mark.parametrize('offset', [-.4, 0., .4])
-def test_inside_lane_uses_exact_baseline_control_output(offset):
-  control, _, tick = setup_control(offset)
-  other, _, other_tick = setup_control(offset)
-  other.pv5_lane_center = None
-  drive(control)
-  drive(other)
-  for _ in range(140):
-    assert tick().to_dict() == other_tick().to_dict()
-  assert control.pv5_lane_center.status == 'centered'
-
-
-@pytest.mark.parametrize('context', ['driver', 'leftBlinker', 'rightBlinker'])
-def test_active_edge_push_yields_immediately_to_driver_and_signals(context):
-  control, _, tick = setup_control(.65)
-  drive(control)
-  for _ in range(100):
-    tick()
-  assert control.pv5_lane_center.accel > 0
-  setattr(control.sm['carState'], 'steeringPressed' if context == 'driver' else context, True)
-  tick()
-  assert control.pv5_lane_center.accel == 0
-
-
-def test_missing_selected_lane_plan_clears_cached_push_and_status():
-  control, _, tick = setup_control(.65)
-  drive(control)
-  for _ in range(100):
-    tick()
-  assert control.pv5_lane_center.accel > 0
-  control.sm['lateralPlan'].useLaneLines = True
-  control.sm['lateralPlan'].curvatures = []
-  tick()
-  assert control.pv5_lane_center.accel == 0
-  assert control.pv5_lane_center.status == 'inputs'
+    assert cc.latActive
+    assert cc.to_dict() == other_tick().to_dict()
+    assert control.sm['modelV2'].action.desiredCurvature == pytest.approx(curvature)
+    if not curvature:
+      assert cc.actuators.curvature == 0.
+  if curvature:
+    assert cc.actuators.curvature * curvature > 0.
 
 
 @pytest.mark.parametrize('speed', [.31, .5, 1., 2., 4.9, 5.01])
 @pytest.mark.parametrize('cruise', [False, True])
-def test_existing_lateral_admission_can_use_edge_assist_below_18kph(speed, cruise):
+def test_existing_lateral_admission_has_no_edge_steering(speed, cruise):
   control, _, tick = setup_control(.65)
   drive(control, cruise)
   control.sm['carState'].vEgo = speed
   for _ in range(120):
     cc = tick()
   assert cc.latActive
-  assert control.pv5_lane_center.status == 'correcting'
-  assert control.pv5_lane_center.accel > 0 and cc.actuators.curvature > 0
+  assert cc.actuators.curvature == 0.
 
 
 @pytest.mark.parametrize('speed', [0., .1, .29, .3])
 def test_no_change_to_existing_vehicle_lateral_speed_admission(speed):
   control, _, tick = setup_control(.65)
-  baseline, _, baseline_tick = setup_control(.65)
-  baseline.pv5_lane_center = None
+  baseline, _, baseline_tick = setup_control(0., 0)
   drive(control)
   drive(baseline)
   control.sm['carState'].vEgo = speed
@@ -166,8 +107,7 @@ def test_no_change_to_existing_vehicle_lateral_speed_admission(speed):
   # existing admission, rather than imposing a new rounded threshold in a test.
   cc, previous = tick(), baseline_tick()
   assert cc.latActive == previous.latActive
-  if not cc.latActive:
-    assert control.pv5_lane_center.accel == 0
+  assert cc.actuators.curvature == previous.actuators.curvature
 
 
 @pytest.mark.parametrize('fault', ['can', 'temporary', 'permanent', 'inactive'])

@@ -71,7 +71,7 @@ def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
   cp = car.CarParams.new_message(brand=brand, carFingerprint=fingerprint, flags=flags, openpilotLongitudinalControl=True)
   cp.lateralTuning.init('pid')
   sent = {}
-  control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None, pv5_lane_center=None,
+  control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None,
                pv5_steering_resume=None, pv5_collision_chime=None,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
                params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False,

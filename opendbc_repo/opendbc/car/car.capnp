@@ -336,6 +336,8 @@ struct CarState {
   pv5CameraLineCountMonoTime @145 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
   pv5SideObjectMask @146 :UInt8; # low-speed observation only, left 1 right 2, no clearance semantics
   pv5SideObjectMonoTime @147 :UInt64; # corresponding source CAN CLOCK_BOOTTIME ns or zero
+  pv5LeadDepartureActive @148 :Bool; # advisory level only, unknown unless timestamp is fresh
+  pv5LeadDepartureMonoTime @149 :UInt64; # original camera CAN, CLOCK_BOOTTIME ns
 
   struct Pv5OemLaneGeometry {
     monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
@@ -382,8 +384,11 @@ struct CarState {
     latitude @2 :Float64;
     longitude @3 :Float64;
     sampleMonoTime @4 :UInt64;
-    headingDeg @5 :Float32; # course derived from consecutive positions
+    headingDeg @5 :Float32; # derived for 0x374, supplied directly by PV5 0x206
     headingValid @6 :Bool;
+    pv5Can206 @7 :Bool; # sampleMonoTime is original CAN CLOCK_BOOTTIME ns
+    speed @8 :Float32; # m/s, only available on pv5Can206
+    ageHint @9 :UInt8; # candidate outage indicator, not a satellite fix or accuracy
   }
 
   # Optional original vehicle receive signal. Separate from torque/override.

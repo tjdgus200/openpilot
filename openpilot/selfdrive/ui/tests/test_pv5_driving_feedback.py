@@ -135,6 +135,8 @@ def test_feedback_uses_live_model_steering_and_center_status():
   controls = sm['controlsState']
   controls.lateralControlState.init('angleState')
   controls.desiredCurvature = -0.005
+  controls.pv5LaneCenterStatus = 'off'
+  assert not sample_driving_feedback(sm, 10, 100.1, 3.0).center_label
   controls.pv5LaneCenterStatus = 'waiting'
   controls.pv5LaneCenterWaitReason = 'inputs'
   sm['carState'].vEgo = 10
@@ -170,7 +172,7 @@ def test_stale_and_previous_drive_samples_are_not_displayed():
     assert data.lane_confidence is None
     assert data.steer is None
     assert data.center is None
-    assert data.center_label == '차선 보정 --'
+    assert data.center_label == ''
 
 
 def test_overlay_is_visible_only_onroad_on_a_real_pv5():

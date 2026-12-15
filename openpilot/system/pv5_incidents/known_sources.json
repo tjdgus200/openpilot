@@ -87,6 +87,7 @@
     "pv5CollisionRiskSilent",
     "pv5CutInCaution",
     "pv5CutInPredecel",
+    "pv5LeadDeparted",
     "pv5OemLaneDeparture",
     "pv5OemLaneDepartureBsd",
     "pv5SccDecel",

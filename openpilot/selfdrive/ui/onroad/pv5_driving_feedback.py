@@ -30,7 +30,7 @@ class DrivingFeedback:
   left_lane_probability: float | None = None
   right_lane_probability: float | None = None
   steer: float | None = None
-  center_label: str = '차선 보정 --'
+  center_label: str = ''
   center: float | None = None
 
   @property
@@ -63,7 +63,7 @@ def sample_driving_feedback(sm, started_frame: int, now: float, max_lateral_acce
     center_label = '차선 보정 ' + ('<' if center < 0 else '>')
   else:
     center = None
-    center_label = LANE_CENTER_STATUS.get(status, ('차선 보정 꺼짐' if status == 'off' else '차선 보정 --', ''))[0]
+    center_label = LANE_CENTER_STATUS.get(status, ('', ''))[0]
 
   steer = None
   kind = controls.lateralControlState.which()
@@ -97,7 +97,7 @@ def _draw_feedback(rect, font, data: DrivingFeedback, compact: bool) -> None:
   pad = 10 if compact else 18
   x = rect.x + rect.width - width - (20 if compact else 36)
   y = rect.y + max(104 if compact else 250, rect.height * 0.26)
-  rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, row * 4 + pad * 2), 0.16, 8, rl.Color(6, 11, 17, 220))
+  rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, row * (4 if data.center_label else 3) + pad * 2), 0.16, 8, rl.Color(6, 11, 17, 220))
   x += pad
   y += pad
   bar_width = width - 2 * pad
@@ -128,6 +128,8 @@ def _draw_feedback(rect, font, data: DrivingFeedback, compact: bool) -> None:
   label(f'{data.steer:+.0%}' if data.steer is not None else '--', x + bar_width, 'right_top', BLUE)
   bar(data.steer, BLUE, signed=True)
   y += row
+  if not data.center_label:
+    return
   label(data.center_label, x, 'left_top', BLUE if data.center is not None else MUTED)
   bar(data.center, BLUE, signed=True)
 
@@ -187,6 +189,8 @@ def _draw_large_feedback(rect, font, data: DrivingFeedback, compact: bool, right
     height = abs(data.steer) * (gauge_height / 2 - inset)
     fill(steer_x - inner_width / 2, mid - height if data.steer > 0 else mid, inner_width, height, steer_color)
 
+  if not data.center_label:
+    return
   center_y = top + gauge_height + 69 * vertical
   label(data.center_label, cx, center_y, 25 if compact else 29, BLUE if data.center is not None else MUTED)
   bar_y = center_y + 43 * vertical

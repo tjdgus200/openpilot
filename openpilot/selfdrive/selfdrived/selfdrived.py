@@ -31,6 +31,7 @@ from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
 )
 from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
+from openpilot.selfdrive.controls.lib.pv5_lead_departure_notice import Pv5LeadDepartureNotice
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
 from openpilot.common.pv5_lane_departure_alert import (
@@ -197,6 +198,7 @@ class SelfdriveD:
     self.dm_lockout_set = self.params.get_bool("DriverTooDistracted")
     self.cutin_audio_tracker = CutinAlertTracker()
     self.radar_only_warning = RadarOnlyWarning(front_radar_distance_delay_s(self.CP))
+    self.pv5_lead_departure_notice = Pv5LeadDepartureNotice()
     self.car_state_time_s = 0.0
     self.car_state_mono_time = 0
     self.car_state_valid = False
@@ -331,6 +333,44 @@ class SelfdriveD:
         return
     self.events.add(EventName.pedalPressed)
 
+  def update_pv5_lead_departure_notice(self, CS):
+    # Keep this isolated so test fixtures without the optional CarState feed
+    # remain compatible; the notice has no control or planning consumers.
+    tracker = getattr(self, 'pv5_lead_departure_notice', None)
+    if tracker is None or not (self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar):
+      if tracker is not None:
+        tracker.reset()
+      return False
+
+    now_mono_ns = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    now_boot_ns = now_mono_ns if REPLAY else boot_time_ns()
+    car_fresh = pv5_parked_dashcam.fresh(
+      self.car_state_valid and CS.canValid and not CS.canTimeout, self.car_state_mono_time, now_mono_ns,
+    )
+    radar_valid = self.sm.valid.get('radarState', False) and self.sm.alive.get('radarState', False)
+    radar_fresh = radar_valid and pv5_parked_dashcam.fresh(
+      radar_valid, self.sm.logMonoTime['radarState'], now_mono_ns,
+    )
+    radar = self.sm['radarState']
+    radar_errors = getattr(radar, 'radarErrors', None)
+    radar_ok = radar_errors is not None and not any(
+      getattr(radar_errors, name, False)
+      for name in ('canError', 'radarFault', 'wrongConfig', 'radarUnavailableTemporary')
+    )
+    signal_notice_names = (EventName.trafficSignChanged, EventName.trafficSignGreen)
+    duplicate_stop_notice = any(
+      event in self.events.events or self.events.event_counters.get(event, 0) > 0
+      for event in signal_notice_names
+    )
+    fired = tracker.update(
+      now_boot_ns, now_mono_ns, self.sm.logMonoTime.get('radarState', 0), CS, radar,
+      enabled=car_fresh and radar_fresh and radar_ok,
+      duplicate_notice=duplicate_stop_notice,
+    )
+    if fired:
+      self.events.add(EventName.pv5LeadDeparted)
+    return fired
+
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
 
@@ -458,6 +498,9 @@ class SelfdriveD:
         self.dm_uncertain_alerted = True
 
     self.events.add_from_msg(self.sm['longitudinalPlan'].events)  ## carrot
+
+    if pv5_park_shutdown:
+      SelfdriveD.update_pv5_lead_departure_notice(self, CS)
 
     # Add car events, ignore if CAN isn't valid
     if pv5_park_shutdown:

@@ -29,7 +29,6 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
-from openpilot.selfdrive.controls.lib.pv5_lane_boundary import Pv5LaneBoundary
 from openpilot.selfdrive.controls.lib.pv5_collision_chime import CollisionChimeRequest
 
 
@@ -60,7 +59,6 @@ def lateral_control_allowed(selfdrive_active: bool, always_lateral: bool, lat_en
 
 
 class Controls:
-  pv5_lane_center = None
   pv5_steering_resume = None
   pv5_scc_supported = False
   pv5_collision_chime = None
@@ -79,7 +77,6 @@ class Controls:
     self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
     self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
     if self.is_real_pv5:
-      self.pv5_lane_center = Pv5LaneBoundary(self.params)
       if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.pv5_steering_resume = Pv5SteeringResumeGate()
 
@@ -243,17 +240,7 @@ class Controls:
       if steer_actuator_delay == 0.0:
         steer_actuator_delay = self.sm['liveDelay'].lateralDelay
     
-    boundary_evaluated = False
-
     def smooth_value(val, prev_val, tau):
-      nonlocal boundary_evaluated
-      if self.pv5_lane_center is not None:
-        # Correct the selected raw path once, before its existing low-pass and
-        # all final limits. Adding after this filter would accumulate feedback.
-        val += self.pv5_lane_center.update(
-          self.sm, CS, model_v2, time.monotonic(), active=CC.latActive, curvature=val,
-        )
-        boundary_evaluated = True
       alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
       return alpha * val + (1 - alpha) * prev_val
 
@@ -280,12 +267,7 @@ class Controls:
       tau = laneless_curvature_smooth_tau(CS.vEgo, model_curvature, self.desired_curvature) if self.is_real_pv5 else 0.1
       new_desired_curvature = smooth_value(model_curvature, self.desired_curvature, tau)
 
-    if self.pv5_lane_center is not None and not boundary_evaluated:
-      self.pv5_lane_center.update(self.sm, CS, model_v2, time.monotonic(), active=False, curvature=self.curvature)
-      if CC.latActive:
-        self.pv5_lane_center.clear('inputs')  # selected planner has no usable path
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    self.pv5_lane_center_accel = self.pv5_lane_center.accel if self.pv5_lane_center is not None else 0.
 
     actuators.curvature = float(self.desired_curvature)
 
@@ -539,14 +521,6 @@ class Controls:
     cs.activeLaneLine = self.lanefull_mode_enabled
     if self.pv5_steering_resume is not None:
       cs.pv5SteeringZeroWaiting = self.pv5_steering_resume.waiting
-    if self.pv5_lane_center is not None and self.pv5_lane_center.enabled:
-      cs.pv5LaneCenterFraction = self.pv5_lane_center.fraction
-      status = self.pv5_lane_center.status
-      if status in ('off', 'correcting', 'laneMode', 'blindspot'):
-        cs.pv5LaneCenterStatus = status
-      else:
-        cs.pv5LaneCenterStatus = 'waiting'
-        cs.pv5LaneCenterWaitReason = status
     self.pm.send('controlsState', dat)
 
     # carControl

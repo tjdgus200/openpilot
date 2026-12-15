@@ -748,3 +748,28 @@ def test_declared_nonzero_min_and_zero_labels_are_well_formed(params):
       assert item['min'] == item['default'] == 0
       assert 0 < item['nonzero_min'] <= item['max']
       assert set(item['zero_label']) == {'ko', 'en', 'zh'}
+
+
+def test_pv5_height_toggle_roundtrip(settings, monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.services import params as service
+
+  key = 'Pv5LaneHeightCorrection'
+  _, index, _ = group_index(settings)
+  item = index[key]
+  groups = build_menu_categories(settings, index)
+  assert [(c['id'], g['id']) for c in groups for g in c['groups']
+          for section in g['sections'] if key in section['items']] == [('PV5', 'PV5_ASSIST')]
+  assert (item['control'], item['default'], item['risk']) == ('toggle', 0, 'high')
+  assert 'Pv5LaneBoundaryAssist' not in index
+  assert '{"Pv5LaneHeightCorrection", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding='utf-8')
+  stored = {}
+  native = SimpleNamespace(get_type=lambda name: 'BOOL', put_bool=stored.__setitem__,
+                           get_bool=lambda name: stored.get(name, False))
+  monkeypatch.setattr(service, 'Params', lambda: native)
+  monkeypatch.setattr(service, 'HAS_PARAMS', True)
+  monkeypatch.setattr(service, 'ParamKeyType', SimpleNamespace(BOOL='BOOL'))
+  for value in (1, 0, True, False):
+    service.set_param_value(key, value, item)
+    assert stored[key] is bool(value)
+    assert service._read_param_value(native, key, None) is bool(value)

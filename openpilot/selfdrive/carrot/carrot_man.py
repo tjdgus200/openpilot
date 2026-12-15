@@ -666,6 +666,11 @@ class CarrotMan:
       self.active_carrot_last = self.carrot_serv.active_carrot
       return [],[],300
 
+    # Route computation runs before this tick's position refresh. Never advance
+    # the route index on an expired previous fix or a zeroed unavailable position.
+    until = getattr(self.carrot_serv, 'pv5_position_until', 0)
+    if pv5 and until and (time.monotonic_ns() >= until or not self.carrot_serv.position_heading_valid):
+      return [], [], 300
     current_position = (self.carrot_serv.vpPosPointLon, self.carrot_serv.vpPosPointLat)
     heading_deg = self.carrot_serv.bearing
 

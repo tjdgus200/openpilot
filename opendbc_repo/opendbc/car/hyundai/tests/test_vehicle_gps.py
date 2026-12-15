@@ -98,7 +98,7 @@ def test_highway_travel_between_one_hz_fixes_is_not_a_frozen_coordinate():
 
 
 @pytest.mark.parametrize('candidate', sorted(CANFD_CAR) + [CAR.HYUNDAI_SONATA])
-def test_dbc_profile_registers_across_platforms_without_car_name_gate(monkeypatch, candidate):
+def test_dbc_profile_except_native_pv5_receiver(monkeypatch, candidate):
   from unittest.mock import Mock
   from opendbc.car import Bus
   from opendbc.car.hyundai import carstate, hyundaicanfd
@@ -111,6 +111,11 @@ def test_dbc_profile_registers_across_platforms_without_car_name_gate(monkeypatc
   config = structs.CarParams(carFingerprint=candidate, flags=int(candidate.config.flags), safetyConfigs=[{}])
   state = carstate.CarState(config)
   parser = state.get_can_parsers(config)[Bus.pt]
+  if candidate == CAR.KIA_PV5:
+    assert state.pv5_oem_navi is not None and 0x374 not in parser.addresses
+    config.notCar = True
+    assert 0x374 in carstate.CarState(config).get_can_parsers(config)[Bus.pt].addresses
+    return
   supported = candidate in CANFD_CAR
   assert (0x374 in parser.addresses) == supported
   if supported:
