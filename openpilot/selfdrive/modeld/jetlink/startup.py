@@ -78,7 +78,8 @@ def wait_for_boot_update(client, peer, wifi, connected, publish, sleep=time.slee
     if state == 'connecting_download':
       state = 'downloading'
     stage = state if state in FAILURE_STAGES else None
-    publish('updating', peer=peer, host_update=value)
+    if publish is not None:
+      publish('updating', peer=peer, host_update=value)
 
   try:
     _run_boot_update(client, peer, wifi, connected, report, sleep)

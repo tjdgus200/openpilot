@@ -9,8 +9,6 @@ from openpilot.common.realtime import set_core_affinity
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
 from openpilot.system.ui.lib.application import RECORD, FontWeight, gui_app
-from openpilot.selfdrive.ui.layouts.main import MainLayout
-from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.impact_dashcam import ImpactDashcamPrompt
 from openpilot.selfdrive.ui.critical_alert import draw_critical_alert, uses_pv5_critical_alert
@@ -39,7 +37,14 @@ def main():
     gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD))
   else:
     gui_app.init_window("UI")
-  layout = MainLayout() if BIG_UI else MiciMainLayout()
+  # Import only the selected display tree. The unselected UI implementation
+  # pulls in a large widget/resource graph during every process startup.
+  if BIG_UI:
+    from openpilot.selfdrive.ui.layouts.main import MainLayout
+    layout = MainLayout()
+  else:
+    from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
+    layout = MiciMainLayout()
   impact_prompt = ImpactDashcamPrompt()
   park_registration_display = ParkRegistrationDisplay()
 

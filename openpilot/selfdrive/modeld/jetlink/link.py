@@ -15,6 +15,7 @@ from openpilot.selfdrive.modeld.jetlink import shared_input
 from openpilot.selfdrive.modeld.jetlink import VENDOR  # noqa: F401
 from openpilot.common.jetlink_status import badge  # noqa: F401
 from jetlink.spec import ModelSpec
+from jetlink import pv5_fast
 from jetlink.protocol import WIDE_LABELS_CAPABILITY, WIDE_YOLO_PREVIEW_CAPABILITY
 from jetlink.protocol import LANE_REVIEW_CAPABILITY, LANE_RESULT, LANE_RESULT_KINDS
 from jetlink.protocol import LANE_COLOR_CAPABILITY, COLOR_RESULT, valid_color_result
@@ -58,6 +59,8 @@ def send_parts(sock, *parts, deadline=None):
   if not 0 < size <= MAX_PACKET:
     raise ValueError('invalid IPC packet size')
   views.insert(0, memoryview(struct.pack('<I', size)))
+  if pv5_fast.transfer(sock, views, deadline, True):
+    return
   while views:
     if deadline is not None:
       remaining = deadline - time.monotonic()
@@ -102,6 +105,8 @@ class PacketReader:
 
 
 def read_into(sock, result, deadline=None):
+  if pv5_fast.transfer(sock, (result,), deadline, False):
+    return
   offset = 0
   while offset < result.nbytes:
     if deadline is not None:
@@ -193,7 +198,7 @@ class Client:
              lane_review=None):
     if image.dtype != np.uint8 or image.shape != self.spec.warped_shape or not image.flags.c_contiguous:
       raise ValueError('invalid warped image')
-    if packed.dtype != np.float32 or packed.size != self.spec.packed_nelem or not packed.flags.c_contiguous or not np.all(np.isfinite(packed)):
+    if packed.dtype != np.float32 or packed.size != self.spec.packed_nelem or not packed.flags.c_contiguous or not pv5_fast.finite(packed):
       raise ValueError('invalid recurrent input')
     deadline = time.monotonic() + self.timeout
     self.sock.settimeout(self.timeout)

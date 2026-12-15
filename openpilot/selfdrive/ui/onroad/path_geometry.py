@@ -1,11 +1,31 @@
 """Batch the interpolation and projection of the Carrot path ribbon."""
 import numpy as np
+import ctypes
 
 from openpilot.system.ui.lib import native_draw, native_geometry
+
+try:
+  from openpilot.common.pv5_fast import bind
+  _RUST_SAMPLE_PATH = bind('pv5_geometry_sample_path', ctypes.c_int, ctypes.c_size_t,
+                           ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p)
+except (ImportError, AttributeError, OSError):
+  _RUST_SAMPLE_PATH = None
 
 
 def sample_path(line, distances):
   line = np.asarray(line, dtype=np.float32)
+  if _RUST_SAMPLE_PATH is not None and line.ndim == 2 and line.shape[1] == 3 and line.shape[0] >= 32:
+    try:
+      distance_array = np.asarray(distances)
+      if distance_array.ndim == 1 and distance_array.dtype.kind in 'fiu' and 0 < len(distance_array) <= 16384:
+        rust_line = np.ascontiguousarray(line)
+        rust_distances = np.ascontiguousarray(distance_array, dtype=np.float64)
+        output = np.empty((len(rust_distances), 3), dtype=np.float64)
+        if _RUST_SAMPLE_PATH(len(rust_line), rust_line.ctypes.data, len(rust_distances),
+                             rust_distances.ctypes.data, output.ctypes.data):
+          return output
+    except (TypeError, ValueError, OverflowError):
+      pass
   idxs = np.arange(len(line), dtype=np.float32)
   # Preserve the existing two-stage interpolation, including repeated x nodes.
   indices = np.interp(distances, np.maximum.accumulate(line[:, 0]), idxs)

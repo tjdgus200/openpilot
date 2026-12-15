@@ -30,6 +30,7 @@ from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.params import Params, ParamKeyType
 from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.selfdrive.carrot.pv5_stock_guidance import StockTurn
+from openpilot.selfdrive.carrot.route_points import limit_route_points
 from openpilot.system.hardware import PC, TICI
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.selfdrive.navigation.source import RouteSource, coordinates as route_coordinates
@@ -81,24 +82,6 @@ EXCEPTION_DISCORD_WEBHOOK_OBFUSCATED = (
   "MF8zS1YzWh8YJlkpVk4EUwQ0ED02IkgXKjMkQzIYIRt/HgUWUTUQWCcaAS1XKhpFUT4cGDBnLiACOx1DXQ=="
 )
 
-
-def limit_route_points(points, max_points=NAVI_ROUTE_MAX_POINTS):
-    if max_points <= 0:
-        return []
-    count = len(points)
-    if count <= max_points:
-        return list(points)
-
-    limited = []
-    last_index = count - 1
-    previous_index = -1
-    for i in range(max_points):
-        source_index = round(i * last_index / max(1, max_points - 1))
-        if source_index == previous_index:
-            continue
-        limited.append(points[source_index])
-        previous_index = source_index
-    return limited
 
 _carrot_exception_tmux_send_lock = threading.Lock()
 _carrot_exception_tmux_send_queued = False

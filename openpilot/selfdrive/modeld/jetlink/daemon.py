@@ -30,6 +30,7 @@ from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDAT
                                                       BootReceiverRequired, legacy_usb_receiver_required,
                                                        RuntimeHandoff, ConnectionStartup)
 from jetlink.client import JetlinkClient
+from jetlink import pv5_fast
 from jetlink.protocol import WIDE_LABELS_CAPABILITY, WIDE_YOLO_PREVIEW_CAPABILITY
 from jetlink.protocol import LANE_REVIEW_CAPABILITY, LANE_COLOR_CAPABILITY, pack_lane_result, pack_color_result
 from jetlink.transport.base import LinkError, LinkTimeout
@@ -670,7 +671,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
               (nav_meta is not None and not deferred_available)):
             raise ValueError('invalid reset flag')
           client.project_output = bool(reset & projection.IPC_FLAG)
-          if not np.all(np.isfinite(packed)):
+          if not pv5_fast.finite(packed):
             raise ValueError('invalid local model context')
           started = time.monotonic()
           map_options = {'nav_metadata': nav_meta} if nav_meta is not None else {}
