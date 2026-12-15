@@ -263,6 +263,8 @@ class JetlinkClient:
     seq = self._next_seq()
     version = self._protocol_version()
     client = {'nonce': self.nonce, 'name': self.name}
+    if getattr(self, 'pv5_rust', False) is True:
+      client['pv5_rust_abi'] = 3
     from jetlink import deferred_map
     if version == 2:
       client[deferred_map.CAPABILITY] = deferred_map.descriptor()

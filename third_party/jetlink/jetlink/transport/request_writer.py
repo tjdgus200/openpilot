@@ -9,7 +9,35 @@ import tempfile
 
 @lru_cache(maxsize=1)
 def library():
-  if sys.platform != 'linux' or not shutil.which('cc'):
+  if sys.platform != 'linux':
+    return None
+  # Rust AIO is opt-in and only available on the audited 64-bit Linux ABIs.
+  # Retain the compiled C backend as the compatibility fallback.
+  import os
+  import platform
+  if os.environ.get('PV5_RUST_AIO') == '1' and platform.machine().lower() in ('x86_64', 'aarch64'):
+    try:
+      from openpilot.common.pv5_fast import _library
+      fast_lib = _library()
+      if fast_lib is not None:
+        rust_lib = ctypes.CDLL(fast_lib._name, use_errno=True)
+        rust_lib.jetlink_writer_create = rust_lib.pv5_jetlink_writer_create
+        rust_lib.jetlink_writer_send = rust_lib.pv5_jetlink_writer_send
+        rust_lib.jetlink_writer_poll = rust_lib.pv5_jetlink_writer_poll
+        rust_lib.jetlink_writer_close = rust_lib.pv5_jetlink_writer_close
+        rust_lib.jetlink_writer_create.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+        rust_lib.jetlink_writer_create.restype = ctypes.c_void_p
+        rust_lib.jetlink_writer_send.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                                 ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint, ctypes.c_double)
+        rust_lib.jetlink_writer_send.restype = ctypes.c_int
+        rust_lib.jetlink_writer_poll.argtypes = (ctypes.c_void_p,)
+        rust_lib.jetlink_writer_poll.restype = ctypes.c_int
+        rust_lib.jetlink_writer_close.argtypes = (ctypes.c_void_p,)
+        rust_lib.jetlink_writer_close.restype = ctypes.c_int
+        return rust_lib
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+      pass
+  if not shutil.which('cc'):
     return None
   try:
     with tempfile.TemporaryDirectory(prefix='jetlink-writer-') as folder:
@@ -38,6 +66,7 @@ class Writer:
     if quantum not in (8192, 32768) or (not deferred and quantum != 32768):
       raise ValueError('unsupported USB write quantum')
     self.lib = lib
+    self.workspace = []
     self.deferred = deferred
     self.quantum = quantum
     self.context = lib.jetlink_writer_create(fd, regular, deferred, quantum)
@@ -49,7 +78,9 @@ class Writer:
       raise RuntimeError('bounded USB writer closed')
     if not packets or len(packets) > 34 or any(not 0 < len(p) <= 32768 for p in packets):
       raise ValueError('bounded USB packet sizes')
-    data = b''.join(packets)
+    from jetlink.pv5_fast import Batch
+    storage = packets.data if isinstance(packets, Batch) else None
+    data = (ctypes.c_char * len(storage)).from_buffer(storage) if storage is not None else b''.join(packets)
     sizes = [min(self.quantum, len(p)-at) for p in packets for at in range(0, len(p), self.quantum)]
     lengths = (ctypes.c_uint32 * len(sizes))(*sizes)
     result = self.lib.jetlink_writer_send(self.context, data, len(data), lengths, len(sizes), budget)

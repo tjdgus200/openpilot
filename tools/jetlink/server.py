@@ -33,6 +33,7 @@ from blink_protocol import Host as BlinkerHost, CAPABILITY as BLINKER_CAPABILITY
 from wifi_protocol import CAPABILITY as WIFI_CAPABILITY, MESSAGE as WIFI_MESSAGE, receive as receive_wifi
 from model_library import CAPABILITY as LIBRARY_CAPABILITY, REQUEST as LIBRARY_REQUEST, RESPONSE as LIBRARY_RESPONSE, host_request as library_request
 from jetlink import protocol as P
+from jetlink import pv5_fast
 from jetlink import request_chunks, deferred_map, packed_codec, output_projection
 from jetlink.transport.base import LinkError
 from jetlink.server.session import Session
@@ -63,6 +64,7 @@ class DisplayTelemetry:
       pass
     comparison = getattr(self, 'input_comparison', None)
     return {**self.original.read(), 'carrot_hud_connected': connected,
+            **({'pv5_rust': pv5_fast.activity()} if getattr(self, 'rust_session', False) else {}),
             **({MAP_DEMAND_FIELD: map_requested} if map_requested is not None else {}),
             **({'carrot_input_fusion': comparison.report() if not comparison.measure else comparison.value}
                if comparison is not None else {}),
@@ -250,11 +252,17 @@ class CarrotSession(Session):
       self.request_chunks.clear()
       self.deferred_maps.clear()
       self.deferred_negotiated = False
+      rust_abi = None
       try:
         offer = json.loads(bytes(msg.payload)).get('client') or {}
+        rust_abi = offer.get('pv5_rust_abi')
         self.deferred_negotiated = self.t.protocol_version == 2 and deferred_map.matches(offer.get(deferred_map.CAPABILITY))
       except (ValueError, AttributeError):
         pass
+      if getattr(self, 'hud_inference_timing', False):
+        from park_update import usb_connection
+        pv5_fast.host_session(rust_abi if usb_connection(self.t) else None)
+        self.telemetry.rust_session = True
     elif msg.msg_type == request_chunks.MESSAGE:
       if self.t.protocol_version != 2:
         raise request_chunks.LinkError('chunked requests require protocol 2')
@@ -461,6 +469,8 @@ class CarrotSession(Session):
     return flags, context
 
   def close(self):
+    if getattr(self, 'hud_inference_timing', False):
+      pv5_fast.host_session(None)
     if getattr(self, '_lane_review', None) is not None:
       self._lane_review.close()
     if getattr(self, 'labels', None) is not None:

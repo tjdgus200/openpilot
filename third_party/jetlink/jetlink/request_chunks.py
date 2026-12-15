@@ -9,6 +9,7 @@ import time
 import zlib
 
 from jetlink import protocol as P
+from jetlink import pv5_fast
 from jetlink.transport.base import LinkError, LinkTimeout, Message
 
 CAPABILITY = 'carrot_request_chunks_v1'
@@ -45,11 +46,16 @@ def send(send_message, kind, seq, parts, flags=0, timeout=None):
                                view[offset:offset + DATA_BYTES]), timeout=remaining)
 
 
-def packets(kind, seq, parts, flags=0):
+def packets(kind, seq, parts, flags=0, *, contiguous=False, workspace=None):
   """Exact protocol-2 gadget frames for the native same-request queue."""
-  raw = b''.join(memoryview(p).cast('B') for p in parts)
-  if kind not in KINDS or not 0 < len(raw) <= MAX_BYTES or flags != 0:
+  views = tuple(memoryview(p).cast('B') for p in parts)
+  size = sum(map(len,views))
+  if kind not in KINDS or not 0 < size <= MAX_BYTES or flags != 0:
     raise LinkError('unsupported chunked request')
+  native = pv5_fast.packets(views, size, kind, seq, workspace if contiguous else None)
+  if native is not None:
+    return native if contiguous else [bytes(p) for p in native]
+  raw = b''.join(views)
   checksum = zlib.crc32(raw)
   view = memoryview(raw)
   result = []

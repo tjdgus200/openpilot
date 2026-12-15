@@ -1,5 +1,6 @@
 """Negotiated lossless transport of integer navigation-map pixels in v2."""
 import numpy as np
+from jetlink import pv5_fast
 
 CAPABILITY = 'carrot_nav_u8_v1'
 FLAG = 1 << 3
@@ -22,6 +23,9 @@ def encode(packed, spec):
   offset = _layout(spec)
   if raw.nbytes != spec.packed_nbytes:
     raise ValueError('Invalid navigation context size')
+  encoded = pv5_fast.map_bytes(raw, offset, False)
+  if encoded is not None:
+    return (raw, False) if encoded is False else (encoded, True)
   pixels = np.frombuffer(raw, np.float32, MAP_PIXELS, offset)
   if not np.isfinite(pixels).all() or np.any(pixels < 0) or np.any(pixels > 255):
     return raw, False
@@ -37,5 +41,8 @@ def decode(payload, spec):
   offset = _layout(spec)
   if len(payload) != spec.packed_nbytes - MAP_PIXELS * 3:
     raise ValueError('Invalid compact navigation context size')
+  expanded = pv5_fast.map_bytes(payload, offset, True)
+  if expanded is not None:
+    return expanded
   pixels = np.frombuffer(payload, np.uint8, MAP_PIXELS, offset).astype(np.float32)
   return bytes(payload[:offset]) + pixels.tobytes() + bytes(payload[offset + MAP_PIXELS:])
