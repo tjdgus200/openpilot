@@ -20,7 +20,8 @@ class LaneHeightTest(unittest.TestCase):
 
   def test_reprojects_and_preserves_inputs(self):
     lanes0, edges0 = self.lanes.copy(), self.edges.copy()
-    got_l, got_e = scale_lane_geometry(self.lanes, self.edges, self.x)
+    got_l, got_e, valid = scale_lane_geometry(self.lanes, self.edges, self.x)
+    self.assertTrue(valid)
     k = 1.4
     q = np.clip(self.x / k, self.x[0], self.x[-1])
     np.testing.assert_allclose(got_l[0, :, 0], k * np.interp(q, self.x, lanes0[0, :, 0]))
@@ -36,6 +37,7 @@ class LaneHeightTest(unittest.TestCase):
       out = scale_lane_geometry(lanes, self.edges, self.x)
       self.assertIs(out[0], lanes)
       self.assertIs(out[1], self.edges)
+      self.assertFalse(out[2])
 
   def test_bad_shapes_and_nonfinite_values_fallback(self):
     sliced = self.lanes[:, :-1]
@@ -54,11 +56,12 @@ class LaneHeightTest(unittest.TestCase):
   def test_scale_clamps(self):
     low = self.lanes.copy()
     low[1, 0, 1] = low[2, 0, 1] = 2.0
-    got, _ = scale_lane_geometry(low, self.edges, self.x)
+    got, _, valid = scale_lane_geometry(low, self.edges, self.x)
+    self.assertTrue(valid)
     self.assertIs(got, low)
     high = self.lanes.copy()
     high[1, 0, 1] = high[2, 0, 1] = 1.0
-    got, _ = scale_lane_geometry(high, self.edges, self.x)
+    got, _, valid = scale_lane_geometry(high, self.edges, self.x)
     np.testing.assert_allclose(got[0, 10, 1], 1.5 * np.interp(self.x[10] / 1.5, self.x, high[0, :, 1]))
 
 

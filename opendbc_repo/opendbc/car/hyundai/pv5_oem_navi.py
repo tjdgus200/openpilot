@@ -17,6 +17,11 @@ HDA_MAX_AGE_NS = 1_000_000_000
 CONTROLLED_ACCESS_LINK_CLASSES = (1, 2, 3)  # Freeway, IC, JC
 CAMERA_LINE_COUNT_ADDRESS = 0x230
 CAMERA_LINE_COUNT_MAX_AGE_NS = 150_000_000
+OEM_LANE_GEOMETRY_ADDRESS = 0x1B5
+OEM_LANE_GEOMETRY_LENGTH = 32
+OEM_LANE_GEOMETRY_MAX_AGE_NS = 200_000_000
+OEM_LANE_GEOMETRY_PAIR_MAX_GAP_NS = 100_000_000
+_LANE_POSITION_SCALE = 0.0039625
 
 # Stock ccNC icon mappings from the upstream 24-byte TBT decoder.
 # Unknown icons, route reset and compass modes have no usable turn.
@@ -94,6 +99,26 @@ def _road_class(pt_parser, timestamp):
   return None
 
 
+def _decode_oem_lane_geometry(data):
+  """Decode the bilateral quality-3 lane positions from the PV5 camera frame."""
+  if len(data) != OEM_LANE_GEOMETRY_LENGTH or not _checksum_valid(OEM_LANE_GEOMETRY_ADDRESS, data):
+    return None
+  word = int.from_bytes(data, 'little')
+  lanes = []
+  for base, curve_start in ((24, 64), (96, 128)):
+    quality = (word >> base) & 7
+    raw_position = ((word >> (base + 5)) + 8192) % 16384 - 8192
+    raw_curve = ((word >> curve_start) + 32768) % 65536 - 32768
+    # Exclude sentinel/saturated values. The exact OEM curve convention is not
+    # needed by the advisory consumer; it is only used as a validity guard.
+    if quality != 3 or abs(raw_position) >= 511 or abs(raw_curve) >= 32767:
+      return None
+    lanes.append((quality, raw_position * _LANE_POSITION_SCALE))
+  if not lanes[0][1] < lanes[1][1]:
+    return None
+  return lanes
+
+
 class Pv5OemNavi:
   def __init__(self):
     self._convenience = ConvenienceSignals()
@@ -104,6 +129,9 @@ class Pv5OemNavi:
     self._display_tbt_sample = None
     self._display_map_time = 0
     self._display_map_count = None
+    self._oem_lane_geometry = None
+    self._oem_lane_counter = None
+    self._oem_lane_candidate = None
     self._clear_camera_line()
 
   def _clear_display(self):
@@ -112,9 +140,22 @@ class Pv5OemNavi:
     self._display_tbt_sample = None
     self._display_map_time = 0
     self._display_map_count = None
+    self._oem_lane_geometry = None
+    self._oem_lane_counter = None
+    self._oem_lane_candidate = None
     self._clear_camera_line()
 
   def _publish_display(self, now, ret):
+    if (self._oem_lane_geometry is not None and
+        0 <= now - self._oem_lane_geometry[0] <= OEM_LANE_GEOMETRY_MAX_AGE_NS):
+      stamp, left, right = self._oem_lane_geometry
+      geometry = getattr(ret, 'pv5OemLaneGeometry', None)
+      if geometry is not None:
+        geometry.monoTime = stamp
+        geometry.left.quality, geometry.left.position = left
+        geometry.right.quality, geometry.right.position = right
+    elif self._oem_lane_geometry is not None:
+      self._oem_lane_geometry = None
     if self._camera_line_time and not 0 <= now - self._camera_line_time <= CAMERA_LINE_COUNT_MAX_AGE_NS:
       self._clear_camera_line()
     if self._camera_line_count is not None:
@@ -197,6 +238,23 @@ class Pv5OemNavi:
 
           # Bad-length and checksum-invalid position frames are transient
           # corruption: they neither clear nor refresh the last good sample.
+        elif address == OEM_LANE_GEOMETRY_ADDRESS and bus == 2:
+          lanes = _decode_oem_lane_geometry(data)
+          if lanes is None:
+            self._oem_lane_counter = self._oem_lane_candidate = None
+            self._oem_lane_geometry = None
+          else:
+            counter = data[2]
+            previous = self._oem_lane_candidate
+            contiguous = (previous is not None and
+                          (counter - self._oem_lane_counter) % 256 == 1 and
+                          0 < timestamp - previous[0] <= OEM_LANE_GEOMETRY_PAIR_MAX_GAP_NS)
+            self._oem_lane_counter = counter
+            self._oem_lane_candidate = (timestamp, lanes)
+            if contiguous:
+              self._oem_lane_geometry = (timestamp, lanes[0], lanes[1])
+            else:
+              self._oem_lane_geometry = None
         elif address == CAMERA_LINE_COUNT_ADDRESS and bus == pt_parser.bus + 1:
           self._observe_camera_line(data, timestamp)
         elif (address == 0x206 and bus == 0) or (address == 0x11A and bus == 2):

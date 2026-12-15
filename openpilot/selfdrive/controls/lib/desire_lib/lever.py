@@ -6,6 +6,7 @@ Both rules are opt-in and live here so the lane-change FSM only asks two questio
 - LaneCrossing: when the car centre crossed the line, so a press after it can ask for the next lane change.
 """
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.pv5_lane_mount import body_offset
 from openpilot.selfdrive.controls.lib.desire_lib.constants import BLINKER_NONE, LaneChangeState
 
 LEVER_RELEASED, LEVER_ONE_TOUCH, LEVER_LATCHED = 0, 1, 2
@@ -140,7 +141,7 @@ class LaneCrossing:
     lines = getattr(model, "laneLines", None)
     if lines is None or len(lines) < 3 or not len(lines[1].y) or not len(lines[2].y):
       return self.since
-    y = abs(float(lines[1 if left else 2].y[0]))
+    y = abs(float(lines[1 if left else 2].y[0]) + body_offset(model))
     self.y_min = y if self.y_min is None else min(self.y_min, y)
     if self.y_min < self.NEAR_M and y - self.y_min > self.JUMP_M:
       self.since = 0.0

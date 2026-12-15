@@ -156,7 +156,7 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   line_x = np.asarray(ModelConstants.X_IDXS)
   lanes, edges = net_output_data['lane_lines'][0], net_output_data['road_edges'][0]
   if pv5_lane_height and valid:
-    lanes, edges = scale_lane_geometry(lanes, edges, line_x)
+    lanes, edges, modelV2.meta.pv5LaneHeightApplied = scale_lane_geometry(lanes, edges, line_x)
 
   # lane lines
   modelV2.init('laneLines', 4)

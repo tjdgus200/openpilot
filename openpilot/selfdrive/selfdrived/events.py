@@ -1222,6 +1222,12 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.normal, AlertSize.mid,
       Priority.HIGH, VisualAlert.none, AudibleAlert.prompt, 2.),
   },
+  EventName.pv5LaneGeometryMismatch: {
+    ET.PERMANENT: Alert(
+      "순정·모델 차선 불일치", "정차 후 카메라 장착 위치를 확인하세요",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 4.0),
+  },
   EventName.pv5LeadDeparted: {
     ET.PERMANENT: Alert(
       "앞차가 출발했습니다", "",

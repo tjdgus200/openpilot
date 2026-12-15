@@ -304,7 +304,7 @@ struct CarState {
   pv5WheelSlipActive @119 :Bool; # advisory only, held until continuously clear
   pv5WheelSlipEpisode @120 :UInt32; # advisory sequence, zero before first episode
 
-  pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # display-only camera CAN 0x1B5
+  pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # advisory only, camera CAN 0x1B5
   pv5HudBsdLeftUntil @122 :UInt64; # display-only early assertion expiry in the CarState source clock
   pv5HudBsdRightUntil @123 :UInt64; # zero means no early assertion
   pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
@@ -340,7 +340,7 @@ struct CarState {
   pv5LeadDepartureMonoTime @149 :UInt64; # original camera CAN, CLOCK_BOOTTIME ns
 
   struct Pv5OemLaneGeometry {
-    monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
+    monoTime @0 :UInt64; # accepted CAN timestamp, CLOCK_BOOTTIME
     left @1 :LaneCurve;
     right @2 :LaneCurve;
 

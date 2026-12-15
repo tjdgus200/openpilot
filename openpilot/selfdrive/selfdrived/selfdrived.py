@@ -32,6 +32,7 @@ from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
 from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from openpilot.selfdrive.controls.lib.pv5_lead_departure_notice import Pv5LeadDepartureNotice
+from openpilot.selfdrive.selfdrived.pv5_lane_startup import LaneStartupCheck
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
 from openpilot.common.pv5_lane_departure_alert import (
@@ -199,6 +200,8 @@ class SelfdriveD:
     self.cutin_audio_tracker = CutinAlertTracker()
     self.radar_only_warning = RadarOnlyWarning(front_radar_distance_delay_s(self.CP))
     self.pv5_lead_departure_notice = Pv5LeadDepartureNotice()
+    self.pv5_lane_startup = (LaneStartupCheck() if self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5'
+                             and not self.CP.notCar else None)
     self.car_state_time_s = 0.0
     self.car_state_mono_time = 0
     self.car_state_valid = False
@@ -332,6 +335,18 @@ class SelfdriveD:
       if not self.pv5_brake_entry_rejected:
         return
     self.events.add(EventName.pedalPressed)
+
+  def update_pv5_lane_startup(self, CS):
+    check = getattr(self, 'pv5_lane_startup', None)
+    if check is None or check.done:
+      return
+    now = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    boot = now if REPLAY else boot_time_ns()
+    car_valid = pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+    model_valid = (self.sm.alive['modelV2'] and
+                   pv5_parked_dashcam.fresh(self.sm.valid['modelV2'], self.sm.logMonoTime['modelV2'], now))
+    if check.observe(boot, CS, self.sm['modelV2'], car_valid=car_valid, model_valid=model_valid):
+      self.events.add(EventName.pv5LaneGeometryMismatch)
 
   def update_pv5_lead_departure_notice(self, CS):
     # Keep this isolated so test fixtures without the optional CarState feed
@@ -501,6 +516,7 @@ class SelfdriveD:
 
     if pv5_park_shutdown:
       SelfdriveD.update_pv5_lead_departure_notice(self, CS)
+      SelfdriveD.update_pv5_lane_startup(self, CS)
 
     # Add car events, ignore if CAN isn't valid
     if pv5_park_shutdown:

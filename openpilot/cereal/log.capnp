@@ -175,6 +175,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     pv5OemLaneDeparture @138;
     pv5OemLaneDepartureBsd @139;
     pv5LeadDeparted @140;
+    pv5LaneGeometryMismatch @141;
 
     soundsUnavailableDEPRECATED @47;
   }
@@ -1245,6 +1246,7 @@ struct ModelDataV2 {
     pv5LaneConfidenceRight @45 :Float32;
     pv5AutoLaneChangeDoneMonoTime @46 :UInt64; # CLOCK_MONOTONIC ns, 0 when no fresh completion.
     pv5AutoLaneChangeDoneDirection @47 :LaneChangeDirection; # Notification only.
+    pv5LaneHeightApplied @48 :Bool; # PV5 camera-relative lanes; apply mount offset only for body distances.
 
 
     deprecated :group {

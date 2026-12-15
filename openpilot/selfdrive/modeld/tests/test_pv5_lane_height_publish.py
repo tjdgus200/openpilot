@@ -47,6 +47,8 @@ def test_published_geometry_and_unmodified_model_outputs(name):
         np.testing.assert_array_equal(before[axis], src)
         np.testing.assert_allclose(after.pop(axis), k*np.interp(x/k, x, src), atol=2e-5, rtol=1e-6)
         before.pop(axis)
+  assert not plain['meta'].pop('pv5LaneHeightApplied')
+  assert scaled['meta'].pop('pv5LaneHeightApplied')
   assert plain == scaled
   for key, value in original.items():
     np.testing.assert_array_equal(outputs[key], value)

@@ -1,5 +1,7 @@
 import math
 
+from openpilot.common.pv5_lane_mount import body_offset
+
 from opendbc.car.hyundai.rear_gap import REAR_INPUT_MAX_AGE_NS
 
 
@@ -25,7 +27,8 @@ def pv5_initial_boundary_distance(model, left):
   if (len(lines) < 3 or len(probabilities) < 3 or not len(lines[1].y) or not len(lines[2].y)
       or not all(0.7 <= p <= 1.0 for p in (probabilities[1], probabilities[2]))):
     return None
-  left_y, right_y = lines[1].y[0], lines[2].y[0]
+  offset = body_offset(model)
+  left_y, right_y = lines[1].y[0] + offset, lines[2].y[0] + offset
   distance = -left_y if left else right_y
   return distance if left_y < 0 < right_y and 2.5 <= right_y - left_y <= 5.0 and distance > 1.25 else None
 
