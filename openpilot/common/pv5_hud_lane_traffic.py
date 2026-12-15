@@ -1,9 +1,8 @@
 """Display-only classification of measured PV5 radar points against ModelV2 lanes.
 
-Coordinates in each output remain the raw measured radar position transformed
-only into the native display frame: forward=dRel, right-positive lateral=-yRel.
-Lane curves classify the point but never snap or alter it. This module must not
-be used by vehicle control.
+Coordinates are measured radar positions transformed into the native display
+frame: forward=dRel, right-positive lateral=-yRel. The stateful HUD cache may
+smooth small lateral jitter; lane curves never snap coordinates. Display only.
 """
 from dataclasses import dataclass
 import math
@@ -13,6 +12,8 @@ MODEL_RADAR_SKEW_NS = 100_000_000
 MIN_RANGE_M, MAX_RANGE_M = 2.0, 80.0
 RADAR_TO_MODEL_M = 1.52
 BOUNDARY_BAND_M = .15
+LANE_HOLD_NS = 300_000_000
+MOTION_CONFIRM_NS = 250_000_000
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class HudLaneTrafficPoint:
   lane_relation: str
   status: str
   lane_unit: float | None = None
+  v_rel: float | None = None
+  v_lead: float | None = None
 
 
 @dataclass(frozen=True)
@@ -181,34 +184,41 @@ def project_hud_lane_traffic(model, live_tracks, *, now_ns, model_event_ns,
       measured, tid = _get(p, "measured"), _get(p, "trackId")
       source = str(_get(p, "radarSource", "")).rsplit(".", 1)[-1]
       x, radar_y = _get(p, "dRel"), _get(p, "yRel")
-      row = (measured is True, source, x, radar_y)
+      row = (measured is True, source, x, radar_y, _get(p, "vRel"), _get(p, "vLead"))
       if type(tid) is int and 0 <= tid < 2**31:
         by_id.setdefault(tid, []).append(row)
   except (TypeError, IndexError, AttributeError):
     return _unknown("invalid-radar-points", model_time, scan_time)
 
   output = []
-  if not core_ok or not origin_ok:
-    # Fresh source data is still a valid projection frame. Lane assignment is
-    # simply unavailable, so hide points until ego geometry becomes credible.
-    return HudLaneTrafficProjection("projected", "ok", model_time, scan_time, ())
+  geometry_ok = core_ok and origin_ok
   for tid, rows in by_id.items():
     if len(rows) != 1:  # duplicate identity, including a different source
       continue
-    measured, source, forward, radar_y = rows[0]
+    measured, source, forward, radar_y, speed, lead = rows[0]
     if not measured or source != "frontRadar":
       continue
     if not (_finite(forward) and MIN_RANGE_M <= forward <= MAX_RANGE_M and _finite(radar_y)):
       continue
     forward, lateral = float(forward), -float(radar_y)
+    speed = speed if _finite(speed) else None
+    lead = lead if _finite(lead) else None
     model_x, model_y = forward + RADAR_TO_MODEL_M, lateral
-    left, right = _at(lines[1], model_x), _at(lines[2], model_x)
     road_l = _at(road_lines[0], model_x) if edge_ok[0] else None
     road_r = _at(road_lines[1], model_x) if edge_ok[1] else None
+    left = _at(lines[1], model_x) if geometry_ok else None
+    right = _at(lines[2], model_x) if geometry_ok else None
+    if left is None or right is None or not 2.6 <= right-left <= 4.8:
+      # Road edges can still exclude a return even when lane lines are weak.
+      crossed = road_l is not None and road_r is not None and road_l >= road_r
+      outside = not crossed and ((road_l is not None and lateral < road_l - BOUNDARY_BAND_M)
+                                 or (road_r is not None and lateral > road_r + BOUNDARY_BAND_M))
+      if not (outside and suppress_outside_road):
+        output.append(HudLaneTrafficPoint(tid, forward, lateral, "outside_road" if outside else "unknown",
+                                          "geometry-unavailable", None, speed, lead))
+      continue
     outer_l = _at(lines[0], model_x) if outer_ok[0] else None
     outer_r = _at(lines[3], model_x) if outer_ok[1] else None
-    if left is None or right is None or not 2.6 <= right-left <= 4.8:
-      continue
     if outer_l is not None and not 2.6 <= left-outer_l <= 4.8:
       outer_l = None
     if outer_r is not None and not 2.6 <= outer_r-right <= 4.8:
@@ -244,10 +254,25 @@ def project_hud_lane_traffic(model, live_tracks, *, now_ns, model_event_ns,
       if ((road_l is not None and model_y < road_l and not left_conflict)
           or (road_r is not None and model_y > road_r and not right_conflict)):
         relation = "outside_road"
+      elif ((model_y < left and outer_l is None) or
+            (model_y > right and outer_r is None)):
+        # A qualified core lane without its outer boundary cannot resolve an
+        # adjacent-lane vehicle. Leave lane assignment unknown.
+        status = "geometry-unavailable"
     if suppress_outside_road and relation == "outside_road":
       continue
-    output.append(HudLaneTrafficPoint(tid, forward, lateral, relation, status, lane_unit))
+    output.append(HudLaneTrafficPoint(tid, forward, lateral, relation, status, lane_unit, speed, lead))
   return HudLaneTrafficProjection("projected", "ok", model_time, scan_time, tuple(output))
+
+
+@dataclass(frozen=True, slots=True)
+class _Measurement:
+  point: HudLaneTrafficPoint
+  shown_y: float
+  since_ns: int
+  scans: int
+  strong_ns: int
+  moving: bool
 
 
 class HudLaneTrafficCache:
@@ -263,6 +288,8 @@ class HudLaneTrafficCache:
     self._last_now_ns = None
     self._last_key = None
     self._last_projection = None
+    self._track_history = {}
+    self._hold_deadline = None
 
   @staticmethod
   def _key(model, live_tracks, model_event_ns, tracks_event_ns,
@@ -298,16 +325,82 @@ class HudLaneTrafficCache:
         result = failure if failure is not None else _unknown(
           "invalid-radar-errors", self._last_projection.model_time_ns,
           self._last_projection.radar_scan_time_ns)
-        self._last_key = self._last_projection = None
+        self.reset()
         return result
-      return self._last_projection
+      if self._hold_deadline is None or now_ns <= self._hold_deadline:
+        return self._last_projection
+      # A repeated refresh can expire a shape but must not count as a scan.
 
     result = project_hud_lane_traffic(
       model, live_tracks, now_ns=now_ns, model_event_ns=model_event_ns,
       tracks_event_ns=tracks_event_ns, model_valid=model_valid,
       tracks_valid=tracks_valid, suppress_outside_road=suppress_outside_road)
     if result.status == "projected":
+      result = self._apply_track_continuity(result, now_ns)
       self._last_key, self._last_projection = key, result
     else:
-      self._last_key = self._last_projection = None
+      self.reset()
     return result
+
+  def _apply_track_continuity(self, projection, now_ns):
+    """Retain only the current measured scan. Never extrapolate a missing point."""
+    scan = projection.radar_scan_time_ns
+    model = projection.model_time_ns
+    prior = self._last_projection
+    dt = scan - prior.radar_scan_time_ns if prior else 0
+    if not 0 <= dt <= RADAR_TTL_NS or (prior and model < prior.model_time_ns):
+      self._track_history.clear()
+    history, tracks = {}, []
+    self._hold_deadline = None
+    for point in projection.tracks:
+      old = self._track_history.get(point.track_id)
+      y = point.lateral_m
+      # The front radar interface supplies vLead = vEgo + vRel (m/s).
+      # Require sustained motion before using a car glyph without lane evidence.
+      speed = point.v_lead
+      moving = speed is not None and point.v_rel is not None and abs(speed) >= 12. / 3.6
+      since, scans, strong = scan, int(moving), 0
+      if old:
+        raw = old.point
+        dx = point.forward_m - raw.forward_m
+        dy = y - raw.lateral_m
+        seconds = dt * 1e-9
+        # Reject recycled IDs, including jumps inconsistent with relative speed.
+        speed_ok = point.v_rel is not None and raw.v_rel is not None
+        if (abs(dx) > 1.5 + 45 * seconds or abs(dy) > .45 + 5 * seconds
+            or (speed_ok and (abs(point.v_rel - raw.v_rel) > 3. or
+                              abs(dx - point.v_rel * seconds) > .8 + 4 * seconds))):
+          old = None
+      if old:
+        strong = old.strong_ns
+        if (speed_ok and old.scans and speed is not None and raw.v_lead is not None
+            and speed * raw.v_lead > 0 and abs(speed - raw.v_lead) <= 3.
+            and (moving or (old.moving and abs(speed) >= 8. / 3.6))):
+          since, scans = old.since_ns, old.scans + int(dt > 0)
+        if abs(dy) <= .35:
+          alpha = min(1., dt / 120_000_000.)
+          shown = old.shown_y + alpha * (y - old.shown_y)
+          y = min(y + .12, max(y - .12, shown))
+      confirmed = scans >= 5 and scan - since >= MOTION_CONFIRM_NS
+      relation, status = point.lane_relation, point.status
+      if relation in ("ego", "left_adjacent", "right_adjacent"):
+        # Neither a frozen model nor a frozen scan refreshes the evidence.
+        strong = min(model, scan)
+      elif relation == "unknown" and status in ("geometry-unavailable", "ambiguous-boundary"):
+        if strong and now_ns <= strong + LANE_HOLD_NS:
+          relation, status = "held_vehicle", "held-lane-loss"
+          deadline = strong + LANE_HOLD_NS
+          if self._hold_deadline is None or deadline < self._hold_deadline:
+            self._hold_deadline = deadline
+        elif confirmed and abs(y) <= 5.5:
+          relation, status = "moving_vehicle", "continuous-radar"
+      else:
+        strong = 0
+        since, scans, confirmed = scan, 0, False
+      history[point.track_id] = _Measurement(point, y, since, scans, strong, confirmed)
+      if status != point.status or y != point.lateral_m:
+        point = HudLaneTrafficPoint(point.track_id, point.forward_m, y, relation,
+                                    status, point.lane_unit, point.v_rel, point.v_lead)
+      tracks.append(point)
+    self._track_history = history
+    return HudLaneTrafficProjection(projection.status, projection.reason, model, scan, tuple(tracks))
