@@ -560,7 +560,7 @@ def _cluster_state(**changes) -> ClusterUiState:
 
 @pytest.mark.parametrize("relation, expected_vehicle", [
   ("ego", True), ("left_adjacent", True), ("right_adjacent", True),
-  ("unknown", False), ("outside_road", False),
+  ("unknown", False), ("outside_road", False), ("held_vehicle", True), ("moving_vehicle", True),
 ])
 def test_pv5_projected_front_track_uses_native_vehicle_candidate_gate(relation, expected_vehicle):
   point = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34,
@@ -1451,3 +1451,16 @@ def test_battery_speed_stale_cruise_off_and_imperial(monkeypatch):
   labels.clear()
   renderer._draw_battery_speed(state, "45")
   assert labels == ["45", "mph", "SET", "50", "D"]
+
+
+def test_pv5_shape_hold_is_measured_and_never_restores_a_missing_track():
+  point = RadarPoint("T17", 25., -1.2, "liveTracks", front_track_id=17, radar_track_id=17, valid=1)
+  state = _cluster_state(is_real_pv5=True, radar_points=(point,))
+  held = SimpleNamespace(track_id=17, lane_relation="held_vehicle", forward_m=25., lateral_m=-1.2)
+  projection = SimpleNamespace(status="projected", tracks=(held,))
+  current = cluster_scene.apply_traffic_projection(state, projection)
+  assert current.radar_points[0].lane_relation == "held_vehicle"
+  assert not current.detected_vehicles
+  assert any(v.front_track_id == 17 for v in build_cluster_scene(current).vehicles)
+  for points in ((), (replace(point, unmeasured_front_radar=True),), (replace(point, front_track_id=19),)):
+    assert not cluster_scene.apply_traffic_projection(replace(state, radar_points=points), projection).radar_points

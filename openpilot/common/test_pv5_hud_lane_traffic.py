@@ -21,6 +21,17 @@ def model(curve=0., probs=None, edges=None, edge_stds=None):
           "roadEdgeStds": edge_stds or [.2, .2]}
 
 
+def weak_model(stamp=NOW):
+  md = model()
+  md["timestampEof"] = stamp
+  # The two inner boundaries cannot be sampled, while current radar is valid.
+  md["laneLines"][1]["x"] = []
+  md["laneLines"][1]["y"] = []
+  md["laneLines"][2]["x"] = []
+  md["laneLines"][2]["y"] = []
+  return md
+
+
 def point(tid, x=20., y=0., **kw):
   return {"trackId": tid, "dRel": x, "yRel": y, "measured": True,
           "radarSource": "frontRadar", **kw}
@@ -78,6 +89,17 @@ class HudLaneTrafficTests(unittest.TestCase):
                                 point(4, measured=False)]).tracks, ())
     stale = run(points=[point(1)], now_ns=NOW+201_000_000)
     self.assertEqual(stale.reason, "stale-model")
+    old_scan = {"pv5FrontScanMonoTime": NOW, "points": [point(1)]}
+    current_model = model()
+    current_model["timestampEof"] = NOW+201_000_000
+    stale_radar = project_hud_lane_traffic(current_model, old_scan,
+      now_ns=NOW+201_000_000, model_event_ns=NOW+201_000_000,
+      tracks_event_ns=NOW+201_000_000)
+    self.assertEqual(stale_radar.reason, "stale-or-unmeasured-radar")
+    skewed = project_hud_lane_traffic(model(),
+      {"pv5FrontScanMonoTime": NOW-150_000_000, "points": [point(1)]},
+      now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    self.assertEqual(skewed.reason, "radar-model-time-mismatch")
     tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(1)],
               "errors": {"radarFault": True}}
     got = project_hud_lane_traffic(model(), tracks, now_ns=NOW,
@@ -180,6 +202,202 @@ class HudLaneTrafficTests(unittest.TestCase):
       model_event_ns=old_now, tracks_event_ns=old_now)
     self.assertEqual(reconnect.status, "projected")
     self.assertEqual(reconnect.tracks[0].track_id, 2)
+
+  def test_weak_geometry_keeps_fresh_measured_track_neutral(self):
+    md = weak_model()
+    got = project_hud_lane_traffic(md,
+      {"pv5FrontScanMonoTime": NOW, "points": [point(17, 24., -.35)]},
+      now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    self.assertEqual(len(got.tracks), 1)
+    self.assertEqual(got.tracks[0].track_id, 17)
+    self.assertEqual((got.tracks[0].forward_m, got.tracks[0].lateral_m), (24., .35))
+    self.assertEqual(got.tracks[0].lane_relation, "unknown")
+
+  def test_stable_vehicle_gets_bounded_hold_across_weak_geometry(self):
+    cache = HudLaneTrafficCache()
+    md = model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(17, 24., .35)]}
+    first = cache.project(md, tracks, now_ns=NOW, model_event_ns=NOW,
+                          tracks_event_ns=NOW)
+    self.assertEqual(first.tracks[0].lane_relation, "ego")
+    weak = weak_model(NOW+50_000_000)
+    tracks["pv5FrontScanMonoTime"] = NOW+50_000_000
+    second = cache.project(weak, tracks, now_ns=NOW+50_000_000,
+      model_event_ns=NOW+50_000_000, tracks_event_ns=NOW+50_000_000)
+    self.assertEqual(second.tracks[0].status, "held-lane-loss")
+    self.assertEqual(second.tracks[0].lane_relation, "held_vehicle")
+    self.assertEqual(second.tracks[0].track_id, 17)
+    self.assertEqual((second.tracks[0].forward_m, second.tracks[0].lateral_m), (24., -.35))
+
+  def test_unknown_track_cannot_promote_itself_to_held_vehicle(self):
+    cache = HudLaneTrafficCache()
+    weak = weak_model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(21)]}
+    got = cache.project(weak, tracks, now_ns=NOW, model_event_ns=NOW,
+                        tracks_event_ns=NOW)
+    self.assertEqual(got.tracks[0].lane_relation, "unknown")
+    weak = weak_model(NOW+50_000_000)
+    tracks["pv5FrontScanMonoTime"] = NOW+50_000_000
+    next_got = cache.project(weak, tracks, now_ns=NOW+50_000_000,
+      model_event_ns=NOW+50_000_000, tracks_event_ns=NOW+50_000_000)
+    self.assertEqual(next_got.tracks[0].lane_relation, "unknown")
+
+  def test_hold_expires_on_new_scans_and_never_reuses_old_scan(self):
+    cache = HudLaneTrafficCache()
+    md = model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(9)]}
+    cache.project(md, tracks, now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    weak = weak_model()
+    for dt in (100_000_000, 200_000_000, 301_000_000):
+      weak["timestampEof"] = NOW+dt
+      tracks["pv5FrontScanMonoTime"] = NOW+dt
+      got = cache.project(weak, tracks, now_ns=NOW+dt,
+        model_event_ns=NOW+dt, tracks_event_ns=NOW+dt)
+    self.assertEqual(got.tracks[0].lane_relation, "unknown")
+
+    # A new model frame with the same frozen radar scan cannot extend the hold.
+    frozen = {"pv5FrontScanMonoTime": NOW+301_000_000, "points": [point(9)]}
+    weak["timestampEof"] = NOW+550_000_000
+    got = cache.project(weak, frozen, now_ns=NOW+550_000_000,
+      model_event_ns=NOW+550_000_000, tracks_event_ns=NOW+550_000_000)
+    self.assertEqual(got.tracks, ())
+
+  def test_cache_rejects_out_of_order_sources_and_resets_discontinuity(self):
+    cache = HudLaneTrafficCache()
+    md = model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(3)]}
+    cache.project(md, tracks, now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    weak = weak_model(NOW+40_000_000)
+    tracks["pv5FrontScanMonoTime"] = NOW-10_000_000
+    old = cache.project(weak, tracks, now_ns=NOW+40_000_000,
+      model_event_ns=NOW+40_000_000, tracks_event_ns=NOW-10_000_000)
+    self.assertEqual(old.tracks[0].lane_relation, "unknown")
+    tracks["pv5FrontScanMonoTime"] = NOW+60_000_000
+    weak = weak_model(NOW+60_000_000)
+    recovered = cache.project(weak, tracks, now_ns=NOW+60_000_000,
+      model_event_ns=NOW+60_000_000, tracks_event_ns=NOW+60_000_000)
+    self.assertEqual(recovered.tracks[0].lane_relation, "unknown")
+
+  def test_small_jitter_is_smoothed_but_jump_and_reused_id_clear_hold(self):
+    cache = HudLaneTrafficCache()
+    md = model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(5, 20., 0.)]}
+    cache.project(md, tracks, now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    md2 = model()
+    md2["timestampEof"] = NOW+50_000_000
+    tracks["pv5FrontScanMonoTime"] = NOW+50_000_000
+    tracks["points"] = [point(5, 20., .12)]
+    jitter = cache.project(md2, tracks, now_ns=NOW+50_000_000,
+      model_event_ns=NOW+50_000_000, tracks_event_ns=NOW+50_000_000)
+    self.assertLess(abs(jitter.tracks[0].lateral_m), .12)
+    md3 = model()
+    md3["timestampEof"] = NOW+100_000_000
+    tracks["pv5FrontScanMonoTime"] = NOW+100_000_000
+    tracks["points"] = [point(5, 20., 4.)]
+    jumped = cache.project(md3, tracks, now_ns=NOW+100_000_000,
+      model_event_ns=NOW+100_000_000, tracks_event_ns=NOW+100_000_000)
+    self.assertNotEqual(jumped.tracks[0].lane_relation, "held_vehicle")
+
+  def test_outside_road_and_radar_error_never_hold_prior_lane(self):
+    cache = HudLaneTrafficCache()
+    md = model()
+    tracks = {"pv5FrontScanMonoTime": NOW, "points": [point(6)]}
+    cache.project(md, tracks, now_ns=NOW, model_event_ns=NOW, tracks_event_ns=NOW)
+    outside = model()
+    outside["timestampEof"] = NOW+50_000_000
+    tracks["pv5FrontScanMonoTime"] = NOW+50_000_000
+    tracks["points"] = [point(6, 20., -9.)]
+    got = cache.project(outside, tracks, now_ns=NOW+50_000_000,
+      model_event_ns=NOW+50_000_000, tracks_event_ns=NOW+50_000_000)
+    self.assertEqual(got.tracks[0].lane_relation, "outside_road")
+    self.assertNotEqual(got.tracks[0].lane_relation, "held_vehicle")
+
+    weak = weak_model(NOW+100_000_000)
+    tracks["pv5FrontScanMonoTime"] = NOW+100_000_000
+    tracks["points"] = [point(6)]
+    tracks["errors"] = {"radarFault": True}
+    failed = cache.project(weak, tracks, now_ns=NOW+100_000_000,
+      model_event_ns=NOW+100_000_000, tracks_event_ns=NOW+100_000_000)
+    self.assertEqual(failed.reason, "radar-error")
+    tracks["errors"] = {}
+    weak["timestampEof"] = NOW+150_000_000
+    tracks["pv5FrontScanMonoTime"] = NOW+150_000_000
+    recovered = cache.project(weak, tracks, now_ns=NOW+150_000_000,
+      model_event_ns=NOW+150_000_000, tracks_event_ns=NOW+150_000_000)
+    self.assertEqual(recovered.tracks[0].lane_relation, "unknown")
+
+  def test_alternating_synthetic_lane_confidence_keeps_track_identity(self):
+    cache = HudLaneTrafficCache()
+    tracks = {"pv5FrontScanMonoTime": NOW,
+      "points": [point(44, 32., -2.7)]}
+    relations = []
+    for i, confidence in enumerate((.95, .12, .93, .15, .91)):
+      stamp = NOW+i*50_000_000
+      md = model() if confidence > .5 else weak_model(stamp)
+      md["timestampEof"] = stamp
+      tracks["pv5FrontScanMonoTime"] = stamp
+      got = cache.project(md, tracks, now_ns=stamp, model_event_ns=stamp,
+                          tracks_event_ns=stamp)
+      relations.append((got.tracks[0].track_id, got.tracks[0].lane_relation))
+    self.assertTrue(all(tid == 44 for tid, _ in relations))
+    self.assertEqual(relations[0][1], "right_adjacent")
+    self.assertEqual(relations[1][1], "held_vehicle")
+
+  @staticmethod
+  def _frame(cache, ms, points, *, strong=False, delay=0, md=None):
+    t = NOW + ms * 1_000_000
+    md = md or (model() if strong else weak_model(t))
+    md["timestampEof"] = t
+    tracks = {"pv5FrontScanMonoTime": t, "points": points}
+    return cache.project(md, tracks, now_ns=t + delay, model_event_ns=t, tracks_event_ns=t,
+                         suppress_outside_road=True).tracks
+
+  def test_cached_hold_deadline_and_current_scan_required(self):
+    cache = HudLaneTrafficCache()
+    pts = [point(7)]
+    self._frame(cache, 0, pts, strong=True)
+    self._frame(cache, 100, pts)
+    self.assertEqual(self._frame(cache, 200, pts)[0].lane_relation, "held_vehicle")
+    self.assertEqual(self._frame(cache, 200, pts, delay=100_000_000)[0].lane_relation, "held_vehicle")
+    self.assertEqual(self._frame(cache, 200, pts, delay=100_000_001)[0].lane_relation, "unknown")
+    for lost in ([], [point(7, measured=False)], [point(7), point(7, radarSource="scc")]):
+      cache.reset()
+      self._frame(cache, 0, pts, strong=True)
+      self.assertFalse(self._frame(cache, 50, lost))
+      self.assertEqual(self._frame(cache, 100, pts)[0].lane_relation, "unknown")
+
+  def test_road_edge_excludes_even_when_lanes_are_weak(self):
+    cache = HudLaneTrafficCache()
+    pts = [point(1, y=-3.)]
+    self._frame(cache, 0, pts, strong=True)
+    md = weak_model()
+    md["roadEdges"][1] = line(2.7)
+    self.assertFalse(self._frame(cache, 50, pts, md=md))
+    self.assertEqual(self._frame(cache, 100, pts)[0].lane_relation, "unknown")
+
+  def test_sustained_motion_without_lanes_hysteresis_and_recycled_id(self):
+    cache = HudLaneTrafficCache()
+    for ms in range(0, 251, 50):
+      p, = self._frame(cache, ms, [point(8, vRel=0., vLead=4.)])
+      self.assertEqual(p.lane_relation, "moving_vehicle" if ms == 250 else "unknown")
+      self.assertIsNone(p.lane_unit)
+    p, = self._frame(cache, 300, [point(8, vRel=-1., vLead=3.)])
+    self.assertEqual(p.lane_relation, "moving_vehicle")
+    p, = self._frame(cache, 350, [point(8, vRel=-2., vLead=2.)])
+    self.assertEqual(p.lane_relation, "unknown")
+    for ms in range(400, 701, 50):
+      p, = self._frame(cache, ms, [point(8, vRel=0., vLead=5.)])
+    self.assertEqual(p.lane_relation, "moving_vehicle")
+    p, = self._frame(cache, 750, [point(8, x=23., vRel=0., vLead=5.)])
+    self.assertEqual(p.lane_relation, "unknown")
+
+  def test_stationary_or_missing_speed_never_promotes_by_duration(self):
+    cache = HudLaneTrafficCache()
+    for ms in range(0, 501, 50):
+      pts = [point(0, 20. - ms * .01, vLead=0., vRel=-10.), point(1, vRel=0.),
+             point(2, vLead=float("nan"), vRel=0.), point(3, vLead=12.)]
+      result = self._frame(cache, ms, pts)
+      self.assertEqual([p.lane_relation for p in result], ["unknown"] * 4)
 
 
 if __name__ == "__main__":
