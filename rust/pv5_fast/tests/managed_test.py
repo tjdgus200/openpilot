@@ -17,7 +17,8 @@ NATIVE = kernels._library()
 
 
 @pytest.fixture(autouse=True)
-def isolate(monkeypatch):
+def isolate(monkeypatch, tmp_path):
+  monkeypatch.setattr(status, 'BOOT_CHOICE', tmp_path / 'rust-boot')
   for name in ('PV5_RUST_MANAGED', 'PV5_RUST_LIB', 'PV5_RUST_FAST', 'PV5_RUST_AIO'):
     monkeypatch.delenv(name, raising=False)
   for name in ('_host', '_calls', '_last'):
@@ -46,6 +47,50 @@ def test_startup(monkeypatch, on, car_id, not_car, valid, mode):
   assert os.getenv('PV5_RUST_MANAGED') == mode and 'PV5_RUST_LIB' not in os.environ
   for key in ('PV5_RUST_FAST', 'PV5_RUST_AIO'):
     assert (os.getenv(key) == '1') == (mode == '1')
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_reboot_only(monkeypatch, tmp_path, initial):
+  from openpilot.common import params
+  raw = car.CarParams.new_message(carFingerprint='KIA_PV5', brand='hyundai').to_bytes()
+  requested = initial
+  db = NS(get_bool=lambda k: requested, get=lambda k: raw)
+  monkeypatch.setattr(params, 'Params', lambda: db)
+  monkeypatch.setattr(kernels, 'packaged', lambda: object())
+  monkeypatch.setattr(status, 'LINK_STATUS', tmp_path / 'link')
+  monkeypatch.setattr(status, 'MODEL_STATUS', tmp_path / 'model')
+  status.configure(db)
+  for requested in (not initial, initial, not initial):
+    status.configure(db)
+    assert (os.getenv('PV5_RUST_FAST') == '1') == initial
+    assert status.snapshot()['enabled'] == initial
+    monkeypatch.delenv('PV5_RUST_MANAGED')
+    snap = status.snapshot()
+    assert not snap['mode_known'] and snap['latched'] == initial and snap['requested'] == requested
+    assert snap['comma'] == snap['jetson'] == 'unknown'
+  monkeypatch.setattr(status, 'BOOT_CHOICE', tmp_path / 'next-boot')
+  status.configure(db)
+  assert status.snapshot()['enabled'] == requested
+  assert (os.getenv('PV5_RUST_FAST') == '1') == requested
+
+
+def test_invalid_boot_choice_fails_closed():
+  status.BOOT_CHOICE.write_bytes(b'11')
+  status.configure(NS(get_bool=lambda k: True))
+  assert os.getenv('PV5_RUST_MANAGED') == 'invalid' and 'PV5_RUST_FAST' not in os.environ
+
+
+def test_boot_choice_rejects_links_and_shared_writers(tmp_path):
+  target = tmp_path / 'spoof'
+  target.write_bytes(b'1')
+  status.BOOT_CHOICE.symlink_to(target)
+  with pytest.raises(OSError):
+    status.boot_choice(None)
+  status.BOOT_CHOICE.unlink()
+  status.BOOT_CHOICE.write_bytes(b'1')
+  status.BOOT_CHOICE.chmod(0o666)
+  with pytest.raises(ValueError):
+    status.boot_choice(None)
 
 
 def test_status_only_fresh_successes(monkeypatch, tmp_path):

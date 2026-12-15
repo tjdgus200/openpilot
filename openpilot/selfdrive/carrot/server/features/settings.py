@@ -33,7 +33,7 @@ def _pv5_rust_status() -> dict:
       return status
   except Exception:
     pass
-  return {"requested": False, "enabled": False, "comma": "unknown", "jetson": "unknown",
+  return {"requested": None, "latched": None, "enabled": False, "comma": "unknown", "jetson": "unknown",
           "comma_calls": 0, "jetson_calls": 0}
 
 
@@ -60,21 +60,23 @@ def _pv5_rust_status_text(status: dict, lang: str = "ko") -> str:
     jetson_calls = 0
   requested = bool(status.get("requested"))
   enabled = bool(status.get("enabled"))
-  latched = bool(status.get("latched", enabled))
-  pending = requested != latched
+  latched = status.get("latched", enabled)
+  pending = latched is not None and requested != latched
+  fallback_active = latched and not enabled and status.get("mode_known", True)
   if lang == "ko":
-    prefix = "요청 ON" if requested else "요청 OFF"
-    restart = "재시작 대기" if pending else "재시작 대기 없음"
-    fallback = " · 기존 처리로 복귀" if latched and not enabled else ""
-    return f"상태: {prefix} · {restart}{fallback} · JetLink comma {comma} ({comma_calls}회), JetLink Jetson {jetson} ({jetson_calls}회)."
+    prefix = "저장 상태 확인 중" if status.get("requested") is None else ("저장 ON" if requested else "저장 OFF")
+    current = "확인 중" if latched is None else ("ON" if latched else "OFF")
+    restart = " · 재부팅 후 적용" if pending else ""
+    fallback = " · 기존 처리로 복귀" if fallback_active else ""
+    return f"{prefix} · 이번 부팅 설정 {current}{restart}{fallback} · JetLink comma {comma} ({comma_calls}회), JetLink Jetson {jetson} ({jetson_calls}회)."
   if lang == "zh":
     prefix = "请求开启" if requested else "请求关闭"
-    restart = "等待重启" if pending else "无需重启"
-    fallback = " · 回退到原实现" if latched and not enabled else ""
+    restart = "启动状态未知" if latched is None else ("等待重启" if pending else "无需重启")
+    fallback = " · 回退到原实现" if fallback_active else ""
     return f"状态：{prefix} · {restart}{fallback} · JetLink comma {comma}（{comma_calls} 次），JetLink Jetson {jetson}（{jetson_calls} 次）。"
   prefix = "Requested ON" if requested else "Requested OFF"
-  restart = "restart pending" if pending else "no restart pending"
-  fallback = " · legacy fallback" if latched and not enabled else ""
+  restart = "boot state unknown" if latched is None else ("restart pending" if pending else "no restart pending")
+  fallback = " · legacy fallback" if fallback_active else ""
   return f"Status: {prefix} · {restart}{fallback} · JetLink comma {comma} ({comma_calls} calls), JetLink Jetson {jetson} ({jetson_calls} calls)."
 
 

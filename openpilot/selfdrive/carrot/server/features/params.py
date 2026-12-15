@@ -108,10 +108,11 @@ async def api_param_set(request: web.Request) -> web.Response:
       return web.json_response({"ok": False, "error": "device Params unavailable"}, status=503)
     try:
       from ..services.params import Params
-      if Params().get_bool("IsOnroad") or is_drive_engaged(request):
-        return web.json_response({"ok": False, "error": "change Pv5RustFast only while offroad and disengaged"}, status=409)
+      from openpilot.common.pv5_rust_status import boot_choice
+      # Preserve the pre-write choice even if the web watchdog beat manager to startup.
+      boot_choice(Params())
     except Exception:
-      return web.json_response({"ok": False, "error": "offroad state unavailable"}, status=503)
+      return web.json_response({"ok": False, "error": "Rust boot setting unavailable"}, status=503)
 
   if name == pv5_steer_recovery_params.PARAM and pv5_steer_recovery_params.parse_recovery_mode(value) is None:
     return web.json_response({"ok": False, "error": "steering recovery mode requires 0, 1, or 2"}, status=400)

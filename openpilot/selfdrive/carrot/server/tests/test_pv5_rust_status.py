@@ -26,11 +26,17 @@ def test_pv5_rust_status_text_shows_restart_and_live_usage():
     "comma_calls": 17,
     "jetson_calls": 4,
   })
-  assert "요청 ON" in text
-  assert "재시작 대기 없음" in text
+  assert "저장 ON" in text and "이번 부팅 설정 ON" in text
+  assert "재부팅 후 적용" not in text
   assert "기존 처리로 복귀" in text
   assert "JetLink comma 사용 중 (17회)" in text
   assert "JetLink Jetson 상태 오래됨 (4회)" in text
+
+
+def test_rust_pending_while_telemetry_unavailable():
+  text = _pv5_rust_status_text(dict(requested=False, latched=True, mode_known=False))
+  assert "저장 OFF" in text and "이번 부팅 설정 ON" in text and "재부팅 후 적용" in text
+  assert "기존 처리로 복귀" not in text and "확인 필요" in text
 
 
 def test_pv5_rust_status_text_distinguishes_disabled_and_missing():

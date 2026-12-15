@@ -286,21 +286,21 @@ def test_parked_dashcam_toggle_rejects_cross_origin_and_invalid_writes(monkeypat
   assert writes == [(PARAM, 1), (PARAM, 0)]
 
 
-def test_pv5_rust_toggle_requires_offroad_and_disengaged(monkeypatch):
+def test_pv5_rust_toggle_saves_while_engaged_for_next_boot(monkeypatch, tmp_path):
   import asyncio
 
   from aiohttp import web
   from aiohttp.test_utils import TestClient, TestServer
+  from openpilot.common import pv5_rust_status as rust
   from openpilot.selfdrive.carrot.server.features import params as feature
 
+  monkeypatch.setattr(rust, "BOOT_CHOICE", tmp_path / "boot")
   writes = []
-  onroad = [True]
-  engaged = [False]
+  engaged = [True]
 
   class NativeParams:
     def get_bool(self, key):
-      assert key == "IsOnroad"
-      return onroad[0]
+      return key == "IsOnroad" or bool(writes and writes[-1][1])
 
   monkeypatch.setattr(feature, "HAS_PARAMS", True)
   monkeypatch.setattr(params_service, "Params", lambda: NativeParams())
@@ -318,19 +318,21 @@ def test_pv5_rust_toggle_requires_offroad_and_disengaged(monkeypatch):
       on = {"name": "Pv5RustFast", "value": 1}
       for bad in ("1", 2, -1, 1.0, None):
         assert (await client.post(url, json={**on, "value": bad})).status == 400
-      assert (await client.post(url, json=on)).status == 409
+      assert (await client.post(url, json=on, headers={"Sec-Fetch-Site": "cross-site"})).status == 403
+      assert (await client.post(url, data=json.dumps(on))).status == 415
       assert writes == []
-      onroad[0] = False
-      engaged[0] = True
-      assert (await client.post(url, json=on)).status == 409
-      assert writes == []
-      engaged[0] = False
       response = await client.post(url, json=on)
       assert response.status == 200
       assert (await response.json())["value"] == 1
+      assert NativeParams().get_bool(rust.PARAM) and not rust.boot_choice(NativeParams())
+      engaged[0] = False
+      assert (await client.post(url, json={**on, "value": False})).status == 200
+      assert not NativeParams().get_bool(rust.PARAM) and not rust.boot_choice(NativeParams())
+      monkeypatch.setattr(feature, "HAS_PARAMS", False)
+      assert (await client.post(url, json=on)).status == 503
 
   asyncio.run(run())
-  assert writes == [("Pv5RustFast", 1)]
+  assert writes == [("Pv5RustFast", 1), ("Pv5RustFast", 0)]
 
 
 def test_park_ssh_toggle_checks_qualification_and_persists_only_explicit_requests(monkeypatch):
