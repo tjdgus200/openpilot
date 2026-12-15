@@ -44,22 +44,12 @@ def catalog():
   return json.loads((DIRECTORY / 'catalog.json').read_text(encoding='utf-8'))
 
 
-USB_CACHE = Path('/data/jetson-usb-cache')
-
-
-def offline_ready(release):
-  """Admission for an unpublished pair. USB delivery rehashes both assets before use."""
+def last_vehicle_is_pv5():
+  """Model visibility only. The live identity is checked again before inference."""
   try:
     from openpilot.selfdrive.navigation.local_tiles import is_pv5, MAX_CAR_PARAMS_BYTES
     with Path('/data/params/d/CarParamsPersistent').open('rb') as stream:
-      if not is_pv5(stream.read(MAX_CAR_PARAMS_BYTES + 1)):
-        return False
-    for kind in ('bundle', 'model'):
-      asset = release[kind]
-      path = USB_CACHE / asset['sha256']
-      if path.is_symlink() or not path.is_file() or path.stat().st_size != asset['size']:
-        return False
-    return True
+      return is_pv5(stream.read(MAX_CAR_PARAMS_BYTES + 1))
   except Exception:
     return False
 
@@ -78,7 +68,7 @@ def available():
     if len({value['source_commit'] for value in releases.values()}) != len(releases):
       raise ValueError('PV5 model packages require distinct source commits')
     models = {key: entry for key, entry in models.items() if key in releases and
-              (not entry.get('offline_only') or not Path('/TICI').is_file() or offline_ready(releases[key]))}
+              (not entry.get('pv5_only') or not Path('/TICI').is_file() or last_vehicle_is_pv5())}
   if DEFAULT not in models:
     raise ValueError('catalog must retain an available default model')
   return models
@@ -97,14 +87,6 @@ def usb_release(key):
     path = USB_PIN
   from tools.jetlink.usb_release import validate, identity  # noqa: TID251 -- standalone shared contract
   value = validate(read_json(path))
-  # A private host archive cannot be fetched from a public release. Keep the
-  # previous verified pair usable on devices that only have that cache.
-  if key == 'n16-kr-v8' and Path('/TICI').is_file() and not offline_ready(value):
-    previous = USB_DIRECTORY / 'previous-usb-n16-kr-v8.json'
-    if previous.is_file():
-      prior = validate(read_json(previous))
-      if prior['model'] == value['model'] and offline_ready(prior):
-        value = prior
   spec = model_spec(key)
   if identity(value['model']) != {'sha256': spec['sha256'], 'size': spec['nbytes']}:
     raise ValueError('PV5 USB package does not match selected model')

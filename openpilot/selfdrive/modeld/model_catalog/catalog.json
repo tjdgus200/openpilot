@@ -105,6 +105,6 @@
     "jetson_spec": "n16-kr-v8.json",
     "requires_pv5_usb": true,
     "source_ref": "bin9208/jetlink@af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32",
-    "offline_only": true
+    "pv5_only": true
   }
 }

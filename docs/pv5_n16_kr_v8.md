@@ -1,10 +1,12 @@
-# PV5 N16 KR v8 offline port
+# PV5 N16 KR v8 Jetson release
 
 This optional Jetson model uses the KR v8 ONNX listed by bin9208/jetlink at af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32. The catalog pins the full graph digest. N16 remains the default. There is no KR v8 eGPU pickle.
 
-## Local delivery
+## Delivery
 
-The private PC build produces a hash-named pair in jetson-usb-cache. Both files must be provisioned in the existing /data/jetson-usb-cache on the comma before selecting the model. The offline.invalid URLs are non-downloadable sentinels for the existing format-2 USB schema. No network fallback is attempted for this pair. The library checks the last PV5 identity and file sizes. Normal USB delivery checks SHA-256 and existing receiver policy before use. Replacing files of equal size does not bypass digest verification. Activation follows the existing next-boot selection. On another car the KR wrapper is discarded before inference. To revert, select the existing N16 Nav option for the next boot.
+On a comma with a saved PV5 identity and the PV5 USB package, select N16 KR v8 in the Carrot Web model library. Restart while parked with the Jetson connected and its SHA-256 USB receiver already enabled. The normal update permission checks apply. Model selection stays fixed for the boot. On another car the KR wrapper is discarded before inference. To revert, select the existing N16 Nav option for the next boot.
+
+The GitHub host archive includes the optional Rust library. The Rust switch is independent of model selection and defaults to off. The driving weights remain at the publisher. For this release the model URL points to the immutable upstream registry. The updated comma client verifies the registry digest and resolves the KR v8 entry before downloading the ONNX. Do not use the registry file itself as the model. A first install requires connectivity for any missing assets. Each cached file in /data/jetson-usb-cache is reused by SHA-256 after verification. An older host cache no longer pins the previous build. The existing driving model digest and file size are unchanged.
 
 ## Model inputs and outputs
 
@@ -13,4 +15,4 @@ The private PC build produces a hash-named pair in jetson-usb-cache. Both files 
 * Parse the complete 18,580-value reply. The original N16 compact output path and model-specific precision optimizations remain restricted to their original identity.
 * Validate on a prepared PC with tools/jetlink/check_pv5_models.py, validate_pv5_model_cpu.py and check_pv5_bundle.py. Inputs are synthetic. Equivalent CPU outputs before and after graph patching do not establish road performance, native camera timing, hardware TensorRT engine construction or USB latency.
 
-No public model redistribution, automatic installation, change to ATC policy, steering limits or vehicle actuation is part of this port.
+This release does not redistribute the KR v8 weights or change ATC policy, steering limits or vehicle actuation.

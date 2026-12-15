@@ -4,6 +4,7 @@ from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import re
 import time
 from urllib.error import HTTPError, URLError
 import urllib.request
@@ -26,6 +27,28 @@ class RegistrationRejected(ValueError):
 def require_permission(allowed):
   if not allowed():
     raise PermissionLost('USB update requires offroad or fresh Park/zero-speed state and USB connection')
+
+
+KR_REGISTRY = ('https://raw.githubusercontent.com/bin9208/jetlink/af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32/'
+               'JetlinkKit/Sources/JetlinkRegistry/Registry.swift')
+KR_REGISTRY_HASH = '3a68db85f9ec12ff5a91ea4df812fdd8b629e4df1fb1776cc2cc23d71515a661'
+
+
+def download_url(item, allowed):
+  """Resolve the publisher's public KR v8 entry only on a cache miss."""
+  if item['url'] != KR_REGISTRY:
+    return item['url']
+  require_permission(allowed)
+  with urllib.request.urlopen(KR_REGISTRY, timeout=30) as response:
+    data = response.read(65537)
+    if response.url != KR_REGISTRY or hashlib.sha256(data).hexdigest() != KR_REGISTRY_HASH:
+      raise ValueError('Invalid KR model registry')
+  require_permission(allowed)
+  entry = data.decode('utf-8').partition(item['sha256'])[2][:600]
+  match = re.search(r'url: "(https://lunabox\.myqnapcloud\.com/share\.cgi\?[^"]+)"', entry)
+  if not match or 'N16 KR v8 (carrot)' not in entry[:180]:
+    raise ValueError('Missing KR model source')
+  return match[1]
 
 
 def asset(item, cache, allowed, progress=None):
@@ -73,7 +96,7 @@ def asset(item, cache, allowed, progress=None):
       if not 0 < count < size:
         partial.unlink()
         digest, count = hashlib.sha256(), 0
-    request = item['url']
+    request = download_url(item, allowed)
     if count:
       request = urllib.request.Request(request, headers={'Range': f'bytes={count}-', 'Accept-Encoding': 'identity'})
     report('connecting_download', count)

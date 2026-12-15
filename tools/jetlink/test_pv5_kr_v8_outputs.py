@@ -104,7 +104,7 @@ def test_kr_v8_rejects_n16_compact_prefix_instead_of_fabricating_state(specs):
     parse_outputs(Parser(), v8, np.zeros(output_projection.COUNT, np.float32))
 
 
-def test_v8_offline_pair_only_on_pv5(tmp_path, monkeypatch):
+def test_v8_on_pv5_without_preloading_and_legacy_cache(tmp_path, monkeypatch):
   from openpilot.cereal import car
   from openpilot.common import big_model_catalog as catalog
   from openpilot.selfdrive.modeld import model_library
@@ -117,11 +117,18 @@ def test_v8_offline_pair_only_on_pv5(tmp_path, monkeypatch):
   assert pin['source_commit'] != catalog.usb_release('n16')['source_commit']
   assert model_library.paths(key) == []
   assert catalog.noo(key) and 'egpu' not in catalog.catalog()[key]
-  monkeypatch.setattr(catalog, 'USB_CACHE', tmp_path)
+  is_file = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda path: str(path) == '/TICI' or is_file(path))
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
   cp_file = tmp_path / 'CarParamsPersistent'
   original = Path.open
   monkeypatch.setattr(Path, 'open', lambda p, *a, **kw: original(cp_file if str(p) == '/data/params/d/CarParamsPersistent' else p, *a, **kw))
+  assert key not in catalog.available()
+  for car_id, not_car, expected in [('KIA_EV6', False, False), ('KIA_PV5', True, False), ('KIA_PV5', False, True)]:
+    cp_file.write_bytes(car.CarParams.new_message(brand='hyundai', carFingerprint=car_id, notCar=not_car).to_bytes())
+    assert (key in catalog.available()) is expected
+  catalog.select(key)
+  assert catalog.freeze_boot() == key
   pair = {}
   for kind in ('bundle', 'model'):
     data = kind.encode()
@@ -129,34 +136,50 @@ def test_v8_offline_pair_only_on_pv5(tmp_path, monkeypatch):
     pair[kind] = dict(sha256=sha, size=len(data), url='https://offline.invalid/' + sha)
     (tmp_path / sha).write_bytes(data)
     assert sender.asset(pair[kind], tmp_path, lambda: True).read_bytes() == data
-  assert not catalog.offline_ready(pair)
-  for car_id, expected in [('KIA_EV6', False), ('KIA_PV5', True)]:
-    cp_file.write_bytes(car.CarParams.new_message(brand='hyundai', carFingerprint=car_id, notCar=False).to_bytes())
-    assert catalog.offline_ready(pair) is expected
   model = tmp_path / pair['model']['sha256']
   model.write_bytes(b'wrong')
   monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **kw: pytest.fail('offline pair must not use HTTP'))
   with pytest.raises(ValueError, match='corrupt offline'):
     sender.asset(pair['model'], tmp_path, lambda: True)
   model.unlink()
-  assert not catalog.offline_ready(pair)
+  assert key in catalog.available()
 
 
-def test_v8_previous_private_cache_remains_usable(monkeypatch):
+def test_v8_keeps_model_identity_but_updates_old_host():
   from openpilot.common import big_model_catalog as catalog
+  from tools.jetlink import usb_release_client as sender
   key = 'n16-kr-v8'
   current = catalog.read_json(catalog.USB_DIRECTORY / 'pv5-usb-n16-kr-v8.json')
   previous = catalog.read_json(catalog.USB_DIRECTORY / 'previous-usb-n16-kr-v8.json')
-  assert current['model'] == previous['model'] and current['bundle'] != previous['bundle']
-  is_file = Path.is_file
-  monkeypatch.setattr(Path, 'is_file', lambda path: str(path) == '/TICI' or is_file(path))
-  cached = [previous]
-  monkeypatch.setattr(catalog, 'offline_ready', lambda release: release in cached)
-  assert catalog.usb_release(key) == previous
-  cached.append(current)
+  assert all(current['model'][field] == previous['model'][field] for field in ('sha256', 'size'))
+  assert current['source_commit'] != previous['source_commit']
+  assert current['model']['url'] == sender.KR_REGISTRY
+  assert current['bundle']['url'].endswith('/' + current['profile'] + '/host.tar.gz')
   assert catalog.usb_release(key) == current
-  cached.clear()
-  assert key not in catalog.available()
+
+
+def test_kr_registry_pinned_and_permission_rechecked(monkeypatch):
+  import io
+  import hashlib
+  from tools.jetlink import usb_release_client as sender
+  from openpilot.common import big_model_catalog as catalog
+  item = catalog.usb_release('n16-kr-v8')['model']
+  url = 'https://lunabox.myqnapcloud.com/share.cgi?example'
+  data = (item['sha256'] + ' N16 KR v8 (carrot) url: "' + url + '"').encode()
+  def fake_open(request, timeout):
+    assert request == sender.KR_REGISTRY
+    response = io.BytesIO(data)
+    response.url = request
+    return response
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', fake_open)
+  with pytest.raises(ValueError, match='registry'):
+    sender.download_url(item, lambda: True)
+  monkeypatch.setattr(sender, 'KR_REGISTRY_HASH', hashlib.sha256(data).hexdigest())
+  assert sender.download_url(item, lambda: True) == url
+  with pytest.raises(sender.PermissionLost):
+    sender.download_url(item, iter([True, False]).__next__)
+  with pytest.raises(ValueError, match='source'):
+    sender.download_url(dict(item, sha256='0' * 64), lambda: True)
 
 
 def test_v8_boot_freeze_and_no_egpu(tmp_path, monkeypatch):
