@@ -174,6 +174,8 @@ class Client:
                              projection.matches(hello.get(projection.IPC_CAPABILITY), kr=kr))
       self.deferred_nav = (os.getenv('JETLINK_DEFER_NAV', '1') == '1' and supported and
                            deferred_map.matches(hello.get(deferred_map.IPC_CAPABILITY), kr=kr))
+      self.n16_exact_map = (self.deferred_nav and not kr and
+                            deferred_map.matches(hello.get(deferred_map.EXACT_CAPABILITY), exact=True))
       if os.getenv('JETLINK_RAM_INPUT', '1') == '1' and shared_input.supported() and hello.get(shared_input.CAPABILITY) is True:
         deadline = time.monotonic() + timeout
         send_parts(self.sock, shared_input.SETUP, deadline=deadline)

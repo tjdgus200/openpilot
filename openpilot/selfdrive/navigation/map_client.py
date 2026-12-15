@@ -14,8 +14,8 @@ from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, 
 N16_NOO_PARAM = 'Pv5N16Noo'
 N16_NOO_POLL_INTERVAL = .25
 KR_V8_ID = 'n16-kr-v8'
-KR_MAP_FRAMES = 4  # 20 Hz camera, 5 Hz map selection
-KR_MAP_PERIOD_NS = 200_000_000
+N16_MAP_FRAMES = 4  # 20 Hz camera, 5 Hz map selection
+N16_MAP_PERIOD_NS = 200_000_000
 
 
 class _MapSlot(NamedTuple):
@@ -51,7 +51,7 @@ class MapInput:
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
-    self._kr_slot = None
+    self._n16_slot = None
     self.kr_v8_sha256 = None
     self.kr_v8_selected = False
     self.kr_v8_invalid_logged = False
@@ -70,7 +70,7 @@ class MapInput:
       except (OSError, ValueError, KeyError, TypeError) as exc:
         logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
 
-  def _select_kr_map(self, previous, link, frame, now_ns):
+  def _select_n16_map(self, previous, link, frame, now_ns):
     # The latest received image stays in self.image. Only the selected map
     # enters the model. Never move its render timestamp forward on reuse.
     if previous is not None and previous.link is link and previous.route == self.route_time:
@@ -78,14 +78,14 @@ class MapInput:
       frames = (frame - previous.frame) & 0xffffffff
       if (0 <= now_ns - previous.source_ns < 500_000_000 and 0 <= elapsed and
           (previous.pixels is self.image or
-           (previous.source_ns < self.image_time_ns and frames < KR_MAP_FRAMES and elapsed < KR_MAP_PERIOD_NS))):
+           (previous.source_ns < self.image_time_ns and frames < N16_MAP_FRAMES and elapsed < N16_MAP_PERIOD_NS))):
         # If no new image was ready at the boundary, take the next arrival
         # immediately instead of starting another four-frame wait.
         return previous
     return _MapSlot(self.image, self.route_time, self.image_time_ns, now_ns, frame, link)
 
   def update(self, model, sm, speed, *, camera_frame=None):
-    previous, self._kr_slot = self._kr_slot, None
+    previous, self._n16_slot = self._n16_slot, None
     if 'nav_map' not in getattr(model, 'views', {}):
       self.image = None
       return {}
@@ -106,7 +106,11 @@ class MapInput:
       return {}
     kr_v8 = self.pv5 and self.kr_v8_selected and kr_v8_model
     link = getattr(model, 'client', None)
-    cadence = kr_v8 and camera_frame is not None and getattr(link, 'deferred_nav', False)
+    # Only the pinned JetLink N16 supports exact in-band seeds. An eGPU
+    # checkpoint match or legacy one-frame staging must not enable pacing.
+    n16_exact = (self.pv5 and self.n16_onnx_sha is not None and getattr(link, 'n16_exact_map', False)
+                 and getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha)
+    cadence = (kr_v8 or n16_exact) and camera_frame is not None and getattr(link, 'deferred_nav', False)
     if kr_v8:
       self.kr_v8_invalid_logged = False
     if pv5_n16 or kr_v8:
@@ -174,12 +178,12 @@ class MapInput:
       if fresh_image:
         pixels, stamp = self.image, self.image_time_ns
         if cadence:
-          self._kr_slot = self._select_kr_map(None if getattr(model, 'reset', False) else previous,
+          self._n16_slot = self._select_n16_map(None if getattr(model, 'reset', False) else previous,
                                              link, int(camera_frame), now_ns)
-          pixels, stamp = self._kr_slot.pixels, self._kr_slot.source_ns
+          pixels, stamp = self._n16_slot.pixels, self._n16_slot.source_ns
         result['nav_map'] = pixels
         if note_map is not None:
           note_map((int(self.route_time), stamp, min(stamp + 500_000_000, instruction_deadline)))
-    if cadence and self._kr_slot is None:
+    if cadence and self._n16_slot is None:
       self.image = None
     return result

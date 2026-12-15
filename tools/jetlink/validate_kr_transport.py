@@ -1,4 +1,4 @@
-"""PC-only A/B comparison using the locally supplied, pinned KR v8 ONNX model.
+"""PC-only A/B comparison using a locally supplied, pinned N16 or KR v8 model.
 
 Replay synthetic images and changing maps through the real codecs and host
 session with a CPU engine. No hardware timing is measured.
@@ -18,17 +18,22 @@ def main():
     raise RuntimeError('Use a PC with Python assertions enabled')
   args = argparse.ArgumentParser(description=__doc__)
   args.add_argument('--onnx', type=Path, required=True)
-  source = args.parse_args().onnx
+  args.add_argument('--model', choices=('n16', 'n16-kr-v8'), default='n16-kr-v8')
+  options = args.parse_args()
+  source = options.onnx
+  base = options.model == 'n16'
   import onnxruntime as ort
   from jetlink import deferred_map, output_projection, packed_codec
   from jetlink.onnx_patch import patch_file
   from jetlink.queues import make_queues
-  from test_kr_transport import SPEC, kr_pair
+  from test_kr_transport import SPEC as KR, kr_pair
+  from test_nav_rl import SPEC as N16
   from test_kr_map_cadence import Messages
   from openpilot.selfdrive.modeld.jetlink.contracts import parse_outputs
   from openpilot.selfdrive.modeld.parse_model_outputs import Parser
   from openpilot.selfdrive.navigation import map_client
 
+  SPEC = N16 if base else KR
   with source.open('rb') as stream:
     assert source.stat().st_size == SPEC.nbytes
     assert hashlib.file_digest(stream, 'sha256').hexdigest() == SPEC.sha256
@@ -47,10 +52,10 @@ def main():
     return now
 
   def create_path(active):
-    client, server, loaded, _ = kr_pair(direct=active)
+    client, server, loaded, _ = kr_pair(direct=active, spec=SPEC)
     client.project_output = active
     client.deadline = 30.0  # CPU loopback only
-    client.map_sender = deferred_map.Sender(SPEC, clock=clock)
+    client.map_sender = deferred_map.Sender(SPEC, clock=clock, exact=client.use_n16_exact_map)
     server.deferred_maps = deferred_map.Receiver(clock=clock)
     types = {'tensor(float16)': np.float16, 'tensor(float)': np.float32}
     inputs = {v.name: np.zeros(v.shape, types[v.type]) for v in session.get_inputs()}
@@ -70,12 +75,13 @@ def main():
   rng = np.random.default_rng(1234)
   # Independent reference below selects a 5 Hz stream. The candidate sees
   # extra maps between ticks, invalid guidance at 7 and a reset at 10.
-  with patch('openpilot.common.big_model_catalog.effective_id', return_value='n16-kr-v8'):
+  with patch('openpilot.common.big_model_catalog.effective_id', return_value=options.model):
     source_map = map_client.MapInput(pv5=True)
-  model = NS(views={'nav_map': None}, spec=SPEC, client=NS(deferred_nav=True))
+  model = NS(views={'nav_map': None}, spec=SPEC, client=NS(deferred_nav=True, n16_exact_map=base))
   model.set_nav_metadata = lambda v: setattr(model, 'meta', v)
   source_map.client = NS(is_connected=lambda: True, recv=lambda _: buf, timestamp_sof=8)
   sm = Messages()
+  sm['navInstructionCarrot'].allManeuvers = [NS(type='turn', modifier='right', distance=100.)]
   sm.recv_time['navInstructionCarrot'] = now * 1e-9
   sm['navRoute'].carrotRouteId = 8
   timer = NS(monotonic=lambda: now * 1e-9, monotonic_ns=clock)
@@ -103,6 +109,12 @@ def main():
     wire_meta = deferred_map.META.unpack(deferred_map.META.pack(*deferred_map.metadata(model.meta, now)))
     scheduled = context.copy()
     scheduled[offset:offset + 65536] = selected['nav_map'].ravel() if 'nav_map' in selected else 0
+    nav_start = sum(SPEC.packed_sizes[:list(SPEC.packed_shapes).index('navigation')])
+    if base and frame != 7:
+      context[nav_start + 10] = 1
+      context[nav_start + 46] = (100. - 15. * frame * .05) / 100.
+    scheduled[nav_start:nav_start + 47] = selected.get('navigation', 0)
+    assert scheduled.tobytes() == context.tobytes(), frame
     results = []
     for active, (client, _) in enumerate(paths):
       seq = client.infer_begin(image, scheduled if active else context, frame, reset=model.reset,
@@ -110,7 +122,7 @@ def main():
       assert client.flush_map() == 0
       result = client.infer_end(seq)
       assert result.size == (output_projection.COUNT if active else output_projection.FULL_COUNT)
-      results.append(parse_outputs(Parser(), SPEC, result, kr_projected=bool(active)))
+      results.append(parse_outputs(Parser(), SPEC, result, kr_projected=bool(active) and not base))
     for name in candidate.host_inputs:
       assert baseline.host_inputs[name].tobytes() == candidate.host_inputs[name].tobytes(), (frame, name)
     for name in candidate.outputs:

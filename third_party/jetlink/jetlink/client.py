@@ -254,6 +254,8 @@ class JetlinkClient:
     self._nav_u8 = False
     self._lz4 = False
     self._deferred_map = False
+    self._n16_exact_map = False
+    self.use_n16_exact_map = False
     self._kr_projection = False
     self._kr_map = False
     self.map_sender = None
@@ -272,6 +274,7 @@ class JetlinkClient:
     from jetlink import deferred_map
     if version == 2:
       client[deferred_map.CAPABILITY] = deferred_map.descriptor()
+      client[deferred_map.EXACT_CAPABILITY] = deferred_map.descriptor(exact=True)
       client[deferred_map.KR_CAPABILITY] = deferred_map.descriptor(kr=True)
     if version == 2 and self._allow_output_projection:
       client[projection.CAPABILITY] = projection.descriptor()
@@ -306,6 +309,7 @@ class JetlinkClient:
     from jetlink.packed_codec import CAPABILITY
     self._nav_u8 = self._stateful_v2 and response.get(CAPABILITY) is True
     self._deferred_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.CAPABILITY))
+    self._n16_exact_map = self._deferred_map and deferred_map.matches(response.get(deferred_map.EXACT_CAPABILITY), exact=True)
     self._kr_projection = (self._allow_output_projection and self._stateful_v2 and
                            projection.matches(response.get(projection.KR_CAPABILITY), kr=True))
     self._kr_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.KR_CAPABILITY), kr=True)
@@ -457,6 +461,16 @@ class JetlinkClient:
         continue
 
   @property
+  def n16_exact_map_available(self):
+    return getattr(self, '_n16_exact_map', False) and projection.eligible(self.spec)
+
+  def select_n16_exact_map(self, enabled):
+    # A USB connection may outlive an individual modeld client.
+    self.map_sender = None
+    self.use_n16_exact_map = enabled and self.n16_exact_map_available
+    return self.use_n16_exact_map
+
+  @property
   def deferred_map_available(self):
     return projection.negotiated(self.spec, getattr(self, '_deferred_map', False), self._kr_map)
 
@@ -516,11 +530,12 @@ class JetlinkClient:
       self._infer_frame_id = frame_id
       self.last_map_used = False
       if nav_metadata is not None:
-        from jetlink.deferred_map import Sender
+        from jetlink import deferred_map
         if version != 2 or not self.deferred_map_available:
           raise LinkError('deferred map was not negotiated')
         if getattr(self, 'map_sender', None) is None or self.map_sender.spec is not self.spec:
-          self.map_sender = Sender(self.spec, retain_pixels=getattr(self, 'retain_nav_pixels', False))
+          self.map_sender = deferred_map.Sender(self.spec, retain_pixels=getattr(self, 'retain_nav_pixels', False),
+                                                exact=getattr(self, 'use_n16_exact_map', False))
         packed, map_flags = self.map_sender.prepare(packed, frame_id, reset, nav_metadata)
         flags |= map_flags
         self.last_map_used = self.map_sender.used
@@ -537,6 +552,9 @@ class JetlinkClient:
           try:
             from jetlink import packed_codec
             offset = packed_codec._layout(self.spec)
+            if nav_metadata is not None and map_flags & deferred_map.FLAG:
+              # Inline seeds prefix the packed context with a cache header.
+              offset += deferred_map.UPDATE.size
             compact_map = bool(flags & packed_codec.FLAG)
             size = packed_codec.MAP_PIXELS * (1 if compact_map else 4)
             raw_map = memoryview(packed)[offset:offset + size]

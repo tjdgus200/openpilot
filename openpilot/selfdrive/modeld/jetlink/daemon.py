@@ -443,6 +443,17 @@ def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, res
       publisher.close()
 
 
+def select_n16_exact_map(client, params, peer):
+  if not getattr(client, 'n16_exact_map_available', False):
+    return False
+  try:
+    from openpilot.selfdrive.navigation.local_tiles import is_pv5
+    enabled = peer.get('carrot_host') == 'jetson' and is_pv5(params.get('CarParams'))
+  except Exception:
+    enabled = False
+  return client.select_n16_exact_map(enabled)
+
+
 def jetson_nav_preview(spec, params, peer):
   from jetlink import output_projection
   if peer.get('carrot_host') != 'jetson' or not output_projection.eligible(spec):
@@ -576,6 +587,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           hello[projection.IPC_CAPABILITY] = projection.descriptor(kr=projection.kr_eligible(spec))
         if deferred_available:
           hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor(kr=projection.kr_eligible(spec))
+          if select_n16_exact_map(client, params, peer):
+            hello[deferred_map.EXACT_CAPABILITY] = deferred_map.descriptor(exact=True)
         nav_preview = jetson_nav_preview(spec, params, peer)
         if nav_preview is not None:
           client.retain_nav_pixels = True

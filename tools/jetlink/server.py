@@ -133,6 +133,7 @@ class CarrotSession(Session):
     self.request_chunks = request_chunks.Receiver()
     self.deferred_maps = deferred_map.Receiver()
     self.deferred_negotiated = False
+    self.n16_exact_map = False
     self.kr_map_negotiated = False
     # Restore the bounded USB display receiver. The new capability is separate
     # from old HUD support so a Wi-Fi-only comma never starts USB accidentally.
@@ -182,6 +183,8 @@ class CarrotSession(Session):
         obj[BLINKER_CAPABILITY] = True
       if self.deferred_negotiated:
         obj[deferred_map.CAPABILITY] = deferred_map.descriptor()
+        if getattr(self, 'n16_exact_map', False):
+          obj[deferred_map.EXACT_CAPABILITY] = deferred_map.descriptor(exact=True)
       if getattr(self, 'kr_map_negotiated', False):
         obj[deferred_map.KR_CAPABILITY] = deferred_map.descriptor(kr=True)
       if host == 'jetson':
@@ -255,12 +258,14 @@ class CarrotSession(Session):
       self.request_chunks.clear()
       self.deferred_maps.clear()
       self.deferred_negotiated = False
+      self.n16_exact_map = False
       self.kr_map_negotiated = False
       rust_abi = None
       try:
         offer = json.loads(bytes(msg.payload)).get('client') or {}
         rust_abi = offer.get('pv5_rust_abi')
         self.deferred_negotiated = self.t.protocol_version == 2 and deferred_map.matches(offer.get(deferred_map.CAPABILITY))
+        self.n16_exact_map = self.deferred_negotiated and deferred_map.matches(offer.get(deferred_map.EXACT_CAPABILITY), exact=True)
         self.kr_map_negotiated = (self.t.protocol_version == 2 and
                                   deferred_map.matches(offer.get(deferred_map.KR_CAPABILITY), kr=True))
       except (ValueError, AttributeError):
@@ -469,7 +474,7 @@ class CarrotSession(Session):
   def _resolve_context(self, spec, flags, context):
     if flags & deferred_map.FLAG:
       try:
-        return flags & ~deferred_map.FLAG, self.deferred_maps.expand(context, spec)
+        return flags & ~deferred_map.FLAG, self.deferred_maps.expand(context, spec, exact=getattr(self, 'n16_exact_map', False))
       except ValueError:
         self.deferred_maps.clear()
         raise

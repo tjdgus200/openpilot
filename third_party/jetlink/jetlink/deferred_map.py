@@ -1,7 +1,7 @@
-"""Negotiated N16 map staging and exact KR v8 inline cache, bounded by age.
+"""Negotiated N16 map staging and exact N16 and KR v8 inline caches, bounded by age.
 
 Only the map image is staged. Camera, navigation vector and recurrent controls
-remain current. KR v8 also preserves the exact current map on every frame.
+remain current. Exact mode preserves the selected map on every frame.
 """
 import struct
 import time
@@ -12,6 +12,7 @@ import numpy as np
 from jetlink import output_projection, packed_codec
 
 CAPABILITY = 'carrot_n16_deferred_map_v1'
+EXACT_CAPABILITY = 'carrot_n16_exact_map_v1'
 KR_CAPABILITY = 'carrot_n16_kr_v8_exact_map_v1'
 IPC_CAPABILITY = 'carrot_n16_deferred_map_ipc_v1'
 IPC_FLAG = 4
@@ -25,17 +26,20 @@ TRANSIT_RESERVE_NS = 150_000_000
 USE_RESERVE_NS = 50_000_000
 
 
-def descriptor(*, kr=False):
+def descriptor(*, kr=False, exact=False):
   if kr:
     return {'version': 1, 'model': output_projection.KR_MODEL_SHA256, 'spec': output_projection.KR_SPEC_SHA256,
             'pixels': 65536, 'max_ttl_ms': MAX_TTL_MS, 'mode': 'inline-seed-exact'}
-  return {'version': 1, 'model': output_projection.MODEL_SHA256,
-          'spec': output_projection.SPEC_SHA256, 'pixels': 65536, 'max_ttl_ms': MAX_TTL_MS}
+  result = {'version': 1, 'model': output_projection.MODEL_SHA256,
+            'spec': output_projection.SPEC_SHA256, 'pixels': 65536, 'max_ttl_ms': MAX_TTL_MS}
+  if exact:
+    result['mode'] = 'inline-seed-exact'
+  return result
 
 
-def matches(value, *, kr=False):
+def matches(value, *, kr=False, exact=False):
   try:
-    return type(value) is dict and output_projection.canonical(value) == output_projection.canonical(descriptor(kr=kr))
+    return type(value) is dict and output_projection.canonical(value) == output_projection.canonical(descriptor(kr=kr, exact=exact))
   except (TypeError, ValueError):
     return False
 
@@ -55,9 +59,10 @@ def metadata(value, now=None):
 
 
 class Sender:
-  def __init__(self, spec, *, clock=time.monotonic_ns, retain_pixels=False):
-    self.kr = output_projection.kr_eligible(spec)
-    if not self.kr and not output_projection.eligible(spec):
+  def __init__(self, spec, *, clock=time.monotonic_ns, retain_pixels=False, exact=False):
+    kr = output_projection.kr_eligible(spec)
+    self.exact = kr or exact
+    if not kr and not output_projection.eligible(spec):
       raise ValueError('deferred map requires the exact N16 contract')
     self.spec, self.clock = spec, clock
     self.offset = packed_codec._layout(spec)
@@ -84,7 +89,7 @@ class Sender:
     self.previous_frame = frame
     self.pending = None
     self.used = bool(self.cached and now + USE_RESERVE_NS < min(self.cached['until'], expiry - TRANSIT_RESERVE_NS))
-    if self.kr:
+    if self.exact:
       return self._prepare_exact(raw, frame, reset, meta, now)
     if self.used:
       # Hold this synchronous input slot until flush(), after camera submission.
@@ -100,7 +105,7 @@ class Sender:
     return compact, packed_codec.FLAG if encoded else 0
 
   def _prepare_exact(self, raw, frame, reset, meta, now):
-    # The KR model must see the current image even on a map refresh. Seed the
+    # The model must see the current image even on a map refresh. Seed the
     # cache in-band once, then reference it only for byte-identical pixels.
     route, image, expiry = meta
     ttl = min(MAX_TTL_MS, (expiry - now - TRANSIT_RESERVE_NS) // 1_000_000)
@@ -169,7 +174,7 @@ class Receiver:
       raise ValueError('invalid map update identity or lifetime')
     self.cached = (key, route, self.clock() + ttl * 1_000_000, pixels)
 
-  def expand(self, packed, spec):
+  def expand(self, packed, spec, *, exact=False):
     # Validate the frozen model contract once per binding, not per frame.
     if spec is None or spec is not self._spec:
       kr = output_projection.kr_eligible(spec)
@@ -179,7 +184,7 @@ class Receiver:
         self.clear()
       self._spec, self._kr = spec, kr
     offset = packed_codec._layout(spec)
-    if self._kr and len(packed) == UPDATE.size + spec.packed_nbytes - 3 * packed_codec.MAP_PIXELS:
+    if (self._kr or exact) and len(packed) == UPDATE.size + spec.packed_nbytes - 3 * packed_codec.MAP_PIXELS:
       self.clear()
       key, route, ttl, crc = UPDATE.unpack_from(packed)
       context = memoryview(packed)[UPDATE.size:]

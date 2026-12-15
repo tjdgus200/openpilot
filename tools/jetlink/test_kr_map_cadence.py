@@ -7,6 +7,7 @@ import pytest
 from jetlink import deferred_map as D, packed_codec as M
 from openpilot.selfdrive.navigation import map_client
 from test_kr_transport import SPEC
+from test_nav_rl import SPEC as N16
 
 
 class Messages(dict):
@@ -16,12 +17,14 @@ class Messages(dict):
     self.valid = {'navInstructionCarrot': True, 'navRoute': True}
 
 
-@pytest.fixture
-def stream(monkeypatch):
-  monkeypatch.setattr('openpilot.common.big_model_catalog.effective_id', lambda: 'n16-kr-v8')
+@pytest.fixture(params=['n16-kr-v8', 'n16'])
+def stream(monkeypatch, request):
+  monkeypatch.setattr('openpilot.common.big_model_catalog.effective_id', lambda: request.param)
   source = map_client.MapInput(pv5=True)
   sm = Messages()
-  model = NS(views={'nav_map': None}, spec=SPEC, client=NS(deferred_nav=True))
+  base = request.param == 'n16'
+  sm['navInstructionCarrot'].allManeuvers = [NS(type='turn', modifier='right', distance=100.)]
+  model = NS(views={'nav_map': None}, spec=N16 if base else SPEC, client=NS(deferred_nav=True, n16_exact_map=base))
   model.set_nav_metadata = lambda v: setattr(model, 'meta', v)
   source.client = NS(is_connected=lambda: True, recv=lambda _: source.buf)
   monkeypatch.setattr(map_client, 'time', NS(monotonic=lambda: model.now / 1e9, monotonic_ns=lambda: model.now))
@@ -33,7 +36,11 @@ def stream(monkeypatch):
     source.client.timestamp_sof = sm['navRoute'].carrotRouteId
     result = source.update(model, sm, 15., camera_frame=i if frame is None else frame)
     if 'navigation' in result:
-      assert not result['navigation'].any()
+      if base:
+        assert result['navigation'][10] == 1
+        assert result['navigation'][-1] == pytest.approx(1. - .15 * (model.now / 1e9 - 10.))
+      else:
+        assert not result['navigation'].any()
     if 'nav_map' not in result:
       assert model.meta is None
       return None
@@ -46,10 +53,10 @@ def stream(monkeypatch):
 @pytest.mark.parametrize('step', [1, 2, 4])
 def test_one_second_through_wire(stream, step):
   tick, model, _, _ = stream
-  sender = D.Sender(SPEC, clock=lambda: model.now)
+  sender = D.Sender(model.spec, clock=lambda: model.now, exact=model.client.n16_exact_map)
   receiver = D.Receiver(clock=lambda: model.now)
-  context = np.zeros(SPEC.packed_nelem, np.float32)
-  off = M._layout(SPEC) // 4
+  context = np.zeros(model.spec.packed_nelem, np.float32)
+  off = M._layout(model.spec) // 4
   seeds = []
   for i in range(20):
     value = tick(i, i + 1 if i % step == 0 else None)
@@ -61,7 +68,7 @@ def test_one_second_through_wire(stream, step):
     assert flags == D.FLAG | M.FLAG
     if not sender.used:
       seeds.append(i)
-    expanded = receiver.expand(payload, SPEC)
+    expanded = receiver.expand(payload, model.spec, exact=model.client.n16_exact_map)
     assert np.frombuffer(expanded, dtype=np.float32, count=1)[0] == i
     assert bytes(expanded[off*4:off*4+65536]) == bytes([value]) * 65536
   assert seeds == [0, 4, 8, 12, 16]
@@ -103,7 +110,7 @@ def test_invalidation_is_immediate(stream, reason):
   if reason == 'toggle':
     source.n16_noo_enabled = False
   assert tick(2, 0 if reason == 'blank' else None) is None
-  assert source.image is None and source._kr_slot is None
+  assert source.image is None and source._n16_slot is None
   source.n16_noo_enabled = True
   source.client.is_connected = lambda: True
   sm.valid['navInstructionCarrot'] = True
@@ -121,7 +128,7 @@ def test_route_reset_reconnect_and_legacy(stream):
   model.reset = True
   assert tick(2, 3) == 3
   model.reset = False
-  model.client = NS(deferred_nav=True)
+  model.client = NS(deferred_nav=True, n16_exact_map=model.spec is N16)
   assert tick(3, 4) == 4
   model.client.deferred_nav = False
   assert tick(4, 5, age=1) == 5
