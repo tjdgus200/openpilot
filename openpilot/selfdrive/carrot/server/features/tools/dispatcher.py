@@ -34,7 +34,7 @@ from ...config import PARAMS_BACKUP_PATH
 from ...services.auto_update import clear_recovered_git_ref_error
 from ...services.git_config import GitConfigError, prepare_git_pull, repair_git_config, shallow_branch_refs, switch_shallow_branch
 from ...services.git_state import did_git_pull_update, write_git_pull_time
-from ...services.git_status import clear_git_status_cache
+from ...services.git_status import clear_git_status_cache, yield_status_to_update
 from ...services.params import HAS_PARAMS, Params, ParamKeyType, get_all_param_values_for_backup
 from . import jobs
 from .actions import normalize_action, validate_action, validate_shell_argv
@@ -274,6 +274,7 @@ async def run_tool_job(job: Dict[str, Any]) -> None:
   if not _needs_repo_lock(normalize_action(job.get("action")), job.get("payload") or {}):
     return await _run_tool_job(job)
   try:
+    await yield_status_to_update()
     with repo_lock():
       if normalize_action(job.get("action")) != "git_branch_list":
         await prepare_repo("/data/openpilot")
@@ -908,6 +909,7 @@ async def dispatch_sync(request: web.Request, body: Dict[str, Any]) -> web.Respo
   if not _needs_repo_lock(normalize_action(body.get("action")), body):
     return await _dispatch_sync(request, body)
   try:
+    await yield_status_to_update()
     with repo_lock():
       if normalize_action(body.get("action")) != "git_branch_list":
         await prepare_repo("/data/openpilot")

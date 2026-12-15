@@ -577,3 +577,132 @@ def test_shallow_picker_lists_heads_and_fetches_only_selected_branch(web_dispatc
   assert git(device, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/carrot-wip"
   assert (git_dir / "config").read_bytes() == config_selected
   assert missing(other)
+
+
+@pytest.mark.parametrize("api", ["job", "sync", "automatic"])
+def test_pull_preempts_status_without_restarting_queued_fetch(web_dispatcher, monkeypatch, api):
+  from openpilot.selfdrive.carrot.server.services import auto_update, git_status
+
+  dispatcher, device, _ = web_dispatcher
+  monkeypatch.setattr(git_status, "_lock", None)
+  original = {"available": True, "state": "ok", "behind": 1, "target_head": "new",
+              "head": "old", "branch": "carrot-wip", "checked_at": git_status._now()}
+  monkeypatch.setattr(git_status, "_cache", original)
+  monkeypatch.setattr(auto_update, "_last_pull_at", float("-inf"))
+  calls = []
+
+  async def read():
+    calls.append("reading")
+    started.set()
+    try:
+      await asyncio.Event().wait()
+    finally:
+      await asyncio.sleep(0)
+      calls.append("cleaned")
+
+  async def git_info(args, timeout):
+    return 0, "old" if args[0] == "rev-parse" else "carrot-wip"
+
+  async def pull(head):
+    calls.append("pull")
+    return True, True, head
+
+  async def prepare(repo):
+    assert calls == ["reading", "cleaned"]
+    calls.append("prepare")
+
+  monkeypatch.setattr(git_status, "_read_status", read)
+  monkeypatch.setattr(auto_update, "_git", git_info)
+  monkeypatch.setattr(auto_update, "prepare_repo", prepare)
+  monkeypatch.setattr(dispatcher, "prepare_repo", prepare)
+  monkeypatch.setattr(auto_update, "prepare_git_pull", lambda repo: (0, "", "new"))
+  monkeypatch.setattr(auto_update, "_run_git_pull", pull)
+
+  async def scenario():
+    nonlocal started
+    started = asyncio.Event()
+    active = asyncio.create_task(git_status.get_git_status(force=True))
+    await started.wait()
+    queued = asyncio.create_task(git_status.get_git_status(force=True))
+    await asyncio.sleep(0)
+    if api == "automatic":
+      assert await auto_update._attempt_update(types.SimpleNamespace(ready=lambda: True)) == (True, True, "new")
+      assert calls[-1] == "pull"
+    else:
+      old = git(device, "rev-parse", "HEAD")
+      if api == "job":
+        job = {"id": "priority-test", "action": "git_pull", "payload": {}}
+        await dispatcher.run_tool_job(job)
+        assert job["result"]["ok"]
+      else:
+        response = await dispatcher.dispatch_sync(None, {"action": "git_pull"})
+        assert json.loads(response.text)["ok"]
+      assert git(device, "rev-parse", "HEAD") != old
+    assert (await active)["state"] == (await queued)["state"] == "busy"
+    assert git_status._cache is None
+
+  started = None
+  asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_status_cleanup_preserves_caller_cancellation_and_cache(tmp_path, monkeypatch):
+  from openpilot.common import repo_update
+  from openpilot.selfdrive.carrot.server.services import git_status
+
+  monkeypatch.setattr(repo_update, "LOCK_PATH", str(tmp_path / "priority.lock"))
+  monkeypatch.setattr(git_status, "_lock", None)
+  previous = {"state": "ok", "checked_at": git_status._now()}
+  monkeypatch.setattr(git_status, "_cache", previous)
+
+  async def scenario():
+    started = asyncio.Event()
+
+    async def read():
+      started.set()
+      await asyncio.Event().wait()
+
+    monkeypatch.setattr(git_status, "_read_status", read)
+    task = asyncio.create_task(git_status.get_git_status(force=True))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+    assert await git_status.get_git_status() == previous
+    with repo_update.repo_lock():
+      assert (await git_status.get_git_status(force=True))["state"] == "busy"
+    assert git_status._active_read is None and git_status._waiting_writers == 0
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups and flock inheritance")
+def test_status_preemption_reaps_child_before_writer_enters(tmp_path, monkeypatch):
+  from openpilot.common import repo_update
+  from openpilot.selfdrive.carrot.server.services import git_status
+
+  monkeypatch.setattr(repo_update, "LOCK_PATH", str(tmp_path / "priority.lock"))
+  monkeypatch.setattr(git_status, "_lock", None)
+  monkeypatch.setattr(git_status, "_cache", None)
+  create = asyncio.create_subprocess_exec
+
+  async def scenario():
+    children = []
+    started = asyncio.Event()
+
+    async def spawn(*args, **kwargs):
+      proc = await create(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
+      children.append(proc)
+      started.set()
+      return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(git_status, "REPO_DIR", str(tmp_path))
+    task = asyncio.create_task(git_status.get_git_status(force=True))
+    await started.wait()
+    await git_status.yield_status_to_update()
+    with repo_update.repo_lock():
+      assert len(children) == 1 and children[0].returncode is not None
+    assert (await task)["state"] == "busy"
+    assert git_status._cache is None
+
+  asyncio.run(asyncio.wait_for(scenario(), 5))

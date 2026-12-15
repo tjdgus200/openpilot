@@ -10,7 +10,7 @@ from openpilot.common.async_process import prepare_repo, run_locked_thread, run_
 from openpilot.common.repo_update import RepoBusyError, repo_lock
 from .git_config import prepare_git_pull
 from .git_state import read_auto_update_state, write_auto_update_event, write_git_pull_time
-from .git_status import REPO_DIR, clear_git_status_cache, get_git_status
+from .git_status import REPO_DIR, clear_git_status_cache, get_git_status, yield_status_to_update
 from .web_settings import read_web_settings
 
 # Device-side auto update. Runs inside carrot_server (always_run), so it works
@@ -225,6 +225,7 @@ async def _attempt_update(monitor) -> tuple[bool, bool, str]:
   if not behind or time.monotonic() - _last_pull_at < AUTO_UPDATE_COOLDOWN:
     return False, False, ""
   try:
+    await yield_status_to_update()
     with repo_lock():
       if not monitor.ready():
         return False, False, ""
