@@ -5,6 +5,11 @@ window.CarrotTranslations.register("zh", {
   nativeName: "中文",
   shortName: "ZH",
   strings: {
+    model_library_loading: "正在加载模型列表。",
+    model_library_unavailable: "暂时无法加载模型列表，将自动重试。",
+    model_library_empty: "没有可显示的模型，将自动重试。",
+    model_library_save_failed: "无法保存模型选择，请重试。",
+    model_library_internal_unavailable: "无法获取内部模型状态。",
     model_library_change: "更换模型",
     model_library_close: "关闭",
     model_library_pending_apply: "重启后应用",

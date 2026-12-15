@@ -5,6 +5,11 @@ window.CarrotTranslations.register("en", {
   nativeName: "English",
   shortName: "EN",
   strings: {
+    model_library_loading: "Checking the model list…",
+    model_library_unavailable: "The model list is temporarily unavailable. It will retry automatically.",
+    model_library_empty: "No models were returned. Retrying automatically.",
+    model_library_save_failed: "Could not save the model choice. Please try again.",
+    model_library_internal_unavailable: "Internal model status unavailable",
     model_library_change: "Change model",
     model_library_close: "Close",
     model_library_pending_apply: "Apply after restart",

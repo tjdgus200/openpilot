@@ -5,6 +5,11 @@ window.CarrotTranslations.register("ko", {
   nativeName: "한국어",
   shortName: "KO",
   strings: {
+    model_library_loading: "모델 목록을 불러오는 중입니다.",
+    model_library_unavailable: "모델 목록을 불러오지 못했습니다. 자동으로 다시 시도합니다.",
+    model_library_empty: "표시할 모델이 없습니다. 자동으로 다시 시도합니다.",
+    model_library_save_failed: "모델 선택을 저장하지 못했습니다. 다시 시도해 주세요.",
+    model_library_internal_unavailable: "내부 모델 상태를 확인할 수 없습니다.",
     model_library_change: "모델 변경",
     model_library_close: "닫기",
     model_library_pending_apply: "재부팅 후 적용",

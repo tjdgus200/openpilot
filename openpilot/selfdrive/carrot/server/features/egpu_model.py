@@ -99,9 +99,25 @@ def build_status_payload(params: Any | None = None) -> dict[str, Any]:
 
 
 async def api_status(_request: web.Request) -> web.Response:
-  from openpilot.selfdrive.modeld.model_library import status
-  return web.json_response({**build_status_payload(), 'jetlink': jetlink_diagnostics(),
-                            'library': await asyncio.to_thread(status)})
+  # Keep optional hardware diagnostics independent from the model picker.
+  # Only the catalog can authorize choices. Never synthesize a fallback list.
+  try:
+    payload = build_status_payload()
+  except Exception:
+    payload = {"ok": True, "available": False}
+    payload["egpu_error"] = "egpu_status_unavailable"
+  try:
+    payload["jetlink"] = jetlink_diagnostics()
+  except Exception:
+    payload["jetlink"] = None
+    payload["jetlink_error"] = "jetlink_diagnostics_unavailable"
+  try:
+    from openpilot.selfdrive.modeld.model_library import status
+    payload["library"] = await asyncio.to_thread(status)
+  except Exception:
+    payload["library"] = None
+    payload["library_error"] = "model_library_unavailable"
+  return web.json_response(payload)
 
 
 async def api_diagnostics(_request: web.Request) -> web.Response:

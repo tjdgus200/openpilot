@@ -142,8 +142,14 @@ function modelDisplayTitle(status, fallbackTitle = t("title")) {
 }
 
 function render(status = lastStatus) {
-  renderStatus(status);
-  renderLibrary(status?.library);
+  // Diagnostics are optional. A malformed host report must not hide valid choices.
+  try {
+    renderStatus(status);
+  } catch {
+    const card = document.getElementById("egpuModelCard");
+    if (card) card.hidden = true;
+  }
+  if (status?.library !== undefined) renderLibrary(status.library);
 }
 
 function renderStatus(status) {
@@ -238,11 +244,12 @@ function renderStatus(status) {
 
 async function refresh() {
   try {
-    render(await getJson("/api/egpu/model"));
+    const status = await getJson("/api/egpu/model");
+    render({ ...status, library: status?.library ?? null });
   } catch (_error) {
-    if (lastStatus?.jetlink) render({ ...lastStatus, jetlink: {
+    render({ available: false, library: null, jetlink: lastStatus?.jetlink ? {
       ...lastStatus.jetlink, severity: "unknown", addresses: [], temp_c: null, reason: "", fresh: false,
-    } });
+    } : null });
   } finally {
     window.clearTimeout(pollTimer);
     pollTimer = window.setTimeout(refresh, POLL_INTERVAL_MS);
@@ -278,7 +285,10 @@ function init() {
     button.dataset.bound = "1";
     button.addEventListener("click", requestCompileRestart);
   }
-  if (!pollTimer) refresh();
+  if (!pollTimer) {
+    renderLibrary(null, false, "loading");
+    refresh();
+  }
 }
 
 const CarrotEgpuModel = Object.freeze({ init, refresh, render });

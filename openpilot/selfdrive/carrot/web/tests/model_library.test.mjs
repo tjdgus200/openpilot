@@ -167,3 +167,39 @@ test('internal saving protects both choices from polls and sends only the intern
   assert.ok(choices.every(select => !select.disabled));
   assert.deepEqual(toasts, ['Saved. Reboot comma to apply.']);
 });
+
+test('missing, empty, and failed catalog responses keep the existing card and block stale selection until recovery', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { root, editor, elements } = setupDocument();
+  const dialog = elements.get('modelLibraryDialog');
+
+  renderLibrary(null, false, 'loading');
+  assert.equal(root.hidden, false);
+  assert.equal(root.children.length, 2);
+  assert.equal(root.querySelector('button').disabled, true);
+  assert.match(root.querySelector('p').textContent, /Checking the model list/);
+
+  renderLibrary({ models: [] });
+  assert.match(root.querySelector('p').textContent, /No models were returned/);
+  renderLibrary(data);
+  const button = root.querySelector('button');
+  const select = editor.querySelector('select');
+  button.events.click();
+  assert.equal(dialog.open, true);
+
+  renderLibrary(null, false, 'error');
+  assert.equal(dialog.open, false);
+  assert.equal(root.querySelector('button').disabled, true);
+  assert.equal(root.children.length, 2);
+  assert.match(root.querySelector('p').textContent, /temporarily unavailable/);
+  button.events.click();
+  assert.equal(dialog.open, false);
+
+  renderLibrary({ ...data, selected: 'n16' });
+  assert.equal(root.querySelector('button'), button);
+  assert.equal(button.disabled, false);
+  assert.equal(editor.querySelector('select').value, 'n16');
+  assert.equal(root.children.length, 2);
+  assert.notEqual(editor.querySelector('select'), select);
+});

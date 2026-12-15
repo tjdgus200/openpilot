@@ -10,6 +10,11 @@ const EN = {
   change: "Change model", close: "Close", pending_apply: "Apply after restart",
   current: "This boot", next: "Next boot", saved: "Saved. Reboot comma and Jetson to apply.",
   noo: "NOO supported", no_noo: "NOO not supported", shared: "N16 supports navigation inputs; Flip Flop, CTV3M, Light speed and Light speed v2 do not. Model changes take effect after reboot.",
+  internal_unavailable: "Internal model status unavailable",
+  loading: "Checking the model list…",
+  unavailable: "The model list is temporarily unavailable. It will retry automatically.",
+  empty: "No models were returned. Retrying automatically.",
+  save_failed: "Could not save the model choice. Please try again.",
 
 };
 function t(key) { return typeof getUIText === "function" ? getUIText(`model_library_${key}`, EN[key]) : EN[key]; }
@@ -28,46 +33,69 @@ function modelSelect(labelText, models, selected, optionText) {
   return { label, select };
 }
 
-export function renderLibrary(library, force = false) {
-  if (!library?.models) return;
+export function renderLibrary(library, force = false, availability = "auto") {
   const root = document.getElementById("externalModelLibrary");
   if (!root) return;
   root.hidden = false;
   const dialog = document.getElementById("modelLibraryDialog");
   const editor = document.getElementById("modelLibraryEditor");
-  // Keep the submitted choice stable until its response arrives.
-  if (editor.dataset.saving === "true") return;
-  const internal = library.internal_model;
-  const internalName = internal?.models.find(m => m.id === internal.effective)?.name || library.internal || "CD210";
-  const effective = library.models.find(m => m.id === library.effective);
-  const selected = library.models.find(m => m.id === library.selected);
-  const effectiveName = effective?.name || library.effective_name || library.effective;
-  if (!root.querySelector("button")) {
+  const hasModels = Array.isArray(library?.models) && library.models.length > 0;
+  let button = root.querySelector("button");
+  if (!button) {
     const summary = text("div", "");
     summary.className = "model-library__summary";
     summary.append(text("strong", ""), text("p", ""));
-    const button = text("button", "");
+    button = text("button", "");
     button.id = "btnChangeModel";
     button.type = "button";
     button.className = "btn";
     button.setAttribute("aria-haspopup", "dialog");
     button.setAttribute("aria-controls", "modelLibraryDialog");
-    button.addEventListener("click", () => dialog.showModal());
+    button.addEventListener("click", () => {
+      if (!button.disabled) dialog.showModal();
+    });
     root.append(summary, button);
     document.getElementById("btnCloseModelLibrary").addEventListener("click", () => dialog.close());
   }
+
+  // The externalModelLibrary section starts hidden in index.html. Keep its
+  // position visible during first load and transient catalog failures.
+  const availabilityState = availability === "auto"
+    ? (hasModels ? "ready" : (Array.isArray(library?.models) ? "empty" : "unavailable"))
+    : availability;
+  if (!hasModels) {
+    button.disabled = true;
+    button.textContent = t("change");
+    root.dataset.state = availabilityState;
+    root.querySelector("strong").textContent = t("models_title");
+    root.querySelector("p").textContent = availabilityState === "loading" ? t("loading")
+      : availabilityState === "empty" ? t("empty") : t("unavailable");
+    // A dialog opened from an earlier response must not retain a stale choice.
+    if (dialog.open) dialog.close();
+    delete editor.dataset.signature;
+    return;
+  }
+
+  // Keep the submitted choice stable until its response arrives.
+  if (editor.dataset.saving === "true") return;
+  button.disabled = false;
+  const internal = library.internal_model;
+  const internalName = internal?.models.find(m => m.id === internal.effective)?.name || library.internal || "CD210";
+  const effective = library.models.find(m => m.id === library.effective);
+  const selected = library.models.find(m => m.id === library.selected);
+  const effectiveName = effective?.name || library.effective_name || library.effective;
   root.querySelector("strong").textContent = selected?.name || library.selected;
   const card = document.getElementById("egpuModelCard");
   const internalSummary = internal
     ? `${t("internal_title")} · ${internalName}${internal.reboot_required ? ` · ${t("pending_apply")}` : ""}`
-    : t("internal");
+    : library.internal_error ? t("internal_unavailable") : t("internal");
   const state = card && !card.hidden ? document.getElementById("egpuModelState").textContent : internalSummary;
   const amount = card && !card.hidden ? document.getElementById("egpuModelAmount").textContent : "";
   root.querySelector("p").textContent = library.reboot_required
     ? `${t("pending_apply")} · ${t("current")} ${effectiveName} · ${state}`
     : [state, amount].filter(Boolean).join(" · ");
   root.dataset.state = card?.dataset.state || "";
-  root.querySelector("button").textContent = t("change");
+  button.textContent = t("change");
   document.getElementById("modelLibraryTitle").textContent = t(internal ? "models_title" : "title");
   document.getElementById("btnCloseModelLibrary").textContent = t("close");
   const signature = JSON.stringify([library.models, library.selected, library.effective,
@@ -80,7 +108,7 @@ export function renderLibrary(library, force = false) {
     model => `${model.name} · ${t(model.noo ? "noo" : "no_noo")}`);
   const effectiveNoo = effective?.noo ?? library.effective_noo;
   const children = [
-    internal ? text("h3", t("title")) : text("p", t("internal")),
+    internal ? text("h3", t("title")) : text("p", internalSummary),
     text("p", t("help")),
     text("p", `${t("current")} ${effectiveName} · ${t(effectiveNoo ? "noo" : "no_noo")}`),
     externalChoice.label,
@@ -110,8 +138,8 @@ export function renderLibrary(library, force = false) {
         const response = await postJson("/api/egpu/model/library", { action: choice.action, model: choice.select.value });
         nextLibrary = response.library;
         if (typeof showAppToast === "function") showAppToast(t(choice.saved));
-      } catch (error) {
-        if (typeof showAppToast === "function") showAppToast(error?.message || String(error), { tone: "error" });
+      } catch {
+        if (typeof showAppToast === "function") showAppToast(t("save_failed"), { tone: "error" });
       } finally {
         delete editor.dataset.saving;
         renderLibrary(nextLibrary, true);

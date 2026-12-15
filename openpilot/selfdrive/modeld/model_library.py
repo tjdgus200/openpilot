@@ -23,6 +23,9 @@ def delivery_lock():
 def protected_ids():
   protected = {C.effective_id(), C.preferences()['selected']}
   active = C.read_json(C.storage() / 'state.json').get('active') or {}
+  if not isinstance(active, dict):
+    # An unreadable active identity must never authorize cache cleanup.
+    return set(C.catalog())
   protected.update(key for key, entry in C.catalog().items() if 'egpu' in entry and entry['egpu']['sha256'] == active.get('sha256'))
   return protected
 
@@ -101,31 +104,49 @@ def cached_bytes(key):
   now = time.monotonic()
   stamp, size = _SIZES.get(key, (0, 0))
   if now - stamp > 30:
-    size = unique_bytes(paths(key))
+    try:
+      size = unique_bytes(paths(key))
+    except OSError:
+      # Inventory is supplementary; retry a failed scan on the next request.
+      return None
     _SIZES[key] = (now, size)
   return size
 
 
 @C.synchronized
 def status():
-  from openpilot.selfdrive.modeld.internal_model import status as internal_status
-
   prefs, protected = C.preferences(), protected_ids()
   host = C.read_json(C.storage() / 'jetson-library.json')
-  host_fresh = host.get('boot') == C.boot_id() and 0 <= time.monotonic() - host.get('updated', 0) < 30
+  updated = host.get('updated')
+  host_models = host.get('models')
+  host_fresh = (
+    host.get('boot') == C.boot_id()
+    and isinstance(updated, (int, float)) and not isinstance(updated, bool)
+    and 0 <= time.monotonic() - updated < 30
+    and isinstance(host_models, dict)
+  )
   queue = C.read_json(C.storage() / 'jetson-delete.json').get('models', [])
+  if not isinstance(queue, list):
+    queue = []
   rows = []
   for key, entry in C.available().items():
     sha = C.model_spec(key)['sha256']
     rows.append({'id': key, 'name': entry['name'], 'noo': C.noo(key),
                  'protected': key in protected, 'egpu_bytes': cached_bytes(key),
                  'download_bytes': entry['egpu']['size'] if 'egpu' in entry else C.model_spec(key)['nbytes'], 'jetson_sha256': sha,
-                 'jetson_bytes': host.get('models', {}).get(sha) if host_fresh else None,
+                 'jetson_bytes': host_models.get(sha) if host_fresh else None,
                  'delete_pending': key in queue})
-  result = {'models': rows, 'effective': C.effective_id(), 'selected': prefs['selected'],
-          'reboot_required': C.effective_id() != prefs['selected'], 'internal': 'CD210',
-          'effective_name': C.catalog()[C.effective_id()]['name'], 'effective_noo': C.noo(C.effective_id()),
+  effective = C.effective_id()
+  result = {'models': rows, 'effective': effective, 'selected': prefs['selected'],
+          'reboot_required': effective != prefs['selected'], 'internal': 'CD210',
+          'effective_name': C.catalog()[effective]['name'], 'effective_noo': C.noo(effective),
           'jetson_inventory_fresh': host_fresh}
-  if (internal := internal_status()) is not None:
+  try:
+    from openpilot.selfdrive.modeld.internal_model import status as internal_status
+    internal = internal_status()
+  except (ImportError, OSError, ValueError, TypeError):
+    result['internal_error'] = 'internal_status_unavailable'
+    internal = None
+  if internal is not None:
     result['internal_model'] = internal
   return result
