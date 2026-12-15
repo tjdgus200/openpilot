@@ -13,6 +13,8 @@ from opendbc.car.hyundai.carstate import (
   VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES, is_canfd_navi_camera_active,
 )
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
+from opendbc.car.hyundai.pv5_bsd_display import EarlyBsdDisplay, MIRROR_MSG
+from opendbc.car.hyundai.pv5_oem_navi import Pv5OemNavi
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.values import CAR, Buttons, HyundaiFlags
 
@@ -834,11 +836,16 @@ def test_pv5_canfd_navi_status_decodes_logged_bit_transition():
   assert not is_canfd_navi_camera_active(parser.vl[CANFD_NAVI_STATUS_MSG])
 
 
-def test_pv5_canfd_navi_messages_are_registered_on_their_logged_buses():
+@pytest.mark.parametrize('enable_bsm', [False, True])
+def test_pv5_canfd_navi_messages_are_registered_on_their_logged_buses(enable_bsm):
   cp = SimpleNamespace(carFingerprint=CAR.KIA_PV5, flags=HyundaiFlags.CANFD | HyundaiFlags.EV,
-                       extFlags=0, safetyConfigs=[None])
-  parsers = CarState.__new__(CarState).get_can_parsers_canfd(cp)
+                       extFlags=0, safetyConfigs=[None], notCar=False, enableBsm=enable_bsm)
+  state = CarState.__new__(CarState)
+  state.pv5_oem_navi = Pv5OemNavi()
+  state.pv5_bsd_display = EarlyBsdDisplay() if enable_bsm else None
+  parsers = state.get_can_parsers_canfd(cp)
 
+  assert (MIRROR_MSG in parsers[Bus.pt].vl) == enable_bsm
   assert CANFD_HDA_INFO_MSG in parsers[Bus.pt].vl
   assert CANFD_NAVI_PROFILE_MSG in parsers[Bus.pt].vl
   assert CANFD_NAVI_STATUS_MSG in parsers[Bus.alt].vl
