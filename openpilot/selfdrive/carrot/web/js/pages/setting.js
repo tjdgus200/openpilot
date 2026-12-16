@@ -1656,6 +1656,29 @@ function highlightSettingSearchText(text, query) {
   return carrotSettingsRuntime.search.highlight(text, query, { escape: escapeHtml });
 }
 
+function appendRelatedSettings(row, item) {
+  if (!Array.isArray(item.related)) return;
+  const links = document.createElement("div");
+  links.className = "setting-related";
+  for (const name of item.related) {
+    // The derived catalog is vehicle-filtered, so unavailable controls are omitted.
+    const target = findSettingItemByName(name);
+    if (!target || name === item.name || target.item.detail_parent || target.item.search_only) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = getSettingDetailTitle(target.item);
+    button.onclick = () => {
+      if (CURRENT_GROUP === SETTING_INLINE_SEARCH_GROUP) exitSettingInlineSearchSurface();
+      return selectSettingSearchEntry({
+        name,
+        group: target.group,
+      });
+    };
+    links.appendChild(button);
+  }
+  if (links.childElementCount) row.appendChild(links);
+}
+
 async function selectSettingSearchEntry(entry) {
   try {
     const detailParent = String(entry.detailParent || "");
@@ -2704,6 +2727,7 @@ async function renderItems(group, options = {}) {
 
     el.appendChild(top);
     el.appendChild(d);
+    appendRelatedSettings(el, p);
 
     const popularTopValues = Array.isArray(popularEntry?.top_values) ? popularEntry.top_values : [];
     let contextPanel = null;

@@ -348,3 +348,52 @@ test("geometry zero label shows vehicle default without a misleading percent suf
   assert.equal(context.formatSettingDisplayValue(p, 0), "0 · 차량 기본");
   assert.equal(context.formatSettingDisplayValue(p, 60), "60%");
 });
+
+test("related setting links navigate to visible controls and omit vehicle-filtered targets", async () => {
+  const calls = [];
+  const child = { name: "Pv5RoadLaneExposure", title: "차선 중심 측광", detail_parent: null };
+  const entries = {
+    Pv5RoadLaneExposure: { group: "Camera", item: child },
+    Unavailable: null,
+  };
+  const element = () => ({
+    children: [],
+    get childElementCount() { return this.children.length; },
+    appendChild(node) { this.children.push(node); },
+  });
+  const context = vm.createContext({
+    document: { createElement: element }, getUIText: () => "세부 설정", screenItems: { style: {} },
+    CURRENT_GROUP: "Camera", CURRENT_SETTING_DETAIL: null, SETTING_INLINE_SEARCH_GROUP: "Search",
+    findSettingItemByName: name => entries[name], getSettingDetailTitle: item => item.title,
+    closeSettingSearchPanel() {}, pendingSettingFocus: null,
+    selectSettingDetail: (group, parent) => calls.push(["details", group, parent]),
+    activateSettingGroup: group => calls.push(["group", group]),
+    focusSettingItem: name => calls.push(["focus", name]),
+  });
+  for (const name of ["appendRelatedSettings", "selectSettingSearchEntry"]) {
+    vm.runInContext(functionSource(settings, name), context);
+  }
+  const row = element();
+  context.appendRelatedSettings(row, { name: "Pv5RoadExposureAssist", related: ["Pv5RoadLaneExposure", "Unavailable"] });
+  assert.equal(row.children.length, 1);
+  assert.deepEqual(row.children[0].children.map(button => button.textContent), ["차선 중심 측광"]);
+  await row.children[0].children[0].onclick();
+  assert.deepEqual(calls, [["focus", "Pv5RoadLaneExposure"]]);
+});
+
+test("PV5 metering shortcuts link visible sibling settings in both directions", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const byName = new Map(catalog.params.map(p => [p.name, p]));
+  for (const lens of ["Road", "Wide"]) {
+    const assist = byName.get("Pv5" + lens + "ExposureAssist");
+    const lane = byName.get("Pv5" + lens + "LaneExposure");
+    const fov = byName.get("Pv5ModelFovExposure");
+    assert.deepEqual(assist.related, [fov.name, lane.name]);
+    assert.deepEqual(lane.related, [assist.name]);
+    assert.ok(fov.related.includes(assist.name));
+    for (const p of [fov, assist, lane]) {
+      assert.equal(p.group, "PV5");
+      assert.ok(!p.detail_parent && !p.search_only);
+    }
+  }
+});

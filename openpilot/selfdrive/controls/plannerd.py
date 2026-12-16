@@ -66,6 +66,9 @@ def main():
   model_frame = 0
   last_longitudinal_trigger_mono_ns = 0
   diagnostics = RuntimeDiagnostics('plannerd', cloudlog.event)
+  if diagnostics.enabled:
+    from openpilot.selfdrive.carrot.signal_model_shadow import for_diagnostics
+    signal_shadow = for_diagnostics(CP, cloudlog.event)
 
   while True:
     if diagnostics.enabled:
@@ -186,6 +189,9 @@ def main():
         timings['lateral_and_assistance_ms'] = (time.monotonic() - lateral_start) * 1000
 
     if diagnostics.enabled:
+      # Both plans and the driver-assistance message take priority over diagnostic work.
+      if signal_shadow is not None and run_longitudinal and sm.seen['modelV2']:
+        signal_shadow.record(planner_sm, carrot, longitudinal_planner.output_a_target, longitudinal_planner.output_should_stop)
       diagnostics.record(
         context={'planning_trigger': planning_trigger, 'model_frame_id': int(sm['modelV2'].frameId)},
         work_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
