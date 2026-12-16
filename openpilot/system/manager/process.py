@@ -286,6 +286,19 @@ def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params=None
   running = []
   for p in procs:
     if p.proc is not None and p.proc.exitcode is not None:
+      # Use the existing clean-interpreter restart exactly for the failed PV5
+      # worker owner. Never fork its replacement from a multithreaded manager
+      # with inherited library locks. All normal admission checks still apply.
+      if (p.name == 'modeld' and isinstance(p, PythonProcess) and p.proc.exitcode and not p.shutting_down
+          and started and p.enabled and p.name not in not_run and p.name not in only_if_running
+          and getattr(CP, 'brand', '') == 'hyundai' and getattr(CP, 'carFingerprint', '') == 'KIA_PV5'
+          and not getattr(CP, 'notCar', True)):
+        try:
+          from openpilot.selfdrive.modeld.internal_model import failed_crumbly_process
+          if failed_crumbly_process(p.proc.pid):
+            p.spawn_on_next_start()
+        except Exception:
+          cloudlog.error('Unable to check Crumbly restart marker')
       p.stop(block=False)
 
     retain = p.name in retain_running and p.proc is not None and not p.shutting_down

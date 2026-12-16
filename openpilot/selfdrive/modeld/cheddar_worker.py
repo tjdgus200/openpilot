@@ -1,4 +1,5 @@
 """Internal GPU owner using the exact Cheddar tinygrad, separate from DM/eGPU."""
+import gc
 import json
 import mmap
 import os
@@ -7,6 +8,11 @@ import sys
 import threading
 import time
 import traceback
+
+
+# One trailing byte in the existing mapping, outside every input and output.
+# Stage is the last entered host call, not proof that a GPU kernel is running.
+STAGES = ('idle', 'requested', 'input_upload', 'warp', 'model_call', 'output_read', 'publish', 'reply')
 
 
 def watch_parent(parent, shared_path):
@@ -41,7 +47,8 @@ def main():
   layout = {name: {'offset': value.ctypes.data - packed.ctypes.data, 'shape': list(value.shape), 'dtype': str(value.dtype)}
             for name, value in adapter.views.items()}
   input_bytes = packed.nbytes
-  total = input_bytes + adapter.count * 4
+  progress_offset = input_bytes + adapter.count * 4
+  total = progress_offset + 1
   with shared_path.open('r+b') as file:
     file.truncate(total)
     with mmap.mmap(file.fileno(), total) as shared:
@@ -53,7 +60,16 @@ def main():
       for _ in range(3):
         validate_compiled_output(adapter.run(), adapter.count)
       adapter.reset_state()
-      info = {'size': total, 'layout': layout, 'input_bytes': input_bytes, 'output_count': adapter.count,
+      # This exec'd interpreter does not inherit modeld's Python GC policy.
+      # Keep startup objects out of cyclic scans, but still reclaim new cycles.
+      gc.collect()
+      gc.freeze()
+
+      def mark(stage):
+        shared[progress_offset] = STAGES.index(stage)
+
+      adapter.progress = mark
+      info = {'size': total, 'progress_offset': progress_offset, 'layout': layout, 'input_bytes': input_bytes, 'output_count': adapter.count,
               'frame_size': adapter.frame_size, 'checkpoint': adapter.checkpoint,
               'output_slices': {name: [section.start, section.stop, section.step] for name, section in adapter.output_slices.items()},
               'affinity': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else [],
@@ -64,7 +80,9 @@ def main():
         if command == b'r':
           result = adapter.run()
           validate_compiled_output(result, adapter.count)
+          mark('publish')
           output[:] = result
+          mark('reply')
           if adapter.daylight_exponents is None:
             control.write(b'1,-,-\n')
           else:

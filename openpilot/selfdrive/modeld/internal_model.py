@@ -327,8 +327,16 @@ def starting():
 def record_loaded(loaded):
   boot = _boot()
   if boot.get('selected') in (VEGA, CRUMBLY):
+    if not loaded and boot['selected'] == CRUMBLY and boot.get('effective') == CRUMBLY:
+      boot['failed_crumbly_pid'] = os.getpid()
     boot.update(effective=boot['selected'] if loaded else CD210, state='ready' if loaded else 'fallback')
     atomic_json(BOOT_PATH, boot)
+
+
+def failed_crumbly_process(pid):
+  boot = _boot()
+  return (type(pid) is int and pid > 0 and boot.get('failed_crumbly_pid') == pid
+          and boot.get('selected') == CRUMBLY and boot.get('state') == 'fallback' and boot.get('effective') == CD210)
 
 
 if __name__ == '__main__':

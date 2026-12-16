@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from openpilot.selfdrive.modeld.cheddar_runtime import CHECKPOINT
+from openpilot.selfdrive.modeld.cheddar_worker import STAGES
 from openpilot.selfdrive.modeld.helpers import get_tg_input_devices
 from openpilot.selfdrive.modeld.output_validation import validate_compiled_output, validate_parsed_outputs
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -72,6 +73,10 @@ class CheddarModelState:
       self.views = {name: np.ndarray(spec['shape'], np.dtype(spec['dtype']), buffer=self.shared, offset=spec['offset'])
                     for name, spec in info['layout'].items()}
       self.output = np.ndarray((info['output_count'],), np.float32, buffer=self.shared, offset=info['input_bytes'])
+      self.progress_offset = info['input_bytes'] + self.output.nbytes
+      if info.get('progress_offset') != self.progress_offset or info['size'] != self.progress_offset + 1:
+        raise ValueError('invalid internal progress layout')
+      self.frame_count = 0
       self.frame_size = info['frame_size']
       self.input_shapes = {name: [self.frame_size] for name in self.vision_input_names}
       self.output_slices = {name: slice(*value) for name, value in info['output_slices'].items()}
@@ -80,12 +85,19 @@ class CheddarModelState:
       raise
 
   def _receive(self, timeout):
+    deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
       selector.register(self.process.stdout, selectors.EVENT_READ)
-      deadline, response = time.monotonic() + timeout, b''
+      response = b''
       while time.monotonic() < deadline:
         if selector.select(max(0, deadline - time.monotonic())):
+          # A sleeping reader can be scheduled after its deadline even when
+          # the descriptor is ready. Never publish that late result.
+          if time.monotonic() >= deadline:
+            break
           chunk = os.read(self.process.stdout.fileno(), 16384)
+          if time.monotonic() >= deadline:
+            break
           if not chunk:
             raise RuntimeError(f'internal model worker exited ({self.process.poll()})')
           response += chunk
@@ -99,8 +111,10 @@ class CheddarModelState:
     # Do not reuse an unhealthy worker or silently switch models mid-frame.
     # The manager restarts modeld on the bundled model with fresh history.
     from openpilot.selfdrive.modeld.internal_model import record_loaded
-    self.close()
-    record_loaded(False)
+    try:
+      record_loaded(False)
+    finally:
+      self.close()
 
   def reset(self):
     try:
@@ -124,8 +138,15 @@ class CheddarModelState:
         self.views[name][:] = inputs[name]
       self.views['tfm'][:] = transforms['img']
       self.views['big_tfm'][:] = transforms['big_img']
+      self.frame_count += 1
+      self.shared[self.progress_offset] = STAGES.index('requested')
       self.process.stdin.write(b'r')
-      response = self._receive(self.inference_timeout)
+      try:
+        response = self._receive(self.inference_timeout)
+      except TimeoutError as exc:
+        index = self.shared[self.progress_offset]
+        stage = STAGES[index] if index < len(STAGES) else 'unknown'
+        raise TimeoutError(f'internal model worker timed out (frame={self.frame_count}, stage={stage})') from exc
       fields = response.decode().strip().split(',')
       if len(fields) != 3 or fields[0] != '1':
         raise RuntimeError('invalid internal inference response')
