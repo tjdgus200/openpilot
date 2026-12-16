@@ -1,24 +1,16 @@
 {
-  "sha256": "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec",
-  "nbytes": 766040736,
+  "sha256": "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432",
+  "nbytes": 766137036,
   "frame_skip": 4,
-  "checkpoint": "b9facbcc-4d47-410e-b3ce-dfcbad12ba92/56320/1a421175-db71-4e3d-9d62-e2166421b02b/12864",
+  "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768",
   "input_shapes": {
-    "img": [
-      1,
-      12,
+    "new_img": [
+      2,
+      6,
       128,
       256
     ],
-    "big_img": [
-      1,
-      12,
-      128,
-      256
-    ],
-    "desire_pulse": [
-      1,
-      33,
+    "desire": [
       8
     ],
     "traffic_convention": [
@@ -29,17 +21,45 @@
       1,
       2
     ],
-    "features_buffer": [
+    "state_img_q": [
+      2,
+      5,
+      6,
+      128,
+      256
+    ],
+    "state_desire_q": [
+      132,
       1,
-      32,
-      32,
-      512
+      8
+    ],
+    "state_feat_q": [
+      128,
+      1,
+      16384
     ]
   },
   "output_shapes": {
     "outputs": [
       1,
       18452
+    ],
+    "next_state_img_q": [
+      2,
+      5,
+      6,
+      128,
+      256
+    ],
+    "next_state_desire_q": [
+      132,
+      1,
+      8
+    ],
+    "next_state_feat_q": [
+      128,
+      1,
+      16384
     ]
   },
   "output_slices": {
