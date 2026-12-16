@@ -766,6 +766,8 @@ struct RadarState @0x9a185389d6fdd05f {
   pv5RightLaneRadarOccupied @29 :Bool;
   pv5CutInCandidates @30 :List(Pv5CutInCandidate); # observational, independent of lead selection and warnings
 
+  pv5LeadAmbiguous @31 :Bool; # opt-in positive acceleration cap only, never a braking target
+
   struct Pv5CutInCandidate {
     radarTrackId @0 :UInt64;
     sourceMonoTime @1 :UInt64; # original per-slot CAN boot ns

@@ -484,6 +484,7 @@ class DPathRadarOutput:
   lead_cutin_risk: dict[str, Any] | None
   pv5_lane_radar_blocked: tuple[bool, bool] | None = None
   pv5_lane_radar_occupied: tuple[bool, bool] = (False, False)
+  pv5_lead_ambiguous: bool = False
 
 
 class RadarLeadDynamics:
@@ -539,9 +540,11 @@ class DPathRadarController:
     production_live_tracks: bool = False,
     pv5_refinements: bool = False,
     enable_vision_transition: bool = False,
+    check_lead_pair: bool = False,
   ) -> None:
     # Only the verified PV5 live/replay boundaries opt into these development-branch refinements.
     self.pv5_refinements = bool(pv5_refinements)
+    self.check_lead_pair = self.pv5_refinements and check_lead_pair
     self.enable_vision_transition = bool(enable_vision_transition)
     self.primary_matcher = VisionRadarMatcher(enable_fresh_stationary_shield=self.pv5_refinements,
                                             enable_close_xyv_handoff=self.pv5_refinements)
@@ -562,6 +565,7 @@ class DPathRadarController:
     self.primary_cut_out_predictor = RadarMotionPredictor(cut_out_only=True)
     self.trajectory_cutout = TrajectoryCutOutTracker()
     self.front_kinematic_associator = FrontRadarKinematicAssociator()
+    self._center_pair = None
     self.lead_two_tracker = DPathLeadTwoTracker()
     self.stationary_shadow_tracker = DPathStationaryShadowTracker()
     self.stopping_lane_corner_tracker = StoppingLaneCornerTracker()
@@ -1092,6 +1096,7 @@ class DPathRadarController:
       # frame-by-frame fallback to front radar.
       self.motion_sensor = "corner"
       self._reset_motion_pipeline()
+      self._center_pair = None
       self.lead_two_tracker.reset()
       self.stationary_shadow_tracker.reset()
       self.stopping_lane_corner_tracker.reset()
@@ -1209,6 +1214,7 @@ class DPathRadarController:
       self._forced_scc_previous = None
       self.primary_matcher.reset()
       self.scc_primary_fallback_matcher.reset()
+      self._center_pair = None
       self.lead_two_tracker.reset()
       self.stationary_shadow_tracker.reset()
       self.stationary_primary_handoff_tracker.reset()
@@ -1757,6 +1763,38 @@ class DPathRadarController:
       lead_one = self._lead_from_radar_point(
         scc_return.point, scc_return.d_path, scc_return.probability, scc_return.score,
       )
+    # Never replace or synthesize an MPC lead when two measured vehicles straddle
+    # the visual hypothesis. A short ambiguity signal can only inhibit acceleration.
+    sample_s = time_s - radar_to_model_time_s
+    previous_pair, self._center_pair = self._center_pair, None
+    ambiguous = False
+    if (self.check_lead_pair and abs(radar_to_model_time_s) <= 0.15 and self.enable_radar_tracks == 3 and lead_two is None
+        and primary_match is not None and scc_return is primary_match and forced_scc_body is None
+        and confirmation_vision is not None and not _lane_change_active(model)
+        and 2.0 < v_ego < 8.0 and abs(yaw_rate_rad_s) < 0.05
+        and vision is not None and vision.probability >= 0.95 and abs(vision.y_rel) < 0.5
+        and 0 < vision.y_std < 0.35 and math.isfinite(sample_s)):
+      near = primary_match.point
+      if (near.source == "frontRadar" and near.measured and 4 < near.d_rel < 18 and near.v_rel > 0.7
+          and 1.2 < abs(primary_match.d_path) < 1.8 and 1.2 < abs(near.y_rel) < 1.9
+          and abs(near.y_rel - vision.y_rel) > max(0.9, 3 * vision.y_std)
+          and abs(near.d_rel - vision.d_rel) < 4 and near.v_lead > vision.velocity + 0.5):
+        candidates = [(q, project_to_model_path(path, q.d_rel, q.y_rel).d_path) for q in points if
+                      q.source == "frontRadar" and q.measured and q.track_id != near.track_id
+                      and 2 < q.d_rel - near.d_rel < 10 and abs(q.y_rel) < 0.45
+                      and abs(q.y_rel - vision.y_rel) < 0.5 and abs(q.v_lead - vision.velocity) < 1.5
+                      and q.v_lead > 2 and -2 < q.v_rel < 0.5]
+        if len(candidates) == 1 and abs(candidates[0][1]) < 0.45:
+          q, _ = candidates[0]
+          key = (near.track_id, q.track_id)
+          since = sample_s
+          if previous_pair is not None:
+            prior, start, last, dist, speed = previous_pair
+            if (prior == key and 0 < sample_s - last <= 0.12
+                and abs(q.d_rel - dist - speed * (sample_s - last)) < 0.5 and abs(q.v_rel - speed) < 0.7):
+              since = start
+          self._center_pair = key, since, sample_s, q.d_rel, q.v_rel
+          ambiguous = 0.2 <= sample_s - since < 0.85
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
@@ -1774,4 +1812,5 @@ class DPathRadarController:
       lead_cutin_risk=lead_cutin_risk,
       pv5_lane_radar_blocked=pv5_lane_radar_blocked,
       pv5_lane_radar_occupied=pv5_lane_radar_occupied,
+      pv5_lead_ambiguous=ambiguous,
     )

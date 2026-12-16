@@ -773,3 +773,29 @@ def test_pv5_height_toggle_roundtrip(settings, monkeypatch):
     service.set_param_value(key, value, item)
     assert stored[key] is bool(value)
     assert service._read_param_value(native, key, None) is bool(value)
+
+
+def test_pv5_cutin_accel_hold_toggle_roundtrip(settings, monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.services import params as service
+
+  key = 'Pv5CutInAccelHold'
+  _, index, _ = group_index(settings)
+  item = index[key]
+  groups = build_menu_categories(settings, index)
+  assert [(c['id'], g['id']) for c in groups for g in c['groups']
+          for section in g['sections'] if key in section['items']] == [('PV5', 'PV5_ASSIST')]
+  assert (item['control'], item['default'], item['risk']) == ('toggle', 0, 'high')
+  assert '다음 주행 시작' in item['descr']
+  assert '자동 제동 기능은 아닙니다' in item['descr']
+  assert '{"Pv5CutInAccelHold", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding='utf-8')
+  stored = {}
+  native = SimpleNamespace(get_type=lambda name: 'BOOL', put_bool=stored.__setitem__,
+                           get_bool=lambda name: stored.get(name, False))
+  monkeypatch.setattr(service, 'Params', lambda: native)
+  monkeypatch.setattr(service, 'HAS_PARAMS', True)
+  monkeypatch.setattr(service, 'ParamKeyType', SimpleNamespace(BOOL='BOOL'))
+  for value in (1, 0, True, False):
+    service.set_param_value(key, value, item)
+    assert stored[key] is bool(value)
+    assert service._read_param_value(native, key, None) is bool(value)

@@ -666,7 +666,7 @@
           "ko": "주행 보조",
           "en": "Driving Assist",
           "zh": "驾驶辅助",
-          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -989,6 +989,24 @@
       "cgroup": "PV5",
       "ctitle": "同向转向引导",
       "cdescr": "仅用于PV5角度转向，默认关闭。满足条件且驾驶员朝模型目标角转动方向盘时，在当前方向盘角度附近提供轻微助力。引导功能独立于恢复模式设置，并遵守原有助力上限。",
+      "control": "toggle",
+      "risk": "high",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5CutInAccelHold",
+      "title": "끼어들기 가속 억제",
+      "descr": "기본은 꺼짐입니다. 켜면 다음 주행 시작부터 적용됩니다. 옆 차량이 진입하거나 저속에서 중앙 앞차와 옆 차량의 구분이 불확실할 때 양의 가속 요청만 줄입니다. 자동 제동 기능은 아닙니다.",
+      "egroup": "PV5",
+      "etitle": "Cut-In Acceleration Hold",
+      "edescr": "Off by default. Takes effect from the next drive start. Limits positive acceleration for an approaching cut-in or ambiguous low-speed lead. Does not request braking.",
+      "cgroup": "PV5",
+      "ctitle": "加塞加速抑制",
+      "cdescr": "默认关闭，从下一次行驶开始生效。车辆加塞或低速时前车识别不明确，仅限制正加速度，不会主动制动。",
       "control": "toggle",
       "risk": "high",
       "min": 0,

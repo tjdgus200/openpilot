@@ -26,7 +26,8 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
-from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
 from openpilot.selfdrive.controls.lib.pv5_collision_chime import CollisionChimeRequest
@@ -61,6 +62,7 @@ def lateral_control_allowed(selfdrive_active: bool, always_lateral: bool, lat_en
 class Controls:
   pv5_steering_resume = None
   pv5_scc_supported = False
+  pv5_accel_guard = None
   pv5_collision_chime = None
 
   def __init__(self) -> None:
@@ -73,6 +75,8 @@ class Controls:
     self.pv5_scc_supported = scc_decel_eligible(self.CP)
     if self.pv5_scc_supported and not self.CP.passive:
       self.pv5_collision_chime = CollisionChimeRequest()
+      if self.params.get_bool("Pv5CutInAccelHold"):
+        self.pv5_accel_guard = Pv5AccelerationGuard()
     self.pv5_ccnc_display = pv5_ccnc_supported(self.CP)
     self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
     self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
@@ -225,6 +229,13 @@ class Controls:
           and scc_decel_feedback_active(self.CP, output, self.sm.logMonoTime['carOutput'], time.monotonic_ns())):
         self.LoC.track_external_output(output.accel)
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'])
+    if self.pv5_accel_guard is not None:
+      limited = self.pv5_accel_guard.apply(
+        accel, self.sm, time.monotonic_ns(), CC.longActive and self.LoC.long_control_state == LongCtrlState.pid,
+      )
+      # Synchronize only the previous output. Keep the original feedforward and jerk diagnostics.
+      if 0.0 <= limited < accel and pid_accel_limits[0] <= limited and self.LoC.track_external_output(limited):
+        accel = limited
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)
     actuators.aTarget = float(aTarget)

@@ -223,6 +223,25 @@ test("PV5 steering guidance remains an independent default-off switch in Driving
   assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
 
+test("PV5 cut-in acceleration hold is a localized default-off Driving Assist toggle", async () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  const name = "Pv5CutInAccelHold";
+  const item = catalog.params.find((entry) => entry.name === name);
+  assert.ok(assist.params.includes(name));
+  assert.ok(item);
+  assert.equal(item.title, "끼어들기 가속 억제");
+  assert.match(item.descr, /다음 주행 시작/);
+  assert.match(item.descr, /자동 제동 기능은 아닙니다/);
+  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field].trim());
+  }
+  assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
+  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
+});
+
 test("stock ONNX lane settings replace the retired PV5 lane options", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
