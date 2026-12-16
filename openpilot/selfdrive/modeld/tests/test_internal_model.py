@@ -117,3 +117,81 @@ def test_compiled_file_with_same_size_but_wrong_hash_is_not_loaded(boot, monkeyp
   pkl.write_bytes(b'?' * pkl.stat().st_size)
   assert native.prepared_path() is None
   assert native.status()['state'] == 'fallback'
+
+
+def test_crumbly_is_pv5_only_cached_separately_and_deferred(boot, monkeypatch):
+  from openpilot.selfdrive.modeld import cheddar_runtime
+  events = []
+
+  def download(path, size, digest):
+    assert size == 69_699_272 and digest == cheddar_runtime.MODEL_SHA256
+    events.append('download')
+    path.write_bytes(b'graph')
+
+  def compile_model(onnx, pkl, *, crumbly):
+    assert crumbly and onnx.read_bytes() == b'graph'
+    events.append('compile')
+    pkl.write_bytes(b'checked')
+    return {'size': 7, 'sha256': hashlib.sha256(b'checked').hexdigest()}
+
+  monkeypatch.setattr(native, '_download', download)
+  monkeypatch.setattr(native, '_compile', compile_model)
+  native.prepare_boot()
+  assert {'id': native.CRUMBLY, 'name': 'Crumbly Cheddar'} in native.status()['models']
+  native.select(native.CRUMBLY)
+  assert native.status()['reboot_required'] and native.prepared_path() is None and not events
+  boot[0] = 'crumbly'
+  native.prepare_boot()
+  path = native.prepared_path()
+  assert path.parent.name == native.CRUMBLY and path.read_bytes() == b'checked'
+  assert native.starting() == native.CRUMBLY
+  assert native.status()['effective'] == native.CD210
+  native.record_loaded(True)
+  assert native.status()['effective'] == native.CRUMBLY
+  boot[0] = 'reuse'
+  native.prepare_boot()
+  assert events == ['download', 'compile']
+  assert native.prepared_path() == path
+  native.starting()
+  assert native.prepared_path() is None
+  assert native.status()['state'] == 'fallback'
+  native.select(native.CD210)
+  boot[0] = 'back'
+  native.prepare_boot()
+  assert native.status()['effective'] == native.CD210 and not native.status()['reboot_required']
+
+
+def test_crumbly_network_failure_does_not_use_vega_or_break_cd210(boot, monkeypatch):
+  mock_prepare(monkeypatch)
+  native.select(native.VEGA)
+  boot[0] = 'vega'
+  native.prepare_boot()
+  vega = native.prepared_path()
+  native.select(native.CRUMBLY)
+  boot[0] = 'offline'
+  def offline(*args):
+    raise OSError('offline')
+  monkeypatch.setattr(native, '_download', offline)
+  native.prepare_boot()
+  assert native.prepared_path() is None and vega.read_bytes() == b'built-locally'
+  assert native.status()['state'] == 'fallback' and native.status()['effective'] == native.CD210
+  assert native.status()['selected'] == native.CRUMBLY
+
+
+def test_crumbly_worker_fault_invalidates_this_boot(boot, monkeypatch):
+  from openpilot.selfdrive.modeld.cheddar_model import CheddarModelState
+  native.atomic_json(native.BOOT_PATH, dict(boot=boot[0], selected=native.CRUMBLY, effective=native.CRUMBLY, state='ready'))
+  closed = []
+  worker = CheddarModelState.__new__(CheddarModelState)
+  worker.close = lambda: closed.append(True)
+  from io import BytesIO
+  from types import SimpleNamespace
+  worker.process = SimpleNamespace(stdin=BytesIO())
+  def timeout(_deadline):
+    raise TimeoutError('no reset response')
+  worker._receive = timeout
+  with pytest.raises(TimeoutError):
+    worker.reset()
+  assert worker.process.stdin.getvalue() == b'z'
+  worker.process = None
+  assert closed and native.status()['state'] == 'fallback' and native.status()['effective'] == native.CD210

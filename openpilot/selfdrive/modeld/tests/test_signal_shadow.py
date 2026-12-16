@@ -93,7 +93,9 @@ def test_dead_worker_disables_observation():
 
 def test_modeld_keeps_original_artifact_and_output():
   source = (Path(__file__).parents[1] / 'modeld.py').read_text()
-  assert "load_oob(open_file_chunked(pkl_path or modeld_pkl_path(usbgpu)))" in source
+  assert "pkl_path = pkl_path or modeld_pkl_path(usbgpu)" in source
+  assert "else open_file_chunked(pkl_path)) as artifact:" in source
+  assert "jits = load_oob(artifact)" in source
   assert 'split_output' not in source
   assert 'shadow_tinygrad' not in source
   assert "self.npy['prev_feat'][:] = model_output[self.output_slices['hidden_state']]" in source
@@ -104,7 +106,8 @@ def test_modeld_keeps_original_artifact_and_output():
 def test_standby_preserves_internal_model_without_spawning_comparison(external_ready, external_requested):
   tree = ast.parse((Path(__file__).parents[1] / 'modeld.py').read_text())
   statement = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == 'small_model' for t in n.targets))
+                   and any(isinstance(t, ast.Name) and t.id == 'small_model' for t in n.targets)
+                   and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == 'ModelState')
   calls = []
   def model_state(*args, **kwargs):
     calls.append((args, kwargs))

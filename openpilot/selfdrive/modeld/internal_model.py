@@ -1,5 +1,6 @@
 """Boot-latched, optional PV5 native driving model."""
 import hashlib
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -8,7 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from openpilot.common.big_model_catalog import atomic_json, boot_id, read_json, synchronized
 from openpilot.system.manager.pv5_build_recovery import pv5_build_recovery_enabled
@@ -16,7 +18,11 @@ from openpilot.system.manager.pv5_build_recovery import pv5_build_recovery_enabl
 
 CD210 = 'cd210'
 VEGA = 'polaris-vega-2'
-MODELS = {CD210: 'CD210', VEGA: 'Polaris Vega 2'}
+CRUMBLY = 'crumbly-cheddar'
+MODELS = {CD210: 'CD210', VEGA: 'Polaris Vega 2', CRUMBLY: 'Crumbly Cheddar'}
+CRUMBLY_SIZE = 69_699_272
+# Use the pinned LFS object from commaai/openpilot 8892f177, never a mutable branch or a remote pickle.
+LFS_BATCH = 'https://huggingface.co/commaai/openpilot-lfs.git/info/lfs/objects/batch'
 ROOT = Path('/data/media/0/carrot/pv5-internal-model')
 BOOT_PATH = Path('/dev/shm/carrot-pv5-internal-model.json')
 CP_PATH = Path('/data/params/d/CarParamsPersistent')
@@ -109,28 +115,44 @@ def _verify(path, size, expected):
     return False
 
 
-def _download(path):
-  if _verify(path, ONNX_SIZE, ONNX_SHA256):
+def _crumbly_url(digest):
+  data = json.dumps({'operation': 'download', 'transfers': ['basic'],
+                     'objects': [{'oid': digest, 'size': CRUMBLY_SIZE}]}).encode()
+  mime = 'application/vnd.git-lfs+json'
+  request = Request(LFS_BATCH, data=data, headers={'Content-Type': mime, 'Accept': mime})
+  with urlopen(request, timeout=15) as response:
+    item, = json.loads(response.read(65536))['objects']
+  url = item['actions']['download']['href']
+  parts = urlsplit(url)
+  if (item['oid'] != digest or item['size'] != CRUMBLY_SIZE or parts.scheme != 'https' or
+      not (parts.hostname or '').endswith(('.hf.co', '.huggingface.co'))):
+    raise ValueError('Unexpected Crumbly Cheddar LFS response')
+  return url
+
+
+def _download(path, size=ONNX_SIZE, digest=ONNX_SHA256):
+  if _verify(path, size, digest):
     return
   deadline, count = time.monotonic() + 90, 0
   with tempfile.TemporaryDirectory(dir=ROOT) as directory:
     target = Path(directory) / path.name
-    with urlopen(ONNX_URL, timeout=15) as response, target.open('wb') as out:
+    url = ONNX_URL if digest == ONNX_SHA256 else _crumbly_url(digest)
+    with urlopen(url, timeout=15) as response, target.open('wb') as out:
       if not response.geturl().startswith('https://'):
         raise ValueError('Insecure native model redirect')
       while chunk := response.read(1 << 20):
         count += len(chunk)
-        if count > ONNX_SIZE or time.monotonic() > deadline:
+        if count > size or time.monotonic() > deadline:
           raise ValueError('Native model download limit exceeded')
         out.write(chunk)
       out.flush()
       os.fsync(out.fileno())
-    if not _verify(target, ONNX_SIZE, ONNX_SHA256):
+    if not _verify(target, size, digest):
       raise ValueError('Native model checksum or length mismatch')
     os.replace(target, path)
 
 
-def _compile(onnx, pkl):
+def _compile(onnx, pkl, *, crumbly=False):
   from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
   from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE
   from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -151,9 +173,11 @@ def _compile(onnx, pkl):
     # Same QCOM flags, warp dimensions and history cadence as the stock SCons target.
     env = dict(os.environ, DEV='QCOM', WARP_DEV='QCOM', IMAGE='1', FLOAT16='1', NOLOCALS='1',
                JIT_BATCH_SIZE='0', OPENPILOT_HACKS='1')
-    subprocess.run(['taskset', '-c', '7', sys.executable, str(Path(__file__).with_name('compile_modeld.py')),
-                    '--model-size', f'{model_w}x{model_h}', '--camera-resolutions', *cameras,
-                    '--onnx', str(source), '--output', str(output), '--frame-skip', str(frame_skip)],
+    compiler = 'cheddar_runtime.py' if crumbly else 'compile_modeld.py'
+    args = ['--camera-resolutions', *cameras, '--onnx', str(source), '--output', str(output)]
+    if not crumbly:
+      args.extend(['--model-size', f'{model_w}x{model_h}', '--frame-skip', str(frame_skip)])
+    subprocess.run(['taskset', '-c', '7', sys.executable, str(Path(__file__).with_name(compiler)), *args],
                    cwd=REPO, env=env, check=True, timeout=360)
     with output.open('r+b') as stream:
       sha = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -181,6 +205,25 @@ def _build_identity():
           'compiler': [hashlib.sha256(path.read_bytes()).hexdigest() for path in files]}
 
 
+def _prepare_crumbly():
+  from openpilot.selfdrive.modeld import cheddar_runtime as runtime
+
+  root = ROOT / CRUMBLY
+  root.mkdir(exist_ok=True)
+  pkl, onnx, manifest = root / 'model.pkl', root / 'model.onnx', root / 'compiled.json'
+  identity = _build_identity()
+  compiler = Path(__file__).parent
+  identity.update(source=runtime.MODEL_SHA256, runtime=runtime.ARCHIVE_SHA256,
+                  adapter=[hashlib.sha256((compiler / name).read_bytes()).hexdigest() for name in
+                           ('cheddar_runtime.py', 'cheddar_adapter.py', 'precompiled_artifact.py', 'generic_model_runtime.py')])
+  marker = read_json(manifest)
+  if marker.get('identity') != identity or not _verify(pkl, marker.get('size'), marker.get('sha256')):
+    _download(onnx, CRUMBLY_SIZE, runtime.MODEL_SHA256)
+    marker = {'identity': identity, **_compile(onnx, pkl, crumbly=True)}
+    atomic_json(manifest, marker)
+  return marker
+
+
 def prepare_boot():
   """Runs before manager in the existing launcher lock, including prebuilt installs."""
   if not available():
@@ -190,27 +233,33 @@ def prepare_boot():
     return
   try:
     ROOT.mkdir(parents=True, exist_ok=True)
-    identity = _build_identity()
-    pkl, onnx, manifest = ROOT / 'vega2-qcom.pkl', ROOT / 'vega2.onnx', ROOT / 'compiled.json'
-    marker = read_json(manifest)
-    if marker.get('identity') != identity or not _verify(pkl, marker.get('size'), marker.get('sha256')):
-      _download(onnx)
-      marker = {'identity': identity, **_compile(onnx, pkl)}
-      atomic_json(manifest, marker)
+    if state['selected'] == CRUMBLY:
+      marker = _prepare_crumbly()
+    else:
+      identity = _build_identity()
+      pkl, onnx, manifest = ROOT / 'vega2-qcom.pkl', ROOT / 'vega2.onnx', ROOT / 'compiled.json'
+      marker = read_json(manifest)
+      if marker.get('identity') != identity or not _verify(pkl, marker.get('size'), marker.get('sha256')):
+        _download(onnx)
+        marker = {'identity': identity, **_compile(onnx, pkl)}
+        atomic_json(manifest, marker)
     state.update(state='ready', size=marker['size'], sha256=marker['sha256'])
   except Exception as exc:
-    print(f'Polaris Vega 2 preparation failed ({type(exc).__name__}); using CD210', flush=True)
+    print(f'{MODELS[state["selected"]]} preparation failed ({type(exc).__name__}); using CD210', flush=True)
     state.update(state='fallback')
   atomic_json(BOOT_PATH, state)
 
 
 def prepared_path():
   boot = _boot()
-  path = ROOT / 'vega2-qcom.pkl'
-  if boot.get('selected') == VEGA and boot.get('state') == 'starting':
+  selected = boot.get('selected')
+  if selected not in (VEGA, CRUMBLY):
+    return None
+  path = ROOT / CRUMBLY / 'model.pkl' if selected == CRUMBLY else ROOT / 'vega2-qcom.pkl'
+  if boot.get('state') == 'starting':
     # The prior process exited without producing an initial valid result.
     record_loaded(False)
-  elif boot.get('selected') == VEGA and boot.get('state') == 'ready':
+  elif boot.get('state') == 'ready':
     if _verify(path, boot.get('size'), boot.get('sha256')):
       return path
     record_loaded(False)
@@ -219,16 +268,17 @@ def prepared_path():
 
 def starting():
   boot = _boot()
-  if boot.get('selected') != VEGA or boot.get('state') != 'ready':
+  if boot.get('selected') not in (VEGA, CRUMBLY) or boot.get('state') != 'ready':
     raise ValueError('Native alternative is not prepared for this boot')
   boot.update(state='starting', effective=CD210)
   atomic_json(BOOT_PATH, boot)
+  return boot['selected']
 
 
 def record_loaded(loaded):
   boot = _boot()
-  if boot.get('selected') == VEGA:
-    boot.update(effective=VEGA if loaded else CD210, state='ready' if loaded else 'fallback')
+  if boot.get('selected') in (VEGA, CRUMBLY):
+    boot.update(effective=boot['selected'] if loaded else CD210, state='ready' if loaded else 'fallback')
     atomic_json(BOOT_PATH, boot)
 
 

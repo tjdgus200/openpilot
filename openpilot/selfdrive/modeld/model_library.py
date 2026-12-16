@@ -102,8 +102,8 @@ _SIZES = {}
 
 def cached_bytes(key):
   now = time.monotonic()
-  stamp, size = _SIZES.get(key, (0, 0))
-  if now - stamp > 30:
+  stamp, size = _SIZES.get(key, (None, 0))
+  if stamp is None or now - stamp > 30:
     try:
       size = unique_bytes(paths(key))
     except OSError:

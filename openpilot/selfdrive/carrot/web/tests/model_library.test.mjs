@@ -108,7 +108,8 @@ test('status updates preserve the open dialog and focused selection across inven
 });
 
 const internalModel = {
-  models: [{ id: 'cd210', name: 'CD210' }, { id: 'polaris-vega-2', name: 'Polaris Vega 2' }],
+  models: [{ id: 'cd210', name: 'CD210' }, { id: 'polaris-vega-2', name: 'Polaris Vega 2' },
+           { id: 'crumbly-cheddar', name: 'Crumbly Cheddar' }],
   selected: 'cd210', effective: 'cd210', reboot_required: false, state: 'ready',
 };
 
@@ -120,7 +121,7 @@ test('PV5 distinguishes internal readiness and next-boot choice', t => {
   renderLibrary({ ...data, internal_model: internal });
   const choices = editor.children.filter(x => x.tag === 'label').map(label => label.children[0]);
   assert.deepEqual(choices.map(select => select.value), ['flip-flop', 'polaris-vega-2']);
-  assert.deepEqual(choices[1].children.map(option => option.textContent), ['CD210', 'Polaris Vega 2']);
+  assert.deepEqual(choices[1].children.map(option => option.textContent), ['CD210', 'Polaris Vega 2', 'Crumbly Cheddar']);
   assert.equal(elements.get('modelLibraryTitle').textContent, 'Driving models');
   const copy = editor.children.map(x => x.textContent);
   assert.ok(copy.includes('This boot CD210'));
@@ -135,7 +136,7 @@ test('PV5 distinguishes internal readiness and next-boot choice', t => {
   assert.equal(elements.get('modelLibraryTitle').textContent, 'External driving model');
 });
 
-test('internal saving protects both choices from polls and sends only the internal selection', async t => {
+for (const id of ['polaris-vega-2', 'crumbly-cheddar']) test(`save internal ${id} without changing external model`, async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
@@ -150,20 +151,20 @@ test('internal saving protects both choices from polls and sends only the intern
   const library = { ...data, internal_model: internalModel };
   renderLibrary(library);
   const [external, internal] = editor.children.filter(x => x.tag === 'label').map(label => label.children[0]);
-  internal.value = 'polaris-vega-2';
+  internal.value = id;
   const pending = internal.events.change();
   assert.ok(external.disabled && internal.disabled);
   renderLibrary({ ...library, selected: 'n16' });
   assert.equal(editor.querySelector('select'), external);
-  assert.equal(internal.value, 'polaris-vega-2');
+  assert.equal(internal.value, id);
   await external.events.change();
   assert.deepEqual(posted, [{
-    url: '/api/egpu/model/library', body: { action: 'select_internal', model: 'polaris-vega-2' },
+    url: '/api/egpu/model/library', body: { action: 'select_internal', model: id },
   }]);
-  respond({ library: { ...library, internal_model: { ...internalModel, selected: 'polaris-vega-2', reboot_required: true } } });
+  respond({ library: { ...library, internal_model: { ...internalModel, selected: id, reboot_required: true } } });
   await pending;
   const choices = editor.children.filter(x => x.tag === 'label').map(label => label.children[0]);
-  assert.deepEqual(choices.map(select => select.value), ['flip-flop', 'polaris-vega-2']);
+  assert.deepEqual(choices.map(select => select.value), ['flip-flop', id]);
   assert.ok(choices.every(select => !select.disabled));
   assert.deepEqual(toasts, ['Saved. Reboot comma to apply.']);
 });

@@ -242,7 +242,8 @@ def test_library_maintenance_runs_off_request_thread_and_stops(feature, monkeypa
   asyncio.run(run())
 
 
-def test_internal_selection_only_changes_the_next_pv5_boot(feature, monkeypatch, tmp_path):
+@pytest.mark.parametrize('choice', ['polaris-vega-2', 'crumbly-cheddar'])
+def test_internal_selection_only_changes_the_next_pv5_boot(feature, monkeypatch, tmp_path, choice):
   from openpilot.selfdrive.modeld import internal_model
 
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path / 'external'))
@@ -252,7 +253,7 @@ def test_internal_selection_only_changes_the_next_pv5_boot(feature, monkeypatch,
 
   class Request:
     async def json(self):
-      return {'action': 'select_internal', 'model': internal_model.VEGA}
+      return {'action': 'select_internal', 'model': choice}
 
   assert asyncio.run(feature.api_library(Request())).status == 409
   monkeypatch.setattr(internal_model, 'available', lambda: True)
@@ -261,7 +262,7 @@ def test_internal_selection_only_changes_the_next_pv5_boot(feature, monkeypatch,
   library = json.loads(response.body)['library']
   assert library['effective'] == library['selected'] == 'n16'
   assert library['internal_model']['effective'] == internal_model.CD210
-  assert library['internal_model']['selected'] == internal_model.VEGA
+  assert library['internal_model']['selected'] == choice
   assert library['internal_model']['reboot_required']
 
 
@@ -352,3 +353,12 @@ def test_model_picker_survives_optional_inventory_errors(feature, monkeypatch, t
   if fault == 'internal':
     assert 'internal_model' not in library and library['internal_error'] == 'internal_status_unavailable'
   assert not (tmp_path / 'selection.json').exists()
+
+
+def test_model_library_does_not_report_an_unscanned_cache_as_empty(monkeypatch):
+  from openpilot.selfdrive.modeld import model_library
+  monkeypatch.setattr(model_library, 'time', SimpleNamespace(monotonic=lambda: 5.0))
+  monkeypatch.setattr(model_library, '_SIZES', {})
+  monkeypatch.setattr(model_library, 'paths', lambda key: [key])
+  monkeypatch.setattr(model_library, 'unique_bytes', lambda paths: 77)
+  assert model_library.cached_bytes('n16') == 77

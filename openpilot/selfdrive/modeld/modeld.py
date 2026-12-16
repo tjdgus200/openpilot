@@ -388,6 +388,7 @@ def main(demo=False):
   # A standby model must not spawn a separate experimental ONNX observer that
   # receives no live samples. Keep standby inference/warmup and fallback intact;
   # optional comparison remains available when internal inference starts active.
+  internal_warmed = False
   small_model = None
   if not demo and not SIMULATION and os.path.isfile('/AGNOS'):
     from openpilot.selfdrive.modeld import internal_model
@@ -396,21 +397,28 @@ def main(demo=False):
         CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
       if internal_model.supported_car(CP):
         from openpilot.selfdrive.modeld.internal_model_warmup import warm_internal_model_from_camera
-        vega_model = None
+        alternate = None
         try:
-          internal_model.starting()
-          vega_model = VegaModelState(vipc_client_main.width, vipc_client_main.height, candidate)
-          warm_internal_model_from_camera(vega_model, vipc_client_main)
+          selected = internal_model.starting()
+          model_class = VegaModelState
+          if selected == internal_model.CRUMBLY:
+            from openpilot.selfdrive.modeld.cheddar_model import CheddarModelState
+            model_class = CheddarModelState
+          alternate = model_class(vipc_client_main.width, vipc_client_main.height, candidate)
+          warm_internal_model_from_camera(alternate, vipc_client_main)
           internal_model.record_loaded(True)
-          small_model = vega_model
+          small_model = alternate
+          internal_warmed = True
         except Exception:
-          del vega_model
+          if hasattr(alternate, 'close'):
+            alternate.close()
+          del alternate
           internal_model.record_loaded(False)
-          cloudlog.exception('Polaris Vega 2 load failed; using the bundled internal model')
+          cloudlog.exception('Internal alternative load failed; using the bundled internal model')
   if small_model is None and (model is None or USBGPU):
     small_model = ModelState(vipc_client_main.width, vipc_client_main.height, False,
                              enable_shadow=not usbgpu_model_loaded)
-  if usbgpu_model_loaded and not isinstance(small_model, VegaModelState):
+  if usbgpu_model_loaded and not internal_warmed:
     from openpilot.selfdrive.modeld.internal_model_warmup import warm_internal_model_from_camera
     warm_internal_model_from_camera(small_model, vipc_client_main)
   cloudlog.warning("model startup internal model: %.3fs, loaded=%s", time.monotonic() - phase_start, small_model is not None)
@@ -546,9 +554,12 @@ def main(demo=False):
     frame += 1
     if frame % ModelConstants.MODEL_RUN_FREQ == 1:
       crops = daylight75_crops(params, main_wide_camera, use_extra_client)
-      if small_model is not None:
-        small_model.internal_daylight.set_crops(crops)  # Keep fallback ready even while the external model is active.
-      if hasattr(model, 'update_daylight75'):
+      # Keep the internal fallback ready while an external model is active.
+      if hasattr(small_model, 'update_daylight75'):
+        small_model.update_daylight75(crops)
+      elif small_model is not None:
+        small_model.internal_daylight.set_crops(crops)
+      if model is not small_model and hasattr(model, 'update_daylight75'):
         model.update_daylight75(crops)
     if frame % 100 == 0:
       custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
