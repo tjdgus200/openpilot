@@ -25,7 +25,7 @@ def pv5_manifest(key='n16'):
   value['model'].update(sha256=spec['sha256'], size=spec['nbytes'])
   value['profile'] = 'test-' + key
   value['source_commit'] = {'n16': 'a', 'flip-flop': 'b', 'ctv3m': 'c', 'light-speed': 'd', 'light-speed-2': 'e',
-                            'fairy-tale-v1-1': 'f'}[key] * 40
+                            'fairy-tale-v1-1': 'f', 'springbok': '7'}[key] * 40
   return value
 
 
@@ -92,15 +92,15 @@ def test_model_choice_does_not_use_retired_or_arbitrary_paths(store):
       C.usb_release(key)
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
 def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, monkeypatch, key):
   assert key not in C.available()  # Require our matching PV5 package, not an official host.
   with pytest.raises(ValueError, match='not available'):
     C.select(key)
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
-  for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'):
+  for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'):
     (C.USB_DIRECTORY / ('pv5-usb-' + model + '.json')).write_text(json.dumps(pv5_manifest(model)))
-  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'}
   assert C.freeze_boot() == 'n16'
   C.select(key)
   assert C.freeze_boot() == C.effective_id() == 'n16'
@@ -112,7 +112,7 @@ def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, mon
   assert C.effective_id() == key
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
 @pytest.mark.parametrize('fault', ['model', 'source'])
 def test_pv5_model_rejects_other_models_package_and_duplicate_runtime_id(store, fault, key):
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
@@ -151,6 +151,16 @@ def test_only_reviewed_models_selectable(store, key):
   with pytest.raises(ValueError):
     C.select(key)
   assert not (store / 'selection.json').exists()
+
+
+def test_springbok_is_pv5_jetson_only_and_uses_its_own_spec():
+  entry = C.catalog()['springbok']
+  assert entry['display_name'] == 'Springbok (96459b27)'
+  assert entry['source_ref'] == 'commaai/openpilot@v1.0'
+  assert entry['jetson_spec'] == 'springbok.json'
+  assert C.model_spec('springbok')['sha256'] == '833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432'
+  assert entry['requires_pv5_usb'] is True and entry['pv5_only'] is True
+  assert 'egpu' not in entry and 'jetson_release' not in entry
 
 
 def test_official_inputs_and_retired_legacy_alias():
@@ -281,7 +291,7 @@ def test_catalog_releases_are_signed_and_match_exact_onnx_contracts():
   from update_host import validate_manifest, verify_signature
   for key, entry in C.catalog().items():
     if entry.get('requires_pv5_usb'):
-      assert key in ('ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8') and 'jetson_release' not in entry
+      assert key in ('ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok') and 'jetson_release' not in entry
       continue  # USB owner policy is separate; never fabricate an official signature.
     release = json.loads((C.DIRECTORY / entry['jetson_release']).read_text())
     validate_manifest(release)
@@ -405,7 +415,7 @@ def test_fairy_tale_v1_1_uses_its_exact_checkpoint_and_operational_contract():
   assert all(pin[field] == reference[field] for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'))
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
 def test_missing_pv5_pin_does_not_fall_back_to_another_models_signed_host(store, key):
   import os
   import subprocess
@@ -473,7 +483,7 @@ assert C.effective_id() == 'n16'
   subprocess.run([sys.executable, '-P', '-c', code], env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
 
 
-@pytest.mark.parametrize('key', ['n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1'])
+@pytest.mark.parametrize('key', ['n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
 def test_published_pv5_selection_uses_frozen_models_own_usb_release(store, key):
   import os
   import subprocess
@@ -482,14 +492,17 @@ import sys
 from pathlib import Path
 from openpilot.common import big_model_catalog as C
 key=sys.argv[1]
-assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8'}
+assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok'}
 C.select(key)
 assert C.freeze_boot() == key
 original=Path.is_file
 Path.is_file=lambda path: path.as_posix() == '/TICI' or original(path)
 from openpilot.common.jetson_model import read_spec,selected_release
 from openpilot.selfdrive.modeld.big_model import DEFAULT_MANIFEST_URL,fetch_manifest
-assert fetch_manifest(DEFAULT_MANIFEST_URL).sha256 == C.catalog()[key]['egpu']['sha256']
+if 'egpu' in C.catalog()[key]:
+  assert fetch_manifest(DEFAULT_MANIFEST_URL).sha256 == C.catalog()[key]['egpu']['sha256']
+else:
+  assert not DEFAULT_MANIFEST_URL
 release=selected_release(C.USB_PIN.with_name('host_release.json'),required=True)
 assert release == C.usb_release(key)
 assert release['model']['sha256'] == read_spec()['sha256'] == C.model_spec(key)['sha256']

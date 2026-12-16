@@ -1,0 +1,23 @@
+{
+  "format": 2,
+  "delivery": "usb",
+  "integrity": "sha256",
+  "profile": "jetson-pv5-springbok-20261216-efaf71-e0c6fb",
+  "source_commit": "efaf71196c030f5f711a05f3768732d7acbc07f4",
+  "runtime": {
+    "arch": "aarch64",
+    "l4t": "36.4.7",
+    "tensorrt": "10.3.0"
+  },
+  "storage_format": 1,
+  "bundle": {
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-springbok-20261216-efaf71-e0c6fb/host.tar.gz",
+    "size": 70595313,
+    "sha256": "e0c6fb476089fc8852c34f329cc516d8c76220f0aadd5c98b2e8196a1d401540"
+  },
+  "model": {
+    "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/a9684c71d33ab16a6ecb235be05543cce29fc985/96459b27-133d-440c-9c50-3eb0f95bcb58/32768/big_driving_supercombo.onnx",
+    "sha256": "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432",
+    "size": 766137036
+  }
+}

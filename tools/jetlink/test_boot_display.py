@@ -19,6 +19,7 @@ import boot_status
   ('6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21', 'Light speed'),
   ('909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8', 'Light speed v2'),
   ('be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7', 'Fairy Tale v1.1'),
+  ('833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432', 'Springbok'),
   ('404a18cf', '--'), (None, '--'), ({}, '--'),
 ])
 def test_boot_model_names_require_exact_known_sha(sha, label):

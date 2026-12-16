@@ -106,5 +106,13 @@
     "requires_pv5_usb": true,
     "source_ref": "bin9208/jetlink@af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32",
     "pv5_only": true
+  },
+  "springbok": {
+    "name": "Springbok",
+    "display_name": "Springbok (96459b27)",
+    "requires_pv5_usb": true,
+    "source_ref": "commaai/openpilot@v1.0",
+    "jetson_spec": "springbok.json",
+    "pv5_only": true
   }
 }

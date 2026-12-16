@@ -151,7 +151,7 @@ try:
   ui.set_display_preferences(language,True)
   for layout in (0,1):
    ui.set_panel_layout(layout)
-   coolant_heading='배터리 냉각수 온도' if language=='ko' else 'Battery coolant temp.'
+   coolant_heading='배터리 냉각수 온도 추정' if language=='ko' else 'Battery coolant temp. estimates'
    for maximum,minimum,outlet in ((36.,28.,7.),(0.,-10.,None),(30.,10.,7.),(9.,5.,7.),(34.,31.,7.),
                                   (4.,-10.,7.),(130.,-50.,127.),(None,28.,0.),(None,None,None)):
     metrics={'soc_percent':(77.,record['sent'])}
@@ -171,9 +171,9 @@ try:
     assert values[0][1][3]==battery_temperature_color(maximum)
     assert values[2][1][3]==battery_temperature_color(minimum)
     coolant=[(text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26)]
-    inlet_text=f'In {maximum:.0f}°C' if maximum is not None else 'In --°C'
-    outlet_text=f'Out {outlet:.0f}°C' if outlet is not None else 'Out --°C'
-    assert [entry[0] for entry in coolant]==['|',inlet_text,outlet_text]
+    channel_a_text=f'A {maximum:.0f}°C' if maximum is not None else 'A --°C'
+    channel_b_text=f'B {outlet:.0f}°C' if outlet is not None else 'B --°C'
+    assert [entry[0] for entry in coolant]==['|',channel_a_text,channel_b_text]
     assert coolant[1][1][3]==battery_temperature_color(maximum)
     assert coolant[2][1][3]==battery_temperature_color(outlet)
     assert all(entry[2].get('anchor')=='right' for entry in coolant[1:])
@@ -685,9 +685,12 @@ def main(argv=None):
   else:
     from jetlink.spec import ModelSpec
     from openpilot.cereal import log
-    from test_pv5_model_integration import center_scenario, publish_center
-    assist, _, _, model, car, now, correction = center_scenario(ModelSpec.from_dict(spec), .65)
-    controls = publish_center(assist, correction, 20.)
+    from test_pv5_model_integration import offset_scenario
+    # Exercise legacy status decoding without reviving the retired controller.
+    now = 106.
+    model = offset_scenario(ModelSpec.from_dict(spec), .65)
+    car = log.Event.new_message(carState={'canValid': True, 'gearShifter': 'drive', 'vEgo': 20.})
+    controls = log.Event.new_message(controlsState={'pv5LaneCenterStatus': 'correcting', 'pv5LaneCenterFraction': .5})
     controls.controlsState.lateralControlState.init('angleState')
     controls.controlsState.desiredCurvature = .002
     events = {'modelV2': model, 'carState': car, 'controlsState': controls,
