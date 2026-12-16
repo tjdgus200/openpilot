@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-rust-n16-kr-v8-20261215-10e829-fd1fe6",
-  "source_commit": "10e829226d99b3990e1892e36a9a8977f3146be8",
+  "profile": "jetson-pv5-trt103-n16-kr-v8-20261216-d084d5-d30d39",
+  "source_commit": "d084d59d08e9354ce56df6d6017e1a536b8dd74f",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-rust-n16-kr-v8-20261215-10e829-fd1fe6/host.tar.gz",
-    "sha256": "fd1fe6974952f94d1410ab7a9a8da1c770196059f42135ff2bb0d58858a92c6c",
-    "size": 70632340
+    "sha256": "d30d39a0cdb43ed457a0c4181fd7993d2539198da245f5847ff811acc444f33f",
+    "size": 70632642,
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trt103-n16-kr-v8-20261216-d084d5-d30d39/host.tar.gz"
   },
   "model": {
     "url": "https://raw.githubusercontent.com/bin9208/jetlink/af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32/JetlinkKit/Sources/JetlinkRegistry/Registry.swift",

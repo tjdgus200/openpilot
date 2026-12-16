@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-springbok-20261216-efaf71-e0c6fb",
-  "source_commit": "efaf71196c030f5f711a05f3768732d7acbc07f4",
+  "profile": "jetson-pv5-trt103-springbok-20261216-d8bec1-6bf5c1",
+  "source_commit": "d8bec1820fca9e54670a4a7d79f4aca91fb4622a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-springbok-20261216-efaf71-e0c6fb/host.tar.gz",
-    "size": 70595313,
-    "sha256": "e0c6fb476089fc8852c34f329cc516d8c76220f0aadd5c98b2e8196a1d401540"
+    "sha256": "6bf5c1bd53c83a42ec5039cea11e052d3532748735d1457eba2c1a2bd32f78a5",
+    "size": 70595599,
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trt103-springbok-20261216-d8bec1-6bf5c1/host.tar.gz"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/a9684c71d33ab16a6ecb235be05543cce29fc985/96459b27-133d-440c-9c50-3eb0f95bcb58/32768/big_driving_supercombo.onnx",

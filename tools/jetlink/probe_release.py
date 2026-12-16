@@ -40,7 +40,13 @@ def main():
   STEP = 73
   spec = read_spec(ROOT)
   STEP = 74
-  host = EngineHost(EngineCache(Path(sys.argv[1]), TrtBackend()))
+  backend = TrtBackend()
+  cache = EngineCache(Path(sys.argv[1]), backend)
+  pv5_jetson = (Path('/etc/nv_tegra_release').is_file() and
+                (ROOT / 'tools/pv5_radar_labels/runtime/notices/provenance.json').is_file())
+  if pv5_jetson and (backend.runtime_version != '10.3.0' or not backend.tag().endswith('.pv5r1')):
+    raise RuntimeError('Expected a PV5 TensorRT 10.3.0 rebuild on Jetson')
+  host = EngineHost(cache)
   try:
     host.request(Request(spec['sha256'], spec['nbytes'], spec['frame_skip']), None)
     deadline = time.monotonic() + 900
@@ -53,6 +59,10 @@ def main():
       time.sleep(.2)
     else:
       raise TimeoutError('Candidate engine preparation timed out')
+    if pv5_jetson:
+      meta = cache.entry(spec['sha256']).meta()
+      if meta.get('trt_version') != '10.3.0' or meta.get('backend') != 'trt':
+        raise ValueError('Unexpected TensorRT engine build metadata')
     STEP = 73
     loaded = host.loaded
     if loaded.spec.to_dict() != spec:
