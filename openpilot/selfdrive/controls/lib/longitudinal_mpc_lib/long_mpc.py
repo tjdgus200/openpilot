@@ -249,6 +249,7 @@ def gen_long_ocp():
 class LongitudinalMpc:
   def __init__(self, mode='acc', dt=DT_MDL):
     self.mode = mode
+    self.entry_preview = None
     self.dt = dt
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
 
@@ -268,6 +269,8 @@ class LongitudinalMpc:
 
 
   def reset(self):
+    if self.entry_preview is not None:
+      self.entry_preview.reset()
     self._cost_key = None
     self._cost_solver = None
     # self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
@@ -483,7 +486,7 @@ class LongitudinalMpc:
             radarstate.leadOne, v_ego, T_IDXS, t_follow, stop_distance,
           )
       x_obstacles = np.column_stack([lead_0_follow_obstacle, lead_1_obstacle, cruise_obstacle, x2])
-      # Only currently selected leadOne/leadTwo may constrain braking.
+      # Keep source attribution on the original obstacles, before optional PV5 preview.
       # Entry snapshots and lane-change credit guards never add obstacles.
       self.source = SOURCES[np.argmin(x_obstacles[0])]
 
@@ -601,6 +604,11 @@ class LongitudinalMpc:
       x_obstacles[0, :2], self.lead_gap_margins[0],
       (radarstate.leadOne.status, radarstate.leadTwo.status),
     )
+    if self.entry_preview is not None and self.entry_preview.entries and mode == 'acc' and not reset_state:
+      x_obstacles = self.entry_preview.constrain(
+        x_obstacles, T_IDXS, radarstate, v_ego,
+        get_safe_obstacle_distance(v_ego, t_follow, comfort_brake, stop_distance), get_stopped_equivalence_factor,
+      )
     self.yref[:,0] = braking_gap_reference(x_obstacles, self.lead_gap_margins, gap_v)
     self.yref[:,1] = x
     self.yref[:,2] = v

@@ -223,6 +223,24 @@ test("PV5 steering guidance remains an independent default-off switch in Driving
   assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
 
+test("PV5 cut-in MPC preview is a localized default-off Driving Assist toggle", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  const name = "Pv5CutInMpcPreview";
+  const item = catalog.params.find((entry) => entry.name === name);
+  assert.ok(assist.params.includes(name));
+  assert.ok(item);
+  assert.equal(item.title, "끼어들기 예측 감속 (실험)");
+  assert.match(item.descr, /플래너를 재시작한 뒤 적용/);
+  assert.match(item.descr, /불필요하거나 갑작스러운 제동/);
+  assert.match(item.edescr, /independently of Cut-In Acceleration Hold/);
+  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) assert.ok(item[field].trim());
+  assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
+  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
+});
+
 test("PV5 cut-in acceleration hold is a localized default-off Driving Assist toggle", async () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");

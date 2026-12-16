@@ -666,7 +666,7 @@
           "ko": "주행 보조",
           "en": "Driving Assist",
           "zh": "驾驶辅助",
-          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5CutInMpcPreview", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -1007,6 +1007,24 @@
       "cgroup": "PV5",
       "ctitle": "加塞加速抑制",
       "cdescr": "默认关闭，从下一次行驶开始生效。车辆加塞或低速时前车识别不明确，仅限制正加速度，不会主动制动。",
+      "control": "toggle",
+      "risk": "high",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5CutInMpcPreview",
+      "title": "끼어들기 예측 감속 (실험)",
+      "descr": "PV5 ACC에서만 적용됩니다. 레이더와 예상 주행 경로를 바탕으로 옆 차가 끼어들 때 앞차로 선정되기 전부터 감속을 계획합니다. 플래너를 재시작한 뒤 적용됩니다. 실험 기능으로 불필요하거나 갑작스러운 제동을 일으킬 수 있습니다. 끼어들기 가속 억제 설정과는 독립적으로 동작합니다.",
+      "egroup": "PV5",
+      "etitle": "Predictive Cut-In Deceleration (Experimental)",
+      "edescr": "PV5 ACC only. Uses measured radar and the expected path to gradually add a future cut-in constraint to MPC before normal lead selection. Applies after the planner restarts. This experimental feature may brake unnecessarily or abruptly. It operates independently of Cut-In Acceleration Hold.",
+      "cgroup": "PV5",
+      "ctitle": "加塞 MPC 预判（实验）",
+      "cdescr": "仅用于 PV5 ACC。使用实测雷达和预期路径，在常规前车选择前逐步向 MPC 添加未来加塞约束。重启规划器后生效。此实验功能可能导致不必要或突然的制动。它与加塞加速抑制设置相互独立。",
       "control": "toggle",
       "risk": "high",
       "min": 0,
