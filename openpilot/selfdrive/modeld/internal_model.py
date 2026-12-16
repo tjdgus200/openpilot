@@ -70,7 +70,7 @@ def status():
     return None
   boot, preference = _boot(), _preference()
   state = boot.get('state')
-  state = 'preparing' if state in ('preparing', 'starting') else 'fallback' if state == 'fallback' else 'ready'
+  state = 'preparing' if state in ('pending', 'preparing', 'starting') else 'fallback' if state == 'fallback' else 'ready'
   return {'models': [{'id': key, 'name': name} for key, name in MODELS.items()],
           'selected': preference, 'effective': _selected(boot.get('effective')),
           'reboot_required': preference != _selected(boot.get('selected')),
@@ -205,23 +205,66 @@ def _build_identity():
           'compiler': [hashlib.sha256(path.read_bytes()).hexdigest() for path in files]}
 
 
-def _prepare_crumbly():
+def _crumbly_identity():
   from openpilot.selfdrive.modeld import cheddar_runtime as runtime
 
-  root = ROOT / CRUMBLY
-  root.mkdir(exist_ok=True)
-  pkl, onnx, manifest = root / 'model.pkl', root / 'model.onnx', root / 'compiled.json'
   identity = _build_identity()
   compiler = Path(__file__).parent
   identity.update(source=runtime.MODEL_SHA256, runtime=runtime.ARCHIVE_SHA256,
                   adapter=[hashlib.sha256((compiler / name).read_bytes()).hexdigest() for name in
                            ('cheddar_runtime.py', 'cheddar_adapter.py', 'precompiled_artifact.py', 'generic_model_runtime.py')])
-  marker = read_json(manifest)
-  if marker.get('identity') != identity or not _verify(pkl, marker.get('size'), marker.get('sha256')):
+  return identity
+
+
+def _crumbly_cache(identity):
+  root = ROOT / CRUMBLY
+  marker = read_json(root / 'compiled.json')
+  if marker.get('identity') == identity and _verify(root / 'model.pkl', marker.get('size'), marker.get('sha256')):
+    return marker
+  return None
+
+
+def pending():
+  state = _boot()
+  return state.get('selected') == CRUMBLY and state.get('state') == 'pending'
+
+
+def prepare_pending():
+  """Offroad child. It can populate the cache but never select a running model."""
+  from openpilot.common.repo_update import repo_lock
+  from openpilot.selfdrive.modeld import cheddar_runtime as runtime
+
+  with repo_lock():
+    if not available() or not pending() or _preference() != CRUMBLY:
+      return False
+    identity = _crumbly_identity()
+    if identity != _boot().get('identity'):
+      return False
+    root = ROOT / CRUMBLY
+    root.mkdir(exist_ok=True)
+    onnx, pkl = root / 'model.onnx', root / 'model.pkl'
     _download(onnx, CRUMBLY_SIZE, runtime.MODEL_SHA256)
     marker = {'identity': identity, **_compile(onnx, pkl, crumbly=True)}
-    atomic_json(manifest, marker)
-  return marker
+    if identity != _crumbly_identity() or not pending() or _preference() != CRUMBLY:
+      return False
+    if not _verify(pkl, marker['size'], marker['sha256']):
+      return False
+    atomic_json(root / 'compiled.json', marker)
+    return True
+
+
+def finish_pending(success):
+  # Manager only reads small metadata. modeld verifies the actual file again before use.
+  state = _boot()
+  if state.get('selected') != CRUMBLY or state.get('state') != 'pending':
+    return
+  identity = state.pop('identity', None)
+  state.update(state='fallback', effective=CD210)
+  if success and identity and _preference() == CRUMBLY:
+    marker = read_json(ROOT / CRUMBLY / 'compiled.json')
+    if marker.get('identity') == identity and marker.get('size') and marker.get('sha256'):
+      state.update(state='ready', size=marker['size'], sha256=marker['sha256'])
+  atomic_json(BOOT_PATH, state)
 
 
 def prepare_boot():
@@ -234,7 +277,13 @@ def prepare_boot():
   try:
     ROOT.mkdir(parents=True, exist_ok=True)
     if state['selected'] == CRUMBLY:
-      marker = _prepare_crumbly()
+      # Never download or compile Crumbly on the launcher's UI startup path.
+      identity = _crumbly_identity()
+      marker = _crumbly_cache(identity)
+      if marker is None:
+        state.update(state='pending', identity=identity)
+        atomic_json(BOOT_PATH, state)
+        return
     else:
       identity = _build_identity()
       pkl, onnx, manifest = ROOT / 'vega2-qcom.pkl', ROOT / 'vega2.onnx', ROOT / 'compiled.json'
@@ -283,4 +332,7 @@ def record_loaded(loaded):
 
 
 if __name__ == '__main__':
+  if sys.argv[1:] == ['--prepare-pending']:
+    os.nice(10)
+    sys.exit(0 if prepare_pending() else 1)
   prepare_boot()

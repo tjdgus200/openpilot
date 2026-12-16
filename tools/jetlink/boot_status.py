@@ -13,6 +13,10 @@ STAGE = Path('/run/carrot-boot-stage.json')
 UNITS = ('carrot-protected-storage', 'carrot-image-setup', 'carrot-jetlink-usbc-host',
          'nv', 'nvpmodel', 'carrot-jetlink-performance', 'NetworkManager', 'ssh',
          'carrot-jetlink-wifi', 'carrot-jetlink', 'carrot-jetlink-xorg', 'carrot-jetlink-hud')
+FAILURE_STAGES = {'checking_usb', 'checking_files', 'downloading', 'transferring', 'verifying', 'installing'}
+FAILURE_REASONS = {'services_busy', 'probe_failed', 'probe_timeout', 'probe_killed', 'storage',
+                   'authentication', 'bundle', 'runtime', 'interrupted', 'rollback', 'activation', 'unknown'}
+PROBE_STEPS = {'import', 'model', 'engine', 'inference', 'output', 'hud', 'runtime', 'unknown'}
 
 
 def update_status(now):
@@ -23,7 +27,7 @@ def update_status(now):
   states = {'checking', 'checking_usb', 'transferring', 'downloading', 'verifying', 'installing',
             'waiting_internet', 'waiting_park', 'waiting_comma_reboot', 'ready', 'failed'}
   state = value.get('state')
-  if state not in states:
+  if not isinstance(state, str) or state not in states:
     return {}
   error = str(value.get('error') or '').lower()
   # Categories only: neither the diagnostic screen nor its status object
@@ -32,9 +36,22 @@ def update_status(now):
             'authentication' if any(x in error for x in ('signature', 'permission', 'auth')) else
             'storage' if any(x in error for x in ('space', 'storage')) else
             'network' if state == 'waiting_internet' else 'update_failed' if error else '')
+  failure_stage = value.get('failure_stage')
+  failure_reason = value.get('failure_reason')
+  probe_step = value.get('probe_step')
+  probe_exit = value.get('probe_exit')
   fraction = value.get('fraction')
   fraction = fraction if type(fraction) in (int, float) and math.isfinite(fraction) and 0 <= fraction <= 1 else None
-  return {'state': state, 'fraction': fraction, 'reason': reason}
+  result = {'state': state, 'fraction': fraction, 'reason': reason}
+  if state == 'failed' and isinstance(failure_stage, str) and failure_stage in FAILURE_STAGES:
+    result['failure_stage'] = failure_stage
+  if state == 'failed' and isinstance(failure_reason, str) and failure_reason in FAILURE_REASONS:
+    result['failure_reason'] = failure_reason
+  if state == 'failed' and isinstance(probe_step, str) and probe_step in PROBE_STEPS:
+    result['probe_step'] = probe_step
+  if state == 'failed' and type(probe_exit) is int and -127 <= probe_exit <= 255:
+    result['probe_exit'] = probe_exit
+  return result
 
 
 def read_json(path):

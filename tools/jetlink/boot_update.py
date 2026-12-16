@@ -74,13 +74,17 @@ class Gate:
     self.done = False
     self.error = ''
     self.failure_stage = None
+    self.failure = {}
     self.internal = None
 
-  def report(self, state, fraction=None, *, failure_stage=None):
+  def report(self, state, fraction=None, *, failure_stage=None, failure=None):
+    self.failure = failure or {}
+    if state != 'failed':
+      self.error = ''
     self.state, self.fraction, self.failure_stage = state, fraction, failure_stage
 
   def telemetry(self):
-    return {'state': self.state, 'fraction': self.fraction, 'error': self.error, 'failure_stage': self.failure_stage,
+    return {**self.failure, 'state': self.state, 'fraction': self.fraction, 'error': self.error, 'failure_stage': self.failure_stage,
             'permission': 'internal_model' if self.internal is not None else 'park_or_offroad'}
 
   def select(self, manifest):
@@ -132,11 +136,13 @@ class Gate:
       # swapping files so their next process imports the complete new release.
       subprocess.run(['systemctl', 'stop', 'carrot-jetlink', 'carrot-jetlink-hud'], check=True, timeout=45)
       if self.require_permission:
-        update.activate(allowed=self.allowed)
+        rejected = update.activate(allowed=self.allowed)
       else:
-        update.activate()
+        rejected = update.activate()
       if (update.ROOT / 'current/SOURCE_COMMIT').read_text().strip() != update.selected_commit(manifest):
-        raise RuntimeError('Candidate validation failed; previous release retained')
+        self.error = 'Candidate validation failed; previous release retained'
+        self.report('failed', failure_stage=stage, failure=rejected or {'failure_reason': 'rollback'})
+        return
       self.report('checking')
       self.error = ''
     except update.ActivationDeferred:
@@ -147,11 +153,11 @@ class Gate:
         self.report('waiting_internet')
         self.error = 'Download unavailable; retrying'
       else:
-        self.report('failed', failure_stage=stage)
         self.error = 'Jetson update operation interrupted'
+        self.report('failed', failure_stage=stage, failure={'failure_reason': 'interrupted'})
     except Exception as exc:
-      self.report('failed', failure_stage=stage)
-      self.error = str(exc)[:160]
+      self.error = 'Jetson update failed'
+      self.report('failed', failure_stage=stage, failure=update.failure_details(exc))
     finally:
       self.next_try = time.monotonic() + (1 if self.state == 'waiting_park' else 30)
 

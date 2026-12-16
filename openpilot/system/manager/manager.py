@@ -21,6 +21,7 @@ from openpilot.common.repo_update import release_boot_lock
 from openpilot.common.text_window import TextWindow
 from openpilot.system.hardware import HARDWARE
 from openpilot.system.manager.camera_config import configure_wide_camera
+from openpilot.system.manager.internal_model_prep import InternalModelPrep
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
 from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkTelemetry
@@ -297,7 +298,7 @@ def read_rss_kb(pid: int) -> int:
     pass
   return 0
 
-def manager_thread(update_status: UpdateStatus) -> None:
+def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
@@ -331,6 +332,9 @@ def manager_thread(update_status: UpdateStatus) -> None:
   write_onroad_params(False, params)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
 
+  # The UI is supervised before any optional Crumbly download or QCOM build.
+  if internal_prep is not None:
+    internal_prep.arm()
   print_timer = 0
 
   started_prev = False
@@ -345,6 +349,8 @@ def manager_thread(update_status: UpdateStatus) -> None:
     sm.update(100 if park_telemetry.watching or watch_park_view or view_admission.watching else 1000)
     now_ns = time.monotonic_ns()
     now = now_ns / 1e9
+    if internal_prep is not None and internal_prep.armed:
+      internal_prep.update(sm, now_ns, park_view_live or park_telemetry.active)
     supervise_due = sm.updated['deviceState'] or now - supervised_at >= 1.0
     park_view_allowed = False
     if supervise_park_view and (view_admission.watching or watch_park_view or supervise_due):
@@ -510,14 +516,16 @@ def main() -> None:
   # SystemExit on sigterm
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
 
+  internal_prep = InternalModelPrep()
   try:
-    manager_thread(update_status)
+    manager_thread(update_status, internal_prep)
   except Exception:
     traceback.print_exc()
     sentry.capture_exception()
     # The launcher only takes over with a recovery screen on a failed exit.
     raise
   finally:
+    internal_prep.close()
     manager_cleanup()
 
   params = Params()

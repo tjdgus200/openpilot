@@ -244,6 +244,37 @@ class ActivationDeferred(RuntimeError):
   """Keep the verified pending release until fresh Park permission returns."""
 
 
+def failure_details(error, *, probing=False):
+  """Allowlisted diagnostics only. Old probe releases can still return generic exit 1."""
+  if probing:
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+      return {'failure_reason': 'probe_timeout'}
+    if isinstance(error, subprocess.CalledProcessError):
+      code = error.returncode
+      steps = {71: 'import', 72: 'hud', 73: 'model', 74: 'engine', 75: 'inference', 76: 'output', 77: 'runtime'}
+      timed_out = 81 <= code <= 87
+      reason = 'probe_timeout' if timed_out else 'probe_killed' if code < 0 or code in (137, 143) else 'probe_failed'
+      result = {'failure_reason': reason, 'probe_step': steps.get(code - 10 if timed_out else code, 'unknown')}
+      if -127 <= code <= 255:
+        result['probe_exit'] = code
+      return result
+    return {'failure_reason': 'probe_failed'}
+  text = str(error).lower()
+  if isinstance(error, PermissionError) or any(word in text for word in ('signature', 'permission', 'authentication')):
+    reason = 'authentication'
+  elif any(word in text for word in ('space', 'storage', 'read-only file system', 'disk quota')):
+    reason = 'storage'
+  elif any(word in text for word in ('tensorrt', 'l4t', 'runtime mismatch', 'architecture')):
+    reason = 'runtime'
+  elif any(word in text for word in ('checksum', 'manifest', 'bundle', 'sha256', 'integrity')):
+    reason = 'bundle'
+  elif 'stopped inference' in text or isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+    reason = 'services_busy'
+  else:
+    reason = 'unknown'
+  return {'failure_reason': reason}
+
+
 def activate(allowed=None):
   pending = ROOT / 'updates/pending.json'
   transaction = ROOT / 'updates/transaction.json'
@@ -285,6 +316,7 @@ def activate(allowed=None):
   remembered = ROOT / 'cache/last-loaded.json'
   previous_model = remembered.read_bytes() if remembered.exists() else None
   saved = {'release': str(previous), 'last_loaded': previous_model.decode() if previous_model else None}
+  probing = False
   atomic_json(transaction, saved)
   os.sync()
   try:
@@ -292,10 +324,12 @@ def activate(allowed=None):
       raise ActivationDeferred('Fresh Park permission required')
     # No USB/control connection: load/build and execute synthetic tensors in a
     # separate process before the new sources are reachable by the vehicle.
+    probing = True
     if allowed is None:
       probe_release(release)
     else:
       probe_release(release, allowed=allowed)
+    probing = False
     if allowed is not None and not allowed():
       raise ActivationDeferred('Park permission expired during validation')
     link = ROOT / 'current.next'
@@ -339,7 +373,11 @@ def activate(allowed=None):
     os.sync()
     if deferred:
       raise
-    print('Candidate rejected; retaining previous release:', error, flush=True)
+    details = failure_details(error, probing=probing)
+    if details['failure_reason'] == 'unknown':
+      details['failure_reason'] = 'activation'
+    print('Candidate rejected; retaining previous release:', details['failure_reason'], flush=True)
+    return details
 
 
 def automatic_stage():

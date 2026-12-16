@@ -33,7 +33,7 @@ def lines(status):
   update = status.get('update', {})
   phase = update.get('state', 'waiting')
   phases = {'checking': '콤마 확인 대기', 'checking_usb': 'USB 패키지 확인', 'transferring': 'USB 전송 중',
-            'downloading': '다운로드 중', 'verifying': '설치 / 실행 검증 중', 'installing': '설치 / 실행 검증 중',
+            'downloading': '다운로드 중', 'verifying': '파일 무결성 검증 중', 'installing': '설치 적용 중',
             'waiting_internet': '인터넷 연결 대기', 'waiting_park': '내부 모델 / P단 승인 대기',
             'waiting_comma_reboot': '업데이트 완료 · 콤마 재부팅 대기',
             'ready': 'USB 승인 완료 · 모델 준비 대기',
@@ -58,7 +58,39 @@ def lines(status):
   reasons = {'validation_failed': '설치 / 실행 검사 실패 · 이전 버전 보존',
              'authentication': '업데이트 인증 확인 실패', 'storage': '저장 공간 / 보호 상태 확인 필요',
              'network': '다운로드 연결 대기', 'update_failed': '업데이트 오류 · 이전 버전 보존'}
-  detail = reasons.get(update.get('reason'), '') or ', '.join(failed[:3]) or stage.get('error', '')
+  failure_stages = {'checking_usb': 'USB 수신기 확인', 'checking_files': '준비 파일 검사',
+                    'downloading': '파일 다운로드', 'transferring': 'USB 전송',
+                    'verifying': '파일 검증', 'installing': '설치 적용'}
+  failure_reasons = {
+    'services_busy': '관련 서비스가 사용 중', 'probe_failed': '실행 검증 실패',
+    'probe_timeout': '실행 검증 시간 초과', 'probe_killed': '실행 검증이 종료됨',
+    'storage': '저장 공간 또는 보호 상태 문제', 'authentication': '업데이트 인증 실패',
+    'bundle': '업데이트 패키지 확인 실패', 'runtime': 'Jetson 런타임 호환성 실패',
+    'interrupted': '업데이트가 중단됨', 'rollback': '새 버전 적용 실패, 이전 버전 복구',
+    'activation': '새 버전 활성화 실패', 'unknown': '원인을 확인할 수 없음',
+  }
+  probe_steps = {'import': '모듈 불러오기', 'model': '모델 확인', 'engine': '엔진 준비',
+                 'inference': '추론 실행', 'output': '출력 확인', 'hud': 'HUD 시작 검사',
+                 'runtime': '런타임 확인', 'unknown': '검증 단계 미상'}
+  detail = ''
+  if update.get('state') == 'failed':
+    parts = []
+    failure_stage = failure_stages.get(update.get('failure_stage'))
+    failure_reason = failure_reasons.get(update.get('failure_reason'))
+    if failure_stage:
+      parts.append(failure_stage)
+    if failure_reason:
+      parts.append(failure_reason)
+    elif update.get('reason') in reasons:
+      parts.append(reasons[update['reason']])
+    probe_step = probe_steps.get(update.get('probe_step'))
+    if probe_step:
+      parts.append(probe_step)
+    probe_exit = update.get('probe_exit')
+    if type(probe_exit) is int and -127 <= probe_exit <= 255:
+      parts.append(f'종료 코드 {probe_exit}')
+    detail = ' · '.join(parts)
+  detail = detail or reasons.get(update.get('reason'), '') or ', '.join(failed[:3]) or stage.get('error', '')
   return title, rows, detail, error
 
 

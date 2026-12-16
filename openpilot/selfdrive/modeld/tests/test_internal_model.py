@@ -10,6 +10,8 @@ from openpilot.selfdrive.modeld import internal_model as native
 @pytest.fixture
 def boot(tmp_path, monkeypatch):
   identity = ['first-boot']
+  from openpilot.common import repo_update
+  monkeypatch.setattr(repo_update, 'LOCK_PATH', str(tmp_path / 'repo.lock'))
   monkeypatch.setattr(native, 'ROOT', tmp_path / 'cache')
   monkeypatch.setattr(big_model_catalog, 'storage', lambda: tmp_path / 'model-library-lock')
   monkeypatch.setattr(native, 'BOOT_PATH', tmp_path / 'boot.json')
@@ -142,6 +144,8 @@ def test_crumbly_is_pv5_only_cached_separately_and_deferred(boot, monkeypatch):
   assert native.status()['reboot_required'] and native.prepared_path() is None and not events
   boot[0] = 'crumbly'
   native.prepare_boot()
+  assert native.pending() and not events and native.prepared_path() is None
+  native.finish_pending(native.prepare_pending())
   path = native.prepared_path()
   assert path.parent.name == native.CRUMBLY and path.read_bytes() == b'checked'
   assert native.starting() == native.CRUMBLY
@@ -173,6 +177,10 @@ def test_crumbly_network_failure_does_not_use_vega_or_break_cd210(boot, monkeypa
     raise OSError('offline')
   monkeypatch.setattr(native, '_download', offline)
   native.prepare_boot()
+  assert native.pending()
+  with pytest.raises(OSError, match='offline'):
+    native.prepare_pending()
+  native.finish_pending(False)
   assert native.prepared_path() is None and vega.read_bytes() == b'built-locally'
   assert native.status()['state'] == 'fallback' and native.status()['effective'] == native.CD210
   assert native.status()['selected'] == native.CRUMBLY

@@ -114,6 +114,54 @@ def test_boot_update_status_freshness_and_private_error_filter(monkeypatch, stam
     assert 'private' not in json.dumps(value)
 
 
+def test_failed_update_details_are_allowlisted_and_displayed_without_raw_text(monkeypatch):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {
+      'updated': 100., 'state': 'failed', 'fraction': None,
+      'failure_stage': 'verifying', 'failure_reason': 'probe_timeout',
+      'probe_step': 'engine', 'probe_exit': -124,
+      'error': 'private path /token=secret'})
+  update = boot_status.update_status(100.1)
+  assert update == {'state': 'failed', 'fraction': None, 'reason': 'update_failed',
+                    'failure_stage': 'verifying', 'failure_reason': 'probe_timeout',
+                    'probe_step': 'engine', 'probe_exit': -124}
+  _, rows, detail, error = lines({'update': update})
+  assert error and rows[6][2] == '업데이트 실패 · 이전 버전 보존'
+  assert detail == '파일 검증 · 실행 검증 시간 초과 · 엔진 준비 · 종료 코드 -124'
+  assert 'secret' not in detail and 'private' not in detail
+
+
+@pytest.mark.parametrize(('state', 'expected'), [
+  ('verifying', '파일 무결성 검증 중'), ('installing', '설치 적용 중'),
+])
+def test_boot_update_verifying_and_installing_are_distinct(state, expected):
+  assert lines({'update': {'state': state}})[1][6][2] == expected
+
+
+def test_invalid_failure_fields_are_omitted_and_legacy_error_stays_sanitized(monkeypatch):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {
+      'updated': 100., 'state': 'failed', 'failure_stage': 'raw-secret-stage',
+      'failure_reason': 'raw-secret-reason', 'probe_step': 'raw-secret-step',
+      'probe_exit': True, 'error': 'authentication failed for private-key'})
+  update = boot_status.update_status(100.1)
+  assert update == {'state': 'failed', 'fraction': None, 'reason': 'authentication'}
+  _, _, detail, error = lines({'update': update})
+  assert error and detail == '업데이트 인증 확인 실패'
+  assert 'private' not in detail and 'secret' not in repr(update)
+
+
+@pytest.mark.parametrize(('reason', 'expected'), [
+  ('services_busy', '관련 서비스가 사용 중'), ('probe_failed', '실행 검증 실패'),
+  ('probe_killed', '실행 검증이 종료됨'), ('storage', '저장 공간 또는 보호 상태 문제'),
+  ('authentication', '업데이트 인증 실패'), ('bundle', '업데이트 패키지 확인 실패'),
+  ('runtime', 'Jetson 런타임 호환성 실패'), ('interrupted', '업데이트가 중단됨'),
+  ('rollback', '새 버전 적용 실패, 이전 버전 복구'), ('activation', '새 버전 활성화 실패'),
+  ('unknown', '원인을 확인할 수 없음'),
+])
+def test_failure_reason_codes_have_safe_korean_details(reason, expected):
+  _, _, detail, error = lines({'update': {'state': 'failed', 'failure_reason': reason}})
+  assert error and expected in detail
+
+
 def test_runtime_diagnostic_refreshes_on_release_change_once(tmp_path, monkeypatch):
   import install_updates as install
   current = tmp_path / 'current'
