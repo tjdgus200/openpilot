@@ -9,7 +9,7 @@ import time
 from hud_protocol import SnapshotBuilder, HEADER, PUBLISHER_RATE, RATE_MAGIC
 
 
-def main(path, nav_map=False, rate_control=False):
+def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_only=False):
   from openpilot.common.display_scheduling import DisplayScheduler
   from openpilot.common.params import Params
   ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
@@ -20,7 +20,7 @@ def main(path, nav_map=False, rate_control=False):
   signal.signal(signal.SIGTERM, stop)
   scheduler = DisplayScheduler(7, enabled=True)
   params = Params()
-  builder = SnapshotBuilder(nav_map=nav_map, rate_control=rate_control)
+  builder = SnapshotBuilder(nav_map=nav_map, rate_control=rate_control, offroad_park=offroad_park, parked_only=parked_only)
   next_warning = 0.
   try:
     while True:
@@ -46,4 +46,5 @@ def main(path, nav_map=False, rate_control=False):
 
 
 if __name__ == '__main__':
-  main(Path(sys.argv[1]), nav_map='--nav-map' in sys.argv[2:], rate_control='--rate-control' in sys.argv[2:])
+  main(Path(sys.argv[1]), nav_map='--nav-map' in sys.argv[2:], rate_control='--rate-control' in sys.argv[2:],
+       offroad_park='--offroad-park' in sys.argv[2:], parked_only='--parked-only' in sys.argv[2:])
