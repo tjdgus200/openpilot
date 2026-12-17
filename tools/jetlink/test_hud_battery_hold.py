@@ -123,3 +123,63 @@ def test_expiry_on_repeated_frame_must_not_be_replaced_by_the_cache():
   assert hold.update(panel(snap), snap, 71.).value('can_pack_power_kw') == 5.
   assert not hold.update(remote_panel(snap, 71.2), snap, 71.2).fields
   assert not hold.update(panel(packet(71.3)), packet(71.3), 71.3).fields
+
+
+def test_slow_can_soc_regen_and_complete_sweeps_hold_2p5s_from_original_sample():
+  hold = CanBatteryDisplayHold()
+  values = {
+    'can_soc_235_percent': (64., 80.),
+    'can_regen_limit_kw': (42.5, 80.),
+    'module_temps_c': ([18.] * 14 + [27.], 80.),
+    'max_temp_c': (27., 80.), 'min_temp_c': (18., 80.),
+    'cell_voltages_v': ([3.70] * 107 + [3.72], 80.), 'cell_delta_mv': (20., 80.),
+  }
+  # Samples are 0.2 s older than this receiver packet; leases start at sample time.
+  snap = packet(80.2, values)
+  for item in snap[1]['battery_hud']['fields'].values():
+    item['source'] = 'can'
+  shown = hold.update(panel(snap), snap, 80.2)
+  assert shown.value('can_soc_235_percent') == 64.
+  assert shown.value('can_regen_limit_kw') == 42.5
+  assert shown.value('cell_delta_mv') == 20.
+  assert shown.value('module_temps_c')[-1] == 27.
+  # Empty packets arrive at 10 Hz. A high packet rate must not shorten
+  # the hold, which starts at measurement time.
+  for i in range(1, 24):
+    snap = packet(80. + (2 + i) * .1)
+    shown = hold.update(panel(snap), snap, snap[0])
+    assert shown.value('can_soc_235_percent') == 64.
+    assert shown.value('can_regen_limit_kw') == 42.5
+    assert shown.value('cell_delta_mv') == 20.
+    assert shown.value('module_temps_c')[-1] == 27.
+    assert shown.can_module_temps_c is None and shown.can_cell_voltages_v is None
+    assert len(shown.value('cell_voltages_v')) == 108
+  snap = packet(82.51)
+  shown = hold.update(panel(snap), snap, snap[0])
+  assert shown.value('can_soc_235_percent') is None
+  assert shown.value('can_regen_limit_kw') is None
+  assert shown.value('cell_delta_mv') is None
+  assert shown.value('module_temps_c') is None
+
+
+def test_power_hold_is_half_second_from_original_sample_despite_live_10hz_stream():
+  hold = CanBatteryDisplayHold()
+  # The CAN sample predates its containing packet by 0.1 s.
+  snap = packet(90., {'can_pack_power_kw': (18., 89.9)})
+  assert hold.update(panel(snap), snap, 90.).value('can_pack_power_kw') == 18.
+  for i in range(1, 5):
+    snap = packet(90. + i * .1)
+    shown = hold.update(panel(snap), snap, snap[0])
+    assert shown.value('can_pack_power_kw') == 18.
+  snap = packet(90.41)
+  assert hold.update(panel(snap), snap, snap[0]).value('can_pack_power_kw') is None
+
+
+def test_present_expired_slow_soc_sample_clears_cache_immediately():
+  hold = CanBatteryDisplayHold()
+  snap = packet(100., {'can_soc_235_percent': (55., 100.)})
+  assert hold.update(panel(snap), snap, 100.).value('can_soc_235_percent') == 55.
+  expired = packet(100.1, {'can_soc_235_percent': (55., 100.)})
+  expired[1]['battery_hud']['can_estimates']['can_soc_235_percent']['age_s'] = .501
+  assert panel(expired).value('can_soc_235_percent') is None
+  assert hold.update(panel(expired), expired, 100.1).value('can_soc_235_percent') is None

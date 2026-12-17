@@ -13,7 +13,8 @@ from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
-from cluster_battery import (CAN_WIRE_KEY, PASSIVE_CAN_SCALARS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
+from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
+                             PASSIVE_CAN_SCALARS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
                              StationaryBatteryView, finite_number, format_pack_power_kw, remote_panel, valid_value)
 from cluster_config import (MAX_SPEED_KPH, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
@@ -40,7 +41,10 @@ LANE_DEPARTURE_AMBER = (255, 150, 30)
 
 
 CAN_DISPLAY_MISSES = 5
-CAN_DISPLAY_MAX_S = .6  # Five gaps at the slowest live rate (10 Hz), with one interval of margin.
+# A display grace period only for missing slow readings. Count from measurement, independent of HUD rate.
+CAN_SLOW_DISPLAY_MAX_S = 2.5
+CAN_SLOW_SCALARS = frozenset((*(name for name, _ in CAN_SOC_FIELDS), PV5_CAN_REGEN_LIMIT_FIELD,
+                              'coolant_inlet_c', COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD))
 
 
 class CanBatteryDisplayHold:
@@ -64,31 +68,43 @@ class CanBatteryDisplayHold:
     eligible = current.keys() & PASSIVE_CAN_SCALARS
     if panel.coolant_inlet_from_can:
       eligible.add('coolant_inlet_c')
+    if new_packet:
+      # Only fast readings have a packet budget. Slow readings expire by age alone.
+      for key in eligible:
+        value, age = current[key]
+        self.saved[key] = (value, now - age, None if key in CAN_SLOW_SCALARS else 0)
+
     for group, source in zip(self.SWEEPS, (panel.can_cell_voltages_v, panel.can_module_temps_c), strict=True):
       if source is not None and all(key in current for key in group):
+        if new_packet:
+          # Expire the entire sweep together, including its derived extrema.
+          oldest = now - max(current[key][1] for key in group)
+          for key in group:
+            self.saved[key] = (current[key][0], oldest, None)
         eligible.update(group)
       elif any(key in fields for key in group):
         for key in group:
           self.saved.pop(key, None)
 
-    if new_packet:
-      for key in eligible:
-        value, age = current[key]
-        self.saved[key] = (value, now - age, received, 0)
     held = []
     for key in tuple(self.saved):
       if key in eligible:
         continue
-      value, sampled, last_good, misses = self.saved[key]
-      misses += int(new_packet)
+      value, sampled, misses = self.saved[key]
+      age = now - sampled
+      if misses is None:
+        expired = not 0 <= age <= CAN_SLOW_DISPLAY_MAX_S
+      else:
+        misses += int(new_packet)
+        expired = misses > CAN_DISPLAY_MISSES or not 0 <= age <= CAN_MAX_AGE_S
       bucket = wire.get(CAN_WIRE_KEY.get(key, 'fields'))
       # Reject explicit invalid/expired samples immediately, even on a redraw.
-      if (isinstance(bucket, dict) and key in bucket) or misses > CAN_DISPLAY_MISSES or now - last_good > CAN_DISPLAY_MAX_S:
+      if (isinstance(bucket, dict) and key in bucket) or expired:
         del self.saved[key]
         continue
-      if new_packet:
-        self.saved[key] = (value, sampled, last_good, misses)
-      held.append((key, value, now - sampled))
+      if new_packet and misses is not None:
+        self.saved[key] = (value, sampled, misses)
+      held.append((key, value, age))
     if not held:
       return panel
     # Only display fields. Never synthesize a sample timestamp or a charging observation.
@@ -487,7 +503,7 @@ class HealthRenderer(ClusterUiRenderer):
       self._can_session = None
       return battery
     session = (self.screen_mode, parked, getattr(state, 'trip_start_ns', None))
-    if (getattr(self, '_can_session', None) != session or received < self._can_received
+    if (getattr(self, '_can_session', None) != session or not 0 <= received - self._can_received < .5
         or sent < self._can_sent or now < self._can_now):
       self._can_session = session
       self._can_battery = CanBatteryDisplayHold()
