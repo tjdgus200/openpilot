@@ -222,6 +222,8 @@ const int HYUNDAI_PARAM_CANFD_HDA2_ALT_STEERING = 128;
 bool hyundai_canfd_alt_buttons = false;
 bool hyundai_canfd_hda2_alt_steering = false;
 bool hyundai_canfd_buffered_fwd = false;
+bool hyundai_canfd_pv5_scc_queue_3 = false;
+const int HYUNDAI_PARAM_CANFD_PV5_SCC_QUEUE_3 = 32768;
 const int HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX = 2048;
 bool hyundai_canfd_cluster_rx_forwarding = false;
 
@@ -445,7 +447,9 @@ static void canfd_bfwd_push(CanfdBufferedFwd* st, const CANPacket_t* pkt) {
   st->last_push_us = now;
 
   // Keep the newest host commands when a burst fills the queue.
-  if (st->count >= CANFD_BFWD_MAX_QUEUE) {
+  // Keep the physical ring and both indices at six slots. Only the eviction threshold changes.
+  const uint8_t queue_limit = (hyundai_canfd_pv5_scc_queue_3 && (st->addr == 0x1A0) && (st->dst_bus == 0)) ? 3U : CANFD_BFWD_MAX_QUEUE;
+  if (st->count >= queue_limit) {
     st->head = (st->head + 1U) % CANFD_BFWD_MAX_QUEUE;
     st->count--;
     st->overflow_count++;
@@ -847,6 +851,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
   hyundai_canfd_hda2_alt_steering = GET_FLAG(param, HYUNDAI_PARAM_CANFD_HDA2_ALT_STEERING);
   hyundai_canfd_buffered_fwd = hyundai_camera_scc;
+  hyundai_canfd_pv5_scc_queue_3 = hyundai_camera_scc && hyundai_longitudinal && GET_FLAG(param, HYUNDAI_PARAM_CANFD_PV5_SCC_QUEUE_3);
+
   // Optional legacy host-TX path for cluster displays only; control FIFOs stay RX-paced.
   hyundai_canfd_cluster_rx_forwarding = hyundai_camera_scc && !GET_FLAG(param, HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX);
 

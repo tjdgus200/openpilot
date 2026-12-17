@@ -78,3 +78,36 @@ def test_direct_tx_setting_defaults_and_safety_bit():
   assert HyundaiSafetyFlags.CANFD_CLUSTER_DIRECT_TX == 2048
   header = (root / "opendbc_repo/opendbc/safety/safety/safety_hyundai_canfd.h").read_bytes()
   assert b"HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX = 2048;" in header
+
+
+@pytest.mark.parametrize("camera_scc", [0, 1, 2, 3])
+@pytest.mark.parametrize("candidate", [c for c in CANFD_CAR if c in interfaces_module.get_torque_params()])
+def test_pv5_scc_queue_selection(configuration, candidate, camera_scc):
+  values, make = configuration
+  values["HyundaiCameraSCC"] = camera_scc
+  cp = make(candidate)
+  flag = HyundaiSafetyFlags.CANFD_PV5_SCC_QUEUE_3
+  assert flag == 32768
+  enabled = candidate == CAR.KIA_PV5 and camera_scc in (1, 2)
+  assert bool(cp.safetyConfigs[-1].safetyParam & flag) == enabled
+  if enabled:
+    assert cp.openpilotLongitudinalControl and cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CAMERA_SCC
+    assert cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.LONG
+    assert not cp.notCar
+
+
+def test_virtual_pv5_keeps_legacy_queue(configuration, monkeypatch):
+  values, make = configuration
+  values["HyundaiCameraSCC"] = 1
+  base = interfaces_module.CarInterfaceBase
+  original = base.get_std_params
+
+  def virtual_params(candidate):
+    cp = original(candidate)
+    cp.notCar = True
+    return cp
+
+  monkeypatch.setattr(base, "get_std_params", staticmethod(virtual_params))
+  cp = make(CAR.KIA_PV5)
+  assert cp.notCar and cp.openpilotLongitudinalControl
+  assert not cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_PV5_SCC_QUEUE_3

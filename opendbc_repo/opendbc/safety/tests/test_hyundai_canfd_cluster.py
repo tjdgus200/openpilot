@@ -305,3 +305,70 @@ def test_direct_cluster_setting_preserves_control_fifo_and_reuse(native, address
       results.append(hooks.rx(address, stock, 110000 + index * 10000, bus=2 - bus))
     return results
   assert run(157) == run(157 | DIRECT_TX)
+
+
+PV5_SCC_QUEUE_3 = 32768
+PV5_LEGACY_PARAM = 45
+CONTROL_QUEUE_CASES = [(0x1A0, 0, 32), (0x12A, 0, 16), (0x0CB, 0, 24),
+                       (0x0EA, 2, 24), (0x1AA, 2, 16), (0x175, 2, 24)]
+
+
+def control_queue_message(address, size, counter, marker):
+  data = bytearray(size)
+  data[3] = marker
+  data[2] = counter
+  if address == 0x1A0:  # zero acceleration in both offset-encoded fields
+    data[16:19] = bytes([0xFF, 0xF3, 0x3F])
+  elif address == 0x12A:
+    data[6] = 8  # zero torque, no request
+  return checksum(address, data)
+
+
+@pytest.mark.parametrize("address,bus,size", CONTROL_QUEUE_CASES)
+def test_pv5_queue_depth_flag_limits_only_selected_control_fifo(native, address, bus, size):
+  def run(param):
+    hooks = Hooks(native, param)
+    # Each run starts with a fresh safety initialization. Seven pushes exercise
+    # both the legacy six-frame capacity and the PV5 three-frame capacity.
+    for index in range(7):
+      frame = control_queue_message(address, size, index, 41 + index)
+      assert hooks.tx(address, frame, 100_000 + index * 10_000, bus=bus) == 3
+
+    outputs = []
+    for index in range(8):  # drain queue, then observe both bounded last-frame reuses
+      stock = control_queue_message(address, size, 100 + index, 90)
+      result, forwarded = hooks.rx(address, stock, 200_000 + index * 10_000, bus=2 - bus)
+      assert result == bus
+      assert forwarded[2] == 100 + index
+      assert forwarded == checksum(address, forwarded)
+      outputs.append(forwarded[3])
+    return outputs
+
+  legacy = run(PV5_LEGACY_PARAM)
+  opted_in = run(PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3)
+  # Seven host frames leave six newest entries in legacy mode and three newest
+  # entries under the opt-in. Once drained, the same two reuse slots apply.
+  assert legacy == [42, 43, 44, 45, 46, 47, 47, 47]
+  if address == 0x1A0:
+    assert run((PV5_LEGACY_PARAM & ~4) | PV5_SCC_QUEUE_3) == legacy  # no longitudinal control
+  assert run(PV5_LEGACY_PARAM | 1024) == legacy  # parked diagnostic bit
+  expected = [45, 46, 47, 47, 47, 90, 90, 90] if address == 0x1A0 else legacy
+  assert opted_in == expected
+  assert run(PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3 | DIRECT_TX) == expected
+
+
+@pytest.mark.parametrize("address,bus,size", CONTROL_QUEUE_CASES)
+def test_pv5_control_queues_still_wait_for_two_and_reset(native, address, bus, size):
+  hooks = Hooks(native, PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3)
+  stock = control_queue_message(address, size, 100, 90)
+  first = control_queue_message(address, size, 1, 51)
+  assert hooks.tx(address, first, 100_000, bus=bus) == 3
+  assert hooks.rx(address, stock, 110_000, bus=2 - bus) == (bus, stock)
+
+  second = control_queue_message(address, size, 2, 52)
+  assert hooks.tx(address, second, 120_000, bus=bus) == 3
+  assert hooks.rx(address, stock, 130_000, bus=2 - bus)[1][3] == 51
+
+  # Reinitializing with the legacy parameter must clear queued and reused data.
+  Hooks(native, PV5_LEGACY_PARAM)
+  assert hooks.rx(address, stock, 140_000, bus=2 - bus) == (bus, stock)

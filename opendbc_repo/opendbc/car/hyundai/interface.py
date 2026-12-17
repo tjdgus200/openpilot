@@ -273,6 +273,9 @@ class CarInterface(CarInterfaceBase):
 
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.LONG.value
+      if (candidate == CAR.KIA_PV5 and not ret.notCar and ret.flags & HyundaiFlags.CANFD and
+          ret.flags & HyundaiFlags.CANFD_CAMERA_SCC):
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_PV5_SCC_QUEUE_3.value
     if ret.flags & HyundaiFlags.HYBRID:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.HYBRID_GAS.value
     elif ret.flags & HyundaiFlags.EV:

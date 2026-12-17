@@ -89,6 +89,7 @@ class HyundaiSafetyFlags(IntFlag):
   CANFD_SPAS_BLINKERS = 4096
   PEDAL_INTERCEPTOR = 8192
   PEDAL_INTERCEPTOR_RAY = 16384
+  CANFD_PV5_SCC_QUEUE_3 = 32768
 
 
 class HyundaiFlags(IntFlag):
