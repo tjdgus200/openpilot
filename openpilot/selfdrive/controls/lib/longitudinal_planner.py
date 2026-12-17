@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   get_lead_preview_request,
   rate_limit_preview,
 )
+from openpilot.selfdrive.controls.lib.pv5_radar_dec import create_longitudinal_assist
 from openpilot.selfdrive.controls.lib.turn_accel import get_future_curvature, limit_accel_in_turns
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -88,9 +89,7 @@ class LongitudinalPlanner:
     self.v_cruise_kph = 0.0
 
     self.params = Params()
-    if getattr(CP, 'carFingerprint', None) == 'KIA_PV5':
-      from openpilot.selfdrive.controls.lib.pv5_entry_preview import make_preview
-      self.mpc.entry_preview = make_preview(CP, self.params)
+    self.longitudinal_assist = create_longitudinal_assist(CP, self.params)
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
@@ -134,7 +133,9 @@ class LongitudinalPlanner:
     if self.coasting_param_time >= 1.0:
       self.coasting_param_time = 0.0
       self.coasting_percent = coasting_percent(self.params.get_int('CruiseCoastingPercent'))
-    self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
+    # Both optional selectors keep the ACC obstacle model and act on its final target.
+    experimental = sm['selfdriveState'].experimentalMode
+    self.mpc.mode = 'blended' if experimental and self.longitudinal_assist is None else 'acc'
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
@@ -162,6 +163,12 @@ class LongitudinalPlanner:
     reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
     # PCM cruise speed may be updated a few cycles later, check if initialized
     reset_state = reset_state or not v_cruise_initialized or carrot.soft_hold_active
+
+    if self.longitudinal_assist is not None:
+      if reset_state or force_slow_decel or self.mpc.mode != 'acc':
+        self.longitudinal_assist.reset()
+      else:
+        self.longitudinal_assist.update(sm, time.monotonic_ns(), self.mpc.crash_cnt)
 
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
@@ -245,9 +252,6 @@ class LongitudinalPlanner:
     )
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
-    if self.mpc.entry_preview is not None:
-      self.mpc.entry_preview.observe(sm, self.mpc.mode == 'acc' and not reset_state and not force_slow_decel
-                                     and not carrot.lane_change_active and not self.output_should_stop and not self.fcw)
     self.mpc.update(
       carrot, reset_state, sm['radarState'], v_cruise, x, v, a, j,
       personality=sm['selfdriveState'].personality,
@@ -360,6 +364,15 @@ class LongitudinalPlanner:
       output_a_target = output_a_target_mpc
       output_v_target_now = output_v_target_mpc
       self.output_should_stop = output_should_stop_mpc
+      if self.longitudinal_assist is not None:
+        # Keep the PV5 PID velocity reference. Only allow a more restrictive
+        # acceleration or stop request after a successful ACC solve.
+        output_a_target, self.output_should_stop = self.longitudinal_assist.select_target(
+          self.mpc.last_solve_ok, output_a_target_mpc, output_should_stop_mpc,
+          sm['modelV2'].action, max(ACCEL_MIN, accel_limits_turns[0]),
+        )
+        if output_a_target < output_a_target_mpc:
+          self.mpc.source = 'e2e'
     else:
       output_a_target = min(output_a_target_mpc, output_a_target_e2e)
       output_v_target_now = min(output_v_target_mpc, output_v_target_now_e2e)
@@ -421,9 +434,6 @@ class LongitudinalPlanner:
     # Reject cheap controller/driver states before walking subscriber health or
     # reading navigation. Every veto still clears the coasting stability history.
     if not self.coasting_percent > 0 or not self.CP.openpilotLongitudinalControl or reset_state or self.reset_decel_timer != 0:
-      self.coasting.reset()
-      return
-    if getattr(self.mpc, 'entry_preview', None) is not None and self.mpc.entry_preview.applied:
       self.coasting.reset()
       return
     if self.mpc.mode != 'acc' or self.mpc.source != 'cruise' or self.mpc.solution_status != 0:

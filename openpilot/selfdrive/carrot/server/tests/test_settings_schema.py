@@ -119,6 +119,21 @@ def test_onnx_vision_toggle_uses_existing_runtime_flag_and_first_steering_sectio
     assert "ONNX" in vision[title]
 
 
+def test_pv5_radar_dec_is_default_off_under_longitudinal_assist(settings, params):
+  item = next(p for p in params if p["name"] == "Pv5RadarDec")
+  assert (item["control"], item["risk"], item["min"], item["max"], item["default"]) == ("toggle", "high", 0, 1, 0)
+  for field in ("descr", "edescr", "cdescr"):
+    assert item[field].strip()
+  assert "실험 모드도 켜야" in item["descr"]
+  assert "급끼어들기에서 제동을 보장하지" in item["descr"]
+  assert '{"Pv5RadarDec", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assist = next(group for category in settings["menu"] if category["id"] == "PV5"
+                for group in category["groups"] if group["id"] == "PV5_ASSIST")
+  names = assist["params"]
+  start = names.index("Pv5CutInAccelHold") + 1
+  assert names[start:start + 3] == ["Pv5LongitudinalAssist", "Pv5RadarDec", "Pv5ModelRadarAssist"]
+
+
 def test_obsolete_lead_response_settings_are_removed(settings, params):
   removed = {"JLeadFactor3", "RadarReactionFactor"}
   by_name = {p["name"] for p in params}
@@ -775,32 +790,6 @@ def test_pv5_height_toggle_roundtrip(settings, monkeypatch):
     assert service._read_param_value(native, key, None) is bool(value)
 
 
-def test_pv5_cutin_mpc_preview_toggle_roundtrip(settings, monkeypatch):
-  from types import SimpleNamespace
-  from openpilot.selfdrive.carrot.server.services import params as service
-
-  key = 'Pv5CutInMpcPreview'
-  _, index, _ = group_index(settings)
-  item = index[key]
-  groups = build_menu_categories(settings, index)
-  assert [(c['id'], g['id']) for c in groups for g in c['groups']
-          for section in g['sections'] if key in section['items']] == [('PV5', 'PV5_ASSIST')]
-  assert (item['control'], item['default'], item['risk']) == ('toggle', 0, 'high')
-  assert '플래너를 재시작' in item['descr']
-  assert '불필요하거나 갑작스러운 제동' in item['descr']
-  assert 'independently of Cut-In Acceleration Hold' in item['edescr']
-  assert '{"Pv5CutInMpcPreview", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding='utf-8')
-  stored = {}
-  native = SimpleNamespace(get_type=lambda name: 'BOOL', put_bool=stored.__setitem__,
-                           get_bool=lambda name: stored.get(name, False))
-  monkeypatch.setattr(service, 'Params', lambda: native)
-  monkeypatch.setattr(service, 'HAS_PARAMS', True)
-  monkeypatch.setattr(service, 'ParamKeyType', SimpleNamespace(BOOL='BOOL'))
-  for value in (1, 0, True, False):
-    service.set_param_value(key, value, item)
-    assert stored[key] is bool(value)
-    assert service._read_param_value(native, key, None) is bool(value)
-
 def test_pv5_cutin_accel_hold_toggle_roundtrip(settings, monkeypatch):
   from types import SimpleNamespace
   from openpilot.selfdrive.carrot.server.services import params as service
@@ -825,3 +814,42 @@ def test_pv5_cutin_accel_hold_toggle_roundtrip(settings, monkeypatch):
     service.set_param_value(key, value, item)
     assert stored[key] is bool(value)
     assert service._read_param_value(native, key, None) is bool(value)
+
+
+def test_pv5_longitudinal_radar_modes_share_high_risk_default_off_parent(settings, params):
+  names = {item["name"]: item for item in params}
+  parent = names["Pv5LongitudinalAssist"]
+  model = names["Pv5ModelRadarAssist"]
+  dec = names["Pv5RadarDec"]
+  assert parent["title"] == "종방향 제어 방식"
+  assert (parent["control"], parent["risk"], parent["default"]) == ("toggle", "high", 0)
+  assert model["detail_parent"] == dec["detail_parent"] == "Pv5LongitudinalAssist"
+  assert all(item["risk"] == "high" and item["default"] == 0 for item in (model, dec))
+  assert "실험 모드가 필요하지 않습니다" in model["descr"]
+  assert "실험 모드도 켜야" in dec["descr"]
+  assert "모델 중심 모드가 레이더 DEC보다 우선" in parent["descr"]
+  assert "두 옵션을 모두 적용하지 않습니다" in parent["descr"]
+  assist = next(group for group in settings["menu"] if group["id"] == "PV5")["groups"]
+  assist = next(group for group in assist if group["id"] == "PV5_ASSIST")
+  assert "Pv5SccDecelAssist" in assist["params"]
+  assert "Pv5CutInAccelHold" in assist["params"]
+
+
+def test_pv5_longitudinal_parent_keeps_child_choices(settings, monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.services import params as service
+
+  parent, dec, model = 'Pv5LongitudinalAssist', 'Pv5RadarDec', 'Pv5ModelRadarAssist'
+  _, index, _ = group_index(settings)
+  stored = {}
+  native = SimpleNamespace(get_type=lambda name: 'BOOL', put_bool=stored.__setitem__,
+                           get_bool=lambda name: stored.get(name, False))
+  monkeypatch.setattr(service, 'Params', lambda: native)
+  monkeypatch.setattr(service, 'HAS_PARAMS', True)
+  monkeypatch.setattr(service, 'ParamKeyType', SimpleNamespace(BOOL='BOOL'))
+  for name in (parent, dec, model):
+    service.set_param_value(name, 1, index[name])
+  for key in (parent, dec, model):
+    service.set_param_value(key, 0, index[key])
+    assert stored == {name: name != key for name in (parent, dec, model)}
+    service.set_param_value(key, 1, index[key])

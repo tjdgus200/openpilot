@@ -249,7 +249,6 @@ def gen_long_ocp():
 class LongitudinalMpc:
   def __init__(self, mode='acc', dt=DT_MDL):
     self.mode = mode
-    self.entry_preview = None
     self.dt = dt
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
 
@@ -269,8 +268,6 @@ class LongitudinalMpc:
 
 
   def reset(self):
-    if self.entry_preview is not None:
-      self.entry_preview.reset()
     self._cost_key = None
     self._cost_solver = None
     # self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
@@ -294,6 +291,7 @@ class LongitudinalMpc:
     self.crash_cnt = 0.0
     self.predicted_danger_margin = 1e3
     self.solution_status = 0
+    self.last_solve_ok = False  # reset clears solution_status even on failure
     self.lead_accel_response_active = False
     self.lead_accel_response_level = 0
     # timers
@@ -486,7 +484,7 @@ class LongitudinalMpc:
             radarstate.leadOne, v_ego, T_IDXS, t_follow, stop_distance,
           )
       x_obstacles = np.column_stack([lead_0_follow_obstacle, lead_1_obstacle, cruise_obstacle, x2])
-      # Keep source attribution on the original obstacles, before optional PV5 preview.
+      # Only currently selected leadOne/leadTwo may constrain braking.
       # Entry snapshots and lane-change credit guards never add obstacles.
       self.source = SOURCES[np.argmin(x_obstacles[0])]
 
@@ -604,11 +602,6 @@ class LongitudinalMpc:
       x_obstacles[0, :2], self.lead_gap_margins[0],
       (radarstate.leadOne.status, radarstate.leadTwo.status),
     )
-    if self.entry_preview is not None and self.entry_preview.entries and mode == 'acc' and not reset_state:
-      x_obstacles = self.entry_preview.constrain(
-        x_obstacles, T_IDXS, radarstate, v_ego,
-        get_safe_obstacle_distance(v_ego, t_follow, comfort_brake, stop_distance), get_stopped_equivalence_factor,
-      )
     self.yref[:,0] = braking_gap_reference(x_obstacles, self.lead_gap_margins, gap_v)
     self.yref[:,1] = x
     self.yref[:,2] = v
@@ -681,6 +674,7 @@ class LongitudinalMpc:
     self.solver.constraints_set(0, "ubx", self.x0)
 
     self.solution_status = self.solver.solve()
+    self.last_solve_ok = self.solution_status == 0
     self.solve_time = float(self.solver.get_stats('time_tot')[0])
     self.time_qp_solution = float(self.solver.get_stats('time_qp')[0])
     self.time_linearization = float(self.solver.get_stats('time_lin')[0])

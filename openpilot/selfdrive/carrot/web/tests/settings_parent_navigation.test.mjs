@@ -223,24 +223,6 @@ test("PV5 steering guidance remains an independent default-off switch in Driving
   assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
 
-test("PV5 cut-in MPC preview is a localized default-off Driving Assist toggle", () => {
-  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
-  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
-  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
-  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
-  const name = "Pv5CutInMpcPreview";
-  const item = catalog.params.find((entry) => entry.name === name);
-  assert.ok(assist.params.includes(name));
-  assert.ok(item);
-  assert.equal(item.title, "끼어들기 예측 감속 (실험)");
-  assert.match(item.descr, /플래너를 재시작한 뒤 적용/);
-  assert.match(item.descr, /불필요하거나 갑작스러운 제동/);
-  assert.match(item.edescr, /independently of Cut-In Acceleration Hold/);
-  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) assert.ok(item[field].trim());
-  assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
-  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
-});
-
 test("PV5 cut-in acceleration hold is a localized default-off Driving Assist toggle", async () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
@@ -259,6 +241,26 @@ test("PV5 cut-in acceleration hold is a localized default-off Driving Assist tog
   assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
   assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
 });
+
+test("PV5 radar modes are children of the default-off longitudinal assist master", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const assist = catalog.menu.find((entry) => entry.id === "PV5").groups.find((entry) => entry.id === "PV5_ASSIST");
+  const parent = catalog.params.find((entry) => entry.name === "Pv5LongitudinalAssist");
+  assert.equal(assist.params.indexOf("Pv5LongitudinalAssist"), assist.params.indexOf("Pv5CutInAccelHold") + 1);
+  assert.deepEqual([parent.control, parent.risk, parent.min, parent.max, parent.default, parent.unit], ["toggle", "high", 0, 1, 0, 1]);
+  for (const name of ["Pv5RadarDec", "Pv5ModelRadarAssist"]) {
+    const item = catalog.params.find((entry) => entry.name === name);
+    assert.equal(item.detail_parent, "Pv5LongitudinalAssist");
+    assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
+    assert.match(item.descr, /플래너 시작 시 설정을 읽습니다/);
+    assert.ok(item.descr && item.edescr && item.cdescr);
+    assert.ok(keys.includes(`{"${name}", {PERSISTENT, BOOL, "0"}}`));
+  }
+  assert.match(catalog.params.find((entry) => entry.name === "Pv5RadarDec").descr, /실험 모드도 켜야 동작합니다/);
+  assert.ok(keys.includes('{"Pv5LongitudinalAssist", {PERSISTENT, BOOL, "0"}}'));
+});
+
 
 test("stock ONNX lane settings replace the retired PV5 lane options", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
@@ -396,4 +398,21 @@ test("PV5 metering shortcuts link visible sibling settings in both directions", 
       assert.ok(!p.detail_parent && !p.search_only);
     }
   }
+});
+
+test("PV5 longitudinal mode rows are visible only in parent details", async () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const parentName = "Pv5LongitudinalAssist";
+  const assist = catalog.menu.find((entry) => entry.id === "PV5").groups.find((entry) => entry.id === "PV5_ASSIST");
+  const items = assist.params.map((name) => catalog.params.find((entry) => entry.name === name));
+  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+  const model = createSettingsDerivedModel({
+    catalog: { groups: [], categories: [], items_by_group: { [assist.id]: items } },
+    language: "ko", favorites: [], profiles: [],
+  });
+  const visible = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item.name);
+  assert.ok(visible.includes(parentName) && visible.includes("Pv5SccDecelAssist") && visible.includes("Pv5CutInAccelHold"));
+  assert.ok(!visible.includes("Pv5RadarDec") && !visible.includes("Pv5ModelRadarAssist"));
+  assert.deepEqual(model.getDetailEntries(assist.id, parentName).map((entry) => entry.item.name),
+                   [parentName, "Pv5RadarDec", "Pv5ModelRadarAssist"]);
 });
