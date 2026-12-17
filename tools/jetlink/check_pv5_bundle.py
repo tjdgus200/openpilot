@@ -151,7 +151,7 @@ try:
   ui.set_display_preferences(language,True)
   for layout in (0,1):
    ui.set_panel_layout(layout)
-   coolant_heading='배터리 냉각수 온도 추정' if language=='ko' else 'Battery coolant temp. estimates'
+   coolant_heading='배터리 냉각수 온도' if language=='ko' else 'Battery coolant temp.'
    for maximum,minimum,outlet in ((36.,28.,7.),(0.,-10.,None),(30.,10.,7.),(9.,5.,7.),(34.,31.,7.),
                                   (4.,-10.,7.),(130.,-50.,127.),(None,28.,0.),(None,None,None)):
     metrics={'soc_percent':(77.,record['sent'])}
@@ -159,6 +159,8 @@ try:
                       ('coolant_temp_b_c',outlet)):
      if value is not None:
       metrics[key]=(value,record['sent'])
+    # Each row is an independent cold start, not a dropout following the prior row.
+    ui._can_session=None
     record['battery_hud']=packet_from_metrics(metrics,record['sent'])
     temperature_texts.clear()
     path=Path(sys.argv[2]).with_name('hud-battery-temperature-check.png')
@@ -171,8 +173,8 @@ try:
     assert values[0][1][3]==battery_temperature_color(maximum)
     assert values[2][1][3]==battery_temperature_color(minimum)
     coolant=[(text,args,kwargs) for text,args,kwargs in temperature_texts if args[1:3]==(231,26)]
-    channel_a_text=f'A {maximum:.0f}°C' if maximum is not None else 'A --°C'
-    channel_b_text=f'B {outlet:.0f}°C' if outlet is not None else 'B --°C'
+    channel_a_text=f'In {maximum:.0f}°C' if maximum is not None else 'In --°C'
+    channel_b_text=f'Out {outlet:.0f}°C' if outlet is not None else 'Out --°C'
     assert [entry[0] for entry in coolant]==['|',channel_a_text,channel_b_text]
     assert coolant[1][1][3]==battery_temperature_color(maximum)
     assert coolant[2][1][3]==battery_temperature_color(outlet)
