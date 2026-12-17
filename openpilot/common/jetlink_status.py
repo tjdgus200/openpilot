@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 from openpilot.common.jetlink_peer import classify_auto_peer, is_mac_peer, may_provision
+from openpilot.common.jetlink_update_failure import failure_fields
 
 LINK_STATUS = Path('/dev/shm/carrot-jetlink.json')
 MODEL_STATUS = Path('/dev/shm/carrot-jetlink-model.json')
@@ -13,6 +14,41 @@ HOST_LABELS = {'jetson': 'jetSON', 'mac': 'MAC'}
 UPDATE_FAILURE_LABELS = {'checking_usb': 'USB 업데이트 확인', 'checking_files': '캐시 파일 검사',
                          'downloading': '다운로드', 'transferring': 'USB 전송',
                          'verifying': '파일 검증', 'installing': '설치'}
+FAILURE_REASON_LABELS = {
+  'services_busy': '서비스 사용 중', 'probe_failed': '실행 검사 실패',
+  'probe_timeout': '실행 검사 시간 초과', 'probe_killed': '실행 검사 중단',
+  'storage': '저장 공간', 'authentication': '인증', 'bundle': '패키지 무결성',
+  'runtime': '실행 환경', 'interrupted': '작업 중단', 'rollback': '복구',
+  'activation': '적용', 'unknown': '원인 미상', 'usb_check': 'USB 수신기 거부(등록 조회)',
+  'usb_begin': 'USB 수신기 거부(전송 시작)', 'usb_chunk': 'USB 수신기 거부(데이터 전송)', 'usb_finish': 'USB 수신기 거부(최종 등록)',
+  'usb_incomplete': 'USB 전송 미완료', 'usb_ack': 'USB 응답 오류', 'usb_timeout': 'USB 시간 초과',
+  'usb_link': 'USB 연결', 'download_hash': '다운로드 해시 불일치', 'download_http': '다운로드 응답',
+  'cache': '캐시', 'selection': '릴리스 선택 거부', 'host_verify': '젯슨 내부 파일 검사 실패',
+  'host_install': '젯슨 설치 실패', 'model_hash': '모델 크기 또는 해시 불일치',
+  'bundle_hash': '패키지 크기 또는 해시 불일치', 'model_pin': '모델 정보 불일치',
+  'release_conflict': '기존 설치본 불일치', 'file_policy': '파일 소유권 또는 권한',
+  'unpack': '압축 해제 차단', 'model_cache': '모델 캐시 경로', 'catalog': '패키지 등록 정보',
+}
+PROBE_STEP_LABELS = {'import': '모듈 로드', 'model': '모델', 'engine': '엔진', 'inference': '추론',
+                     'output': '출력', 'hud': 'HUD', 'runtime': '실행', 'unknown': '세부 단계 미상'}
+
+
+def _failure_detail(value, *, detailed=True):
+  fields = failure_fields(value)
+  parts = []
+  reason = FAILURE_REASON_LABELS.get(fields.get('failure_reason'))
+  if reason:
+    parts.append(reason)
+  step = PROBE_STEP_LABELS.get(fields.get('probe_step'))
+  if step:
+    parts.append(step)
+  exit_code = fields.get('probe_exit')
+  if type(exit_code) is int:
+    parts.append(f'코드 {exit_code}')
+  package = fields.get('failure_package')
+  if detailed and package in ('main', 'lane'):
+    parts.append('주행 패키지' if package == 'main' else '차선 색상')
+  return ' · '.join(parts)
 
 
 def update_failure_phase(value):
@@ -20,7 +56,7 @@ def update_failure_phase(value):
   return UPDATE_FAILURE_LABELS.get(stage) if isinstance(stage, str) else None
 
 
-def update_badge(value):
+def update_badge(value, *, detailed=False):
   if not isinstance(value, dict):
     value = {}
   state = value.get('state')
@@ -60,9 +96,10 @@ def update_badge(value):
     return 'Jetson 업데이트 설치 중', 'loading'
   if state == 'failed':
     phase = update_failure_phase(value)
-    if phase:
-      return f'Jetson 업데이트 {phase} 실패 · 재시도 대기', 'error'
-    return 'Jetson 업데이트 실패 · 재시도 대기', 'error'
+    detail = _failure_detail(value, detailed=detailed)
+    where = f' {phase}' if phase else ''
+    suffix = f' · {detail}' if detail else ''
+    return f'Jetson 업데이트{where} 실패{suffix} · 재시도 대기', 'error'
   return 'Jetson 업데이트 확인 중', 'loading'
 
 
@@ -191,10 +228,12 @@ def diagnostics(snapshot=None):
   stamp = failed_update.get('updated') if isinstance(failed_update, dict) else None
   recent_failure = type(stamp) in (int, float) and 0 <= now - stamp < 35
   if saved.get('state') in ('connecting', 'retrying') and recent_failure and not model.get('active'):
-    text, style = update_badge(failed_update)
-    return {'label': 'jetSON', 'state': 'retrying', 'severity': 'error' if style == 'error' else 'warning',
-            'reason': text, 'addresses': [],
-            'temp_c': None, 'active': False, 'fresh': True, 'update': True}
+    text, style = update_badge(failed_update, detailed=True)
+    result = {'label': 'jetSON', 'state': 'retrying', 'severity': 'error' if style == 'error' else 'warning',
+              'reason': text, 'addresses': [], 'temp_c': None, 'active': False, 'fresh': True, 'update': True}
+    if _failure_detail(failed_update):
+      result['update_failure'] = failure_fields(failed_update)
+    return result
   if not saved.get('peer') and saved.get('state') not in ('connecting', 'loading', 'retrying', 'blocked') and not model.get('active'):
     return None
   result = {'label': host_label(saved.get('peer'), saved.get('transport', 'usb')), 'state': link.get('state', 'disconnected'),
@@ -204,10 +243,16 @@ def diagnostics(snapshot=None):
   if link.get('state') == 'loading' and isinstance(preparation, dict) and preparation.get('stage') == 'waiting':
     result['reason'] = (result['reason'] + ' · ' + str(preparation.get('message') or '')[:160]).rstrip(' ·')
   if link.get('state') == 'updating' and result['label'] == 'jetSON':
-    text, style = update_badge(link.get('host_update') or {})
-    previous = update_failure_phase(failed_update) if recent_failure else None
-    if previous and style != 'error':
-      text += f' · 직전 실패: {previous}'
+    current_update = link.get('host_update') or {}
+    text, style = update_badge(current_update, detailed=True)
+    if isinstance(current_update, dict) and current_update.get('state') == 'failed':
+      result['update_failure'] = failure_fields(current_update)
+    elif recent_failure and style != 'error' and failed_update.get('state') == 'failed':
+      previous = update_failure_phase(failed_update)
+      detail = _failure_detail(failed_update)
+      if previous or detail:
+        text += ' · 직전 실패: ' + ' · '.join(filter(None, (previous, detail)))
+        result['update_failure'] = failure_fields(failed_update)
     result.update(severity='error' if style == 'error' else 'warning', reason=text, fresh=True, active=False, update=True)
     return result
   model_error = str(model.get('error') or '')[:240] if not model.get('active') else ''
@@ -272,6 +317,8 @@ def badge(snapshot=None):
   if health:
     label = health['label']
     if health.get('update'):
+      if health['state'] == 'retrying':
+        return update_badge(snapshot[0].get('host_update_failure'))
       return health['reason'], 'error' if health['severity'] == 'error' else 'loading'
     if health['state'] == 'waiting' and health['severity'] == 'unknown':
       return None

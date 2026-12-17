@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from openpilot.common.jetlink_peer import classify_auto_peer, may_provision
+from openpilot.common.jetlink_update_failure import failure_fields
 from openpilot.common.jetson_model import is_jetson
 from openpilot.common import pv5_parked_dashcam
 from openpilot.selfdrive.modeld.jetlink import VENDOR
@@ -26,7 +27,7 @@ from openpilot.selfdrive.modeld.jetlink.power import UsbInputPower
 from openpilot.selfdrive.modeld.jetlink.scheduling import UsbCompletionPriority
 from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, model_name
 from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, check_loaded
-from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, FAILURE_STAGES, wait_for_boot_update,
+from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, wait_for_boot_update,
                                                       BootReceiverRequired, legacy_usb_receiver_required,
                                                        RuntimeHandoff, ConnectionStartup)
 from jetlink.client import JetlinkClient
@@ -170,9 +171,13 @@ def publish(status, spec=None, **extra):
   now = time.monotonic()
   peer = extra.get('peer') or {}
   update = extra.get('host_update') or {}
+  update_failure_state = None
   if status == 'updating' and is_jetson(peer) and update.get('state') in ('failed', 'receiver_required'):
-    stage = update.get('failure_stage')
-    LAST_UPDATE_FAILURE = {'updated': now, 'state': update['state'], 'failure_stage': stage if stage in FAILURE_STAGES else None}
+    update_failure_state = update['state']
+    update_failure_fields = failure_fields(update) if update_failure_state == 'failed' else {}
+    extra.pop('error', None)
+    extra['host_update'] = {'state': update_failure_state, **update_failure_fields}
+    LAST_UPDATE_FAILURE = {'updated': now, 'state': update_failure_state, **update_failure_fields}
   elif (status not in ('connecting', 'retrying', 'updating') or (peer and not is_jetson(peer)) or
         update.get('state') in ('ready', 'waiting_comma_reboot')):
     LAST_UPDATE_FAILURE = None
@@ -191,6 +196,9 @@ def publish(status, spec=None, **extra):
                message=str(preparation.get('message') or '')[:300], transport=record['transport'],
                host=peer.get('carrot_host'), source_commit=peer.get('carrot_source_commit'),
                loaded_sha256=peer.get('loaded'), requested_sha256=JETSON_SPEC.sha256 if is_jetson(peer) else record['sha256'])
+  if update_failure_state is not None:
+    event['update_failure_state'] = update_failure_state
+    event.update(update_failure_fields)
   if event != LAST_STATUS_EVENT:
     from openpilot.common.swaglog import cloudlog
     # SwagLogger treats the presence of "error" as ERROR, even an empty string.

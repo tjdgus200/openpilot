@@ -268,4 +268,5 @@ def test_vehicle_keeps_reported_installation_failure_when_usb_disconnects(monkey
     startup.wait_for_boot_update(client, {'carrot_host': 'jetson', startup.CAPABILITY: True}, None,
                                  lambda: True, lambda *a, **kw: reports.append(kw['host_update']),
                                  sleep=lambda _: None)
-  assert reports == [{'state': 'verifying'}, {'state': 'failed', 'failure_stage': 'installing'}]
+  assert reports == [{'state': 'verifying'},
+                     {'state': 'failed', 'failure_stage': 'installing', 'failure_reason': 'host_install'}]

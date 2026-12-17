@@ -2,12 +2,12 @@
 from pathlib import Path
 import time
 from openpilot.selfdrive.modeld.jetlink.update_permission import Permission, bulk_scheduling, wait_for_permission
+from openpilot.common.jetlink_update_failure import FAILURE_STAGES, failure_fields, host_failure
 from openpilot.common.jetson_model import is_jetson, selected_release
 
 CAPABILITY = 'carrot_boot_update_v1'
 MESSAGE = 0x4003
 RELEASE = Path(__file__).with_name('host_release.json')
-FAILURE_STAGES = ('checking_usb', 'checking_files', 'downloading', 'transferring', 'verifying', 'installing')
 
 
 class RuntimeHandoff(ConnectionError):
@@ -67,17 +67,38 @@ def initial_connection_wait(error, *, elapsed, ready_once, preparing):
           and (isinstance(error, (TimeoutError, LinkTimeout)) or no_reader))
 
 
+def _local_failure(error, stage, package):
+  import errno
+  from urllib.error import HTTPError
+  from jetlink.transport.base import LinkError, LinkTimeout
+  reason = getattr(error, 'failure_reason', None)
+  if reason == 'cache':
+    stage = 'checking_files' if stage == 'checking_usb' else stage
+  elif isinstance(error, HTTPError) or reason in ('download_hash', 'download_http'):
+    stage, reason = 'downloading', reason or 'download_http'
+  elif isinstance(error, (TimeoutError, LinkTimeout)):
+    reason = 'usb_timeout' if stage in ('checking_usb', 'transferring', 'verifying', 'installing') else 'interrupted'
+  elif isinstance(error, (ConnectionError, LinkError)):
+    reason = 'usb_link'
+  elif isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
+    reason = 'storage'
+  fields = failure_fields({'failure_stage': stage, 'failure_reason': reason, 'failure_package': package})
+  return {'state': 'failed', **fields}
+
+
 def wait_for_boot_update(client, peer, wifi, connected, publish, sleep=time.sleep):
   if peer.get('carrot_host') != 'jetson' or peer.get(CAPABILITY) is not True:
     return
   stage = 'checking_usb'
+  package = None
 
-  def report(value):
-    nonlocal stage
+  def report(value, *, uploading=None):
+    nonlocal stage, package
+    package = uploading
     state = value.get('state')
     if state == 'connecting_download':
       state = 'downloading'
-    stage = state if state in FAILURE_STAGES else None
+    stage = state if isinstance(state, str) and state in FAILURE_STAGES else None
     if publish is not None:
       publish('updating', peer=peer, host_update=value)
 
@@ -85,9 +106,9 @@ def wait_for_boot_update(client, peer, wifi, connected, publish, sleep=time.slee
     _run_boot_update(client, peer, wifi, connected, report, sleep)
   except RuntimeHandoff:
     raise
-  except Exception:
+  except Exception as exc:
     if stage in FAILURE_STAGES:
-      report({'state': 'failed', 'failure_stage': stage})
+      report(_local_failure(exc, stage, package))
     raise
 
 
@@ -146,7 +167,8 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
         cache = Path('/data/jetson-usb-cache')
         main_registered = False
         def progress(state, fraction):
-          report({'state': state, 'fraction': fraction, 'integrity': 'sha256'})
+          report({'state': state, 'fraction': fraction, 'integrity': 'sha256'},
+                 uploading='lane' if main_registered else 'main')
         while True:
           wait_for_permission(permission, connected, waiting, sleep)
           try:
@@ -154,6 +176,9 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
               upload(client, manifest, cache, allowed, progress, **options)
               main_registered = True
             register_lane_source(client, manifest, cache, allowed, progress, **options)
+            # Registration has returned. Do not attribute a later loss of the
+            # selection reply to the last file or the optional observer.
+            report({'state': 'verifying', 'fraction': None, 'integrity': 'sha256'})
             break
           except PermissionLost:
             # Permission loss is not a reason to tear down/re-enumerate USB.
@@ -187,7 +212,7 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
       # The gate may hand USB to the runtime before our final STATE_REQ.
       # Greet the new server instead of sending boot selections indefinitely.
       break
-    report(value)
+    report(host_failure(value) if value.get('state') == 'failed' else value)
     if value.get('state') == 'ready':
       break
     sleep(.2 if parked_gate or internal_gate else .5)

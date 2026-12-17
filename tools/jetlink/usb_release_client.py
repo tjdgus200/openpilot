@@ -20,7 +20,14 @@ class DownloadUnavailable(ConnectionError):
   """A temporary HTTP failure, separate from a failed USB exchange."""
 
 
-class RegistrationRejected(ValueError):
+class UpdateError(ValueError):
+  """Local category, independent of the receiver's free-form response."""
+  def __init__(self, message, reason):
+    super().__init__(message)
+    self.failure_reason = reason
+
+
+class RegistrationRejected(UpdateError):
   """The receiver replied in sequence and declined this registration."""
 
 
@@ -77,10 +84,10 @@ def asset(item, cache, allowed, progress=None):
     if count == size and digest.hexdigest() == item['sha256']:
       return path
   if item['url'].startswith('https://offline.invalid/'):
-    raise ValueError('Missing or corrupt offline Jetson asset')
+    raise UpdateError('Missing or corrupt offline Jetson asset', 'cache')
   partial = path.with_suffix('.part')
   if partial.is_symlink():
-    raise ValueError('Invalid partial USB update asset')
+    raise UpdateError('Invalid partial USB update asset', 'cache')
   keep_partial = False
   try:
     require_permission(allowed)
@@ -102,13 +109,13 @@ def asset(item, cache, allowed, progress=None):
     report('connecting_download', count)
     with urllib.request.urlopen(request, timeout=30) as source:
       if not source.url.startswith('https://'):
-        raise ValueError('Insecure asset redirect')
+        raise UpdateError('Insecure asset redirect', 'download_http')
       if count:
         if source.status == 200:
           # Servers without Range support can return the whole object.
           digest, count = hashlib.sha256(), 0
         elif source.status != 206 or source.headers.get('Content-Range') != f'bytes {count}-{size - 1}/{size}':
-          raise ValueError('Invalid USB update download range')
+          raise UpdateError('Invalid USB update download range', 'download_http')
       with partial.open('ab' if count else 'wb') as output:
         # HTTPResponse.read() fills the entire block before returning. Report
         # bytes as they arrive and recheck permission even on a slow response.
@@ -116,7 +123,7 @@ def asset(item, cache, allowed, progress=None):
           require_permission(allowed)
           count += len(data)
           if count > size:
-            raise ValueError('Oversized USB update asset')
+            raise UpdateError('Oversized USB update asset', 'download_http')
           digest.update(data)
           output.write(data)
           report('downloading', count)
@@ -125,7 +132,7 @@ def asset(item, cache, allowed, progress=None):
     if count != size:
       raise ConnectionError('USB update download interrupted before expected size')
     if digest.hexdigest() != item['sha256']:
-      raise ValueError('USB update download hash mismatch')
+      raise UpdateError('USB update download hash mismatch', 'download_hash')
     require_permission(allowed)
     os.replace(partial, path)
     return path
@@ -146,13 +153,20 @@ def exchange(client, kind, payload, allowed, raw=False, timeout=30):
   client.t.send(kind, seq, [payload if raw else json.dumps(payload).encode()], timeout=timeout)
   response = client.t.recv(timeout=timeout)
   if response.msg_type != ACK or response.seq != seq or len(response.payload) > 65536:
-    raise ValueError('Unexpected USB update acknowledgement')
-  value = json.loads(bytes(response.payload))
+    raise UpdateError('Unexpected USB update acknowledgement', 'usb_ack')
+  try:
+    value = json.loads(bytes(response.payload))
+  except ValueError:
+    raise UpdateError('Invalid USB update acknowledgement', 'usb_ack') from None
   if not isinstance(value, dict):
-    raise ValueError('Invalid USB update acknowledgement')
+    raise UpdateError('Invalid USB update acknowledgement', 'usb_ack')
   if value.get('ok') is not True:
     stage = {BEGIN: 'begin', BEGIN_RESUME: 'begin', CHECK: 'check', CHUNK: 'transfer', FINISH: 'verify'}[kind]
-    raise RegistrationRejected(f'Jetson rejected USB update [{stage}]')
+    reason = {CHECK: 'usb_check', BEGIN: 'usb_begin', BEGIN_RESUME: 'usb_begin', CHUNK: 'usb_chunk', FINISH: 'usb_finish'}
+    # Keep the legacy exception type for optional-source fallback, but a
+    # malformed acknowledgement is not evidence of explicit refusal.
+    category = reason[kind] if value.get('ok') is False else 'usb_ack'
+    raise RegistrationRejected(f'Jetson rejected USB update [{stage}]', category)
   return value
 
 
@@ -176,7 +190,7 @@ def upload(client, manifest, cache, allowed, progress, *, resume=False, prepare_
   offsets = result.get('offsets') if resume else [0] * len(KINDS)
   if (not isinstance(offsets, list) or len(offsets) != len(sizes) or
       any(type(offset) is not int or not 0 <= offset <= size for offset, size in zip(offsets, sizes, strict=True))):
-    raise ValueError('Invalid USB resume offsets')
+    raise UpdateError('Invalid USB resume offsets', 'usb_ack')
   total, sent, prepared = sum(sizes), sum(offsets), 0
   paths = []
   # Never leave the receiver between bundle/model while fetching a large model.
@@ -197,10 +211,10 @@ def upload(client, manifest, cache, allowed, progress, *, resume=False, prepare_
         offset += len(data)
         sent += len(data)
         if result.get('index') != index or result.get('offset') != offset:
-          raise ValueError('USB acknowledgement offset mismatch')
+          raise UpdateError('USB acknowledgement offset mismatch', 'usb_ack')
         progress('transferring', sent / total)
     if offset != size:
-      raise ValueError('Cached USB asset changed during transfer: ' + NAMES[index])
+      raise UpdateError('Cached USB asset changed during transfer: ' + NAMES[index], 'cache')
   progress('verifying', 1.)
   if request(FINISH, {}, timeout=120).get('complete') is not True:
-    raise ValueError('USB update registration incomplete')
+    raise UpdateError('USB update registration incomplete', 'usb_incomplete')

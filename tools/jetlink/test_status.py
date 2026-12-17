@@ -120,6 +120,72 @@ def test_unknown_failure_stage_never_exposes_remote_text():
     'Jetson 업데이트 실패 · 재시도 대기', 'error')
 
 
+def test_update_failure_details_are_compact_and_allowlisted(monkeypatch):
+  now = 105.
+  monkeypatch.setattr(status.time, 'monotonic', lambda: now)
+  failure = {'state': 'failed', 'failure_stage': 'verifying', 'failure_reason': 'probe_failed',
+             'probe_step': 'inference', 'probe_exit': 7, 'failure_package': 'lane',
+             'error': 'https://private.invalid/secret', 'updated': 100.}
+  badge, style = status.update_badge(failure)
+  assert style == 'error'
+  assert badge == 'Jetson 업데이트 파일 검증 실패 · 실행 검사 실패 · 추론 · 코드 7 · 재시도 대기'
+  assert 'private.invalid' not in badge
+  link = {'updated': now, 'state': 'retrying', 'host_update_failure': failure}
+  diagnostic = status.diagnostics((link, {}))
+  assert diagnostic['state'] == 'retrying'
+  assert status.badge((link, {})) == (badge, 'error')
+  assert diagnostic['reason'].count('실행 검사 실패') == 1
+  assert '추론 · 코드 7 · 차선 색상' in diagnostic['reason']
+  assert diagnostic['update_failure'] == {
+    'failure_stage': 'verifying', 'failure_reason': 'probe_failed', 'probe_step': 'inference',
+    'probe_exit': 7, 'failure_package': 'lane'}
+  assert 'private.invalid' not in diagnostic['reason']
+
+
+def test_current_update_failure_has_one_full_diagnostic_and_compact_badge(monkeypatch):
+  monkeypatch.setattr(status.time, 'monotonic', lambda: 105.)
+  failure = {'state': 'failed', 'failure_stage': 'verifying', 'failure_reason': 'host_verify',
+             'probe_step': 'hud', 'probe_exit': 3, 'failure_package': 'main', 'updated': 105.}
+  link = {'updated': 105., 'state': 'updating', 'peer': {'carrot_host': 'jetson'}, 'host_update': failure}
+  assert status.badge((link, {})) == (
+    'Jetson 업데이트 파일 검증 실패 · 젯슨 내부 파일 검사 실패 · HUD · 코드 3 · 재시도 대기', 'error')
+  diagnostic = status.diagnostics((link, {}))
+  assert diagnostic['reason'].count('젯슨 내부 파일 검사 실패') == 1
+  assert 'HUD · 코드 3 · 주행 패키지' in diagnostic['reason']
+  assert diagnostic['update_failure']['failure_package'] == 'main'
+
+
+@pytest.mark.parametrize(('reason', 'expected'), [
+  ('usb_check', 'USB 수신기 거부'), ('usb_begin', 'USB 수신기 거부'),
+  ('usb_chunk', 'USB 수신기 거부'), ('usb_finish', 'USB 수신기 거부'),
+  ('selection', '릴리스 선택 거부'), ('host_verify', '젯슨 내부 파일 검사 실패'),
+  ('host_install', '젯슨 설치 실패'),
+])
+def test_failure_reason_labels_match_rejection_semantics(reason, expected):
+  text, _ = status.update_badge({'state': 'failed', 'failure_stage': 'verifying',
+                                 'failure_reason': reason})
+  assert expected in text
+
+
+@pytest.mark.parametrize('failure', [
+  {'failure_stage': 'transferring', 'error': 'legacy raw secret'},
+  {'failure_stage': ['verifying'], 'failure_reason': 'private', 'probe_step': 'private',
+   'probe_exit': True, 'failure_package': 'private'},
+])
+def test_update_failure_legacy_and_malformed_details_keep_stage_only(monkeypatch, failure):
+  monkeypatch.setattr(status.time, 'monotonic', lambda: 105.)
+  failure = {'state': 'failed', 'updated': 100., **failure}
+  expected = ('Jetson 업데이트 USB 전송 실패 · 재시도 대기'
+              if failure['failure_stage'] == 'transferring' else 'Jetson 업데이트 실패 · 재시도 대기')
+  text, style = status.update_badge(failure)
+  assert text == expected
+  assert style == 'error'
+  diagnostic = status.diagnostics(({'updated': 105., 'state': 'connecting',
+                                    'host_update_failure': failure}, {}))
+  assert 'raw secret' not in diagnostic['reason']
+  assert 'update_failure' not in diagnostic
+
+
 @pytest.mark.parametrize('link_changes,model_changes,publishing,expected', [
   ({}, {}, True, 'active'),
   ({'peer': {'backend': 'trt', 'device': 'Orin-sm87'}}, {}, True, 'active'),
