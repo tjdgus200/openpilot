@@ -1,7 +1,7 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
 PV5 cell voltages, module temperatures, their derived statistics, pack power, BMS regen limit,
-displayed 0x235 SOC and coolant temperature estimates use receive-only CAN
+displayed 0x235 SOC and battery and drive coolant readings use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
 """
@@ -33,12 +33,17 @@ HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
 PACK_VOLTAGE_SOC_ADDRESS = 0x235
 COMPRESSOR_ADDRESS = 0x145
+CLIMATE_DISPLAY_ADDRESS = 0x31A
+CLIMATE_STATUS_ADDRESS = 0x382
+CABIN_CLIMATE_ADDRESS = 0x1B0
+CLIMATE_BROADCASTS = frozenset((COMPRESSOR_ADDRESS, CLIMATE_DISPLAY_ADDRESS, CLIMATE_STATUS_ADDRESS, CABIN_CLIMATE_ADDRESS))
 PACK_HEATER_ADDRESS = 0x25A
 DRIVE_COOLING_ADDRESS = 0x15D
 DRIVE_COOLING_CRC_ADDRESS = DRIVE_COOLING_ADDRESS.to_bytes(2, 'little')
 POWER_BROADCASTS = frozenset((PACK_VOLTAGE_SOC_ADDRESS, CURRENT_SOC_ADDRESS))
 BATTERY_BROADCASTS = POWER_BROADCASTS | {CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_COOLING_ADDRESS}
 CAN_COOLANT_MAX_AGE_S = 1.2
+CLIMATE_SAMPLE_MAX_AGE_S = 1.0
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
 CELL_STARTS = (1, 27, 53, 79, 105, 14, 40, 66, 92)
 CELL_MAX_SWEEP_S = 1.25
@@ -271,6 +276,8 @@ class BatterySweeps:
         self.current_sample = None
         self.coolant_sample = None
         self.scalar_samples = {}
+        self.climate_enabled = False
+        self.climate_samples = {}
 
     def consume(self, event, now, stop_motion=None):
         stamp = event.logMonoTime / 1e9
@@ -283,7 +290,7 @@ class BatterySweeps:
             if index >= 512:
                 break
             address = frame.address
-            battery_frame = address in self.broadcasts
+            battery_frame = address in self.broadcasts or (self.climate_enabled and address in CLIMATE_BROADCASTS)
             stop_frame = listen_stop and address in STOP_ADDRESSES
             if not (battery_frame or stop_frame) or frame.src != 0:
                 continue
@@ -296,6 +303,8 @@ class BatterySweeps:
                 self._feed_scalar_frame(address, data, stamp)
 
     def _feed_scalar_frame(self, address, data, stamp):
+        if self.climate_enabled and address in CLIMATE_BROADCASTS:
+            self._feed_climate_frame(address, data, stamp)
         if address == DRIVE_COOLING_ADDRESS:
             # Bus 0, 10 Hz, unsigned little-endian. Reject unexpected bits
             # outside @24+9 and leave the unverified endpoint codes blank.
@@ -373,6 +382,65 @@ class BatterySweeps:
                 decivolts * deciamps / 100000, min(voltage_stamp, current_stamp),
             )
             self.current_sample = None
+
+    @staticmethod
+    def _valid_atlas_crc(address, data):
+        if address == CLIMATE_STATUS_ADDRESS:
+            return (len(data) == 8
+                    and int.from_bytes(data[:2], 'little')
+                    == (crc_hqx(data[2:] + address.to_bytes(2, 'little'), 0) ^ 0x5F29))
+        return (len(data) == 32
+                and int.from_bytes(data[:2], 'little')
+                == (crc_hqx(data[2:] + address.to_bytes(2, 'little'), 0) ^ 0x9F5B))
+
+    def _feed_climate_frame(self, address, data, stamp):
+        if not self._valid_atlas_crc(address, data):
+            return
+        if address == CLIMATE_STATUS_ADDRESS:
+            # 0x382 bits 50..51; 1=recirculation, 2=fresh-air. Require the
+            # documented 8-byte E2E checksum before updating the status.
+            code = (data[6] >> 2) & 0x03
+            if code in (1, 2):
+                self.climate_samples['pv5_recirc_code'] = (code, stamp)
+        elif address == COMPRESSOR_ADDRESS:
+            # Atlas candidate, corroborated by 0x383 off-state and 0x31A
+            # blower stage. Retain only the two observed byte values.
+            raw = data[5]
+            if raw in (129, 133):
+                self.climate_samples['pv5_hvac_on'] = (bool(raw & 0x04), stamp)
+            stage = (data[27] >> 2) & 0x07
+            if stage in (0, 2, 3, 4, 5):
+                self.climate_samples['pv5_blower_stage'] = (stage, stamp)
+            ambient_raw = data[21]
+            if ambient_raw != 0xFF:
+                self.climate_samples['pv5_ambient_c'] = (ambient_raw * 0.5 - 40.0, stamp)
+            self.climate_samples['pv5_compressor_running_candidate'] = (bool(data[8] & 0x01), stamp)
+        elif address == CABIN_CLIMATE_ADDRESS:
+            # Primary cabin temperature candidate; use this single source
+            # rather than switching silently to the offset 0x31A copy.
+            raw = data[21]
+            if raw != 0xFF:
+                self.climate_samples['pv5_cabin_temp_primary_c'] = (raw * 0.5 - 40.0, stamp)
+        elif address == CLIMATE_DISPLAY_ADDRESS:
+            load_index = data[21] & 0x0F
+            if load_index <= 13:
+                self.climate_samples['pv5_blower_load_index'] = (load_index, stamp)
+            target = int.from_bytes(data[16:18], 'little')
+            actual = int.from_bytes(data[18:20], 'little')
+            if target != 0xFFFF:
+                self.climate_samples['pv5_blower_target_count'] = (target, stamp)
+            if actual != 0xFFFF:
+                self.climate_samples['pv5_blower_actual_count'] = (actual, stamp)
+            # Published atlas maps byte 20 independently; byte 21 contains
+            # the separate blower load nibble and is not part of voltage.
+            voltage_raw = data[20]
+            if voltage_raw not in (0, 0xFF):
+                self.climate_samples['pv5_climate_controller_voltage_v'] = (voltage_raw / 10.0, stamp)
+
+    def fresh_climate_samples(self, now):
+        """Return opt-in samples that have not exceeded their source cadence."""
+        return {name: sample for name, sample in self.climate_samples.items()
+                if 0 <= now - sample[1] <= CLIMATE_SAMPLE_MAX_AGE_S}
 
     def _feed_soc(self, name, tenths, stamp):
         if 0 <= tenths <= 1000:
@@ -459,6 +527,7 @@ class BatteryPublisher:
         self._can_connection = None
         self.stop_motion = None
         self.sweeps = None
+        self.climate_samples = {}
         self.vehicle = None
         self.next_profile = self.next_report = self.next_power_report = 0.0
         self.decoder = self.socket = None
@@ -471,6 +540,7 @@ class BatteryPublisher:
         if not keep_can:
             self._can_connection = None
         self.sweeps = None
+        self.climate_samples = {}
         self.socket = self.decoder = self.messaging = None
         self.report = self.profile_bytes = None
         self.vehicle = None
@@ -536,10 +606,8 @@ class BatteryPublisher:
             value, stamp = self.sweeps.coolant_sample
             age = now - stamp
             if 0 <= age <= CAN_COOLANT_MAX_AGE_S:
-                # Retain the v1 inlet slot for installed HUDs. This candidate
-                # has no verified sensor location or temperature calibration.
+                # Keep the battery coolant inlet in the existing v1 wire slot.
                 observed['coolant_inlet_c'] = {'value': value, 'age_s': age, 'source': 'can'}
-                pending.add('coolant_inlet_c')
         fields = {name: {**item, 'age_s': item['age_s'] + elapsed}
                   for name, item in report['fields'].items() if name not in NATIVE_CAN_FIELDS}
         fields.update(observed)
@@ -628,12 +696,14 @@ class BatteryPublisher:
         packet = packet_from_metrics(self.sweeps.scalar_samples, now, 'receiving')
         return packet if 'can_estimates' in packet or PV5_CAN_REGEN_LIMIT_KEY in packet else None
 
-    def parked_can(self, now, *, clock):
+    def parked_can(self, now, *, clock, include_climate=False):
         """Keep the existing passive CAN sweep running with no profile work."""
         if self.vehicle != 'KIA_PV5' or self.sweeps is None or self.sweeps.power_only:
             self.close(keep_can=True)
             self.vehicle = 'KIA_PV5'
             self.sweeps = BatterySweeps(now)
+        self.sweeps.climate_enabled = bool(include_climate)
         self.decoder = None
         now = self._drain_can(now, clock)
+        self.climate_samples = self.sweeps.fresh_climate_samples(now) if include_climate else {}
         return self._with_can_battery(packet_from_metrics({}, now), now, include_drive_cooling=False)

@@ -2,7 +2,7 @@
 import math
 import time
 
-from hud_protocol import LDW_MAX_AGE_NS
+from hud_protocol import LDW_MAX_AGE_NS, SIDE_MAX_AGE_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_MAX_AGE_NS
 
 EARLY_MAX_AGE_NS = 65_000_000  # Existing carState publisher's early-BSD wire deadline.
@@ -109,3 +109,17 @@ def lane_departure_critical_fresh(snapshot, now):
     return False
   remaining = snapshot[1].get('pv5_ldw_critical_ns')
   return type(remaining) is int and round(ages[0] * 1e9) < remaining <= OEM_LDW_MAX_AGE_NS
+
+
+def side_object_mask(snapshot, now):
+  if not isinstance(snapshot, (tuple, list)) or len(snapshot) != 2 or not isinstance(snapshot[1], dict):
+    return 0
+  hint = snapshot[1].get('pv5_side_object')
+  if not isinstance(hint, (list, tuple)) or len(hint) != 2:
+    return 0
+  mask, ttl = hint
+  ages = _service_ages(snapshot, now, 'carState', .15)
+  if (ages is None or type(mask) is not int or mask not in (1, 2, 3) or type(ttl) is not int
+      or not round(ages[0] * 1e9) < ttl <= SIDE_MAX_AGE_NS):
+    return 0
+  return mask

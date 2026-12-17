@@ -304,7 +304,7 @@ struct CarState {
   pv5WheelSlipActive @119 :Bool; # advisory only, held until continuously clear
   pv5WheelSlipEpisode @120 :UInt32; # advisory sequence, zero before first episode
 
-  pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # display-only camera CAN 0x1B5
+  pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # advisory only, camera CAN 0x1B5
   pv5HudBsdLeftUntil @122 :UInt64; # display-only early assertion expiry in the CarState source clock
   pv5HudBsdRightUntil @123 :UInt64; # zero means no early assertion
   pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
@@ -334,9 +334,13 @@ struct CarState {
   pv5VehicleTbtMonoTime @143 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
   pv5CameraLineCountCandidate @144 :UInt8; # display-only bus 1 0x230 candidate (0..6), valid only with timestamp
   pv5CameraLineCountMonoTime @145 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5SideObjectMask @146 :UInt8; # low-speed observation only, left 1 right 2, no clearance semantics
+  pv5SideObjectMonoTime @147 :UInt64; # corresponding source CAN CLOCK_BOOTTIME ns or zero
+  pv5LeadDepartureActive @148 :Bool; # advisory level only, unknown unless timestamp is fresh
+  pv5LeadDepartureMonoTime @149 :UInt64; # original camera CAN, CLOCK_BOOTTIME ns
 
   struct Pv5OemLaneGeometry {
-    monoTime @0 :UInt64; # accepted CAN timestamp in the publishing carState event's clock
+    monoTime @0 :UInt64; # accepted CAN timestamp, CLOCK_BOOTTIME
     left @1 :LaneCurve;
     right @2 :LaneCurve;
 
@@ -380,8 +384,11 @@ struct CarState {
     latitude @2 :Float64;
     longitude @3 :Float64;
     sampleMonoTime @4 :UInt64;
-    headingDeg @5 :Float32; # course derived from consecutive positions
+    headingDeg @5 :Float32; # derived for 0x374, supplied directly by PV5 0x206
     headingValid @6 :Bool;
+    pv5Can206 @7 :Bool; # sampleMonoTime is original CAN CLOCK_BOOTTIME ns
+    speed @8 :Float32; # m/s, only available on pv5Can206
+    ageHint @9 :UInt8; # candidate outage indicator, not a satellite fix or accuracy
   }
 
   # Optional original vehicle receive signal. Separate from torque/override.
@@ -517,6 +524,10 @@ struct RadarData @0x888ad6581cf0aacb {
     trackState @11 :UInt8; # radar-native object state; 0 when unavailable
     pv5InMyLane @12 :UInt8 = 255; # raw PV5 Group 2 IN_MYLANE (0..3); 255 when unavailable
     pv5InMyLaneMonoTime @13 :UInt64; # matching CAN frame monotonic time (ns); 0 when unavailable
+    pv5Substate @14 :UInt8 = 255; # raw Group 2 byte 6 high nibble; 255 when unavailable
+    pv5MissCount @15 :UInt8 = 255; # raw Group 2 byte 6 low nibble; 255 when unavailable
+    pv5RelatedSlot @16 :UInt8 = 255; # raw Group 2 byte 16 >> 2; 1..32 when usable
+    pv5RelatedTrackId @17 :UInt64; # slot+31 for slots 1..32; 0 when unavailable
 
     enum RadarSource {
       frontRadar @0;
@@ -556,9 +567,17 @@ struct CarControl {
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
+  pv5LateralState @18 :Pv5LateralState; # comma display only, unknown on legacy messages
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
+
+  enum Pv5LateralState {
+    unknown @0;
+    off @1;
+    paused @2;
+    active @3;
+  }
 
   struct Actuators {
     # lateral commands, mutually exclusive
@@ -642,6 +661,7 @@ struct CarControl {
     pv5CcncTargetDistance @27 :Float32; # planner gap in meters, zero if unavailable
     pv5CcncLaneHighlight @28 :UInt8; # OEM display state, zero keeps the existing lane highlight
     pv5CcncLaneMonoTime @29 :UInt64; # originating lateral plan time, zero if invalid
+    pv5CollisionChimeMonoTime @30 :UInt64; # selected collision sound edge for the cluster, zero when absent
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;
