@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-trt103-fairy-tale-v1-1-20261216-faa069-33c507",
-  "source_commit": "faa069c004450832dbe7b6b90f27ffba852395bc",
+  "profile": "jetson-pv5-hud-fairy-tale-v1-1-20261217-80c233-a894c8",
+  "source_commit": "80c2339edba9fbeb4d7be74c7f839278baeaed8b",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "sha256": "33c5075ca4641677b80c201a2a93cd1625cfa48777927b25430f755456052f0b",
-    "size": 70594207,
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-trt103-fairy-tale-v1-1-20261216-faa069-33c507/host.tar.gz"
+    "sha256": "a894c84d4b4fe0e6f0dbe57f24531014698493d4cb981e0350f5085dfb71acd7",
+    "size": 70819255,
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-hud-fairy-tale-v1-1-20261217-80c233-a894c8/host.tar.gz"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/d6ca4432101dc1a938ae3ee3a8dbfbfdae33ccba/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768/big_driving_supercombo.onnx",
