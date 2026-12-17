@@ -6,18 +6,21 @@ from dataclasses import replace
 from pathlib import Path
 
 from host_health import STATUS
+from hud_protocol import offroad_park_display
 from hud_navi import MAP_KEY
 from openpilot.common.hud_driving_feedback import LANE_CENTER_STATUS
 from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
-from cluster_battery import (ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD, StationaryBatteryView,
-                             finite_number, format_pack_power_kw, remote_panel, valid_value)
-from cluster_config import (CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
+from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
+                             PASSIVE_CAN_SCALARS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
+                             StationaryBatteryView, finite_number, format_pack_power_kw, remote_panel, valid_value)
+from cluster_config import (MAX_SPEED_KPH, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
-from cluster_display import format_trip_distance
+from cluster_display import display_speed, format_trip_distance
 from cluster_models import TripReportState
+from cluster_nav_drive import pv5_tire_reading
 from cluster_radar_roles import CUT_IN_AGE_NS, RADAR_AGE_NS
 from cluster_renderer import (ClusterUiRenderer, DESIGN_WIDTH, DESIGN_HEIGHT, OPENPILOT_FONT_DIR,
                               TOP_STATUS_CENTER_Y,
@@ -35,6 +38,107 @@ ERROR = (255, 90, 90)
 UNKNOWN = (190, 190, 190)
 BSD_RED = (255, 30, 30)
 LANE_DEPARTURE_AMBER = (255, 150, 30)
+
+
+CAN_DISPLAY_MISSES = 5
+# A display grace period only for missing slow readings. Count from measurement, independent of HUD rate.
+CAN_SLOW_DISPLAY_MAX_S = 2.5
+CAN_SLOW_SCALARS = frozenset((*(name for name, _ in CAN_SOC_FIELDS), PV5_CAN_REGEN_LIMIT_FIELD,
+                              'coolant_inlet_c', COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD))
+
+
+class CanBatteryDisplayHold:
+  """Bridge missing CAN readings only in the copy passed to the painter."""
+  # A partial sweep cannot be combined with the previous sweep's extrema.
+  SWEEPS = (('cell_voltages_v', 'cell_delta_mv'), ('module_temps_c', 'max_temp_c', 'min_temp_c'))
+
+  def __init__(self):
+    self.last_packet = None
+    self.saved = {}
+
+  def update(self, panel, snapshot, now):
+    received, record = snapshot
+    new_packet = received != self.last_packet
+    self.last_packet = received
+    wire = record.get('battery_hud')
+    wire = wire if isinstance(wire, dict) else {}
+    fields = wire.get('fields')
+    fields = fields if isinstance(fields, dict) else {}
+    current = {key: (value, age) for key, value, age in panel.fields}
+    eligible = current.keys() & PASSIVE_CAN_SCALARS
+    if panel.coolant_inlet_from_can:
+      eligible.add('coolant_inlet_c')
+    if new_packet:
+      # Only fast readings have a packet budget. Slow readings expire by age alone.
+      for key in eligible:
+        value, age = current[key]
+        self.saved[key] = (value, now - age, None if key in CAN_SLOW_SCALARS else 0)
+
+    for group, source in zip(self.SWEEPS, (panel.can_cell_voltages_v, panel.can_module_temps_c), strict=True):
+      if source is not None and all(key in current for key in group):
+        if new_packet:
+          # Expire the entire sweep together, including its derived extrema.
+          oldest = now - max(current[key][1] for key in group)
+          for key in group:
+            self.saved[key] = (current[key][0], oldest, None)
+        eligible.update(group)
+      elif any(key in fields for key in group):
+        for key in group:
+          self.saved.pop(key, None)
+
+    held = []
+    for key in tuple(self.saved):
+      if key in eligible:
+        continue
+      value, sampled, misses = self.saved[key]
+      age = now - sampled
+      if misses is None:
+        expired = not 0 <= age <= CAN_SLOW_DISPLAY_MAX_S
+      else:
+        misses += int(new_packet)
+        expired = misses > CAN_DISPLAY_MISSES or not 0 <= age <= CAN_MAX_AGE_S
+      bucket = wire.get(CAN_WIRE_KEY.get(key, 'fields'))
+      # Reject explicit invalid/expired samples immediately, even on a redraw.
+      if (isinstance(bucket, dict) and key in bucket) or expired:
+        del self.saved[key]
+        continue
+      if new_packet and misses is not None:
+        self.saved[key] = (value, sampled, misses)
+      held.append((key, value, age))
+    if not held:
+      return panel
+    # Only display fields. Never synthesize a sample timestamp or a charging observation.
+    return replace(panel, fields=panel.fields + tuple(held), status=panel.status if panel.fields else 'held')
+
+
+class CanSpeedDisplayHold:
+  """Keep only the last speed digits during brief gaps in an otherwise live HUD stream."""
+  def __init__(self):
+    self.last_packet = None
+    self.speed = None
+    self.misses = 0
+    self.sample_time = 0.
+
+  def update(self, state, snapshot, now, current):
+    received, record = snapshot
+    if current:
+      speed = getattr(state, 'display_speed_kph', None)
+      if speed is None:
+        speed = getattr(state, 'speed_kph', None)
+      self.speed = speed if finite_number(speed) and 0 <= speed <= MAX_SPEED_KPH else None
+      self.sample_time = received - (record['sent'] - record['received']['carState'])
+      self.last_packet = received
+      self.misses = 0
+      return None
+
+    if self.speed is None:
+      return None
+    if received != self.last_packet:
+      self.last_packet = received
+      self.misses += 1
+    if self.misses > CAN_DISPLAY_MISSES or not 0 <= now - self.sample_time <= .3:
+      self.speed = None
+    return self.speed
 
 
 class TripSocUsage:
@@ -291,13 +395,28 @@ class HealthRenderer(ClusterUiRenderer):
     # The module grid ends at 177 and the cell voltage chart starts below this row.
     x = self._driving_panel_offset_design_x() + 24
     ko = self.language == 'ko'
-    def pressure(value):
-      return '--' if value is None else f'{value:.0f}'
     data = state.tpms
-    tires = (f"{'앞' if ko else 'Front L/R'} {pressure(data.fl)} / {pressure(data.fr)}"
-             f"    {'뒤' if ko else 'Rear L/R'} {pressure(data.rl)} / {pressure(data.rr)} psi")
-    self._draw_text(('P   타이어 좌/우    ' if ko else 'P   TPMS    ') + tires,
-                    x, 188, 17, self._current_theme().text)
+    theme = self._current_theme()
+    if getattr(state, 'is_real_pv5', False):
+      prefix = 'P   타이어 좌/우    앞 ' if ko else 'P   TPMS    Front L/R '
+      rear = '    뒤 ' if ko else '    Rear L/R '
+      cursor = x
+      pieces = ((prefix, None), ('', data.fl), (' / ', None), ('', data.fr), (rear, None),
+                ('', data.rl), (' / ', None), ('', data.rr), (' psi', None))
+      for label, value in pieces:
+        text, ink = (label, theme.text) if label else pv5_tire_reading(value, theme.muted)
+        if not label and text != '--' and not theme.is_dark:
+          self._draw_text_with_stroke(text, cursor, 188, 17, ink, (0, 0, 0), 1)
+        else:
+          self._draw_text(text, cursor, 188, 17, ink)
+        cursor += self._measure_text(text, 17)[0]
+    else:
+      def pressure(value):
+        return '--' if value is None else f'{value:.0f}'
+      tires = (f"{'앞' if ko else 'Front L/R'} {pressure(data.fl)} / {pressure(data.fr)}"
+               f"    {'뒤' if ko else 'Rear L/R'} {pressure(data.rl)} / {pressure(data.rr)} psi")
+      self._draw_text(('P   타이어 좌/우    ' if ko else 'P   TPMS    ') + tires,
+                      x, 188, 17, theme.text)
     report = state.trip_report
     if report is not None and math.isfinite(report.distance_m) and report.distance_m >= 0:
       trip = ('주행거리  ' if ko else 'Trip  ') + format_trip_distance(report.distance_m, self.is_metric)
@@ -370,12 +489,49 @@ class HealthRenderer(ClusterUiRenderer):
     self._yolo_view.draw(self, self._information_panel_x(NAVI_LIVE_PANEL_X), NAVI_LIVE_PANEL_W,
                          self._yolo_enabled, state.onroad)
 
+  def _can_readouts(self, state, battery, snapshot, now, current):
+    self._held_speed_kph = None
+    self._speed_ready = self._vehicle_data_current
+    self._held_cells = self._held_temps = None
+    parked = self._offroad_park_display
+    if snapshot is None or not (parked or getattr(state, 'is_real_pv5', False) and getattr(state, 'onroad', False)):
+      self._can_session = None
+      return battery
+    received, record = snapshot
+    sent = record.get('sent')
+    if not finite_number(sent) or not finite_number(received) or not 0 <= now - received < .5:
+      self._can_session = None
+      return battery
+    session = (self.screen_mode, parked, getattr(state, 'trip_start_ns', None))
+    if (getattr(self, '_can_session', None) != session or not 0 <= received - self._can_received < .5
+        or sent < self._can_sent or now < self._can_now):
+      self._can_session = session
+      self._can_battery = CanBatteryDisplayHold()
+      self._can_speed = CanSpeedDisplayHold()
+    self._can_received, self._can_sent, self._can_now = received, sent, now
+    if not parked and self._pv5_hud_gear == 'R':
+      self._can_speed.speed = None
+    elif not parked:
+      self._speed_ready = current
+      self._held_speed_kph = self._can_speed.update(state, snapshot, now, current)
+    shown = self._can_battery.update(battery, snapshot, now)
+    if shown is not battery:
+      # Keep the charge overview separate from ChargeHistory and its energy integral.
+      if battery.value('cell_voltages_v') is None:
+        self._held_cells = shown.value('cell_voltages_v')
+      if battery.value('module_temps_c') is None:
+        self._held_temps = shown.value('module_temps_c')
+    return shown
+
   def render(self, state, signal_lights=None):
     from hud_protocol import read_snapshot
-    from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, warning_sides, WarningPulse
+    from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, side_object_mask, warning_sides, WarningPulse
     snapshot = read_snapshot()
-    self._vehicle_data_current = vehicle_data_ready(snapshot)
     now = time.monotonic()
+    self._offroad_park_display = offroad_park_display(snapshot, now)
+    if snapshot and 'pv5_park_offroad_ns' in snapshot[1] and not self._offroad_park_display:
+      snapshot = None
+    self._vehicle_data_current = vehicle_data_ready(snapshot)
     if (getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
         and not lane_departure_critical_fresh(snapshot, now)):
       state = replace(state, alert=None)
@@ -403,6 +559,7 @@ class HealthRenderer(ClusterUiRenderer):
     if not hasattr(self, '_lane_departure_pulse'):
       self._lane_departure_pulse = WarningPulse()
     lane_departure = lane_departure_sides(snapshot, now)
+    self._side_object_mask = 0
     self._lane_departure_alpha = self._lane_departure_pulse.update(lane_departure, lane_departure, now=now)
     self.host_health = _fresh(STATUS, time.monotonic())
     self.host_telemetry_drawn = False
@@ -412,6 +569,9 @@ class HealthRenderer(ClusterUiRenderer):
     self._hud_radar_source_times = (hud_radar_source_times(snapshot, now)
                                     if vehicle_current and getattr(state, 'is_real_pv5', False) else ())
     self._nav_drive_vehicle_ready = vehicle_current
+    if (vehicle_current and getattr(state, 'is_real_pv5', False) and getattr(state, 'onroad', False)
+        and not any(lane_departure) and not any(self._bsd_warning)):
+      self._side_object_mask = side_object_mask(snapshot, now)
     if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
       from cluster_nav_traffic import traffic_for_hud
       state = replace(state, nav_drive_traffic=traffic_for_hud(snapshot, state.navi_live, now) if vehicle_current else None)
@@ -421,7 +581,7 @@ class HealthRenderer(ClusterUiRenderer):
          or getattr(getattr(state, 'alert', None), 'status', None) == 2)):
       self._label_reader.reset(time.monotonic_ns())
     self._trip_soc_used = self._trip_soc.update(battery, vehicle_current)
-    battery_screen = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+    battery_screen = self._offroad_park_display or getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
     trip_start_ns = getattr(state, 'trip_start_ns', None)
     if battery_screen and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
       received, record = snapshot
@@ -437,7 +597,7 @@ class HealthRenderer(ClusterUiRenderer):
     if not hasattr(self, '_charge_session'):
       self._charge_session = ChargeSession()
     parked = charging_parked(snapshot, now) if battery_screen else False
-    history = self._charge_session.update(battery, parked, now)
+    history = self._charge_session.update(battery, self._offroad_park_display or parked, now)
     if (battery_screen or battery.value('can_pack_power_kw') is not None or battery.value('pack_power_kw') is not None
         or battery.value(PV5_CAN_REGEN_LIMIT_FIELD) is not None):
       state = replace(state, battery=battery, charging_history=history)
@@ -446,11 +606,18 @@ class HealthRenderer(ClusterUiRenderer):
     stationary_detail = self._battery_view.update(
       getattr(state, 'battery', None), getattr(state, 'gear_text', ''), getattr(state, 'speed_kph', None),
       battery_screen and vehicle_current, now)
-    self._charging_dashboard_active = history is not None or stationary_detail
+    self._charging_dashboard_active = self._offroad_park_display or history is not None or stationary_detail
+    # Never feed held readings back to trip accounting, motion checks or charging history.
+    shown = self._can_readouts(state, battery, snapshot, now, vehicle_current)
+    if shown is not battery:
+      state = replace(state, battery=shown)
+      if (vehicle_current and self._trip_soc_used is None and self._trip_soc.initial is not None
+          and shown.value(PV5_CAN_SOC_FIELD) is not None):
+        self._trip_soc_used = round(self._trip_soc.initial - shown.value(PV5_CAN_SOC_FIELD), 1)
     super().render(state, signal_lights)
 
   def _render_world(self, state, signal_lights=None):
-    if self._pv5_hud_gear == 'R':
+    if getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R':
       self._clear_world()
     else:
       if ((self._track_tiles or self._track_models) and getattr(self, '_label_snapshot', None)
@@ -504,18 +671,38 @@ class HealthRenderer(ClusterUiRenderer):
     return state.onroad and getattr(self, '_nav_drive_vehicle_ready', False)
 
   def _draw_speed_block(self, state, *, tpms_offset_x=0.):
-    if getattr(self, '_vehicle_data_current', False):
+    if getattr(self, '_speed_ready', getattr(self, '_vehicle_data_current', False)):
       return super()._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
-    # A disconnected dashboard is visible, but a default/stale 0 is not a
-    # measured stationary vehicle. Hide gear/cruise values in this block too.
+    # During a gap draw only the speed digits; never reuse gear, engagement or steering.
+    held = getattr(self, '_held_speed_kph', None)
+    text = str(round(display_speed(held, self.is_metric))) if held is not None else None
+    battery = getattr(state, 'battery', None)
+    if (getattr(state, 'is_real_pv5', False) and battery is not None
+        and (battery.value('can_pack_power_kw') is not None or battery.value(PV5_CAN_REGEN_LIMIT_FIELD) is not None)):
+      # The normal power row shares the TPMS transform, but must not replay tire data.
+      shifted = abs(tpms_offset_x) > .001
+      if shifted:
+        rl.rl_push_matrix()
+        rl.rl_translatef(tpms_offset_x, 0., 0.)
+      try:
+        self._draw_power_readout(state)
+      finally:
+        if shifted:
+          rl.rl_pop_matrix()
     if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY:
-      return self._draw_battery_speed(state, None)
+      if text is not None:
+        state = replace(state, gear_text='', cruise_kph=None, steering_output_normalized=None)
+      return self._draw_battery_speed(state, text)
     self._draw_speed_panel_bg()
-    self._draw_text_with_stroke('--', SPEED_VALUE_CENTER_X, SPEED_VALUE_CENTER_Y,
-                                SPEED_VALUE_FONT_SIZE, UNKNOWN, (0, 0, 0), 3, anchor='center')
+    size = SPEED_VALUE_FONT_SIZE * .86 if text and len(text) > 2 else SPEED_VALUE_FONT_SIZE
+    self._draw_text_with_stroke(text or '--', SPEED_VALUE_CENTER_X, SPEED_VALUE_CENTER_Y,
+                                size, WHITE if text else UNKNOWN, (0, 0, 0), 3, anchor='center')
 
   def _draw_tpms_status(self, state):
     super()._draw_tpms_status(state)
+    self._draw_power_readout(state)
+
+  def _draw_power_readout(self, state):
     if self.screen_mode == CLUSTER_SCREEN_MODE_DEBUG_GRAPH:
       return
     battery = state.battery
@@ -615,6 +802,13 @@ class HealthRenderer(ClusterUiRenderer):
       # Physical screen sides stay left/right even when the panels are swapped.
       for side, bsd in enumerate((left, right)):
         alpha = alphas[side] if bsd else lane_departure_alpha[side]
+        if (getattr(self, '_side_object_mask', 0) & (1 << side) and not getattr(alert, 'size', 0)
+            and not getattr(alert, 'status', 0) and not bsd and not alpha):
+          x = 0 if side == 0 else int(DESIGN_WIDTH) - 82
+          ink = (106, 231, 245)
+          rl.draw_rectangle(x, 218, 82, 44, rl_color((6, 30, 45), 230))
+          rl.draw_rectangle(x if side == 0 else x + 77, 218, 5, 44, rl_color(ink, 255))
+          self._draw_text('옆 물체' if self.language == 'ko' else 'SIDE', x + 41, 240, 19, ink, anchor='center')
         if bsd or alpha:
           # One constant, translucent native quad per side. No image buffers,
           # shader, thread or timer. The center third remains untinted.
@@ -655,13 +849,15 @@ class HealthRenderer(ClusterUiRenderer):
         else:
           self._draw_host_telemetry(DESIGN_WIDTH - 100, TOP_STATUS_CENTER_Y)
       message, color = health_banner(self.host_health, self.language)
-      if not getattr(self, '_vehicle_data_current', True):
+      if (not getattr(self, '_vehicle_data_current', True) and not getattr(self, '_offroad_park_display', False)
+          and getattr(self, '_held_speed_kph', None) is None):
         waiting = '콤마 데이터 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for comma data · Vehicle data unavailable'
         message = waiting + (' · ' + message if message else '')
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False):
+      if (not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False)
+          and not getattr(self, '_offroad_park_display', False)):
         self._draw_inference_timing()
       if message and not vehicle_alert:
         rl.draw_rectangle(0, 0, int(DESIGN_WIDTH), 32, rl_color((0, 0, 0), 220))

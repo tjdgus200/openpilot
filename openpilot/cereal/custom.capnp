@@ -53,6 +53,7 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	decelCameraDistanceM @38 :Int32; # distance to that camera, 0 if unavailable or passed
 	postedSpeedLimitKph @39 :UInt16; # current posted road limit, 0 if unavailable
 	postedSpeedLimitMonoTime @40 :UInt64; # original source receipt, not CarrotMan publication time
+	pv5PositionUntil @41 :UInt64; # monotonic ns, 0 legacy, 1 no fix, otherwise earliest input expiry
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
