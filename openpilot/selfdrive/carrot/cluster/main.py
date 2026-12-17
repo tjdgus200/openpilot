@@ -542,11 +542,14 @@ class ClusterHudOutputGateParamReader:
         except Exception:
             return 0
 
+    def parked_display_allowed(self) -> bool:
+        return False
+
     def allowed(self) -> bool:
         if self._params is None:
             return True
         try:
-            return self.read_mode() >= 1 or bool(self._params.get_bool("IsOnroad"))
+            return self.read_mode() >= 1 or bool(self._params.get_bool("IsOnroad")) or self.parked_display_allowed()
         except Exception:
             return False
 
@@ -1373,6 +1376,7 @@ def run_demo(
                     hud_output_gate_param_reader is not None
                     and live_source.onroad_state() is False
                     and hud_output_gate_param_reader.read_mode() == 0
+                    and not hud_output_gate_param_reader.parked_display_allowed()
                 ):
                     print(
                         f"{CLUSTER_HUD_DEBUG_PARAM}=0 and deviceState.started=0; "

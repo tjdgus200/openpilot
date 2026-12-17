@@ -174,6 +174,8 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     pv5SteeringZeroChecking @137;
     pv5OemLaneDeparture @138;
     pv5OemLaneDepartureBsd @139;
+    pv5LeadDeparted @140;
+    pv5LaneGeometryMismatch @141;
 
     soundsUnavailableDEPRECATED @47;
   }
@@ -472,6 +474,9 @@ struct DeviceState @0xa4d8b5af2aa492eb {
 
   started @11 :Bool;
   startedMonoTime @13 :UInt64;
+  pv5ParkOffroad @51 :Bool;  # Ignition live, driving stack off, Park checked by hardwared.
+  pv5ParkWakePending @52 :Bool;  # Leaving Park, waiting for the old control session to stop.
+  pv5ParkDriverView @53 :Bool;  # Fresh private Park View driver-camera lease admitted by hardwared.
 
   # system utilization
   freeSpacePercent @7 :Float32;
@@ -761,6 +766,8 @@ struct RadarState @0x9a185389d6fdd05f {
   pv5RightLaneRadarOccupied @29 :Bool;
   pv5CutInCandidates @30 :List(Pv5CutInCandidate); # observational, independent of lead selection and warnings
 
+  pv5LeadAmbiguous @31 :Bool; # opt-in positive acceleration cap only, never a braking target
+
   struct Pv5CutInCandidate {
     radarTrackId @0 :UInt64;
     sourceMonoTime @1 :UInt64; # original per-slot CAN boot ns
@@ -771,6 +778,18 @@ struct RadarState @0x9a185389d6fdd05f {
     matchesLeadTwo @6 :Bool;
     matchesSccTarget @7 :Bool; # unique distance/speed match to a fresh OEM target observation
     matchesExistingCutIn @8 :Bool; # already in leadsCutIn through the existing classifier
+    evidenceClass @9 :EvidenceClass = unknown; # diagnostic heuristic only, not sensor truth
+    inMyLaneSubstate @10 :UInt8 = 255;
+    inMyLaneMissCount @11 :UInt8 = 255;
+    relatedSlot @12 :UInt8 = 255;
+    relatedTrackId @13 :UInt64;
+    possibleLinkedDuplicate @14 :Bool; # geometry hypothesis; never merges or suppresses candidates
+
+    enum EvidenceClass {
+      unknown @0;
+      measured @1;
+      estimated @2;
+    }
   }
 
   struct LeadData {
@@ -1229,6 +1248,7 @@ struct ModelDataV2 {
     pv5LaneConfidenceRight @45 :Float32;
     pv5AutoLaneChangeDoneMonoTime @46 :UInt64; # CLOCK_MONOTONIC ns, 0 when no fresh completion.
     pv5AutoLaneChangeDoneDirection @47 :LaneChangeDirection; # Notification only.
+    pv5LaneHeightApplied @48 :Bool; # PV5 camera-relative lanes; apply mount offset only for body distances.
 
 
     deprecated :group {
