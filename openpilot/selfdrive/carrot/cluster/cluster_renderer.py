@@ -100,7 +100,7 @@ from cluster_lane_navigation import (
     LANE_LEFT, LANE_RIGHT, LANE_STRAIGHT, LANE_UTURN,
     hud_lane_navigation, lane_direction_masks,
 )
-from cluster_nav_drive import NaviPositionProgress, draw_battery_traffic_lights, draw_nav_drive, draw_tire_pressures
+from cluster_nav_drive import NaviPositionProgress, draw_battery_traffic_lights, draw_nav_drive, draw_tire_pressures, pv5_tire_reading
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -3788,9 +3788,12 @@ class ClusterUiRenderer:
 
     def _draw_tpms_status(self, state: ClusterUiState) -> None:
         tpms = state.tpms
+        is_pv5 = getattr(state, "is_real_pv5", False)
         if getattr(self, "screen_mode", None) == CLUSTER_SCREEN_MODE_BATTERY:
+            # Leave space between the rear tire row and the PV5 regen limit.
+            y = DESIGN_HEIGHT - (205 if is_pv5 else 181)
             draw_tire_pressures(self, tpms, self._current_theme(),
-                                x=self._power_readout_right(state) - 152, y=DESIGN_HEIGHT - 181, scale=0.87)
+                                x=self._power_readout_right(state) - 152, y=y, scale=0.87, is_pv5=is_pv5)
             return
         pressures = (tpms.fl, tpms.fr, tpms.rl, tpms.rr)
         if not any(value is not None for value in pressures):
@@ -3822,7 +3825,7 @@ class ClusterUiRenderer:
             ),
         )
         for center_x, center_y, pressure in badge_positions:
-            self._draw_compact_tpms_value(pressure, center_x, center_y)
+            self._draw_compact_tpms_value(pressure, center_x, center_y, is_pv5=is_pv5)
 
     def _draw_tpms_car_icon(self) -> bool:
         texture = getattr(self, "_tpms_car_texture", None)
@@ -3917,12 +3920,13 @@ class ClusterUiRenderer:
             rl_color(body_outline),
         )
 
-    def _draw_compact_tpms_value(self, pressure: float | None, center_x: float, center_y: float) -> None:
-        low = pressure is not None and pressure < TPMS_LOW_PRESSURE_PSI
-        text = "--" if pressure is None else f"{pressure:.0f}"
-        color = RED if low else WHITE
-        if pressure is None:
-            color = (170, 180, 188, 255)
+    def _draw_compact_tpms_value(self, pressure: float | None, center_x: float, center_y: float, *, is_pv5: bool = False) -> None:
+        unknown = (170, 180, 188, 255)
+        if is_pv5:
+            text, color = pv5_tire_reading(pressure, unknown)
+        else:
+            text = "--" if pressure is None else f"{pressure:.0f}"
+            color = unknown if pressure is None else RED if pressure < TPMS_LOW_PRESSURE_PSI else WHITE
         self._draw_text_with_stroke(
             text,
             center_x,
@@ -4978,8 +4982,14 @@ class ClusterUiRenderer:
         soc = data.value(PV5_CAN_SOC_FIELD) if history.park_confirmed else None
         soc_text = format_soc_percent(soc)
         cells = data.can_cell_voltages_v if history.park_confirmed else None
-        cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
         minimum, maximum = history.current.temp_min_c, history.current.temp_max_c
+        if history.park_confirmed:
+            if cells is None:
+                cells = getattr(self, '_held_cells', None)
+            temps = getattr(self, '_held_temps', None)
+            if temps is not None and minimum is None and maximum is None:
+                minimum, maximum = min(temps), max(temps)
+        cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
         spread = format_module_temperature(maximum - minimum) if minimum is not None and maximum is not None else '--°C'
         metrics = (
             ('배터리 잔량' if ko else 'Battery SOC', soc_text),
@@ -5252,18 +5262,20 @@ class ClusterUiRenderer:
                                     start, y, 20, theme.muted)
                     self._draw_text(column_value, end, y, size, color, anchor='right')
                 continue
-            # Reserve a fixed right column so English/Korean labels cannot overlap values.
-            self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
             if index == 1:
-                split = right - width * 0.15
+                reading_width = width * 0.19
+                split = right - reading_width
+                reading_left = split - reading_width
+                self._draw_text(self._ellipsize_text(label, 20, reading_left - left - 18), left, y, 20, theme.muted)
                 if not theme.is_dark:
-                    self._rounded_rect(right - width * 0.31 - 6, y - row_height * .5, width * 0.31 + 12, row_height,
+                    self._rounded_rect(reading_left - 6, y - row_height * .5, 2 * reading_width + 12, row_height,
                                        6, (18, 23, 29), (18, 23, 29), 0)
                 self._draw_text('|', split, y, 26, (155, 160, 165), anchor='center')
-                for channel, key, end in (('A', 'coolant_inlet_c', split - 12), ('B', COOLANT_TEMP_B_FIELD, right)):
+                for channel, key, end in (('In', 'coolant_inlet_c', split - 12), ('Out', COOLANT_TEMP_B_FIELD, right)):
                     value = f"{channel} {number(key, suffix='°C')}"
                     self._draw_text(value, end, y, 26, battery_temperature_color(data.value(key)), anchor='right')
                 continue
+            self._draw_text(self._ellipsize_text(label, 20, width * 0.56), left, y, 20, theme.muted)
             color = (80, 235, 140) if index == 0 and power is not None and value.startswith('-') else theme.text
             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
 
@@ -5271,7 +5283,8 @@ class ClusterUiRenderer:
                                      include_legacy=True)
         if not stationary:
             self._draw_trip_soc_chart(state, data, left, right)
-        self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
+        if data.status != 'held':
+            self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
 
     def _draw_thermal_readings(self, data, labels, left, right, y, divider, *, include_legacy=False):
         theme = self._current_theme()
