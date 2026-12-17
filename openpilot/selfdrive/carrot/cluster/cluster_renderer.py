@@ -4982,8 +4982,14 @@ class ClusterUiRenderer:
         soc = data.value(PV5_CAN_SOC_FIELD) if history.park_confirmed else None
         soc_text = format_soc_percent(soc)
         cells = data.can_cell_voltages_v if history.park_confirmed else None
-        cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
         minimum, maximum = history.current.temp_min_c, history.current.temp_max_c
+        if history.park_confirmed:
+            if cells is None:
+                cells = getattr(self, '_held_cells', None)
+            temps = getattr(self, '_held_temps', None)
+            if temps is not None and minimum is None and maximum is None:
+                minimum, maximum = min(temps), max(temps)
+        cell_spread = (max(cells) - min(cells)) * 1000 if cells is not None else None
         spread = format_module_temperature(maximum - minimum) if minimum is not None and maximum is not None else '--°C'
         metrics = (
             ('배터리 잔량' if ko else 'Battery SOC', soc_text),
@@ -5277,7 +5283,8 @@ class ClusterUiRenderer:
                                      include_legacy=True)
         if not stationary:
             self._draw_trip_soc_chart(state, data, left, right)
-        self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
+        if data.status != 'held':
+            self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
 
     def _draw_thermal_readings(self, data, labels, left, right, y, divider, *, include_legacy=False):
         theme = self._current_theme()

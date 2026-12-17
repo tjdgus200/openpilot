@@ -124,7 +124,9 @@ def _draw_vehicle_info(renderer, state, current, theme):
     metric = renderer.is_metric
     unit = "km/h" if metric else "mph"
     display_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
-    speed = _speed_text(display_kph, metric) if current and math.isfinite(display_kph) and display_kph >= 0 else "--"
+    if not current:
+        display_kph = getattr(renderer, "_held_speed_kph", None)
+    speed = _speed_text(display_kph, metric) if display_kph is not None and math.isfinite(display_kph) and display_kph >= 0 else "--"
     speed_size = 150 if len(speed) < 3 else 128
     renderer._draw_text(speed, 51, 105, speed_size, white)
     renderer._draw_text(unit, 63 + renderer._measure_text(speed, speed_size)[0], 157, 30, muted)
