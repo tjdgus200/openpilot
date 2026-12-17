@@ -6,6 +6,21 @@ import math
 MAP_LANE_TTL_NS = 10_000_000_000
 TBT_TTL_NS = 3_000_000_000
 
+
+def pv5_position(carrot, now, fresh):
+  """Return (managed, fix). Never bypass a receiver rejection with raw GPS."""
+  until = getattr(carrot, 'pv5PositionUntil', 0)
+  if not until:
+    return False, None
+  if (fresh and until > 1 and 0 < carrot.positionFixMonoTime <= now * 1e9 < until
+      and 0 <= now - carrot.positionMonoTime / 1e9 < .5 and carrot.positionHeadingValid
+      and now - carrot.positionFixMonoTime / 1e9 < 2 and -85.05112878 <= carrot.xPosLat <= 85.05112878
+      and -180 <= carrot.xPosLon <= 180 and (carrot.xPosLat or carrot.xPosLon)
+      and 0 <= carrot.xPosAngle < 360 and 0 <= carrot.xPosSpeed <= 324):
+    return True, (carrot.xPosLat, carrot.xPosLon, carrot.xPosAngle, carrot.xPosSpeed / 3.6, carrot.positionFixMonoTime / 1e9)
+  return True, None
+
+
 # Checked against the authoritative PV5 stock guidance decoder. Keep this small
 # table in common so the isolated Jetson HUD archive can render without importing
 # the entire vehicle navigation stack.
