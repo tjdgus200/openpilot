@@ -177,3 +177,25 @@ def test_model_loss_resets_exit_confirmation():
     state.update(CurveSpeed(100.), t)
   assert state.update(None, .2) == 30.
   assert state.update(CurveSpeed(100.), .25) == 30.
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('first', [True, False])
+def test_valid_triple_at_either_end_uses_signed_median(sign, first):
+  path = model(speed=20., curvature=0.)
+  end = int(np.searchsorted(TIMES, 6., side="right"))
+  start = 0 if first else end - 3
+  path.velocity.x[:] = math.nan
+  path.velocity.x[start:start+3] = 20.
+  path.orientationRate.z[start:start+3] = sign * np.array([.8, -.3, .2])
+  result = curve_speed(path, 30.)
+  assert result.direction == sign
+  assert result.curve_kph == pytest.approx(math.sqrt(190.) * 3.6)
+  path.velocity.x[start+1] = math.nan
+  assert curve_speed(path, 30.) is None
+
+
+@pytest.mark.parametrize('factor, bound', [(0.01, .5), (4., 3.)])
+def test_curve_sensitivity_clamp_preserves_target(factor, bound):
+  path = model(curvature=-.006)
+  assert curve_speed(path, 20., factor) == curve_speed(path, 20., bound)
