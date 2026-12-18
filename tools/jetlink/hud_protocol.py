@@ -682,6 +682,8 @@ class SnapshotBuilder:
               'external_compute_label': device_badge[0] if device_badge and device_badge[1] == 'active' else '',
               'received': self.sm.recv_time, 'mono': self.sm.logMonoTime,
               'valid': self.sm.valid, 'alive': self.sm.alive, 'cameras': self.camera_previews(status_snapshot)}
+    if _DISPLAY_B64_ENCODE is not None:
+      record['pv5_display_rust'] = True
     if PERF_DIAGNOSTICS:
       if not hasattr(self, 'source_rate'):
         self.source_rate = FrameRate()
