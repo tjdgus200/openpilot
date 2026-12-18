@@ -718,7 +718,7 @@ class OpenpilotLiveSource:
             source_now_ns = round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
             if (not onroad or not is_real_pv5 or steering_warning
                     or not self._service_is_fresh("selfdriveState", now, .5)
-                    or not lane_change_complete_fresh(self._service_data("selfdriveState"), source_now_ns)):
+                    or not lane_change_complete_fresh(self._service_data("selfdriveState"), source_now_ns, self.sm)):
                 current_alert = None
         was_onroad = bool(getattr(self, "_alert_onroad", False))
         if not onroad:
