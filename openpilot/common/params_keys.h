@@ -375,6 +375,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Pv5LongitudinalAssist", {PERSISTENT, BOOL, "0"}},
     {"Pv5ModelRadarAssist", {PERSISTENT, BOOL, "0"}},
     {"Pv5RadarDec", {PERSISTENT, BOOL, "0"}},
+    {"LongitudinalControlMode", {PERSISTENT, INT, "1"}},
     {"Pv5ManualBsdSound", {PERSISTENT, BOOL, "1"}},
     {"Pv5ManualBsdVolume", {PERSISTENT, INT, "50"}},
     {"Pv5LaneChangeChimeVolume", {PERSISTENT, INT, "100"}},

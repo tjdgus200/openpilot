@@ -936,6 +936,9 @@ struct ControlsState @0x97ff69c53601abf1 {
   pv5LaneCenterFraction @69 :Float32;  # signed sqrt-scaled lookahead push for display; never a control cap
   pv5LaneCenterWaitReason @70 :Pv5LaneCenterWaitReason;
   pv5SteeringZeroWaiting @71 :Bool;
+  longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native
+  modelLongitudinalActive @73 :Bool;
+  fusionLeadLimited @74 :Bool;
 
   enum Pv5LaneCenterStatus {
     off @0;
@@ -1406,6 +1409,13 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   signalDetectionSuspended @64 :Bool; # fresh vNavi motorway/urban expressway classification
   signalObservationColor @65 :UInt8; # helper current evidence: 0 unknown, 1 red, 2 green, 3 mixed
   signalAssistAction @66 :UInt8; # actual helper action: 0 none, 1 departure veto, 2 preparation, 3 confirmed green transition
+  fusionLeadSourceTime @67 :UInt64;  # oldest source ns, zero means unavailable
+  fusionLeadAccel @68 :Float32;
+  fusionLeadStop @69 :Bool;
+  fusionLeadPresent @70 :Bool;
+  fusionLeadMatched @71 :Bool;  # vision acceleration used by the lead predictor
+
+  longitudinalControlMode @72 :UInt8 = 1;  # startup mode handshake with controlsd
 
   solverExecutionTime @35 :Float32;
 

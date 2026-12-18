@@ -8,6 +8,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.longitudinal_mode import read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import (
   FastRadarOverlay,
   RadarStateOverride,
@@ -48,6 +49,10 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP)
   lateral_planner = LateralPlanner(CP, debug=False)
+  longitudinal_planner.control_mode = read_longitudinal_mode(CP, params)
+  if longitudinal_planner.control_mode == 2:
+    from openpilot.selfdrive.controls.lib.lead_fusion import LeadLimit
+    longitudinal_planner.lead_fusion = LeadLimit(CP)
   fast_radar = FastRadarOverlay(
     front_radar_delay_s=front_radar_distance_delay_s(CP),
   )
@@ -77,6 +82,9 @@ def main():
     if diagnostics.enabled:
       loop_start, cpu_start = time.monotonic(), time.thread_time()
       timings = {'poll_ms': (loop_start - wait_start) * 1000}
+
+    if longitudinal_planner.lead_fusion is not None and sm.updated['modelV2']:
+      longitudinal_planner.lead_fusion.remember(sm)
 
     if sm.updated['radarState']:
       fast_radar.observe_radar_state(
@@ -114,6 +122,8 @@ def main():
       # service's normal 20 Hz cadence.
       last_longitudinal_trigger_mono_ns = trigger_mono_ns
       planner_start = time.monotonic()
+      if longitudinal_planner.lead_fusion is not None:
+        longitudinal_planner.lead_fusion.update(sm, time.monotonic_ns())
 
       if use_live_tracks_trigger:
         fast_radar_start = time.monotonic()

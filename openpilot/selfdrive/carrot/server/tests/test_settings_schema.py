@@ -392,7 +392,10 @@ def test_model_input_brightness_controls_are_independent_and_default_off(setting
   system = next(category for category in categories if category["id"] == "SYSTEM")
   camera = next(group for group in system["groups"] if group["id"] == "SYS_CAMERA")
   names = ["ModelRoadDaylight75", "ModelWideRoadDaylight75"]
-  assert camera["sections"][0]["items"] == ["UseWideCamera", *names]
+  assert camera["sections"][0]["items"] == ["UseWideCamera"]
+  extras = next(c for c in categories if c["id"] == "PV5")
+  brightness = next(g for g in extras["groups"] if g["id"] == "EXTRA_MODEL")
+  assert brightness["sections"][0]["items"] == [*names, "ShowModelDaylight75"]
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in names:
@@ -561,8 +564,10 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
     "Info left / driving right",
   ]
   screen_mode = by_name["ClusterHudScreenMode"]
-  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 9, 8)
-  assert all("9: YOLO" in screen_mode[key] for key in ("descr", "edescr", "cdescr"))
+  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 10, 8)
+  for lang, key in (("ko", "descr"), ("en", "edescr"), ("zh", "cdescr")):
+    assert "YOLO" in screen_mode[key] and "YOLO" in screen_mode["options"][lang][-2]
+    assert screen_mode["options"][lang][-1].startswith("9. ")
   yolo = by_name["JetsonYoloEnabled"]
   assert (yolo["control"], yolo["min"], yolo["max"], yolo["default"]) == ("toggle", 0, 1, 1)
   assert '{"JetsonYoloEnabled", {PERSISTENT, BOOL, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -586,10 +591,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   ]
   assert screen["params"] == [
     "ClusterHudEncoder",
-    "JetsonHudFps",
-    "JetsonInputFusion",
     "ClusterHudScreenMode",
-    "JetsonYoloEnabled",
     "ClusterHudPanelLayout",
     "ClusterHudCameraViewMode",
   ]
@@ -853,3 +855,33 @@ def test_pv5_longitudinal_parent_keeps_child_choices(settings, monkeypatch):
     service.set_param_value(key, 0, index[key])
     assert stored == {name: name != key for name in (parent, dec, model)}
     service.set_param_value(key, 1, index[key])
+
+
+@pytest.mark.parametrize("brand", ["hyundai", "toyota", "gm", "honda", "ford", "tesla", "volkswagen"])
+def test_shared_longitudinal_mode(settings, brand):
+  groups, by_name, groups_list = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  filtered, _, visible, hidden = filter_settings_catalog_for_brand(groups, groups_list, categories, brand)
+  key = "LongitudinalControlMode"
+  assert key not in hidden and "Pv5PureE2E" not in by_name
+  assert key in {item["name"] for items in filtered.values() for item in items}
+  paths = [(c["ko"], g["ko"], s["ko"]) for c in visible for g in c["groups"] for s in g["sections"] if key in s["items"]]
+  assert paths == [("추가 기능", "가감속", None)]
+  item = by_name[key]
+  assert (item["control"], item["min"], item["max"], item["default"]) == ("select", 1, 3, 1)
+  assert item["options"]["ko"] == ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브"]
+  assert '{"LongitudinalControlMode", {PERSISTENT, INT, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+
+
+def test_added_settings_grouped_once(settings):
+  _, by_name, _ = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  extras = next(c for c in categories if c["ko"] == "추가 기능")
+  groups = {g["id"]: [name for s in g["sections"] for name in s["items"]] for g in extras["groups"]}
+  assert groups["EXTRA_LONG"] == ["LongitudinalControlMode"]
+  assert groups["EXTRA_MODEL"] == ["ModelRoadDaylight75", "ModelWideRoadDaylight75", "ShowModelDaylight75"]
+  assert groups["EXTRA_JETSON"] == ["JetsonHudFps", "JetsonInputFusion", "ClusterHudNavDriveScale", "JetsonYoloEnabled"]
+  assert groups["EXTRA_CANFD"] == ["CanfdBlinkerControl", "CanfdBlinkerTest"]
+  assert {k for k, item in by_name.items() if item["group"] == "PV5"} <= {k for keys in groups.values() for k in keys}
+  menu = [k for c in categories for g in c["groups"] for s in g["sections"] for k in s["items"]]
+  assert sorted(menu) == sorted(by_name)

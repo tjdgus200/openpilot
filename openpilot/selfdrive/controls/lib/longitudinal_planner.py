@@ -51,6 +51,9 @@ def get_coast_accel(pitch):
 
 
 class LongitudinalPlanner:
+  control_mode = 1
+  lead_fusion = None
+
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
     self.mpc = LongitudinalMpc(dt=dt)
@@ -488,6 +491,10 @@ class LongitudinalPlanner:
     plan_send.valid = sm.all_checks(service_list=['carState', 'controlsState', 'selfdriveState'])
 
     longitudinalPlan = plan_send.longitudinalPlan
+    if self.control_mode != 1:
+      longitudinalPlan.longitudinalControlMode = self.control_mode
+    if self.lead_fusion is not None:
+      self.lead_fusion.publish(longitudinalPlan)
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
     longitudinalPlan.deprecated.radarStateMonoTime = sm.logMonoTime['radarState']
     longitudinalPlan.processingDelay = (plan_send.logMonoTime - sm.logMonoTime['modelV2']) / 1e9

@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelLongitudinal, read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
@@ -64,6 +65,8 @@ class Controls:
   pv5_scc_supported = False
   pv5_accel_guard = None
   pv5_collision_chime = None
+  model_long = None
+  model_selected = False
 
   def __init__(self) -> None:
     self.params = Params()
@@ -72,6 +75,10 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    mode = read_longitudinal_mode(self.CP, self.params)
+    if mode != 1:
+      from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+      self.model_long = ModelLongitudinal(V_CRUISE_MAX, fusion=mode == 2)
     self.pv5_scc_supported = scc_decel_eligible(self.CP)
     if self.pv5_scc_supported and not self.CP.passive:
       self.pv5_collision_chime = CollisionChimeRequest()
@@ -228,6 +235,17 @@ class Controls:
       if (output.pv5SccDecelEnabled and output.pv5SccDecelActive
           and scc_decel_feedback_active(self.CP, output, self.sm.logMonoTime['carOutput'], time.monotonic_ns())):
         self.LoC.track_external_output(output.accel)
+    selector = getattr(self, 'model_long', None)
+    self.model_selected = False
+    if selector is not None:
+      now = time.monotonic_ns()
+      selector.observe(self.sm, now)
+      if CC.longActive:
+        dm = self.sm['driverMonitoringState']
+        forced = selfdrive.state == State.softDisabling or (not dm.dm2Disabled and dm.alertLevel == log.DriverMonitoringState.AlertLevel.three)
+        selected = selector.longitudinal(self.sm, now, forced, pid_accel_limits)
+        if selected is not None:
+          long_plan, pid_accel_limits, self.model_selected = selected
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'])
     if self.pv5_accel_guard is not None:
       limited = self.pv5_accel_guard.apply(
@@ -360,6 +378,13 @@ class Controls:
       CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and speeds[-1] > 0.1
       vCluRatio = CS.vCluRatio if CS.vCluRatio > 0.5 else 1.0
       setSpeed = speeds[-1] / vCluRatio
+
+    if getattr(self, 'model_long', None) is not None:
+      # Neither the shadow plan nor a positive model action alone may request a restart.
+      CC.cruiseControl.resume = bool(CC.cruiseControl.resume and self.model_selected and
+                                     self.model_long.resume_allowed and CC.longActive)
+      if self.model_selected:
+        setSpeed = float(min(CS.vCruiseCluster, CS.vCruise) * CV.KPH_TO_MS)
 
     hudControl = CC.hudControl
     hudControl.physicalBlinkerHold = self.physical_blinker_hold.read(CS.canValid)
@@ -530,6 +555,10 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    if getattr(self, 'model_long', None) is not None:
+      cs.longitudinalControlMode = self.model_long.mode
+      cs.modelLongitudinalActive = self.model_selected
+      cs.fusionLeadLimited = self.model_selected and self.model_long.limited
     if self.pv5_steering_resume is not None:
       cs.pv5SteeringZeroWaiting = self.pv5_steering_resume.waiting
     self.pm.send('controlsState', dat)

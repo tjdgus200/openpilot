@@ -425,8 +425,6 @@
           "params": [
             "CanfdHDA2",
             "HyundaiCanfdClusterDirectTx",
-            "CanfdBlinkerControl",
-            "CanfdBlinkerTest",
             "CanfdDebug",
             "HDPuse"
           ]
@@ -554,11 +552,7 @@
               "zh": "画面·摄像头",
               "params": [
                 "ClusterHudEncoder",
-                "JetsonHudFps",
-                "JetsonInputFusion",
                 "ClusterHudScreenMode",
-                "ClusterHudNavDriveScale",
-                "JetsonYoloEnabled",
                 "ClusterHudPanelLayout",
                 "ClusterHudCameraViewMode"
               ]
@@ -617,10 +611,7 @@
           "en": "Camera",
           "zh": "摄像头",
           "params": [
-            "UseWideCamera",
-            "ModelRoadDaylight75",
-            "ModelWideRoadDaylight75",
-            "ShowModelDaylight75"
+            "UseWideCamera"
           ]
         },
         {
@@ -657,50 +648,78 @@
     },
     {
       "id": "PV5",
-      "ko": "PV5",
-      "en": "PV5",
-      "zh": "PV5",
+      "ko": "추가 기능",
+      "en": "Extras",
+      "zh": "附加功能",
       "groups": [
         {
+          "id": "EXTRA_LONG",
+          "ko": "가감속",
+          "en": "Acceleration & Braking",
+          "zh": "加减速",
+          "params": ["LongitudinalControlMode"]
+        },
+        {
+          "id": "EXTRA_MODEL",
+          "ko": "모델 밝기",
+          "en": "Model Brightness",
+          "zh": "模型亮度",
+          "params": ["ModelRoadDaylight75", "ModelWideRoadDaylight75", "ShowModelDaylight75"]
+        },
+        {
+          "id": "EXTRA_JETSON",
+          "ko": "Jetson·HUD",
+          "en": "Jetson & HUD",
+          "zh": "Jetson 与 HUD",
+          "params": ["JetsonHudFps", "JetsonInputFusion", "ClusterHudNavDriveScale", "JetsonYoloEnabled"]
+        },
+        {
+          "id": "EXTRA_CANFD",
+          "ko": "CAN-FD 방향지시등",
+          "en": "CAN-FD Blinkers",
+          "zh": "CAN-FD 转向灯",
+          "params": ["CanfdBlinkerControl", "CanfdBlinkerTest"]
+        },
+        {
           "id": "PV5_ASSIST",
-          "ko": "주행 보조",
-          "en": "Driving Assist",
-          "zh": "驾驶辅助",
+          "ko": "PV5 · 주행 보조",
+          "en": "PV5 · Driving Assist",
+          "zh": "PV5 · 驾驶辅助",
           "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5LongitudinalAssist", "Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
-          "ko": "주행 안내음",
-          "en": "Driving Sounds",
-          "zh": "驾驶提示音",
+          "ko": "PV5 · 주행 안내음",
+          "en": "PV5 · Driving Sounds",
+          "zh": "PV5 · 驾驶提示音",
           "params": ["Pv5LaneChangeChimeVolume", "Pv5ManualBsdSound", "Pv5ManualBsdVolume"]
         },
         {
           "id": "PV5_CLUSTER",
-          "ko": "계기판",
-          "en": "Instrument Cluster",
-          "zh": "仪表盘",
+          "ko": "PV5 · 계기판",
+          "en": "PV5 · Instrument Cluster",
+          "zh": "PV5 · 仪表盘",
           "params": ["Pv5CcncClusterDisplay", "Pv5CcncTrafficBackground"]
         },
         {
           "id": "PV5_COMMA_DISPLAY",
-          "ko": "콤마 화면",
-          "en": "comma Display",
-          "zh": "comma 屏幕",
+          "ko": "PV5 · 콤마 화면",
+          "en": "PV5 · comma Display",
+          "zh": "PV5 · comma 屏幕",
           "params": ["Pv5CommaDrivingView", "Pv5ModelNavMapPreview"]
         },
         {
           "id": "PV5_PERFORMANCE",
-          "ko": "성능",
-          "en": "Performance",
-          "zh": "性能",
+          "ko": "PV5 · 성능",
+          "en": "PV5 · Performance",
+          "zh": "PV5 · 性能",
           "params": ["Pv5RustFast"]
         },
         {
           "id": "PV5_MAINTENANCE",
-          "ko": "오류 제보",
-          "en": "Incident Reports",
-          "zh": "故障报告",
+          "ko": "PV5 · 오류 제보",
+          "en": "PV5 · Incident Reports",
+          "zh": "PV5 · 故障报告",
           "params": [
             "Pv5IncidentReporting",
             "PV5ParkAutoSsh"
@@ -708,16 +727,16 @@
         },
         {
           "id": "PV5_PARKED_DASHCAM",
-          "ko": "P단 대시캠",
-          "en": "Parked Dashcam",
-          "zh": "驻车记录",
+          "ko": "PV5 · P단 대시캠",
+          "en": "PV5 · Parked Dashcam",
+          "zh": "PV5 · 驻车记录",
           "params": ["PV5ParkedDashcamTrial", "Pv5DashcamScreenOff10Min", "Pv5ParkTelemetryOnly10Min", "Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"]
         },
         {
           "id": "PV5_CAMERA",
-          "ko": "카메라·노출",
-          "en": "Camera & Exposure",
-          "zh": "相机与曝光",
+          "ko": "PV5 · 카메라·노출",
+          "en": "PV5 · Camera & Exposure",
+          "zh": "PV5 · 相机与曝光",
           "groups": [
             {
               "id": "PV5_CAMERA_INPUT",
@@ -1069,6 +1088,29 @@
       "max": 1,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "크루즈",
+      "name": "LongitudinalControlMode",
+      "title": "가감속 선택 모드",
+      "descr": "기본값은 1 캐럿 순정입니다. 2와 3은 실험 모드이며 재시작 후 적용됩니다. 2는 콤마 1.0 방식의 앞차 추종 융합 MPC를 적용하고, 3은 모델의 가감속 출력을 사용합니다. 가감속에만 적용하며 기존 운전자 개입 동작을 유지합니다. 오픈파일럿이 가감속을 제어할 때만 적용되며 순정 ACC에는 영향이 없습니다. 커브와 내비 감속이 약해지거나 앞차 접근 시 급감속할 수 있습니다. 실차 미검증입니다.",
+      "egroup": "Cruise",
+      "etitle": "Acceleration and braking mode",
+      "edescr": "Defaults to 1, standard Carrot. Modes 2 and 3 are experimental and take effect after restart. Mode 2 uses comma 1.0-style fusion MPC for lead following only. Mode 3 uses native model acceleration and braking. The setting affects longitudinal control only and preserves existing driver intervention. It takes effect only when openpilot controls acceleration and braking. Stock ACC is unaffected. Braking may be weaker for curves or navigation and abrupt near leads. Not vehicle validated.",
+      "cgroup": "巡航",
+      "ctitle": "加减速模式选择",
+      "cdescr": "默认为 1，即 Carrot 原版。模式 2 和 3 为实验模式，重启后生效。模式 2 仅在跟车时使用 comma 1.0 风格的融合 MPC，模式 3 使用模型原生加减速输出。此设置仅影响纵向控制，保留现有的驾驶员干预机制。仅在 openpilot 控制加减速时生效，原厂 ACC 不受影响。弯道与导航减速可能减弱，接近前车时也可能急减速。未经实车验证。",
+      "control": "select",
+      "risk": "high",
+      "min": 1,
+      "max": 3,
+      "default": 1,
+      "unit": 1,
+      "options": {
+        "ko": ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브"],
+        "en": ["1 Standard Carrot", "2 comma 1.0 Fusion MPC", "3 Native Model"],
+        "zh": ["1 Carrot 原版", "2 comma 1.0 融合 MPC", "3 模型原生"]
+      }
     },
     {
       "group": "PV5",
