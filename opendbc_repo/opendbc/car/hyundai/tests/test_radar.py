@@ -247,6 +247,39 @@ class TestCanfdGroup2Radar:
       assert (point.pv5InMyLane, point.pv5InMyLaneMonoTime) == (255, 0)
       assert (point.pv5Substate, point.pv5MissCount, point.pv5RelatedSlot, point.pv5RelatedTrackId) == (255, 255, 255, 0)
 
+  @pytest.mark.parametrize("car", [CAR.KIA_PV5, CAR.KIA_EV6])
+  @pytest.mark.parametrize("age", [0, 1, 10, 11, 255])
+  @pytest.mark.parametrize("state", range(4))
+  def test_pv5_group2_early_state_preserves_count_and_native_state(self, monkeypatch, car, age, state):
+    interface = self.make_interface(monkeypatch, car)
+    bus = interface.rcp_tracks.bus
+    frame = bytearray(self.lane_frame(2))
+    frame[3] = (frame[3] & 0xfc) | state
+    frame[5] = age
+    frame[6] = 0x40  # The substate alone must not enable the early path.
+    result = interface.update([1_000_000_000, [(0x3AC, bytes(frame), bus), (interface.trigger_msg_tracks, bytes(24), bus)]])
+    expected = age > 10 or (car == CAR.KIA_PV5 and age > 0 and state == 2)
+    assert len(result.points) == int(expected)
+    if expected:
+      point, = result.points
+      assert (point.trackId, point.trackState, point.measured) == (39, state, True)
+      assert point.pv5InMyLane == (2 if car == CAR.KIA_PV5 else 255)
+
+  def test_pv5_early_point_requires_current_intact_frame(self, monkeypatch):
+    interface = self.make_interface(monkeypatch)
+    bus = interface.rcp_tracks.bus
+    frame = bytearray(self.lane_frame(1))
+    frame[5] = 3
+    slot = (0x3AC, bytes(frame), bus)
+    trigger = (interface.trigger_msg_tracks, bytes(24), bus)
+    stamp = 1_000_000_000
+    assert interface.update([stamp, [slot, trigger]]).points
+    assert not interface.update([stamp + 50_000_000, [trigger]]).points
+    assert not interface.update([stamp + 100_000_000, [(0x3AC, bytes(frame) + b'0', bus), trigger]]).points
+    assert interface.update([stamp + 150_000_000, [slot]]) is None
+    assert not interface.update([stamp + 200_000_000, [trigger]]).points
+    assert interface.update([stamp + 250_000_000, [slot, trigger]]).points
+
   def test_pv5_scan_stamp_only_after_a_complete_current_sweep(self, monkeypatch):
     settings = SimpleNamespace(get_int=lambda key: int(key == "EnableRadarTracks"))
     monkeypatch.setattr(radar_interface_module, "Params", lambda: settings)

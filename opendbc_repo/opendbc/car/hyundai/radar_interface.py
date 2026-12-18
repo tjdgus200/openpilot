@@ -948,6 +948,7 @@ class RadarInterface(RadarInterfaceBase):
       return
 
     pv5_group2 = self.pv5_front_tracks and not self.radar_group1
+    scan_stamp = self.rcp_tracks.ts_nanos[self.trigger_msg_tracks]['IN_MYLANE'] if pv5_group2 else 0
     t_id = 32
     for addr in range(self.radar_start_addr, self.radar_start_addr + self.radar_msg_count):
 
@@ -994,12 +995,19 @@ class RadarInterface(RadarInterfaceBase):
         point.pv5MissCount = 255
         point.pv5RelatedSlot = 255
         point.pv5RelatedTrackId = 0
-        if valid and addr in updated_messages:
+        # The PV5 two-bit VALID field is distinct from the substate in byte 6.
+        # Only a fresh state-2 measurement can enter early. Keep the original
+        # count path for every state, including tentative and estimated tracks.
+        early = (not valid and track_state == 2 and msg['VALID_CNT'] > 0
+                 and msg['LONG_DIST'] > 0 and not self.rcp_tracks.bus_timeout)
+        if (valid or early) and addr in updated_messages:
           stamp = self.rcp_tracks.ts_nanos[addr]['IN_MYLANE']
           state = self.rcp_tracks.message_states[addr]
           raw = self.rcp_tracks.dat[addr]
           raw_evidence = pv5_group2_raw_evidence(raw) if state.size == PV5_GROUP2_MESSAGE_SIZE else None
-          if stamp > state.last_invalid_nanos and not state.counter_fail and raw_evidence is not None:
+          if (stamp > state.last_invalid_nanos and not state.counter_fail and raw_evidence is not None
+              and (valid or 0 <= scan_stamp - stamp < 50_000_000)):
+            valid = True
             point.pv5InMyLane = int(msg['IN_MYLANE'])
             point.pv5InMyLaneMonoTime = stamp
             (point.pv5Substate, point.pv5MissCount,
