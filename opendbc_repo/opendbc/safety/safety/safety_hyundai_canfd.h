@@ -631,6 +631,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     return accepted;
   }
 
+  // The PV5 camera owns 0x160. Do not let a host copy start the stock
+  // suppression timer. Leave normal RX forwarding and relay checks intact.
+  if (hyundai_canfd_pv5_scc_queue_3 && (addr == 0x160) && (GET_BUS(to_send) == 0)) {
+    return false;
+  }
+
   if (hyundai_canfd_cluster_rx_forwarding && (GET_BUS(to_send) == 0)) {
     HyundaiCanfdCluster *cluster = hyundai_canfd_cluster_find(addr);
     if (cluster != NULL) {
@@ -754,7 +760,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
   if (hyundai_canfd_cluster_rx_forwarding && (bus_num == 2)) {
     HyundaiCanfdCluster *cluster = hyundai_canfd_cluster_find(addr);
     if (cluster != NULL) {
-      hyundai_canfd_cluster_forward(cluster, to_send, now);
+      hyundai_canfd_cluster_forward(cluster, to_send, now, hyundai_canfd_pv5_scc_queue_3);
       // One output per stock RX, including startup/stale fallback. Skip the
       // old direct-TX blocking timer, which could otherwise drop stock frames.
       return 0;

@@ -55,7 +55,17 @@ static bool hyundai_canfd_cluster_store(HyundaiCanfdCluster *st, const CANPacket
   return true;
 }
 
-static void hyundai_canfd_cluster_forward(HyundaiCanfdCluster *st, CANPacket_t *pkt, uint32_t now) {
+// ADRV_0x161: warning-only, emergency braking and emergency steering.
+// Include the icon-off phase of a flashing warning and audio-only alerts.
+static bool hyundai_canfd_fca_warning(const uint8_t *data) {
+  const uint8_t alert = data[16] & 0x3FU;
+  const uint8_t sound = data[20] & 0x0FU;
+  return ((alert >= 1U) && (alert <= 5U)) || ((alert >= 11U) && (alert <= 15U)) ||
+         ((alert >= 21U) && (alert <= 26U)) || ((data[3] & 7U) == 2U) ||
+         ((data[3] & 0x38U) == 0x18U) || (sound == 3U) || (sound == 6U);
+}
+
+static void hyundai_canfd_cluster_forward(HyundaiCanfdCluster *st, CANPacket_t *pkt, uint32_t now, bool pv5) {
   if (!st->valid) {
     return;
   }
@@ -69,8 +79,25 @@ static void hyundai_canfd_cluster_forward(HyundaiCanfdCluster *st, CANPacket_t *
   // All five DBC layouts have COUNTER at byte 2, including 8-byte 0x200.
   // The generic helper instead treats 8-byte packets as button messages.
   const uint8_t counter = pkt->data[2];
-  for (unsigned int i = 0U; i < st->len; i++) {
-    pkt->data[i] = st->data[i];
+  // Use current camera fields on both assertion and release. Never modify
+  // the host cache. Keep adjacent DM, lane and supplemental chime fields.
+  const bool fca = pv5 && (st->addr == 0x161) &&
+                   (hyundai_canfd_fca_warning(pkt->data) || hyundai_canfd_fca_warning(st->data));
+  if (fca) {
+    static const uint8_t stock_mask[32] = {
+      [3] = 0x3FU,   // FCA_ICON, FCA_ALT_ICON
+      [5] = 0x1CU,   // FCA_IMAGE
+      [16] = 0x3FU,  // ALERTS_1
+      [20] = 0x0FU,  // SOUNDS_1
+    };
+    for (unsigned int i = 0U; i < st->len; i++) {
+      const uint8_t mask = stock_mask[i];
+      pkt->data[i] = (pkt->data[i] & mask) | (st->data[i] & (uint8_t)(~mask));
+    }
+  } else {
+    for (unsigned int i = 0U; i < st->len; i++) {
+      pkt->data[i] = st->data[i];
+    }
   }
   pkt->data[2] = counter;
   hyundai_canfd_update_checksum(pkt);
