@@ -8,7 +8,9 @@ import wave
 from openpilot.cereal import car, log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.common.hud_driving_feedback import STEERING_WARNING_SERVICES, pv5_steering_warning, wheel_slip_audio_state
+from openpilot.common.hud_driving_feedback import (
+  STEERING_WARNING_SERVICES, lane_change_completion_active, pv5_steering_warning, wheel_slip_audio_state,
+)
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.pv5_lane_departure_alert import (
   MODEL_LDW_ALERT, OEM_LDW_ALERT, oem_ldw_alert_fresh, OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
@@ -579,9 +581,9 @@ class Soundd:
     event, stamp = state.pv5LaneChangeCompleteMonoTime, sm.logMonoTime['selfdriveState']
     fresh = sm.valid['selfdriveState'] and 0 < event <= stamp <= now_ns and now_ns - stamp <= CHIME_WINDOW_NS
     allowed = (fresh and not steering_warning and sm.valid['carParams'] and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5'
-               and not (cp.notCar or cp.passive) and state.active and not state.parkedDashcamBlocking
+               and not (cp.notCar or cp.passive or state.parkedDashcamBlocking)
                and state.alertType == COMPLETE_EVENT and state.alertStatus == 'normal' and state.alertSound.raw == AudibleAlert.none
-               and now_ns - event < COMPLETE_HOLD_NS)
+               and now_ns - event < COMPLETE_HOLD_NS and lane_change_completion_active(state, sm, now_ns))
     if self.current_alert == COMPLETE_CUE and (not allowed or self.manual_bsd.eligible):
       self.current_alert = AudibleAlert.none
       self.current_alert_type = ""

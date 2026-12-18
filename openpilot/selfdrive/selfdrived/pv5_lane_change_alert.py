@@ -1,5 +1,6 @@
 """PV5 lane-change notices and their display-only priority rules."""
 from openpilot.cereal import log
+from openpilot.common.hud_driving_feedback import pv5_lateral_only
 
 
 WAIT_EVENTS = {'preLaneChangeLeft/warning': 'left', 'preLaneChangeRight/warning': 'right', 'laneChangeBlocked/warning': None}
@@ -29,6 +30,11 @@ WAIT_REASONS = {
 }
 
 
+def completion_lateral_only(state, cs, control):
+  return (pv5_lateral_only(state, control) and cs.latEnabled and not cs.standstill
+          and not (cs.steerFaultTemporary or cs.steerFaultPermanent or cs.vehicleSensorsInvalid))
+
+
 class LaneChangeCompleteNotice:
   def __init__(self, start_ns):
     self._accept_after = start_ns
@@ -36,7 +42,7 @@ class LaneChangeCompleteNotice:
     self._visible_event = 0
     self._retained_wait_side = None
 
-  def update(self, ss, meta, now, stamp, *, valid):
+  def update(self, ss, meta, now, stamp, *, valid, lateral_only=False):
     # The model retains the ID briefly. Consume a blocked event immediately.
     event = meta.pv5AutoLaneChangeDoneMonoTime
     fresh_event = self._last_event < event <= stamp <= now
@@ -56,7 +62,7 @@ class LaneChangeCompleteNotice:
                      and str(meta.laneChangeDirection) in ('none', retained_side)
                      and meta.laneChangeWaitReason in ('', 'checkingLaneChange', 'steeringTorqueRequired'))
     idle = phase == 'off' and meta.desire == 'none'
-    quiet = can_play_lane_change_chime(ss, allow_wait=idle or retained_wait)
+    quiet = (ss.active or lateral_only) and _quiet_lane_change_alert(ss, allow_wait=idle or retained_wait)
     if (not valid or not (idle or retained_wait) or ss.parkedDashcamBlocking
         or not quiet or ss.alertSound != 'none'):
       self._visible_event = 0
@@ -76,9 +82,13 @@ class LaneChangeCompleteNotice:
       self._retained_wait_side = None
 
 
-def can_play_lane_change_chime(state, *, allow_wait=False):
+def _quiet_lane_change_alert(state, *, allow_wait):
   permitted = state.alertType in ('', ACTIVE_EVENT) or (allow_wait and WAIT_EVENTS.get(state.alertType) is not None)
-  return state.active and state.alertStatus == 'normal' and permitted
+  return state.alertStatus == 'normal' and permitted
+
+
+def can_play_lane_change_chime(state, *, allow_wait=False):
+  return state.active and _quiet_lane_change_alert(state, allow_wait=allow_wait)
 
 
 def carried_lane_change_wait_direction(state):

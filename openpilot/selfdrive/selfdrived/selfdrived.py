@@ -27,7 +27,7 @@ from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
 from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
   ACTIVE_EVENT, LANE_CHANGE_EVENTS, apply_lane_change_popup, can_play_lane_change_chime, carried_lane_change_wait_direction,
-  LaneChangeCompleteNotice,
+  LaneChangeCompleteNotice, completion_lateral_only,
 )
 from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
@@ -1072,9 +1072,10 @@ class SelfdriveD:
       apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)
     if self.lane_change_chime is not None:
       now = self.car_state_mono_time if REPLAY else ss_msg.logMonoTime
-      valid = (self.active and self.sm.all_checks(['modelV2', 'carControl'])
-               and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
-               and pv5_parked_dashcam.fresh(self.sm.valid['carControl'], self.sm.logMonoTime['carControl'], now))
+      inputs_valid = (self.sm.all_checks(['modelV2', 'carControl'])
+                      and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+                      and pv5_parked_dashcam.fresh(self.sm.valid['carControl'], self.sm.logMonoTime['carControl'], now))
+      valid = self.active and inputs_valid
       quiet = can_play_lane_change_chime(ss) and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none
       ss.pv5LaneChangeChimeMonoTime = self.lane_change_chime.update(
         now, CS, self.sm['modelV2'], self.sm['carControl'], stamp=self.sm.logMonoTime['modelV2'], valid=valid, quiet=quiet,
@@ -1082,7 +1083,8 @@ class SelfdriveD:
         turn_side=intersection_direction(self.sm, now, CS.vEgo))
       if self.lane_change_complete is not None:
         stamp = self.sm.logMonoTime['modelV2']
-        complete_valid = (valid and self.initialized and self.state_machine.state == State.enabled
+        lateral_only = inputs_valid and completion_lateral_only(ss, CS, self.sm['carControl'])
+        complete_valid = (self.initialized and ((valid and self.state_machine.state == State.enabled) or lateral_only)
                           and self.sm['deviceState'].started and self.sm['carControl'].latActive
                           and CS.canValid and not CS.canTimeout and CS.gearShifter == 'drive'
                           and not (CS.steeringPressed or CS.brakePressed or CS.regenBraking)
@@ -1090,7 +1092,8 @@ class SelfdriveD:
                           and self.car_state_mono_time > ss.pv5ParkedResumeMonoTime
                           and self.sm.logMonoTime['carControl'] > ss.pv5ParkedResumeMonoTime
                           and stamp > ss.pv5ParkedResumeMonoTime)
-        self.lane_change_complete.update(ss, self.sm['modelV2'].meta, now, stamp, valid=complete_valid)
+        self.lane_change_complete.update(ss, self.sm['modelV2'].meta, now, stamp,
+                                         valid=complete_valid, lateral_only=lateral_only)
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start

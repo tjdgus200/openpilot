@@ -109,12 +109,12 @@ def completion(scenario):
 
 
 def observe_crossing(model, side, tick):
-  line = model.laneLines[1 if side == 'left' else 2]
+  # Approach, relabel and settle in the next lane with coherent left/right lines.
   sign = -1. if side == 'left' else 1.
-  line.y = [sign * .1] * 33
-  tick()
-  line.y = [sign * 1.8] * 33
-  tick()
+  for center in (0., -1., -1.3, -1.55, 1.3, 1.15, 1., .6, .3, 0.):
+    model.laneLines[1].y = [sign * center - 1.8] * 33
+    model.laneLines[2].y = [sign * center + 1.8] * 33
+    tick()
 
 
 def finish_change(helper, tick):
@@ -653,3 +653,59 @@ def test_pv5_navigation_bsd_requires_continuous_early_boundary_tracking(scenario
   step((10, 10))
   assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
   assert helper.desire == log.Desire.laneChangeRight
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('case', [
+  'crossed', 'weak-reacquire-only', 'single-jump', 'returned',
+  'wrong-direction', 'weak-finish',
+])
+def test_pv5_completion_tracks_directional_crossing_during_confidence_dropout(completion, side, case):
+  helper, _, model, _, tick = completion(side, origin='app')
+  direction = -1 if side == 'left' else 1
+
+  def observe(center_y, confidence):
+    # Shift every lane line coherently, retaining a 3.6 m lane width.
+    for line, offset in zip(model.laneLines, (-5.4, -1.8, 1.8, 5.4), strict=True):
+      line.y = [center_y + offset] * 33
+    model.laneLineProbs[1:3] = [confidence, confidence]
+    tick()
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+
+  for _ in range(5):
+    observe(0., .95)
+
+  if case == 'weak-reacquire-only':
+    for _ in range(20):
+      observe(0., .25)
+  elif case == 'single-jump':
+    boundary = model.laneLines[1 if side == 'left' else 2]
+    boundary.y = [direction * .25] * 33
+    tick()
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+  else:
+    movement = -direction if case == 'wrong-direction' else direction
+    for step in range(1, 11):
+      observe(-movement * .15 * step, .95 if step <= 6 else .25)
+    observe(-movement * 1.55, .25)
+    if case == 'returned':
+      for step in range(10, -1, -1):
+        observe(-movement * .15 * step, .25 if step >= 7 else .9)
+    else:
+      # The crossed boundary is now on the opposite side of the ego vehicle.
+      # The two newly assigned boundaries start at distances of 0.5 and 3.1 m.
+      observe(movement * 1.3, .25)
+      for step in range(8, -1, -1):
+        confidence = .25 if step >= 5 or case == 'weak-finish' else .9
+        observe(movement * .15 * step, confidence)
+
+  for _ in range(5):
+    observe(0., .25 if case == 'weak-finish' else .9)
+  finish_change(helper, tick)
+
+  if case == 'crossed':
+    assert helper.pv5_auto_lane_change_done_mono_time > 0
+    assert helper.pv5_auto_lane_change_done_direction == getattr(log.LaneChangeDirection, side)
+  else:
+    assert helper.pv5_auto_lane_change_done_mono_time == 0
+    assert helper.pv5_auto_lane_change_done_direction == log.LaneChangeDirection.none

@@ -511,3 +511,24 @@ def test_live_lane_change_complete_requires_valid_recent_pv5_alert(
   monkeypatch.setattr(cluster_live.time, 'monotonic', lambda: 100.)
   done = ClusterAlert('자동 차선변경 완료', '추가 차선변경 없음', size=1, status=0, alert_type=LANE_CHANGE_COMPLETE_ALERT)
   assert source._live_cluster_alert(done, onroad, real_pv5, warning) is (done if visible else None)
+
+
+@pytest.mark.parametrize('age,lat,long,visible', [(.1, True, False, True), (.3, True, False, False),
+                                                 (.1, False, False, False), (.1, True, True, False)])
+def test_lateral_only_completion_uses_local_control_clock(monkeypatch, age, lat, long, visible):
+  from openpilot.common.hud_lane_change_complete import LANE_CHANGE_COMPLETE_ALERT
+
+  class Messages(dict):
+    source_monotonic_offset_ns = 21_000_000_000
+    recv_time = {'selfdriveState': 99.95, 'carControl': 100. - age}
+    logMonoTime = {'carControl': round((100. - age) * 1e9)}
+    valid = alive = updated = dict.fromkeys(recv_time, True)
+
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = Messages(selfdriveState=SimpleNamespace(active=False, enabled=False, state='disabled',
+                                                      pv5LaneChangeCompleteMonoTime=120_900_000_000),
+                       carControl=SimpleNamespace(latActive=lat, longActive=long, enabled=False))
+  monkeypatch.setattr(cluster_live.time, 'monotonic', lambda: 100.)
+  done = ClusterAlert('자동 차선변경 완료', '추가 차선변경 없음', size=1, status=0, alert_type=LANE_CHANGE_COMPLETE_ALERT)
+  assert source._live_cluster_alert(done, True, True, 0) is (done if visible else None)
+  assert source._live_cluster_alert(done, True, True, 3) is None

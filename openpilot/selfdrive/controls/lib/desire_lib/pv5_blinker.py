@@ -59,3 +59,64 @@ def pv5_blinker_wait_reason(side, sensors_valid):
   if side.pv5_driver_radar_hold > 0 or side.side_object_detected:
     return 'adjacentVehicle' if side.pv5_driver_radar_blocked_now or side.side_object_detected_now else 'adjacentVehicleHold'
   return ''
+
+
+class Pv5CompletionCrossing:
+  """Notification evidence only. Never feed these observations into the steering FSM."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.initial = 0.
+    self.near_count = 0
+    self.nearest = math.inf
+    self.last_near_ns = 0
+    self.far_count = 0
+    self.crossed = False
+    self.settled = 0
+
+  def update(self, model, left, now_ns):
+    lines, probs = model.laneLines, model.laneLineProbs
+    if (len(lines) < 3 or len(probs) < 3 or
+        not all(len(lines[i].y) and math.isfinite(lines[i].y[0]) and 0 < probs[i] <= 1 for i in (1, 2))):
+      self.reset()
+      return False
+
+    offset = body_offset(model)
+    l_dist, r_dist = -(lines[1].y[0] + offset), lines[2].y[0] + offset
+    target, opposite = (l_dist, r_dist) if left else (r_dist, l_dist)
+    # During a real crossing both line scores can briefly collapse. Require the
+    # boundary to approach on the requested side, then reappear on the other
+    # side. A lone jump, a return to center or confidence recovery cannot qualify.
+    plausible = 1.8 <= target + opposite <= 5.0 and min(target, opposite) >= -.2
+    near = plausible and target < 1.0 and opposite > 1.5 and opposite - target > .8
+    far = plausible and opposite < 1.0 and target > 1.5 and target - opposite > .8
+    if self.crossed and near:
+      self.reset()
+    if plausible and not near and not self.near_count and not far:
+      self.initial = max(self.initial, target)
+    if near:
+      if now_ns - self.last_near_ns > 150_000_000:
+        self.near_count = 0
+        self.nearest = math.inf
+      self.near_count += 1
+      self.nearest = min(self.nearest, target)
+      self.last_near_ns = now_ns
+      self.far_count = 0
+    elif not self.crossed:
+      # Bound the relabel window independently of the maneuver timeout.
+      if now_ns - self.last_near_ns > 1_000_000_000:
+        self.near_count = 0
+        self.nearest = math.inf
+      if far and self.near_count >= 3 and self.initial - self.nearest >= .35 and target - self.nearest > 1.5:
+        self.far_count += 1
+        self.crossed = self.far_count >= 3
+      else:
+        self.far_count = 0
+
+    # Confirm a stable lane at the natural finish, never while straddling a line.
+    settled = (self.crossed and plausible and min(target, opposite) >= .75 and
+               min(probs[1], probs[2]) >= .7)
+    self.settled = self.settled + 1 if settled else 0
+    return self.settled >= 3

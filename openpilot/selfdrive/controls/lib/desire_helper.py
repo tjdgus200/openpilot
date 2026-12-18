@@ -8,7 +8,7 @@ from openpilot.common.params import Params
 from openpilot.common.physical_indicator import BOUNDARY_PATH, HOLD_PATH, read_json
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
-from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_blinker_wait_reason, pv5_initial_boundary_distance, pv5_right_front_clear
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import Pv5CompletionCrossing, pv5_blinker_wait_reason, pv5_initial_boundary_distance, pv5_right_front_clear
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   LaneChangeState, LaneChangeDirection, TurnDirection,
@@ -973,24 +973,13 @@ class DesireHelper:
                 (self._pv5_completion_from_app and not atc_valid) or
                 not 0 < now_ns - self._pv5_completion_last_ns <= PV5_LANE_CHANGE_DONE_MAX_FRAME_GAP_NS)
     if not canceled and not new_app_command:
-      # The queue's crossing detector also runs on low-confidence lines. Keep
-      # notification evidence independent so reacquisition cannot act as a crossing.
-      crossed = self._pv5_completion_crossing is not None and self._pv5_completion_crossing.since >= 0
-      probs = modeldata.laneLineProbs
-      lines = modeldata.laneLines
-      trusted_lines = (len(probs) >= 3 and len(lines) >= 3 and
-                       all(0.7 <= probs[i] <= 1.0 and len(lines[i].y) and math.isfinite(lines[i].y[0]) for i in (1, 2)))
-      if not crossed:
-        if not trusted_lines:
-          self._pv5_completion_crossing = None
-        else:
-          if self._pv5_completion_crossing is None:
-            self._pv5_completion_crossing = LaneCrossing()
-          crossed = self._pv5_completion_crossing.update(modeldata, side == BLINKER_LEFT) >= 0
+      if self._pv5_completion_crossing is None:
+        self._pv5_completion_crossing = Pv5CompletionCrossing()
+      crossed = self._pv5_completion_crossing.update(modeldata, side == BLINKER_LEFT, now_ns)
       if self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
         self._pv5_completion_last_ns = now_ns
         return
-      if (natural_finish and crossed and trusted_lines and self.queued_lane_change == BLINKER_NONE and
+      if (natural_finish and crossed and self.queued_lane_change == BLINKER_NONE and
           (self.lane_change_state == LaneChangeState.off or self.next_lane_change) and stalk_press in (BLINKER_NONE, side)):
         self.pv5_auto_lane_change_done_mono_time = now_ns
         self.pv5_auto_lane_change_done_direction = direction

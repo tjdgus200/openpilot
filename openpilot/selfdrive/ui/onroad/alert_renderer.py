@@ -154,7 +154,7 @@ class AlertRenderer(Widget):
       if (not ui_state.started or cp is None or cp.notCar or cp.carFingerprint != 'KIA_PV5'
           or not sm.alive['selfdriveState'] or not sm.valid['selfdriveState']
           or not 0. <= now - sm.recv_time['selfdriveState'] <= .5
-          or not lane_change_complete_fresh(ss, round(now * 1e9))
+          or not lane_change_complete_fresh(ss, round(now * 1e9), sm)
           or pv5_steering_warning(sm, now, cp=cp, started_frame=ui_state.started_frame)):
         return None
     return alert
