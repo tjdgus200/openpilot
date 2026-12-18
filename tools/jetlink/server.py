@@ -152,6 +152,7 @@ class CarrotSession(Session):
     self.hud_wifi = None
     self.last_model_request = 0.
     self.maintenance_hold = False
+    self._runtime_hello_seen = False
     self.power_lease = SessionLease(self.t.transport if isinstance(self.t, ReadAheadTransport) else self.t)
 
   def _offer_lane_review(self, frame, flags, stamp, warped, slices, output, valid):
@@ -236,6 +237,11 @@ class CarrotSession(Session):
     if getattr(self, 'maintenance_hold', False):
       self._error(msg.seq, 'update_required', 'Native model owns inference during Jetson maintenance')
       return
+    if msg.msg_type == 0x4003 and not getattr(self, '_runtime_hello_seen', False):
+      from park_update import usb_connection
+      if usb_connection(self.t):
+        # A queued boot selection has no reply. Let STATE_REQ complete the handoff.
+        return
     if msg.msg_type == LIBRARY_REQUEST:
       if msg.seq <= self.last_seq:
         return
@@ -251,6 +257,7 @@ class CarrotSession(Session):
     if getattr(self, 'power_lease', None) is not None:
       self.power_lease.touch()
     if msg.msg_type == P.Msg.HELLO_REQ:
+      self._runtime_hello_seen = True
       if getattr(self, 'blinker', None) is not None:
         self.blinker.close()
         self.blinker = BlinkerHost()

@@ -291,3 +291,42 @@ def test_tcp_request_cannot_schedule_root_action(monkeypatch):
   session._send_json = lambda kind, seq, value: replies.append(value)
   session.handle(NS(msg_type=host.REQUEST, seq=1, payload=b'{}', received_ns=100))
   assert replies == [{'accepted': False}]
+
+
+@pytest.mark.parametrize("transport,maintenance,expected", [
+  ("usb2", False, None), ("wrapped", False, None), ("usb1", False, "unknown_message"),
+  ("tcp", False, "unknown_message"), ("usb2", True, "update_required"),
+])
+def test_pending_boot_selection_preserves_runtime_handoff(transport, maintenance, expected):
+  import server
+  from host_reader import ReadAheadTransport
+  from jetlink import protocol as p
+  from jetlink.transport.usbbulk import UsbBulkTransport
+
+  raw = UsbBulkTransport.__new__(UsbBulkTransport)
+  raw._protocol_version = 1 if transport == 'usb1' else 2
+  session = server.CarrotSession.__new__(server.CarrotSession)
+  session.t = NS(protocol_version=2) if transport == 'tcp' else raw
+  if transport == 'wrapped':
+    session.t = ReadAheadTransport.__new__(ReadAheadTransport)
+    session.t.transport = raw
+  session.last_seq = 0
+  session.client = ''
+  session.maintenance_hold = maintenance
+  replies = []
+  session._error = lambda seq, error, detail: replies.append((seq, error))
+  session.on_state = lambda msg: replies.append((msg.seq, 'state'))
+  session.handle(NS(msg_type=boot.MESSAGE, seq=8, received_ns=100, payload=b'invalid JSON'))
+  assert replies == ([] if expected is None else [(8, expected)])
+  assert session.last_seq == (8 if expected == 'unknown_message' else 0)
+
+  if expected is None:
+    session.handle(NS(msg_type=p.Msg.STATE_REQ, seq=9, received_ns=101))
+    assert replies == [(9, 'state')] and session.last_seq == 9
+    session.request_chunks = NS(clear=lambda: None, key=None)
+    session.deferred_maps = NS(clear=lambda: None)
+    session.on_hello = lambda msg: replies.append((msg.seq, 'hello'))
+    session.handle(NS(msg_type=p.Msg.HELLO_REQ, seq=1, received_ns=102, payload=b'{}'))
+    assert replies[-1] == (1, 'hello') and session.last_seq == 1
+    session.handle(NS(msg_type=boot.MESSAGE, seq=2, received_ns=103, payload=b'{}'))
+    assert replies[-1] == (2, 'unknown_message') and session.last_seq == 2
