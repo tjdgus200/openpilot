@@ -154,7 +154,9 @@ def test_v8_keeps_model_identity_but_updates_old_host():
   assert all(current['model'][field] == previous['model'][field] for field in ('sha256', 'size'))
   assert current['source_commit'] != previous['source_commit']
   assert current['model']['url'] == sender.KR_REGISTRY
-  assert current['bundle']['url'].endswith('/' + current['profile'] + '/host.tar.gz')
+  assert sender.HOST_INDEX.fullmatch(current['bundle']['url'])
+  assert current['bundle']['url'] == catalog.usb_release('n16')['bundle']['url']
+  assert current['bundle']['sha256'] != catalog.usb_release('n16')['bundle']['sha256']
   assert catalog.usb_release(key) == current
 
 

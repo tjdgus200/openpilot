@@ -16,7 +16,18 @@ extern int pv5_jl_transfer(int,Span*,size_t,double,int);
 extern int pv5_nav_limit_indices(size_t,size_t,size_t*,size_t);
 extern long pv5_display_b64_encode(void*,size_t,void*,size_t);
 extern int pv5_geometry_sample_path(size_t,float*,size_t,double*,double*);
+extern int pv5_display_alpha_bounds(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t*);
+extern int pv5_display_recolor_rgba(uint8_t*,size_t,uint8_t,uint8_t,uint8_t);
+extern long pv5_update_block(int,uint8_t,uint64_t,uint64_t,uint8_t*,size_t);
 int main() {
+ unsigned char px[]={1,2,3,0,255,255,255,10,50,40,30,8,0,0,0,0};
+ uint32_t box[4]={0};
+ assert(pv5_display_alpha_bounds(px,16,2,2,box)==1 && box[0]==1 && box[1]==0 && box[2]==1 && box[3]==0);
+ assert(pv5_display_recolor_rgba(px,16,11,12,13)==1 && px[4]==11 && px[5]==12 && px[6]==13 && px[7]==10);
+ assert(pv5_display_alpha_bounds(px,15,2,2,box)==-1);
+ FILE *testfile=tmpfile();assert(testfile);assert(fwrite(px,1,16,testfile)==16);fflush(testfile);
+ uint8_t framed[21]={0};assert(pv5_update_block(fileno(testfile),1,4,258,framed,21)==21);
+ assert(framed[0]==1 && framed[1]==2 && framed[2]==1 && !memcmp(framed+9,px+4,12));fclose(testfile);
  static unsigned char pixels[65536], map[65536], wire[98304], reassembled[65536];
  static float fp[65536];
  static uint16_t half[65536];

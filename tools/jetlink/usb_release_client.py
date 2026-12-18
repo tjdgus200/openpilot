@@ -147,6 +147,109 @@ def asset(item, cache, allowed, progress=None):
       partial.unlink(missing_ok=True)
 
 
+# The v2 wire identity stays the complete tar.gz. Only the comma-side HTTPS
+# transport uses the shared prefix. Index identity is pinned in its filename.
+HOST_INDEX = re.compile(r'(https://github\.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-[a-z0-9-]{1,48})/'
+                        r'pv5-host-([1-9][0-9]{0,4})-([0-9a-f]{64})\.json')
+
+
+def host_parts(item, cache, allowed, progress=None):
+  match = HOST_INDEX.fullmatch(item['url'])
+  if not match:
+    if '/jetson-pv5-common-' in item['url']:
+      raise UpdateError('Invalid common host URL', 'download_hash')
+    return [asset(item, cache, allowed, progress=progress)]
+  base, length, digest = match.groups()
+  if int(length) > 65536:
+    raise UpdateError('Invalid common host index length', 'download_hash')
+  require_permission(allowed)
+  index_path = asset(dict(url=item['url'], sha256=digest, size=int(length)), cache, allowed)
+  try:
+    index = json.loads(index_path.read_bytes())
+    common = index['common']
+    tail = index['hosts'][item['sha256']]
+    name = tail['name']
+    if (type(index['format']) is not int or index['format'] != 1 or
+        not re.fullmatch('[a-z0-9-]{1,48}', name) or name == 'common' or
+        any(type(p['size']) is not int or p['size'] <= 0 or not re.fullmatch('[0-9a-f]{64}', p['sha256'])
+            for p in (common, tail)) or common['size'] + tail['size'] != item['size']):
+      raise ValueError
+  except (KeyError, TypeError, ValueError) as error:
+    raise UpdateError('Invalid common host index or model', 'download_hash') from error
+
+  paths = []
+  for filename, part, start in [('common', common, 0), (name, tail, common['size'])]:
+    entry = dict(url=f'{base}/{filename}.bin', sha256=part['sha256'], size=part['size'])
+    callback = None if progress is None else lambda stage, count, base_count=start: progress(stage, base_count + count)
+    require_permission(allowed)
+    paths.append(asset(entry, cache, allowed, progress=callback))
+  # Verify the combined pin before the first USB write. Keep only the shared
+  # prefix and small tails in the cache, never one full copy per profile.
+  combined = hashlib.sha256()
+  for data in blocks(paths, 0):
+    require_permission(allowed)
+    combined.update(data)
+  if combined.hexdigest() != item['sha256']:
+    raise UpdateError('Assembled USB host hash mismatch', 'download_hash')
+  return paths
+
+
+def blocks(paths, offset):
+  """Seek by absolute USB offset, including a resume exactly at the split."""
+  for path in paths:
+    length = path.stat().st_size
+    if offset >= length:
+      offset -= length
+      continue
+    with path.open('rb') as source:
+      source.seek(offset)
+      offset = 0
+      while data := source.read(BLOCK):
+        yield data
+
+
+def transfer_packets(paths, index, offset, native):
+  if native is None:
+    for data in blocks(paths, offset):
+      yield HEADER.pack(index, offset) + data
+      offset += len(data)
+    return
+
+  # Synchronous exchange() consumes the entire view before requesting another
+  # block. No buffer is handed to a background task or reused before the ACK.
+  import ctypes
+  buffer = bytearray(HEADER.size + BLOCK)
+  address = ctypes.addressof(ctypes.c_ubyte.from_buffer(buffer))
+  view = memoryview(buffer)
+  skip = offset
+  for path in paths:
+    size = path.stat().st_size
+    if skip >= size:
+      skip -= size
+      continue
+    with path.open('rb') as source:
+      position = skip
+      skip = 0
+      while position < size:
+        cap = HEADER.size + min(BLOCK, size - position)
+        count = native(source.fileno(), index, position, offset, address, cap)
+        if not HEADER.size < count <= cap or HEADER.unpack_from(view) != (index, offset):
+          raise UpdateError('Invalid native USB update block', 'cache')
+        yield view[:count]
+        position += count - HEADER.size
+        offset += count - HEADER.size
+
+
+def native_update_reader():
+  import ctypes
+  try:
+    from openpilot.common.pv5_fast import bind
+    return bind('pv5_update_block', ctypes.c_ssize_t, ctypes.c_int, ctypes.c_uint8,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t)
+  except (ImportError, AttributeError, OSError):
+    return None
+
+
 def exchange(client, kind, payload, allowed, raw=False, timeout=30):
   require_permission(allowed)
   seq = client._next_seq()
@@ -195,24 +298,26 @@ def upload(client, manifest, cache, allowed, progress, *, resume=False, prepare_
   paths = []
   # Never leave the receiver between bundle/model while fetching a large model.
   # Verified cached files still get hash checks; registered packages use BEGIN only.
-  prepare_asset = prepare_asset or asset
   for kind, size, offset in zip(KINDS, sizes, offsets, strict=True):
-    paths.append(None if offset == size else prepare_asset(manifest[kind], Path(cache), allowed,
-                                                  progress=lambda stage, count, base=prepared: progress(stage, (base + count) / total)))
+    def report(stage, count, base=prepared):
+      progress(stage, (base + count) / total)
+    if offset == size:
+      paths.append([])
+    elif kind == 'bundle' and prepare_asset is None:
+      paths.append(host_parts(manifest[kind], Path(cache), allowed, progress=report))
+    else:
+      paths.append([(prepare_asset or asset)(manifest[kind], Path(cache), allowed, progress=report)])
     prepared += size
   progress('transferring', sent / total)
-  for index, (path, offset, size) in enumerate(zip(paths, offsets, sizes, strict=True)):
-    if path is None:
-      continue
-    with path.open('rb') as source:
-      source.seek(offset)
-      while data := source.read(BLOCK):
-        result = request(CHUNK, HEADER.pack(index, offset) + data, raw=True)
-        offset += len(data)
-        sent += len(data)
-        if result.get('index') != index or result.get('offset') != offset:
-          raise UpdateError('USB acknowledgement offset mismatch', 'usb_ack')
-        progress('transferring', sent / total)
+  native = native_update_reader()
+  for index, (files, offset, size) in enumerate(zip(paths, offsets, sizes, strict=True)):
+    for packet in transfer_packets(files, index, offset, native):
+      result = request(CHUNK, packet, raw=True)
+      offset += len(packet) - HEADER.size
+      sent += len(packet) - HEADER.size
+      if result.get('index') != index or result.get('offset') != offset:
+        raise UpdateError('USB acknowledgement offset mismatch', 'usb_ack')
+      progress('transferring', sent / total)
     if offset != size:
       raise UpdateError('Cached USB asset changed during transfer: ' + NAMES[index], 'cache')
   progress('verifying', 1.)

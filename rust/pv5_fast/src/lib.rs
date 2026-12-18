@@ -1,5 +1,7 @@
 //! No retained Python pointers. The Linux AIO writer owns its staging buffers.
 mod display;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod update;
 mod geometry;
 #[cfg(all(
     target_os = "linux",

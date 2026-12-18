@@ -88,3 +88,20 @@ The synthetic benchmark reports process CPU microseconds per call and p95 elapse
 The earlier experimental build increased CPU time for reassembly by 11.3%, reply checks by 18.2%, HUD decoding by 16.5%, HUD framing by 136.9% and web manifest generation by 656.1%. Cluster strip tests were mixed, including a 0.97× result. These implementations have been excluded. Unchanged controls in the new benchmark use identical code in both runs. For example, the same NumPy reply check measured 2.33 and 2.72 µs. Small differences are inconclusive. Input preparation p95 wall time was 23.02 and 23.12 µs. The benchmark does not establish target performance for USB, IPC or AIO.
 
 The Linux suite passed 1,052 checks with native kernels and AIO selected and 1,017 baseline checks with the native switch off. Three Rust unit tests and the AArch64 QEMU smoke check passed. Startup memory and physical frame rates were not measured. Before activation, verify host and device package contents, actual model pair, alert latency, frame identity, recurrent state, watchdog behavior, USB disconnect/reconnect, temperature, CPU and RSS on isolated hardware.
+
+## Shared hosts and update blocks (2026-12-18)
+
+ABI 3 retains the previous entry points. New symbols are optional. The HUD
+checks a fresh native publisher indication before opening the display and
+while receiving snapshots. It uses the packaged library for the alpha bounds
+and recoloring of RGBA icons. A display opened before a usable snapshot
+keeps the icons it already loaded. This change does not force a reload.
+
+With the same opt-in, the comma sender reads each update block into a reusable
+buffer with its USB index and absolute offset. Synchronous acknowledgements
+bound the lifetime of each view. The sender verifies the shared host and
+model hashes before transmission. Native read errors abort the transfer.
+The receiver still verifies the completed files before registration.
+Python retains policy, authorization, retries, release checks and the display
+loop. TensorRT and CUDA still execute the model. No physical performance
+claim follows from the PC tests. See tools/jetlink/USB_SHA256_KO.md.
