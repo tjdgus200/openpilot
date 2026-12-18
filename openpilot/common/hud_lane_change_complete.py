@@ -2,14 +2,18 @@
 
 import pyray as rl
 
+from openpilot.common.hud_driving_feedback import lane_change_completion_active
+
 
 LANE_CHANGE_COMPLETE_ALERT = 'pv5LaneChangeComplete/warning'
 LANE_CHANGE_COMPLETE_MAX_AGE_NS = 1_500_000_000
 
 
-def lane_change_complete_fresh(state, now_ns):
+def lane_change_complete_fresh(state, now_ns, sm=None):
   stamp = getattr(state, 'pv5LaneChangeCompleteMonoTime', 0)
-  return getattr(state, 'active', False) and stamp > 0 and 0 <= now_ns - stamp <= LANE_CHANGE_COMPLETE_MAX_AGE_NS
+  local_ns = now_ns - getattr(sm, 'source_monotonic_offset_ns', 0)
+  return (0 < stamp <= now_ns and now_ns - stamp <= LANE_CHANGE_COMPLETE_MAX_AGE_NS
+          and lane_change_completion_active(state, sm, local_ns))
 
 
 def is_lane_change_complete_alert(alert):

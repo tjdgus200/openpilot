@@ -93,6 +93,16 @@ class DisplayParams:
       Path('/dev/shm/carrot-jetlink-hud-connected').write_text(str(bool(value)))
 
 
+def select_display_kernels(snapshot):
+  # The HUD process is independent of the inference server. Only use its own
+  # hash-pinned packaged library, and only on a fresh native publisher snapshot.
+  renderer = sys.modules.get('cluster_renderer')
+  select = getattr(renderer, 'set_pv5_display_rust', None)
+  if select is not None:
+    select(snapshot is not None and snapshot[1].get('pv5_display_rust') is True
+           and 0 <= time.monotonic() - snapshot[0] <= .3)
+
+
 class RemoteSubMaster:
   def __init__(self, services):
     from openpilot.cereal import log
@@ -134,6 +144,7 @@ class RemoteSubMaster:
   def update(self, timeout=0):
     self.updated = dict.fromkeys(self.services, False)
     snapshot = read_snapshot()
+    select_display_kernels(snapshot)
     if snapshot is None:
       self.source_can_offset_ns = None
       self.hud_radar_refs = ()
@@ -446,6 +457,7 @@ def main():
           cluster.main()
         else:
           with panel_owner(hud=True):
+            select_display_kernels(read_snapshot())
             cluster.main(exit_on_error=False)
         if QualityWatch().read():
           break  # Recreate only the display; finally paths close all buffers.

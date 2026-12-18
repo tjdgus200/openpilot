@@ -448,6 +448,30 @@ def angle_steering_demand(speed: float, desired_curvature: float, roll: float, m
   return min(1.0, max(-1.0, demand))
 
 
+def pv5_lateral_only(state, control) -> bool:
+  # Disabled longitudinal control is also the normal AlwaysLateral state.
+  # Do not treat an override, transition or a saved preference as live steering.
+  return (not state.active and not state.enabled and state.state == 'disabled'
+          and control.latActive and not control.longActive and not control.enabled)
+
+
+def lane_change_completion_active(state, sm, now_ns: int) -> bool:
+  if getattr(state, 'active', False):
+    return True
+  # RemoteSubMaster rebases both receipt and publication times to the HUD clock.
+  if sm is None or not getattr(sm, 'valid', {}).get('carControl') or not getattr(sm, 'alive', {}).get('carControl'):
+    return False
+  stamp = sm.logMonoTime.get('carControl', 0)
+  received = sm.recv_time.get('carControl', 0.)
+  if not (0 < stamp <= now_ns and now_ns - stamp < 250_000_000
+          and received > 0 and 0 <= now_ns * 1e-9 - received < .25):
+    return False
+  try:
+    return pv5_lateral_only(state, sm['carControl'])
+  except KeyError:  # A remote HUD snapshot may not yet include the control payload.
+    return False
+
+
 def pv5_steering_warning(sm, now: float, *, cp=None, started_frame: int | None = None) -> int:
   """Classify the display/audio advisory using live, active steering demand."""
   def fresh(name, max_age):
@@ -470,6 +494,10 @@ def pv5_steering_warning(sm, now: float, *, cp=None, started_frame: int | None =
   if (kind == 'angleState' and cp.steerControlType == 'angle'
       and fresh('carState', 0.3) and fresh('carOutput', 0.3)):
     cs = sm['carState']
+    if (cs.canValid and not cs.canTimeout and not cs.steeringPressed and not cs.steerFaultTemporary and not cs.steerFaultPermanent
+        and not cs.leftBlinker and not cs.rightBlinker and not cs.standstill and cs.gearShifter == 'drive'
+        and fresh('selfdriveState', .2) and getattr(sm['selfdriveState'], 'pv5SteeringLimitRisk', False)):
+      return 3
     if (cs.canValid and not cs.steeringPressed and not cs.steerFaultTemporary and not cs.steerFaultPermanent
         and pv5_angle_limit_exceeded(sm['carControl'].actuators.steeringAngleDeg,
                                     sm['carOutput'].actuatorsOutput.steeringAngleDeg, cs.steeringAngleDeg)):
