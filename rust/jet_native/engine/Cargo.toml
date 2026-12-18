@@ -1,0 +1,12 @@
+[package]
+name="jet-engine"
+version="0.1.0"
+edition="2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json="1"
+sha2="0.10"
+libloading="0.8"
+ort-sys={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic","disable-linking"]}

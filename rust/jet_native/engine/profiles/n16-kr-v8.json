@@ -1,0 +1,363 @@
+{
+  "edits": [
+    [
+      26,
+      2,
+      "8ac3"
+    ],
+    [
+      1198612,
+      1882,
+      "e10e0a066164645f3335"
+    ],
+    [
+      814164279,
+      1,
+      "0a"
+    ],
+    [
+      814165569,
+      1,
+      "0a"
+    ],
+    [
+      814166887,
+      1,
+      "0a"
+    ],
+    [
+      814371553,
+      44,
+      "0a12160a0208020a0208040a0208060a030880010a030880026a290a09756e73717565657a65121c0a1a080a"
+    ],
+    [
+      814371696,
+      199,
+      "0a12120a0208050a0208060a030880010a030880026a230a07736c6963655f3312180a16080a12120a0208020a0208060a030880010a030880026a280a0c5f756e736166655f7669657712180a16080a12120a0208010a02080c0a030880010a030880026a240a0873656c6563745f3112180a16080a12120a0208050a0208060a030880010a030880026a230a07736c6963655f3412180a16080a12120a0208020a0208060a030880010a030880026a2a0a0e5f756e736166655f766965775f3112180a16080a"
+    ],
+    [
+      814372490,
+      1,
+      "0a"
+    ],
+    [
+      814387998,
+      38,
+      ""
+    ],
+    [
+      814590245,
+      18,
+      ""
+    ]
+  ],
+  "io": {
+    "input": {
+      "action_t": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          2
+        ]
+      },
+      "desire": {
+        "dtype": "FLOAT",
+        "shape": [
+          8
+        ]
+      },
+      "nav_map": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          1,
+          256,
+          256
+        ]
+      },
+      "navigation": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          47
+        ]
+      },
+      "new_img": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          6,
+          128,
+          256
+        ]
+      },
+      "state_desire_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          132,
+          1,
+          8
+        ]
+      },
+      "state_feat_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          16384
+        ]
+      },
+      "state_img_q": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ]
+      },
+      "state_map_features_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          64
+        ]
+      },
+      "state_navigation_features_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          64
+        ]
+      },
+      "traffic_convention": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          2
+        ]
+      }
+    },
+    "output": {
+      "next_state_desire_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          132,
+          1,
+          8
+        ]
+      },
+      "next_state_feat_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          16384
+        ]
+      },
+      "next_state_img_q": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ]
+      },
+      "next_state_map_features_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          64
+        ]
+      },
+      "next_state_navigation_features_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          64
+        ]
+      },
+      "outputs": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          18580
+        ]
+      }
+    }
+  },
+  "key": "n16-kr-v8",
+  "prepared": "e6e8253b795e86b9ac7e3d4a70b8f1630fd2c5e968567d9f6f2a2634a1c916dd",
+  "spec": {
+    "checkpoint": "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182",
+    "frame_skip": 4,
+    "input_shapes": {
+      "action_t": [
+        1,
+        2
+      ],
+      "desire": [
+        8
+      ],
+      "nav_map": [
+        1,
+        1,
+        256,
+        256
+      ],
+      "navigation": [
+        1,
+        47
+      ],
+      "new_img": [
+        2,
+        6,
+        128,
+        256
+      ],
+      "state_desire_q": [
+        132,
+        1,
+        8
+      ],
+      "state_feat_q": [
+        128,
+        1,
+        16384
+      ],
+      "state_img_q": [
+        2,
+        5,
+        6,
+        128,
+        256
+      ],
+      "state_map_features_q": [
+        128,
+        1,
+        64
+      ],
+      "state_navigation_features_q": [
+        128,
+        1,
+        64
+      ],
+      "traffic_convention": [
+        1,
+        2
+      ]
+    },
+    "nbytes": 814591107,
+    "output_shapes": {
+      "next_state_desire_q": [
+        132,
+        1,
+        8
+      ],
+      "next_state_feat_q": [
+        128,
+        1,
+        16384
+      ],
+      "next_state_img_q": [
+        2,
+        5,
+        6,
+        128,
+        256
+      ],
+      "next_state_map_features_q": [
+        128,
+        1,
+        64
+      ],
+      "next_state_navigation_features_q": [
+        128,
+        1,
+        64
+      ],
+      "outputs": [
+        1,
+        18580
+      ]
+    },
+    "output_slices": {
+      "action": [
+        2062,
+        2066
+      ],
+      "desire_pred": [
+        855,
+        887
+      ],
+      "desire_state": [
+        2054,
+        2062
+      ],
+      "hidden_state": [
+        2066,
+        18450
+      ],
+      "lane_lines": [
+        0,
+        528
+      ],
+      "lane_lines_prob": [
+        528,
+        536
+      ],
+      "lead": [
+        1907,
+        2051
+      ],
+      "lead_prob": [
+        2051,
+        2054
+      ],
+      "map_features": [
+        18450,
+        18514
+      ],
+      "meta": [
+        800,
+        855
+      ],
+      "navigation_features": [
+        18514,
+        18578
+      ],
+      "pad": [
+        18578,
+        18580
+      ],
+      "plan": [
+        917,
+        1907
+      ],
+      "pose": [
+        887,
+        899
+      ],
+      "road_edges": [
+        536,
+        800
+      ],
+      "road_transform": [
+        905,
+        917
+      ],
+      "wide_from_device_euler": [
+        899,
+        905
+      ]
+    },
+    "sha256": "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e"
+  }
+}

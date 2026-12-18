@@ -1,0 +1,277 @@
+{
+  "edits": [
+    [
+      26,
+      2,
+      "a290"
+    ],
+    [
+      1210028,
+      1882,
+      "e10e0a066164645f3335"
+    ],
+    [
+      765865516,
+      1,
+      "0a"
+    ],
+    [
+      765866376,
+      1,
+      "0a"
+    ],
+    [
+      765867204,
+      1,
+      "0a"
+    ],
+    [
+      766022047,
+      44,
+      "0a12160a0208020a0208040a0208060a030880010a030880026a290a09756e73717565657a65121c0a1a080a"
+    ],
+    [
+      766022190,
+      199,
+      "0a12120a0208050a0208060a030880010a030880026a230a07736c6963655f3312180a16080a12120a0208020a0208060a030880010a030880026a280a0c5f756e736166655f7669657712180a16080a12120a0208010a02080c0a030880010a030880026a240a0873656c6563745f3112180a16080a12120a0208050a0208060a030880010a030880026a230a07736c6963655f3412180a16080a12120a0208020a0208060a030880010a030880026a2a0a0e5f756e736166655f766965775f3112180a16080a"
+    ],
+    [
+      766022754,
+      1,
+      "0a"
+    ],
+    [
+      766038260,
+      38,
+      ""
+    ],
+    [
+      766136253,
+      18,
+      ""
+    ]
+  ],
+  "io": {
+    "input": {
+      "action_t": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          2
+        ]
+      },
+      "desire": {
+        "dtype": "FLOAT",
+        "shape": [
+          8
+        ]
+      },
+      "new_img": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          6,
+          128,
+          256
+        ]
+      },
+      "state_desire_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          132,
+          1,
+          8
+        ]
+      },
+      "state_feat_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          16384
+        ]
+      },
+      "state_img_q": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ]
+      },
+      "traffic_convention": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          2
+        ]
+      }
+    },
+    "output": {
+      "next_state_desire_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          132,
+          1,
+          8
+        ]
+      },
+      "next_state_feat_q": {
+        "dtype": "FLOAT",
+        "shape": [
+          128,
+          1,
+          16384
+        ]
+      },
+      "next_state_img_q": {
+        "dtype": "FLOAT16",
+        "shape": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ]
+      },
+      "outputs": {
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          18452
+        ]
+      }
+    }
+  },
+  "key": "springbok",
+  "prepared": "a6dcd398707c3c90a5ac964e8d84e1ee8143b0ea9c89f9dee7185adb92081795",
+  "spec": {
+    "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768",
+    "frame_skip": 4,
+    "input_shapes": {
+      "action_t": [
+        1,
+        2
+      ],
+      "desire": [
+        8
+      ],
+      "new_img": [
+        2,
+        6,
+        128,
+        256
+      ],
+      "state_desire_q": [
+        132,
+        1,
+        8
+      ],
+      "state_feat_q": [
+        128,
+        1,
+        16384
+      ],
+      "state_img_q": [
+        2,
+        5,
+        6,
+        128,
+        256
+      ],
+      "traffic_convention": [
+        1,
+        2
+      ]
+    },
+    "nbytes": 766137036,
+    "output_shapes": {
+      "next_state_desire_q": [
+        132,
+        1,
+        8
+      ],
+      "next_state_feat_q": [
+        128,
+        1,
+        16384
+      ],
+      "next_state_img_q": [
+        2,
+        5,
+        6,
+        128,
+        256
+      ],
+      "outputs": [
+        1,
+        18452
+      ]
+    },
+    "output_slices": {
+      "action": [
+        2062,
+        2066
+      ],
+      "desire_pred": [
+        855,
+        887
+      ],
+      "desire_state": [
+        2054,
+        2062
+      ],
+      "hidden_state": [
+        2066,
+        18450
+      ],
+      "lane_lines": [
+        0,
+        528
+      ],
+      "lane_lines_prob": [
+        528,
+        536
+      ],
+      "lead": [
+        1907,
+        2051
+      ],
+      "lead_prob": [
+        2051,
+        2054
+      ],
+      "meta": [
+        800,
+        855
+      ],
+      "pad": [
+        18450,
+        18452
+      ],
+      "plan": [
+        917,
+        1907
+      ],
+      "pose": [
+        887,
+        899
+      ],
+      "road_edges": [
+        536,
+        800
+      ],
+      "road_transform": [
+        905,
+        917
+      ],
+      "wide_from_device_euler": [
+        899,
+        905
+      ]
+    },
+    "sha256": "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"
+  }
+}
