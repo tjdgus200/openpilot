@@ -33,6 +33,8 @@ from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from openpilot.selfdrive.controls.lib.pv5_lead_departure_notice import Pv5LeadDepartureNotice
 from openpilot.selfdrive.selfdrived.pv5_lane_startup import LaneStartupCheck
+from openpilot.selfdrive.selfdrived.pv5_steering_risk import SteeringRisk
+from opendbc.car.hyundai.values import CarControllerParams as HyundaiControllerParams
 from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
 from openpilot.common.pv5_scc_warning import SccWarning
 from openpilot.common.pv5_lane_departure_alert import (
@@ -202,6 +204,8 @@ class SelfdriveD:
     self.pv5_lead_departure_notice = Pv5LeadDepartureNotice()
     self.pv5_lane_startup = (LaneStartupCheck() if self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5'
                              and not self.CP.notCar else None)
+    self.pv5_steering_risk = (SteeringRisk(HyundaiControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX)
+                              if self.pv5_oem_ldw_supported and not self.CP.passive and self.CP.steerControlType == 'angle' else None)
     self.car_state_time_s = 0.0
     self.car_state_mono_time = 0
     self.car_state_valid = False
@@ -1058,6 +1062,11 @@ class SelfdriveD:
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
     self.apply_oem_ldw_alert(ss)
+    risk = getattr(self, 'pv5_steering_risk', None)
+    if risk is not None:
+      stamp = self.car_state_mono_time if REPLAY else ss_msg.logMonoTime
+      ss.pv5SteeringLimitRisk = risk.update(self.sm, CS, self.car_state_valid, self.car_state_mono_time,
+                                            stamp, stamp if REPLAY else boot_time_ns())
     if (self.AM.current_alert.alert_type in LANE_CHANGE_EVENTS and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
         and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, ss_msg.logMonoTime)):
       apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)

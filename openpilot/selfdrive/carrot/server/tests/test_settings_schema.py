@@ -873,11 +873,32 @@ def test_shared_longitudinal_mode(settings, brand):
   assert '{"LongitudinalControlMode", {PERSISTENT, INT, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("brand", ["hyundai", "toyota", "gm", "honda", "ford", "tesla", "volkswagen"])
+def test_shared_lateral_mode(settings, brand):
+  groups, by_name, groups_list = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  filtered, _, visible, hidden = filter_settings_catalog_for_brand(groups, groups_list, categories, brand)
+  key = "LateralControlMode"
+  assert key not in hidden
+  assert key in {item["name"] for items in filtered.values() for item in items}
+  paths = [(c["ko"], g["id"], g["ko"], s["ko"]) for c in visible for g in c["groups"] for s in g["sections"] if key in s["items"]]
+  assert paths == [("추가 기능", "EXTRA_LAT", "조향", None)]
+  item = by_name[key]
+  assert (item["control"], item["min"], item["max"], item["default"]) == ("select", 1, 2, 1)
+  assert item["options"] == {
+    "ko": ["1 캐럿 순정", "2 모델 네이티브"],
+    "en": ["1 Standard Carrot", "2 Native Model"],
+    "zh": ["1 Carrot 原版", "2 模型原生"],
+  }
+  assert '{"LateralControlMode", {PERSISTENT, INT, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+
+
 def test_added_settings_grouped_once(settings):
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)
   extras = next(c for c in categories if c["ko"] == "추가 기능")
   groups = {g["id"]: [name for s in g["sections"] for name in s["items"]] for g in extras["groups"]}
+  assert groups["EXTRA_LAT"] == ["LateralControlMode"]
   assert groups["EXTRA_LONG"] == ["LongitudinalControlMode"]
   assert groups["EXTRA_MODEL"] == ["ModelRoadDaylight75", "ModelWideRoadDaylight75", "ShowModelDaylight75"]
   assert groups["EXTRA_JETSON"] == ["JetsonHudFps", "JetsonInputFusion", "ClusterHudNavDriveScale", "JetsonYoloEnabled"]

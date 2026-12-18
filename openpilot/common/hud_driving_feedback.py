@@ -470,6 +470,10 @@ def pv5_steering_warning(sm, now: float, *, cp=None, started_frame: int | None =
   if (kind == 'angleState' and cp.steerControlType == 'angle'
       and fresh('carState', 0.3) and fresh('carOutput', 0.3)):
     cs = sm['carState']
+    if (cs.canValid and not cs.canTimeout and not cs.steeringPressed and not cs.steerFaultTemporary and not cs.steerFaultPermanent
+        and not cs.leftBlinker and not cs.rightBlinker and not cs.standstill and cs.gearShifter == 'drive'
+        and fresh('selfdriveState', .2) and getattr(sm['selfdriveState'], 'pv5SteeringLimitRisk', False)):
+      return 3
     if (cs.canValid and not cs.steeringPressed and not cs.steerFaultTemporary and not cs.steerFaultPermanent
         and pv5_angle_limit_exceeded(sm['carControl'].actuators.steeringAngleDeg,
                                     sm['carOutput'].actuatorsOutput.steeringAngleDeg, cs.steeringAngleDeg)):

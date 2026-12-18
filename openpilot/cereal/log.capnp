@@ -893,6 +893,8 @@ struct SelfdriveState {
   pv5LaneChangeChimeMonoTime @21 :UInt64;  # Latest PV5 turn/lane-change cue pulse, or zero when silent.
   pv5LaneChangeCompleteMonoTime @22 :UInt64;  # Model completion timestamp while the PV5 notice is visible.
 
+  pv5SteeringLimitRisk @23 :Bool;  # Advisory only, consumed by the existing PV5 steering popup and tone.
+
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;
     preEnabled @1;
@@ -939,6 +941,8 @@ struct ControlsState @0x97ff69c53601abf1 {
   longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native
   modelLongitudinalActive @73 :Bool;
   fusionLeadLimited @74 :Bool;
+  lateralControlMode @75 :UInt8 = 1;  # 1 Carrot, 2 native model curvature
+  modelLateralActive @76 :Bool;  # target selected before shared limits
 
   enum Pv5LaneCenterStatus {
     off @0;

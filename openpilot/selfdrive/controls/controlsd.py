@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+from openpilot.selfdrive.controls.lib.lateral_mode import ModelLateral, read_lateral_mode
 from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelLongitudinal, read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
@@ -65,6 +66,7 @@ class Controls:
   pv5_scc_supported = False
   pv5_accel_guard = None
   pv5_collision_chime = None
+  model_lat = None
   model_long = None
   model_selected = False
 
@@ -75,6 +77,8 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    if read_lateral_mode(self.CP, self.params) == 2:
+      self.model_lat = ModelLateral()
     mode = read_longitudinal_mode(self.CP, self.params)
     if mode != 1:
       from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
@@ -198,6 +202,14 @@ class Controls:
       reboot_pending = True
       CC.enabled = CC.latActive = CC.longActive = False
 
+    model_lat = getattr(self, 'model_lat', None)
+    native_curvature = None
+    if model_lat is not None:
+      now_ns = time.monotonic_ns()
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+      native_curvature = model_lat.observe(self.sm, now_ns, boot_ns)
+      CC.latActive = CC.latActive and native_curvature is not None
+
     if self.pv5_steering_resume is not None:
       CC.latActive = self.pv5_steering_resume.allow(self.sm, CC.latActive, driving_gear, time.monotonic_ns())
 
@@ -262,8 +274,10 @@ class Controls:
     # Steering PID loop and lateral MPC
     lat_plan = self.sm['lateralPlan']
     curve_speed_abs = abs(self.sm['carrotMan'].vTurnSpeed)
-    self.lanefull_mode_enabled = (lat_plan.useLaneLines and curve_speed_abs > self.params.get_int("UseLaneLineCurveSpeed"))
-    if CC.latActive and len(lat_plan.curvatures) > 0 and (lat_plan.useLaneLines if self.is_vw_meb else self.lanefull_mode_enabled):
+    self.lanefull_mode_enabled = (model_lat is None and lat_plan.useLaneLines and
+                                  curve_speed_abs > self.params.get_int("UseLaneLineCurveSpeed"))
+    if model_lat is None and CC.latActive and len(lat_plan.curvatures) > 0 and (
+        lat_plan.useLaneLines if self.is_vw_meb else self.lanefull_mode_enabled):
       lat_smooth_seconds = self.params.get_float("LatSmoothSec") * 0.01
       steer_actuator_delay = self.params.get_float("SteerActuatorDelay") * 0.01
       if steer_actuator_delay == 0.0:
@@ -275,6 +289,9 @@ class Controls:
 
     if not CC.latActive:
       new_desired_curvature = self.curvature
+    elif native_curvature is not None:
+      # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.
+      new_desired_curvature = native_curvature
     elif self.is_vw_meb:
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
@@ -555,6 +572,9 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    if getattr(self, 'model_lat', None) is not None:
+      cs.lateralControlMode = 2
+      cs.modelLateralActive = CC.latActive
     if getattr(self, 'model_long', None) is not None:
       cs.longitudinalControlMode = self.model_long.mode
       cs.modelLongitudinalActive = self.model_selected

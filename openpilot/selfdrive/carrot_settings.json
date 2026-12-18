@@ -660,6 +660,13 @@
           "params": ["LongitudinalControlMode"]
         },
         {
+          "id": "EXTRA_LAT",
+          "ko": "조향",
+          "en": "Steering",
+          "zh": "转向",
+          "params": ["LateralControlMode"]
+        },
+        {
           "id": "EXTRA_MODEL",
           "ko": "모델 밝기",
           "en": "Model Brightness",
@@ -1088,6 +1095,29 @@
       "max": 1,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "조향일반",
+      "name": "LateralControlMode",
+      "title": "조향 선택 모드",
+      "descr": "기본값은 1 캐럿 순정입니다. 2 모델 네이티브는 캐럿의 차선 기반 목표와 추가 평활화를 건너뛰고 모델의 원본 목표 곡률에 기존 조향 제한을 적용합니다. 재시작 후 적용되며, 가감속은 바뀌지 않습니다. 모델이나 차량 입력에 이상이 생기면 조향 보조가 중단됩니다. 정상 프레임 두 개와 기존 작동 조건을 확인한 후 재개합니다. 2는 실차 미검증 실험 모드이며 조향이 급해질 수 있습니다.",
+      "egroup": "LAT",
+      "etitle": "Steering target mode",
+      "edescr": "Defaults to 1, standard Carrot. Mode 2 bypasses Carrot's lane-based target and additional smoothing, applying the existing steering limits to the raw model target curvature. Changes take effect after restart. Longitudinal control is unchanged. Missing or stale model input suspends steering assist until two fresh frames arrive. Mode 2 is experimental, has no vehicle validation, and may cause abrupt steering.",
+      "cgroup": "转向",
+      "ctitle": "转向模式选择",
+      "cdescr": "默认为 1，即 Carrot 原版。模式 2 跳过 Carrot 的车道目标和额外平滑，对模型输出的原始目标曲率应用现有转向限制。重启后生效。加减速控制不变。模型输入缺失或过期时暂停转向辅助，收到连续两帧有效数据后方可恢复。模式 2 为实验模式，未经实车验证，转向可能较急。",
+      "control": "select",
+      "risk": "high",
+      "min": 1,
+      "max": 2,
+      "default": 1,
+      "unit": 1,
+      "options": {
+        "ko": ["1 캐럿 순정", "2 모델 네이티브"],
+        "en": ["1 Standard Carrot", "2 Native Model"],
+        "zh": ["1 Carrot 原版", "2 模型原生"]
+      }
     },
     {
       "group": "크루즈",
