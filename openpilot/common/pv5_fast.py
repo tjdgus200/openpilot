@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 PACKAGED = Path(__file__).resolve().with_name('libpv5_fast.so')
-SHA256 = '4cfff02963f4e53a9749ab9ea9e976e563f6944c568010bd94a76074f78905b7'
+SHA256 = '2bda8ab852de6b570def5ecd8cb5d0e69bae3b768491e3953085a98898e31858'
 
 
 def _load(path):
@@ -28,7 +28,7 @@ def packaged():
   try:
     if sys.platform != 'linux' or sys.byteorder != 'little' or os.uname().machine != 'aarch64':
       return None
-    if PACKAGED.is_symlink() or not PACKAGED.is_file() or PACKAGED.stat().st_size != 331696:
+    if PACKAGED.is_symlink() or not PACKAGED.is_file() or PACKAGED.stat().st_size != 332488:
       return None
     if hashlib.sha256(PACKAGED.read_bytes()).hexdigest() != SHA256:
       return None
