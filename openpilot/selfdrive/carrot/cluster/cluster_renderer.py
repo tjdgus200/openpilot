@@ -749,6 +749,57 @@ class VehicleMetricLabel:
     shadow_offset: float = 0.0
 
 
+# None selects the managed local environment. The Jetson host can supply the
+# current USB session's opt-in each time it consumes a HUD snapshot.
+_pv5_display_rust = None
+
+
+def set_pv5_display_rust(enabled: bool) -> None:
+    global _pv5_display_rust
+    _pv5_display_rust = enabled is True
+
+
+@lru_cache(maxsize=2)
+def _pv5_display_kernels(for_host: bool):
+    from ctypes import c_int, c_size_t, c_uint8, c_uint32, c_void_p
+    try:
+        from openpilot.common.pv5_fast import bind, packaged
+    except ImportError:
+        return None, None
+    kwargs = {"library": packaged} if for_host else {}
+    return (
+        bind("pv5_display_alpha_bounds", c_int, c_void_p, c_size_t, c_uint32, c_uint32, c_void_p, **kwargs),
+        bind("pv5_display_recolor_rgba", c_int, c_void_p, c_size_t, c_uint8, c_uint8, c_uint8, **kwargs),
+    )
+
+
+def _pv5_display_alpha_bounds(image):
+    from ctypes import c_uint32
+    if _pv5_display_rust is False:
+        return None
+    bounds, _ = _pv5_display_kernels(_pv5_display_rust is True)
+    if (bounds is None or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+            or not 1 <= image.width <= 4096 or not 1 <= image.height <= 4096):
+        return None
+    address = int(rl.ffi.cast("uintptr_t", image.data))
+    out = (c_uint32 * 4)()
+    result = bounds(address, image.width * image.height * 4, image.width, image.height, out)
+    if result == 0:
+        return image.width, image.height, -1, -1
+    return tuple(out) if result == 1 else None
+
+
+def _pv5_display_recolor(image, color):
+    if _pv5_display_rust is False:
+        return False
+    _, recolor = _pv5_display_kernels(_pv5_display_rust is True)
+    if (recolor is None or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+            or not 1 <= image.width <= 4096 or not 1 <= image.height <= 4096):
+        return False
+    address = int(rl.ffi.cast("uintptr_t", image.data))
+    return recolor(address, image.width * image.height * 4, *color) == 1
+
+
 @lru_cache(maxsize=256)
 def _cached_rl_color(r: int, g: int, b: int, a: int) -> rl.Color:
     return rl.Color(r, g, b, a)
@@ -3372,17 +3423,21 @@ class ClusterUiRenderer:
             if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
                 rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
 
-            data = rl.ffi.cast("unsigned char *", image.data)
-            min_x, min_y = image.width, image.height
-            max_x = max_y = -1
-            for y in range(image.height):
-                for x in range(image.width):
-                    if int(data[(y * image.width + x) * 4 + 3]) <= 8:
-                        continue
-                    min_x = min(min_x, x)
-                    min_y = min(min_y, y)
-                    max_x = max(max_x, x)
-                    max_y = max(max_y, y)
+            bounds = _pv5_display_alpha_bounds(image)
+            if bounds is None:
+                data = rl.ffi.cast("unsigned char *", image.data)
+                min_x, min_y = image.width, image.height
+                max_x = max_y = -1
+                for y in range(image.height):
+                    for x in range(image.width):
+                        if int(data[(y * image.width + x) * 4 + 3]) <= 8:
+                            continue
+                        min_x = min(min_x, x)
+                        min_y = min(min_y, y)
+                        max_x = max(max_x, x)
+                        max_y = max(max_y, y)
+            else:
+                min_x, min_y, max_x, max_y = bounds
             if max_x < min_x or max_y < min_y:
                 return None
 
@@ -3416,20 +3471,21 @@ class ClusterUiRenderer:
             if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
                 rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
 
-            data = rl.ffi.cast("unsigned char *", image.data)
-            byte_count = image.width * image.height * 4
-            green_r, green_g, green_b = GREEN
-            for offset in range(0, byte_count, 4):
-                alpha = int(data[offset + 3])
-                if alpha == 0:
-                    continue
-                red = int(data[offset])
-                green = int(data[offset + 1])
-                blue = int(data[offset + 2])
-                if red >= 220 and green >= 220 and blue >= 220:
-                    data[offset] = green_r
-                    data[offset + 1] = green_g
-                    data[offset + 2] = green_b
+            if not _pv5_display_recolor(image, GREEN):
+                data = rl.ffi.cast("unsigned char *", image.data)
+                byte_count = image.width * image.height * 4
+                green_r, green_g, green_b = GREEN
+                for offset in range(0, byte_count, 4):
+                    alpha = int(data[offset + 3])
+                    if alpha == 0:
+                        continue
+                    red = int(data[offset])
+                    green = int(data[offset + 1])
+                    blue = int(data[offset + 2])
+                    if red >= 220 and green >= 220 and blue >= 220:
+                        data[offset] = green_r
+                        data[offset + 1] = green_g
+                        data[offset + 2] = green_b
 
             texture = rl.load_texture_from_image(image)
             if texture.id <= 0:
