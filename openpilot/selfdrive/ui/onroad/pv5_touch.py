@@ -8,6 +8,8 @@ class TouchTarget(Enum):
   LAYOUT = auto()
   WHEEL = auto()
   PANEL = auto()
+  NAV_BADGE = auto()
+  NAV_MAP = auto()
 
 
 class Pv5Touch:

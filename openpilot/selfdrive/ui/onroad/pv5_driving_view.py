@@ -274,6 +274,13 @@ def vehicle_voltage_text(car_state, now_ns: int) -> str:
   return "--"
 
 
+def nav_badge_rect(rect):
+  clock = Pv5DrivingLayout._clock_rect(rect)
+  scale = layout_scale(rect)
+  return rl.Rectangle(clock.x + DRIVING_HEADER_BASE_WIDTH * scale, clock.y,
+                      (DRIVING_HEADER_WIDTH - DRIVING_HEADER_BASE_WIDTH) * scale, clock.height)
+
+
 def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool,
                           nav_input_labels: tuple[str, str] | None = None, *, vehicle_voltage: str = "--"):
   scale = layout_scale(rect)
@@ -305,7 +312,7 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
   if nav_input_labels is not None:
     x = clock_box.x + DRIVING_HEADER_BASE_WIDTH * scale
     rl.draw_rectangle_rec(rl.Rectangle(x, y - 22 * scale, 2 * scale, 44 * scale), DIVIDER)
-    layout_label(f'N16 {nav_input_labels[0]}', x + 18 * scale, y - 14 * scale, 23 * scale, font, INK, 'left_center')
+    layout_label(f'NOO {nav_input_labels[0]}', x + 18 * scale, y - 14 * scale, 23 * scale, font, INK, 'left_center')
     layout_label(nav_input_labels[1], x + 18 * scale, y + 14 * scale, 24 * scale, font, MUTED, 'left_center')
 
 

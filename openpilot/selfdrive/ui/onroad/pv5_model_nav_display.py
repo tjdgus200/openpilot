@@ -1,4 +1,4 @@
-"""Read-only display of the Jetson N16 input on the PV5 comma driving UI."""
+"""Display of the Jetson NOO input on the PV5 comma driving UI."""
 import math
 
 import pyray as rl
@@ -18,7 +18,7 @@ MANEUVERS = {
 }
 MAP_LABELS = {'ready': '지도 입력 있음', 'blank': '지도 빈 입력', 'missing': '지도 입력 없음', 'unknown': '지도 확인 불가'}
 MAP_PLACEHOLDERS = {'ready': '미리보기 대기', 'blank': '표시할 지도 없음', 'missing': '표시할 지도 없음',
-                    'unknown': 'N16 입력 확인 불가'}
+                    'unknown': 'NOO 입력 확인 불가'}
 
 
 def model_nav_labels(status, map_state: str) -> tuple[str, str]:
@@ -42,6 +42,8 @@ class Pv5ModelNavDisplay:
     self._status = None
     self._status_deadline_ns = None
     self._enabled = False
+    self._model_check = None
+    self._model_active = False
     self._texture = None
     self._image_ns = None
     self._texture_hold_limit_ns = None
@@ -50,6 +52,8 @@ class Pv5ModelNavDisplay:
     self._attempted_image_ns = None
     self.preview_visible = False
     self.map_state = 'unknown'
+    self.expanded = False
+    self.card = None
 
   def _release_texture(self):
     if self._texture is not None:
@@ -68,6 +72,33 @@ class Pv5ModelNavDisplay:
     self._last_update_ns = None
     self._enabled = self.preview_visible = False
     self.map_state = 'unknown'
+    self.expanded = False
+    self.card = None
+
+  def active_model(self, now, session):
+    if (self._model_check is None or self._model_check[0] != session
+        or not 0 <= now - self._model_check[1] < POLL_SECONDS):
+      self._model_check = session, now
+      try:
+        self._model_active = self._params.get('UsbGpuNavModel') is True
+      except (UnknownKeyName, OSError, ValueError):
+        self._model_active = False
+    return self._model_active
+
+  def toggle_preview(self, now: float):
+    enabled = not self.preview_visible
+    try:
+      self._params.put_bool_nonblocking(PREVIEW_PARAM, enabled)
+    except (UnknownKeyName, OSError, ValueError, RuntimeError):
+      return
+    self._enabled = enabled
+    self._next_setting = now + POLL_SECONDS
+    self.expanded = False
+    if not enabled:
+      self.preview_visible = False
+      self.card = None
+      self._release_texture()
+      self._attempted_image_ns = None
 
   def update(self, now: float, session: int, session_start: float, *, visible: bool,
              preview_allowed: bool) -> tuple[str, str] | None:
@@ -107,6 +138,9 @@ class Pv5ModelNavDisplay:
         self._enabled = self._params.get(PREVIEW_PARAM) is True
       except (UnknownKeyName, OSError, ValueError):
         self._enabled = False
+    self.card = None
+    if not self._enabled:
+      self.expanded = False
     self.preview_visible = preview_allowed and self._enabled
     if not self.preview_visible or status is None:
       self._release_texture()
@@ -158,14 +192,19 @@ class Pv5ModelNavDisplay:
     inset = 16 * scale
     title_height = 50 * scale
     available = rect.height - footer - 186 * scale
-    size = min(448 * scale, rect.width * .32, available - title_height - 2 * inset)
+    limit = available - title_height - 2 * inset
+    width = rect.width / 2 if self.expanded else min(448 * scale, rect.width * .32) + 2 * inset
+    size = min(width - 2 * inset, limit)
     if size <= 0:
       return
-    width, height = size + 2 * inset, size + 2 * inset + title_height
-    x = rect.x + rect.width * .95 - width
+    height = size + 2 * inset + title_height
+    if not self.expanded:
+      width = size + 2 * inset
+    x = rect.x + rect.width * (1. if self.expanded else .95) - width
     y = rect.y + 132 * scale + (available - height) / 2
     card = rl.Rectangle(x, y, width, height)
-    tile = rl.Rectangle(x + inset, y + title_height, size, size)
+    self.card = card
+    tile = rl.Rectangle(x + (width - size) / 2, y + title_height, size, size)
     rl.draw_rectangle_rounded(card, .08, 8, CARD_BG)
     rl.draw_rectangle_rounded_lines_ex(card, .08, 8, 2 * scale, DIVIDER)
     previous_map = self.map_state in ('blank', 'missing') and self._gap_deadline_ns is not None

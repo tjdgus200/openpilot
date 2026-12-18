@@ -463,10 +463,14 @@ def select_n16_exact_map(client, params, peer):
 
 
 def jetson_nav_preview(spec, params, peer):
-  from jetlink import output_projection
-  if peer.get('carrot_host') != 'jetson' or not output_projection.eligible(spec):
+  if peer.get('carrot_host') != 'jetson':
     return None
   try:
+    # Display-only capability. Do not relax negotiated projection or map codecs.
+    shapes = spec.packed_shapes
+    if (not spec.stateful or shapes.get('nav_map') != (1, 1, 256, 256)
+        or shapes.get('navigation') != (1, 47)):
+      return None
     from openpilot.cereal import car, messaging
     raw = params.get('CarParams')
     cp = messaging.log_from_bytes(raw, car.CarParams) if raw else None

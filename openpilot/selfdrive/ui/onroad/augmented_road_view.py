@@ -15,7 +15,7 @@ from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_preview import DriverPreview
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
-from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, driving_bar_height, fresh_sample, layout_label, layout_scale
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import DrivingView, Pv5DrivingLayout, SUMMARY_BG, driving_bar_height, fresh_sample, layout_label, layout_scale, nav_badge_rect
 from openpilot.selfdrive.ui.onroad.pv5_model_nav_display import Pv5ModelNavDisplay
 from openpilot.selfdrive.ui.onroad.pv5_touch import Pv5Touch, TouchTarget
 from openpilot.selfdrive.ui.render_diagnostics import RenderDiagnostics
@@ -202,7 +202,9 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.pv5_touch_suspended = self._quick_touch_blocked
     model_nav_visible = self._using_pv5_layout and not alert_visible and view not in (DrivingView.SUMMARY, DrivingView.PARKED)
     self._pv5_layout.model_nav_labels = self._pv5_model_nav.update(
-      now, ui_state.started_frame, ui_state.started_time, visible=model_nav_visible, preview_allowed=view == DrivingView.INFO_BAR,
+      now, ui_state.started_frame, ui_state.started_time,
+      visible=model_nav_visible and self._pv5_model_nav.active_model(now, ui_state.started_frame),
+      preview_allowed=model_nav_visible,
     )
 
     if info_bar_only:
@@ -218,11 +220,7 @@ class AugmentedRoadView(CameraView):
     )
 
     _t = time.monotonic() if timing.enabled else 0.0
-    if info_bar_only:
-      if self._pv5_model_nav.preview_visible:
-        content = self._content_rect
-        timing.call('model_nav_input', self._pv5_model_nav.render, content, driving_bar_height(content), self._pv5_font)
-    elif view == DrivingView.PARKED:
+    if view == DrivingView.PARKED:
       rl.draw_rectangle_rec(self._content_rect, SUMMARY_BG)
     elif view == DrivingView.SUMMARY:
       timing.call('summary', self._pv5_layout.draw_summary, self._content_rect, ui_state, now, self._pv5_font, self._pv5_road)
@@ -255,9 +253,9 @@ class AugmentedRoadView(CameraView):
         rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
-    elif not preview_active and self._suppress_camera_for_cluster:
+    elif not info_bar_only and not preview_active and self._suppress_camera_for_cluster:
       self._draw_suppressed_camera(self._content_rect)
-    else:
+    elif not info_bar_only:
       # Render the base camera view
       timing.call('camera', super()._render, rect)
     cam_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
@@ -270,6 +268,9 @@ class AugmentedRoadView(CameraView):
       _t = time.monotonic() if timing.enabled else 0.0
       timing.call('model', self.model_renderer.render, self._content_rect)
       model_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
+    if self._pv5_model_nav.preview_visible:
+      content = self._content_rect
+      timing.call('model_nav_input', self._pv5_model_nav.render, content, driving_bar_height(content), self._pv5_font)
     self._hud_renderer.set_driving_feedback_mode(
       large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
     )
@@ -518,6 +519,16 @@ class AugmentedRoadView(CameraView):
     if not self._pv5_input_routed:
       super()._process_mouse_events()
 
+  def _nav_touch_target(self, rect, point, selector_visible):
+    if not selector_visible or self._pv5_layout.selector_pinned or self._pv5_layout.model_nav_labels is None:
+      return None
+    if rl.check_collision_point_rec(point, nav_badge_rect(rect)):
+      return TouchTarget.NAV_BADGE
+    card = self._pv5_model_nav.card
+    if card is not None and rl.check_collision_point_rec(point, card):
+      return TouchTarget.NAV_MAP
+    return None
+
   def _route_pv5_touch(self, rect, wheel_rect, selector_visible, now):
     from openpilot.selfdrive.ui.ui_state import device
 
@@ -549,7 +560,7 @@ class AugmentedRoadView(CameraView):
         elif selector_visible and self._pv5_layout.press(rect, point, now):
           target = TouchTarget.LAYOUT
         else:
-          target = TouchTarget.CANVAS
+          target = self._nav_touch_target(rect, point, selector_visible) or TouchTarget.CANVAS
         touch.press(target, point, layout_scale(rect), event.t)
       elif touch.target is not None and event.left_released:
         target, tap, swipe = touch.release(point, event.t)
@@ -573,6 +584,12 @@ class AugmentedRoadView(CameraView):
             self._quick_settings = Pv5QuickSettings(ui_state.params, self._pv5_layout)
           self._pv5_layout.close_selector()
           self._quick_settings.open(now)
+        elif target in (TouchTarget.NAV_BADGE, TouchTarget.NAV_MAP):
+          if tap and not self.quick_settings_visible and target is self._nav_touch_target(rect, point, selector_visible):
+            if target is TouchTarget.NAV_BADGE:
+              self._pv5_model_nav.toggle_preview(now)
+            else:
+              self._pv5_model_nav.expanded = not self._pv5_model_nav.expanded
         elif tap and self._click_callback is not None and rl.check_collision_point_rec(point, self.rect):
           self._click_callback()
       elif touch.target is not None and event.left_down:

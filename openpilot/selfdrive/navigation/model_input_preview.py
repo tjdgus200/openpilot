@@ -139,7 +139,7 @@ class JetsonNavInputPreview:
     status, pixels = sample
     try:
       self.preview_requested = (self.params.get_bool(PREVIEW_PARAM)
-                                and self.params.get_int(LAYOUT_PARAM) == INFO_ONLY_LAYOUT)
+                                and self.params.get_int(LAYOUT_PARAM) in range(INFO_ONLY_LAYOUT + 1))
     except Exception:
       # An older native Params build may not know the new optional setting.
       self.preview_requested = False

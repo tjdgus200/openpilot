@@ -58,7 +58,7 @@ def test_preview_uses_deferred_selected_plane_and_source_expiry(preview):
   assert read_preview(status, path=publisher.preview_path, now_ns=timestamp) is None
 
   # Changing layout revokes the snapshot and deletes the optional pixel file.
-  settings.layout = 0
+  settings.layout = 6
   timestamp += 250_000_000
   publisher.publish(publisher.sample(packed, timestamp, timestamp))
   assert read_status(path=publisher.status_path, now_ns=timestamp)['preview'] is False
@@ -112,3 +112,56 @@ def test_reject_corrupt_status(preview, changes):
   status, _ = publisher.sample(packed, 1, 1)
   publisher.status_path.write_text(json.dumps(status | changes))
   assert read_status(path=publisher.status_path, now_ns=1) is None
+
+
+@pytest.mark.parametrize('layout', range(8))
+def test_noo_preview_is_available_on_driving_layouts_only(preview, layout):
+  publisher, packed, settings = preview
+  settings.enabled, settings.layout = True, layout
+  packed[8] = 9
+  for stamp in (1, 250_000_001):
+    publisher.publish(publisher.sample(packed, stamp, stamp))
+  assert publisher.preview_path.exists() == (layout <= INFO_ONLY_LAYOUT)
+  settings.enabled = False
+  publisher.publish(publisher.sample(packed, stamp + 1, stamp + 1))
+  assert not publisher.preview_path.exists()
+
+
+def test_pv5_active_noo_preview_matches_catalog_and_preserves_submitted_map(tmp_path):
+  from jetlink.spec import ModelSpec
+  from openpilot.cereal import car
+  from openpilot.common import big_model_catalog as catalog
+  from openpilot.selfdrive.modeld.jetlink.daemon import jetson_nav_preview
+
+  def params(vehicle, demo=False):
+    raw = car.CarParams.new_message(carFingerprint=vehicle, notCar=demo).to_bytes()
+    return SimpleNamespace(get=lambda key: raw, get_bool=lambda key: True, get_int=lambda key: INFO_ONLY_LAYOUT)
+
+  peer = {'carrot_host': 'jetson'}
+  for bad in (None, SimpleNamespace(stateful=True, packed_shapes={'nav_map': (1, 1, 256, 256), 'navigation': (1, 46)})):
+    assert jetson_nav_preview(bad, params('KIA_PV5'), peer) is None
+  for key in catalog.catalog():
+    if not catalog.noo(key):
+      shapes = catalog.model_spec(key)['input_shapes']
+      spec = SimpleNamespace(stateful=True, packed_shapes={k: tuple(v) for k, v in shapes.items()})
+      assert jetson_nav_preview(spec, params('KIA_PV5'), peer) is None
+      continue
+    spec = ModelSpec.from_dict(catalog.model_spec(key))
+    publisher = jetson_nav_preview(spec, params('KIA_PV5'), peer)
+    assert publisher is not None, key
+    assert jetson_nav_preview(spec, params('KIA_EV6'), peer) is None
+    assert jetson_nav_preview(spec, params('KIA_PV5', True), peer) is None
+    assert jetson_nav_preview(spec, params('KIA_PV5'), {'carrot_host': 'phone'}) is None
+    publisher.status_path, publisher.preview_path = tmp_path / 'status', tmp_path / 'pixels'
+    packed = np.zeros(spec.packed_nelem, np.float32)
+    packed[publisher.map_slice] = 42
+    if key == 'n16':
+      packed[publisher.navigation_slice][10] = 1.
+    before = packed.copy()
+    for stamp in (1, 250_000_001):
+      publisher.publish(publisher.sample(packed, stamp, stamp))
+    status = read_status(path=publisher.status_path, now_ns=stamp)
+    assert status['command'] == (10 if key == 'n16' else None)
+    assert read_preview(status, path=publisher.preview_path, now_ns=stamp) == bytes([42]) * MAP_SIZE
+    assert np.array_equal(packed, before)
+    publisher.close()

@@ -18,12 +18,12 @@ _DEFAULT_ATC_MODE = 1
 _LEGACY_ATC_MODE = 4
 _ATC_MODE_LABELS = {1: '차선변경·턴', 2: '차선변경·턴+속도', 3: '속도'}
 SWITCH_LABELS = {
-  NOO_KEY: 'N16 NOO',
+  NOO_KEY: 'NOO',
   ATC_KEY: 'ATC',
-  PREVIEW_KEY: 'N16 지도 미리보기',
+  PREVIEW_KEY: '모델 지도 미리보기',
   CAMERA_KEY: 'HUD 연결 중 콤마 카메라 표시',
 }
-_SWITCH_DETAILS = {NOO_KEY: '경로 사용', PREVIEW_KEY: '정보 바만 화면에 표시'}
+_SWITCH_DETAILS = {NOO_KEY: '경로 사용', PREVIEW_KEY: '상단 안내를 눌러 표시 전환'}
 _CLOSE = 'close'
 _OUTSIDE = object()
 _PRESSED_BG = rl.Color(42, 59, 67, 255)

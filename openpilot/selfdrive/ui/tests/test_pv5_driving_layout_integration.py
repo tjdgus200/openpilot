@@ -50,13 +50,14 @@ def layout(monkeypatch):
   for name in ('carrotNavi', 'carrotMan', 'gpsLocationExternal', 'modelV2', 'radarState', 'liveTracks',
                'roadCameraState', 'wideRoadCameraState'):
     state.sm[name] = None
+    state.sm.logMonoTime[name] = 0
     state.sm.seen[name] = False
     state.sm.valid[name] = False
     state.sm.alive[name] = False
   state.is_metric = True
   state.parked_dashcam_active = False
   clock = SimpleNamespace(now=100.0)
-  params = {}
+  params = {'UsbGpuNavModel': True}
   state.params = SimpleNamespace(get=params.get, get_int=lambda key: params.get(key, 0), put_int_nonblocking=params.__setitem__)
   state.params_memory = state.params
   subscriptions = []
@@ -255,11 +256,11 @@ def test_bottom_bar_clock_12_hour_boundaries(layout, hour, expected):
   ('INFO_BAR', True, 'park', '', False, (True, True)),
   ('INFO_BAR', True, 'drive', 'Take control', False, (False, False)),
   ('INFO_BAR', True, 'drive', '', True, (False, False)),
-  ('CAMERA', True, 'drive', '', False, (True, False)),
+  ('CAMERA', True, 'drive', '', False, (True, True)),
   ('CAMERA', True, 'park', '', False, (False, False)),
-  ('MAP', True, 'drive', '', False, (True, False)),
+  ('MAP', True, 'drive', '', False, (True, True)),
 ])
-def test_model_nav_input_preview_is_confined_to_pv5_info_only(layout, monkeypatch, page, setting, gear,
+def test_model_nav_input_preview_follows_pv5_badge(layout, monkeypatch, page, setting, gear,
                                                              warning, parked_dashcam, expected):
   display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
   status_reads, settings, image_reads = [], [], []
@@ -286,7 +287,7 @@ def test_model_nav_input_preview_is_confined_to_pv5_info_only(layout, monkeypatc
   show_status, show_map = expected
   assert bool(status_reads) == show_status
   assert bool(image_reads) == show_map
-  assert len(settings) == int(page == 'INFO_BAR' and not warning and not parked_dashcam)
+  assert len(settings) == int(show_status)
   shown_status = layout.view._pv5_layout.model_nav_labels
   assert shown_status == (('좌회전 100m', '지도 입력 있음') if show_status else None)
   assert ('모델 지도 입력' in layout.calls) == show_map
@@ -294,6 +295,50 @@ def test_model_nav_input_preview_is_confined_to_pv5_info_only(layout, monkeypatc
     assert layout.calls.index('모델 지도 입력') < layout.calls.index('hud')
   if warning:
     assert 'alert' in layout.calls
+
+
+@pytest.mark.parametrize('page', ['INFO_BAR', 'CAMERA', 'MAP', 'ROAD', 'SPLIT', 'DUAL_CAMERA'])
+def test_model_nav_badge_and_card_primary_touch(layout, monkeypatch, page):
+  display = sys.modules['openpilot.selfdrive.ui.onroad.pv5_model_nav_display']
+  monkeypatch.setattr(display, 'read_status', lambda **kwargs: None)
+  monkeypatch.setattr(display, 'layout_label', lambda *args: None)
+  monkeypatch.setattr(layout.state.params, 'put_bool_nonblocking', layout.params.__setitem__, raising=False)
+  layout.params[layout.driving.LAYOUT_PARAM] = int(getattr(layout.driving.DrivingView, page))
+  layout.params[display.PREVIEW_PARAM] = False
+  view = layout.view
+  view._click_callback = lambda: pytest.fail('navigation touch leaked to canvas')
+  view._render(layout.rect)
+  nav = view._pv5_model_nav
+  badge = layout.driving.nav_badge_rect(view._content_rect)
+
+  def touch(box, dx=0, edge=False):
+    x, y = box.x + box.width / 2, box.y + box.height / 2
+    if edge:
+      x = box.x + box.width - 1
+    events = layout.module.gui_app.mouse_events
+    for pressed in (True, False):
+      point = layout.module.rl.Vector2(x if pressed else x + dx, y)
+      events.append(SimpleNamespace(slot=0, pos=point, left_pressed=pressed, left_released=not pressed,
+                                    left_down=pressed, t=layout.clock.now))
+    view._render(layout.rect)
+    events.clear()
+    view._render(layout.rect)
+
+  touch(badge, 4, edge=True)
+  assert not layout.params[display.PREVIEW_PARAM]
+  touch(badge, 48)
+  assert not layout.params[display.PREVIEW_PARAM] and nav.card is None
+  touch(badge)
+  assert layout.params[display.PREVIEW_PARAM] and nav.card is not None
+  width = nav.card.width
+  touch(nav.card, 4, edge=True)
+  assert not nav.expanded
+  touch(nav.card)
+  assert nav.card.width == pytest.approx(view._content_rect.width / 2) and nav.card.width > width
+  touch(nav.card)
+  assert nav.card.width == pytest.approx(width)
+  touch(badge)
+  assert not layout.params[display.PREVIEW_PARAM] and nav.card is None
 
 
 def test_model_nav_map_upload_once_and_recover_after_source_expiry(layout, monkeypatch):
@@ -456,7 +501,7 @@ def test_model_nav_gap_retention_clears_on_invalid_or_hidden_preview(model_nav_p
   assert len(events.unloaded) == 1 and len(events.draws) == 2
   assert '직전 모델 지도' not in events.labels
   if interrupt in ('unknown', 'expired', 'session'):
-    assert events.labels[-1] == 'N16 입력 확인 불가'
+    assert events.labels[-1] == 'NOO 입력 확인 불가'
   elif interrupt in ('no_payload', 'short_payload'):
     assert events.labels[-1] == '미리보기 대기'
   else:
@@ -834,7 +879,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     _exp_button=SimpleNamespace(set_enabled=lambda *_: None, render=wheels.append),
     _plot_renderer=SimpleNamespace(paint=lambda *_: None),
     _draw_mounting_angle=lambda *_: None, _draw_egpu_badge=lambda *_, **_kw: None,
-    _draw_carrot_traffic_light=lambda *_: None,
+    _draw_carrot_traffic_light=lambda *_: None, _draw_pv5_nav_advisory=lambda *_: None,
   )
   renderer._refresh_date_time_text = lambda now: real_hud.HudRenderer._refresh_date_time_text(renderer, now)
   sm['carrotMan'] = SimpleNamespace(postedSpeedLimitKph=100, postedSpeedLimitMonoTime=99_900_000_000)
@@ -1795,3 +1840,10 @@ def test_app_pacing_returns_to_default_and_preserves_recording(monkeypatch):
   app.request_render_fps(25)
   app._apply_frame_target_fps()
   assert app._active_target_fps == 25 and rates == [25, 30, 20]
+
+def test_non_noo_model_has_no_touch_card(layout):
+  layout.params['UsbGpuNavModel'] = False
+  layout.params['Pv5ModelNavMapPreview'] = True
+  layout.view._render(layout.rect)
+  assert layout.view._pv5_layout.model_nav_labels is None
+  assert layout.view._pv5_model_nav.card is None
