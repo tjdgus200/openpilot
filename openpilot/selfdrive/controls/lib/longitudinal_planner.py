@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   rate_limit_preview,
 )
 from openpilot.selfdrive.controls.lib.pv5_radar_dec import create_longitudinal_assist
+from openpilot.selfdrive.controls.lib.pv5_far_radar import create_far_radar
 from openpilot.selfdrive.controls.lib.turn_accel import get_future_curvature, limit_accel_in_turns
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -52,6 +53,7 @@ def get_coast_accel(pitch):
 
 class LongitudinalPlanner:
   control_mode = 1
+  departed_track = -1
   lead_fusion = None
 
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
@@ -93,10 +95,24 @@ class LongitudinalPlanner:
 
     self.params = Params()
     self.longitudinal_assist = create_longitudinal_assist(CP, self.params)
+    self.far_radar = create_far_radar(CP, self.params)
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
     self.coasting_target = 0.0
+
+  def far_radar_limit(self, sm, carrot, reset_state, cutin_limit, maximum):
+    # Use the previous solve for admission. Keep the current solve, navigation,
+    # traffic limits and the standard initial-state continuity guard intact.
+    if (self.control_mode not in (1, 4) or reset_state or self.reset_decel_timer or self.fcw or self.output_should_stop
+        or self.mpc.mode != 'acc' or self.mpc.source != 'cruise' or not self.mpc.last_solve_ok
+        or self.mpc.crash_cnt or cutin_limit is not None or carrot.prepare_control_active
+        or carrot.atc_active or carrot.lane_change_active or carrot.soft_hold_active
+        or carrot.xState.name not in ('cruise', 'e2eCruise') or not np.isfinite(carrot.v_cruise)
+        or carrot.v_cruise <= sm['carState'].vEgo):
+      self.far_radar.reset()
+      return maximum
+    return self.far_radar.limit(sm, time.monotonic_ns(), maximum)
 
   def update_lead_tracks(self, radar_state):
     for index, lead in enumerate((radar_state.leadOne, radar_state.leadTwo)):
@@ -236,6 +252,8 @@ class LongitudinalPlanner:
     )
     # clip limits, cannot init MPC outside of bounds
     accel_limits_turns[0] = min(accel_limits_turns[0], self.a_desired + 0.05)
+    if getattr(self, 'far_radar', None) is not None:
+      accel_limits_turns[1] = self.far_radar_limit(sm, carrot, reset_state, cutin_predecel_limit, accel_limits_turns[1])
     accel_limits_turns[1] = apply_cutin_predecel_accel_limit(
       accel_limits_turns[1],
       self.a_desired,
@@ -493,6 +511,12 @@ class LongitudinalPlanner:
     longitudinalPlan = plan_send.longitudinalPlan
     if self.control_mode != 1:
       longitudinalPlan.longitudinalControlMode = self.control_mode
+    if self.control_mode == 4:
+      longitudinalPlan.modelPlusReady = bool(self.mpc.last_solve_ok and sm.valid['radarState'] and sm.alive['radarState'])
+      if self.mpc.mode == 'acc' and not sm['selfdriveState'].experimentalMode:
+        longitudinalPlan.modelPlusGoTrack = self.departed_track
+        if self.far_radar is not None and self.far_radar.ceiling is not None:
+          longitudinalPlan.modelPlusFarLimit = float(self.far_radar.ceiling)
     if self.lead_fusion is not None:
       self.lead_fusion.publish(longitudinalPlan)
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']

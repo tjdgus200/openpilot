@@ -938,7 +938,7 @@ struct ControlsState @0x97ff69c53601abf1 {
   pv5LaneCenterFraction @69 :Float32;  # signed sqrt-scaled lookahead push for display; never a control cap
   pv5LaneCenterWaitReason @70 :Pv5LaneCenterWaitReason;
   pv5SteeringZeroWaiting @71 :Bool;
-  longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native
+  longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native, 4 native plus
   modelLongitudinalActive @73 :Bool;
   fusionLeadLimited @74 :Bool;
   lateralControlMode @75 :UInt8 = 1;  # 1 Carrot, 2 native model curvature
@@ -1420,6 +1420,9 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   fusionLeadMatched @71 :Bool;  # vision acceleration used by the lead predictor
 
   longitudinalControlMode @72 :UInt8 = 1;  # startup mode handshake with controlsd
+  modelPlusReady @73 :Bool;  # current solve and radar input usable
+  modelPlusFarLimit @74 :Float32 = -1;  # signed upper bound >= -0.5, -1 inactive
+  modelPlusGoTrack @75 :Int32 = -1;  # confirmed opening from the stopping filter, -1 absent
 
   solverExecutionTime @35 :Float32;
 

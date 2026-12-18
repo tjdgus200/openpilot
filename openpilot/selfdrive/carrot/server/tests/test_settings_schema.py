@@ -830,7 +830,10 @@ def test_pv5_longitudinal_radar_modes_share_high_risk_default_off_parent(setting
   assert "실험 모드가 필요하지 않습니다" in model["descr"]
   assert "실험 모드도 켜야" in dec["descr"]
   assert "모델 중심 모드가 레이더 DEC보다 우선" in parent["descr"]
-  assert "두 옵션을 모두 적용하지 않습니다" in parent["descr"]
+  assert "하위 기능을 모두 끕니다" in parent["descr"]
+  far = names["Pv5FarRadarApproach"]
+  assert (far["detail_parent"], far["risk"], far["default"]) == ("Pv5LongitudinalAssist", "high", 0)
+  assert '{"Pv5FarRadarApproach", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   assist = next(group for group in settings["menu"] if group["id"] == "PV5")["groups"]
   assist = next(group for group in assist if group["id"] == "PV5_ASSIST")
   assert "Pv5SccDecelAssist" in assist["params"]
@@ -868,8 +871,12 @@ def test_shared_longitudinal_mode(settings, brand):
   paths = [(c["ko"], g["ko"], s["ko"]) for c in visible for g in c["groups"] for s in g["sections"] if key in s["items"]]
   assert paths == [("추가 기능", "가감속", None)]
   item = by_name[key]
-  assert (item["control"], item["min"], item["max"], item["default"]) == ("select", 1, 3, 1)
-  assert item["options"]["ko"] == ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브"]
+  assert (item["control"], item["min"], item["max"], item["default"]) == ("select", 1, 4, 1)
+  assert item["options"] == {
+    "ko": ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브", "4 모델 네이티브 플러스"],
+    "en": ["1 Standard Carrot", "2 comma 1.0 Fusion MPC", "3 Native Model", "4 Native Model Plus"],
+    "zh": ["1 Carrot 原版", "2 comma 1.0 融合 MPC", "3 模型原生", "4 模型原生增强"],
+  }
   assert '{"LongitudinalControlMode", {PERSISTENT, INT, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
 

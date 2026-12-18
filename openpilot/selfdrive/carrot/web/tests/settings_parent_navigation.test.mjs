@@ -249,7 +249,7 @@ test("PV5 radar modes are children of the default-off longitudinal assist master
   const parent = catalog.params.find((entry) => entry.name === "Pv5LongitudinalAssist");
   assert.equal(assist.params.indexOf("Pv5LongitudinalAssist"), assist.params.indexOf("Pv5CutInAccelHold") + 1);
   assert.deepEqual([parent.control, parent.risk, parent.min, parent.max, parent.default, parent.unit], ["toggle", "high", 0, 1, 0, 1]);
-  for (const name of ["Pv5RadarDec", "Pv5ModelRadarAssist"]) {
+  for (const name of ["Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5FarRadarApproach"]) {
     const item = catalog.params.find((entry) => entry.name === name);
     assert.equal(item.detail_parent, "Pv5LongitudinalAssist");
     assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
@@ -412,7 +412,7 @@ test("PV5 longitudinal mode rows are visible only in parent details", async () =
   });
   const visible = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item.name);
   assert.ok(visible.includes(parentName) && visible.includes("Pv5SccDecelAssist") && visible.includes("Pv5CutInAccelHold"));
-  assert.ok(!visible.includes("Pv5RadarDec") && !visible.includes("Pv5ModelRadarAssist"));
+  assert.ok(!visible.includes("Pv5RadarDec") && !visible.includes("Pv5ModelRadarAssist") && !visible.includes("Pv5FarRadarApproach"));
   assert.deepEqual(model.getDetailEntries(assist.id, parentName).map((entry) => entry.item.name),
-                   [parentName, "Pv5RadarDec", "Pv5ModelRadarAssist"]);
+                   [parentName, "Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5FarRadarApproach"]);
 });

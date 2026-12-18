@@ -15,7 +15,7 @@ def read_longitudinal_mode(cp, params):
   if not cp.openpilotLongitudinalControl or cp.notCar or cp.passive:
     return 1
   mode = params.get("LongitudinalControlMode")
-  return mode if type(mode) is int and mode in (2, 3) else 1
+  return mode if type(mode) is int and mode in (2, 3, 4) else 1
 
 
 def cruise_ratio(cs):
@@ -34,7 +34,11 @@ class ModelPlan(NamedTuple):
 
 
 class ModelLongitudinal:
-  def __init__(self, max_kph, fusion=False):
+  def __init__(self, max_kph, fusion=False, *, plus=False):
+    self.plus = None
+    if plus:
+      from openpilot.selfdrive.controls.lib.native_plus import NativePlus
+      self.plus = NativePlus()
     self.fusion = fusion
     self.resume_allowed = False
     self.limited = False
@@ -45,7 +49,7 @@ class ModelLongitudinal:
 
   @property
   def mode(self):
-    return 2 if self.fusion else 3
+    return 4 if self.plus is not None else 2 if self.fusion else 3
 
   def observe(self, sm, now):
     """One sample per camera frame. A repeat from the faster control loop is fine."""
@@ -82,6 +86,15 @@ class ModelLongitudinal:
     self.limited = self.resume_allowed = False
     cs, plan = sm['carState'], sm['longitudinalPlan']
     action = sm['modelV2'].action
+    if self.plus is not None:
+      self.plus.begin(cs, sm['radarState'])
+      if cs.gasPressed or cs.brakePressed or cs.carrotCruise:
+        self.plus.reset()
+        return None
+      if (plan.longitudinalControlMode != 4 or not self.plus.ready(sm, now, MAX_AGE_NS)
+          or cs.brakeHoldActive or cs.parkingBrake or not sm['selfdriveState'].active
+          or force_decel or cs.softHoldActive or plan.signalAssistAction == 1):
+        return self.plus.fallback(cs, plan, limits, self.accel if self.ready else 0.)
     # Driver, hold, forced deceleration and stock/collision interventions take
     # precedence. A republished radar-only plan cannot refresh a stale camera.
     if (plan.longitudinalControlMode != self.mode or not sm['selfdriveState'].active or force_decel or cs.gasPressed or cs.brakePressed or
@@ -94,6 +107,8 @@ class ModelLongitudinal:
         not plan.allowBrake or not plan.allowThrottle):
       # Fall back to Carrot, but do not let a stale plan command positive
       # acceleration or release an existing stop during requalification.
+      if self.plus is not None:
+        return self.plus.fallback(cs, plan, limits, self.accel if self.ready else 0.)
       fallback = ModelPlan(0., cs.vEgo, 0., True) if cs.standstill and math.isfinite(cs.vEgo) else plan
       return fallback, (limits[0], min(0., limits[1])), False
 
@@ -108,12 +123,14 @@ class ModelLongitudinal:
         lead_stop = plan.fusionLeadStop
 
     if plan.fcw or cs.stockFcw or cs.stockAeb:
+      if self.plus is not None:
+        return self.plus.fallback(cs, plan, limits, self.accel)
       # Do not relax a model brake request on the transition to the FCW
       # fallback. Retain the real plan's stop, jerk and PID, cap its output.
       return plan, (limits[0], max(limits[0], min(0., limits[1], self.accel, lead_limit))), False
     # Never authorize departure solely from the model when the planner
     # requires a stop. Preserve the existing stopping controller and soft hold.
-    if plan.shouldStop and not action.shouldStop:
+    if self.plus is None and plan.shouldStop and not action.shouldStop:
       return None
     # desiredVelocity currently comes from max(plan.v), not v_now. Neutralize
     # the speed PID's P term instead of letting it reverse braking.
@@ -121,6 +138,10 @@ class ModelLongitudinal:
     ceiling = cs.vCruise * min(1., cruise_ratio(cs)) / 3.6
     speed_limit = min(limits[1], max(limits[0], -0.5, ceiling - cs.vEgo))
     target = max(limits[0], min(speed_limit, self.accel))
+    if self.plus is not None:
+      chosen, bounds = self.plus.select(sm, now, target, self.jerk, (limits[0], speed_limit), cruise_ratio(cs))
+      self.resume_allowed = self.plus.resume_allowed
+      return chosen, bounds, True
     if self.fusion and (lead_limit < target or (lead_stop and not action.shouldStop)):
       self.limited = True
       speed_limit = max(limits[0], min(speed_limit, lead_limit))

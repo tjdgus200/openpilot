@@ -37,6 +37,12 @@ class StoppingLeadFilter:
     self._last_time: float | None = None
     self.held_mask = 0
 
+  @property
+  def departed_track(self) -> int:
+    # Absence of a hold can also mean track loss, reset or a new identity.
+    lead = self._leads.get('leadOne')
+    return lead.track_id if lead is not None and lead.held and lead.departed else -1
+
   def _hold_lead(self, role: str, lead: Any, v_ego: float, now: float, fresh: bool) -> bool:
     valid = (
       lead.status and lead.radar and lead.radarTrackId >= 0

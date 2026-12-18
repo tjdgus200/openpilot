@@ -36,6 +36,13 @@ import collections
 COUNTDOWN_NEW_TARGET_MIN_JUMP_M = 20.0
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
 
+def _model_plus_navigation(event_speeds, road_limit, decel_rate, overridden):
+  if overridden or not math.isfinite(decel_rate) or decel_rate <= 0.:
+    return 0, 0.
+  candidates = (speed for speed in (*event_speeds, road_limit) if 1. <= speed < 250.)
+  speed_kph = int(min(candidates, default=0.))
+  return speed_kph, min(2., decel_rate) if speed_kph else 0.
+
 
 class CarrotServ:
   def __init__(self):
@@ -1397,11 +1404,12 @@ class CarrotServ:
     posted_limit, posted_limit_ns = select_posted_speed_limit(
       self.carrot_navi_control, self._legacy_posted_speed_limit, now_ns,
     )
+    stock_road_limit = not self._pv5_nav_auto and not self.external_navigation_active and CS is not None and CS.speedLimit > 0
     if self._pv5_nav_auto:
       # Stock speedLimit carries the enforcement target on PV5. A posted road
       # speed must be a fresh road-limit observation from the phone.
       self.nRoadLimitSpeed = posted_limit or 30
-    elif not self.external_navigation_active and CS is not None and CS.speedLimit > 0:
+    elif stock_road_limit:
       self.nRoadLimitSpeed = CS.speedLimit
     road_speed_limit_changed = self.nRoadLimitSpeed != self.nRoadLimitSpeed_last
     self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
@@ -1415,12 +1423,13 @@ class CarrotServ:
 
     limit_speed = 200
     road_limit_valid = bool(posted_limit) if self._pv5_nav_auto else not carrot_navi_active or self.carrot_navi_road_limit_valid
-    if self.autoRoadSpeedLimitOffset >= 0 and self.active_carrot>=2 and road_limit_valid:
-      if self.nRoadLimitSpeed >= 30:
-        road_speed_limit_offset = self.autoRoadSpeedLimitOffset
-        if not self.is_metric:
-          road_speed_limit_offset *= CV.KPH_TO_MPH
-        limit_speed = self.nRoadLimitSpeed + road_speed_limit_offset
+    road_limit_enabled = (self.autoRoadSpeedLimitOffset >= 0 and self.active_carrot >= 2
+                          and road_limit_valid and self.nRoadLimitSpeed >= 30)
+    if road_limit_enabled:
+      road_speed_limit_offset = self.autoRoadSpeedLimitOffset
+      if not self.is_metric:
+        road_speed_limit_offset *= CV.KPH_TO_MPH
+      limit_speed = self.nRoadLimitSpeed + road_speed_limit_offset
 
     if self.active_carrot <= 1:
       self.xSpdType = self.navType = self.xTurnInfo = self.xTurnInfoNext = -1
@@ -1452,13 +1461,13 @@ class CarrotServ:
     legacy_sdi_active = (self.external_navigation_active and speed_limit > 0
                          and (speed_dist > 0 or speed_type in (100, 101)) and self.active_carrot > 0
                          and (speed_type != 22 or self._speed_bump_control_active(speed_dist)))
+    car_state_fresh = (CS is not None and sm.valid['carState']
+                       and 0 <= now_ns * 1e-9 - sm.recv_time['carState'] < .5 and CS.canValid and not CS.canTimeout)
     if self._pv5_nav_auto:
       # Native camera/section/bump values already carry their own CAN event
       # validation in CarState. Qualify them independently from phone SDI.
-      self._pv5_vehicle_navi_allowed = (
-        CS is not None and sm.valid['carState']
-        and 0 <= now_ns * 1e-9 - sm.recv_time['carState'] < .5 and CS.canValid and not CS.canTimeout
-        and all(math.isfinite(value) for value in (CS.speedLimit, CS.speedLimitDistance, CS.speedBumpDistance, CS.vehicleNaviSpeed))
+      self._pv5_vehicle_navi_allowed = car_state_fresh and all(
+        math.isfinite(value) for value in (CS.speedLimit, CS.speedLimitDistance, CS.speedBumpDistance, CS.vehicleNaviSpeed)
       )
     vehicle_camera_speed = vehicle_bump_speed = vehicle_school_zone_speed = vehicle_section_zone_speed = 250
     vehicle_speed_camera_active = CS is not None and self._vehicle_speed_camera_enabled(CS)
@@ -1535,16 +1544,15 @@ class CarrotServ:
     sdi_source = ("cam" if rear_camera_holding else "bump" if speed_type == 22 else "section" if speed_type == 4 else
                   "police" if speed_type == 100 else
                   "waze" if speed_type == 101 else "cam")
-    speed_n_sources = [
-      (atc_desired, "atc"),
-      (atc_desired_next, "atc2"),
+    event_speed_sources = (
       (sdi_speed, sdi_source),
       (vehicle_camera_speed, "hda"),
       (vehicle_bump_speed, "hda_bump"),
       (vehicle_school_zone_speed, "school"),
       (vehicle_section_zone_speed, "hda_section"),
-      (limit_speed, "road"),
-    ]
+    )
+    speed_n_sources = [(atc_desired, "atc"), (atc_desired_next, "atc2"),
+                       *event_speed_sources, (limit_speed, "road")]
     if self.turnSpeedControlMode in [1,2]:
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 
@@ -1633,6 +1641,18 @@ class CarrotServ:
     msg.carrotMan.szTBTMainText = self.szTBTMainText
     msg.carrotMan.desiredSpeed = int(desired_speed)
     msg.carrotMan.desiredSource = source
+    if car_state_fresh and (not self._pv5_nav_auto or self._pv5_vehicle_navi_allowed):
+      # A legacy road-limit number can survive a disconnect or be a default.
+      # Require the existing road-cap gate and evidence for that exact limit.
+      model_plus_road = road_limit_enabled and (stock_road_limit or posted_limit == self.nRoadLimitSpeed)
+      # Reuse the existing gas-floor decision. Running that policy a second time
+      # would consume the pedal edge and disturb source-specific override state.
+      nav_kph, nav_decel = _model_plus_navigation(
+        (speed for speed, _ in event_speed_sources), limit_speed if model_plus_road else 0.,
+        self.autoNaviSpeedDecelRate, source == "gas" or CS.gasPressed,
+      )
+      msg.carrotMan.modelPlusNavKph = nav_kph
+      msg.carrotMan.modelPlusNavDecel = nav_decel
     # Publish the endpoint of the selected camera's speed profile for display.
     camera_target, camera_distance = 0., 0.
     if source == "hda" and vehicle_speed_camera_active:

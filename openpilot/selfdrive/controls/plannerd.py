@@ -50,6 +50,11 @@ def main():
   longitudinal_planner = LongitudinalPlanner(CP)
   lateral_planner = LateralPlanner(CP, debug=False)
   longitudinal_planner.control_mode = read_longitudinal_mode(CP, params)
+  if longitudinal_planner.control_mode == 4:
+    from openpilot.selfdrive.controls.lib.pv5_far_radar import create_far_radar
+    # Mode 4 owns this one radar option. Do not inherit saved DEC selectors.
+    longitudinal_planner.longitudinal_assist = None
+    longitudinal_planner.far_radar = create_far_radar(CP, params, plus=True)
   if longitudinal_planner.control_mode == 2:
     from openpilot.selfdrive.controls.lib.lead_fusion import LeadLimit
     longitudinal_planner.lead_fusion = LeadLimit(CP)
@@ -164,6 +169,8 @@ def main():
       )
       planner_sm = RadarStateOverride(planner_sm, stopping_radar_state)
 
+      if longitudinal_planner.control_mode == 4:
+        longitudinal_planner.departed_track = stopping_lead_filter.departed_track
       longitudinal_planner.update(planner_sm, carrot)
       planner_execution_time = time.monotonic() - planner_start
       longitudinal_planner.publish(

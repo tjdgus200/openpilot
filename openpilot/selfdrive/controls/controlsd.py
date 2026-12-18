@@ -82,7 +82,7 @@ class Controls:
     mode = read_longitudinal_mode(self.CP, self.params)
     if mode != 1:
       from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
-      self.model_long = ModelLongitudinal(V_CRUISE_MAX, fusion=mode == 2)
+      self.model_long = ModelLongitudinal(V_CRUISE_MAX, fusion=mode == 2, plus=mode == 4)
     self.pv5_scc_supported = scc_decel_eligible(self.CP)
     if self.pv5_scc_supported and not self.CP.passive:
       self.pv5_collision_chime = CollisionChimeRequest()
@@ -252,6 +252,8 @@ class Controls:
     if selector is not None:
       now = time.monotonic_ns()
       selector.observe(self.sm, now)
+      if not CC.longActive and selector.mode == 4:
+        selector.plus.reset()
       if CC.longActive:
         dm = self.sm['driverMonitoringState']
         forced = selfdrive.state == State.softDisabling or (not dm.dm2Disabled and dm.alertLevel == log.DriverMonitoringState.AlertLevel.three)
@@ -402,6 +404,8 @@ class Controls:
                                      self.model_long.resume_allowed and CC.longActive)
       if self.model_selected:
         setSpeed = float(min(CS.vCruiseCluster, CS.vCruise) * CV.KPH_TO_MS)
+        if self.model_long.mode == 4 and self.model_long.plus.nav_kph:
+          setSpeed = min(setSpeed, self.model_long.plus.nav_kph * CV.KPH_TO_MS)
 
     hudControl = CC.hudControl
     hudControl.physicalBlinkerHold = self.physical_blinker_hold.read(CS.canValid)

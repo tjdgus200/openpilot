@@ -54,6 +54,8 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	postedSpeedLimitKph @39 :UInt16; # current posted road limit, 0 if unavailable
 	postedSpeedLimitMonoTime @40 :UInt64; # original source receipt, not CarrotMan publication time
 	pv5PositionUntil @41 :UInt64; # monotonic ns, 0 legacy, 1 no fix, otherwise earliest input expiry
+	modelPlusNavKph @42 :UInt16; # qualified navigation speed ceiling, 0 unavailable
+	modelPlusNavDecel @43 :Float32; # positive maximum navigation deceleration in m/s^2
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {

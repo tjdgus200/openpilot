@@ -158,10 +158,10 @@ class TestModelLongitudinal(unittest.TestCase):
   def test_common_mode_scope(self):
     for brand in ('hyundai', 'toyota', 'honda', 'gm', 'ford', 'tesla', 'volkswagen'):
       for steer in ('angle', 'torque'):
-        for mode in (None, -1, 0, 1, 2, 3, 4, '2', 2.5, True):
+        for mode in (None, -1, 0, 1, 2, 3, 4, 5, '2', '4', 2.5, True):
           cp = NS(brand=brand, steerControlType=steer, openpilotLongitudinalControl=True, notCar=False, passive=False)
           params = NS(get=lambda k: mode if k == 'LongitudinalControlMode' else None)
-          self.assertEqual(read_longitudinal_mode(cp, params), mode if type(mode) is int and mode in (2, 3) else 1)
+          self.assertEqual(read_longitudinal_mode(cp, params), mode if type(mode) is int and mode in (2, 3, 4) else 1)
           for key in ('openpilotLongitudinalControl', 'notCar', 'passive'):
             setattr(cp, key, not getattr(cp, key))
             self.assertEqual(read_longitudinal_mode(cp, params), 1)

@@ -692,7 +692,7 @@
           "ko": "PV5 · 주행 보조",
           "en": "PV5 · Driving Assist",
           "zh": "PV5 · 驾驶辅助",
-          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5LongitudinalAssist", "Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
+          "params": ["Pv5N16Noo", "Pv5LaneHeightCorrection", "Pv5SccDecelAssist", "Pv5CutInAccelHold", "Pv5LongitudinalAssist", "Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5FarRadarApproach", "Pv5SteerRecoveryMode", "Pv5SteerDirectionGuide", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"]
         },
         {
           "id": "PV5_BSD_SOUND",
@@ -1044,13 +1044,13 @@
       "group": "PV5",
       "name": "Pv5LongitudinalAssist",
       "title": "종방향 제어 방식",
-      "descr": "기본 꺼짐. 상세에서 사용할 방식을 선택하세요. 상위 스위치를 끄면 선택은 저장하고 두 옵션을 모두 적용하지 않습니다. 둘 다 켜면 모델 중심 모드가 레이더 DEC보다 우선합니다. 설정 변경은 다음 플래너 시작부터 반영됩니다. 실차 검증 전입니다.",
+      "descr": "기본 꺼짐. 상세에서 사용할 방식을 선택하세요. 원거리 레이더 접근 보조는 별도로 선택할 수 있습니다. 상위 스위치를 끄면 선택은 저장하고 하위 기능을 모두 끕니다. 두 모드를 함께 켜면 모델 중심 모드가 레이더 DEC보다 우선합니다. 설정 변경은 다음 플래너 시작부터 반영됩니다. 실차 검증 전입니다.",
       "egroup": "PV5",
       "etitle": "Longitudinal control mode",
-      "edescr": "Off by default. Choose a mode in Details. Switching the parent off keeps both selections but disables their effects. If both are selected, model with radar assist takes priority over radar DEC. Changes apply at the next planner start. Not tested on the vehicle.",
+      "edescr": "Off by default. Choose a mode in Details. Switching the parent off preserves all child settings and disables their effects. Far radar approach is independent of the two modes. If both modes are selected, model with radar assist takes priority over radar DEC. Changes apply at the next planner start. Not tested on the vehicle.",
       "cgroup": "PV5",
       "ctitle": "纵向控制模式",
-      "cdescr": "默认关闭。请在详情中选择模式。关闭总开关会保留子项选择，但不启用任一模式。两项同时开启时，模型优先与雷达辅助模式优先于雷达 DEC。设置在规划器下次启动时生效。尚未经过实车验证。",
+      "cdescr": "默认关闭。请在详情中选择模式。关闭总开关会保留子项选择，但不启用任一模式。远距离雷达辅助可单独选择。两种模式同时开启时，模型优先与雷达辅助模式优先于雷达 DEC。设置在规划器下次启动时生效。尚未经过实车验证。",
       "control": "toggle",
       "risk": "high",
       "min": 0,
@@ -1097,6 +1097,25 @@
       "unit": 1
     },
     {
+      "group": "PV5",
+      "name": "Pv5FarRadarApproach",
+      "detail_parent": "Pv5LongitudinalAssist",
+      "title": "원거리 레이더 접근 보조 (실험)",
+      "descr": "기본 꺼짐. PV5의 1 캐럿 순정 모드와 전방 레이더 트랙 1~3에서 플래너 시작 시 설정을 읽습니다. 120~160m 앞 정지 추정 물체를 전방 레이더로 추적합니다. 약한 비전 단서가 일치하거나 코너 레이더도 같은 거리 변화를 보이면 MPC의 양의 가속 상한만 낮춥니다. 정지와 재출발은 기존 제어가 담당합니다. 오인식과 미검출 가능성이 있고 실차 미검증입니다.",
+      "egroup": "PV5",
+      "etitle": "Far radar approach assist (experimental)",
+      "edescr": "Off by default. Read at planner startup for PV5 standard Carrot with front tracks 1–3. For likely stationary targets at 120–160 m, front radar plus matching weak vision or consistent corner radar range changes can lower the positive MPC acceleration ceiling. Existing stop and go stays in control. False positives and misses are possible. Unverified on the vehicle.",
+      "cgroup": "PV5",
+      "ctitle": "远距离雷达接近辅助（实验）",
+      "cdescr": "默认关闭。仅用于 PV5 标准 Carrot 模式和前雷达轨迹 1 至 3，规划器启动时读取。前雷达跟踪 120 至 160 米内疑似静止的物体。低置信度视觉信息匹配或角雷达距离变化一致时，仅降低 MPC 的正加速度上限。停车和起步保持原逻辑。可能误检或漏检，未经实车验证。",
+      "control": "toggle",
+      "risk": "high",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1
+    },
+    {
       "group": "조향일반",
       "name": "LateralControlMode",
       "title": "조향 선택 모드",
@@ -1123,23 +1142,23 @@
       "group": "크루즈",
       "name": "LongitudinalControlMode",
       "title": "가감속 선택 모드",
-      "descr": "기본값은 1 캐럿 순정입니다. 2와 3은 실험 모드이며 재시작 후 적용됩니다. 2는 콤마 1.0 방식의 앞차 추종 융합 MPC를 적용하고, 3은 모델의 가감속 출력을 사용합니다. 가감속에만 적용하며 기존 운전자 개입 동작을 유지합니다. 오픈파일럿이 가감속을 제어할 때만 적용되며 순정 ACC에는 영향이 없습니다. 커브와 내비 감속이 약해지거나 앞차 접근 시 급감속할 수 있습니다. 실차 미검증입니다.",
+      "descr": "기본값은 1 캐럿 순정입니다. 2~4는 실험 모드이며 플래너 시작 시 적용됩니다. 2는 앞차 추종에 콤마 1.0 융합 MPC를, 3은 모델 가감속을 사용합니다. 4는 3에 기존 정차·재출발 추종과 내비 감속을 더합니다. PV5 전방 레이더 트랙 1~3에서는 원거리 물체를 추적하고 교차 확인 후 거리와 접근 속도에 따라 미리 감속합니다. 오픈파일럿 가감속 전용이며 실차 미검증입니다.",
       "egroup": "Cruise",
       "etitle": "Acceleration and braking mode",
-      "edescr": "Defaults to 1, standard Carrot. Modes 2 and 3 are experimental and take effect after restart. Mode 2 uses comma 1.0-style fusion MPC for lead following only. Mode 3 uses native model acceleration and braking. The setting affects longitudinal control only and preserves existing driver intervention. It takes effect only when openpilot controls acceleration and braking. Stock ACC is unaffected. Braking may be weaker for curves or navigation and abrupt near leads. Not vehicle validated.",
+      "edescr": "Defaults to 1, Standard Carrot. Modes 2–4 are experimental and apply at planner startup. Mode 2 uses comma 1.0 fusion MPC for lead following. Mode 3 uses model acceleration and braking. Mode 4 adds existing stop-and-go following and navigation slowdown to mode 3. With PV5 front radar tracks 1–3, it tracks distant targets and can slow early based on range and closing speed after corroboration. Openpilot longitudinal control only. Vehicle validation is pending.",
       "cgroup": "巡航",
       "ctitle": "加减速模式选择",
-      "cdescr": "默认为 1，即 Carrot 原版。模式 2 和 3 为实验模式，重启后生效。模式 2 仅在跟车时使用 comma 1.0 风格的融合 MPC，模式 3 使用模型原生加减速输出。此设置仅影响纵向控制，保留现有的驾驶员干预机制。仅在 openpilot 控制加减速时生效，原厂 ACC 不受影响。弯道与导航减速可能减弱，接近前车时也可能急减速。未经实车验证。",
+      "cdescr": "默认为 1，即 Carrot 原版。模式 2 至 4 为实验模式，在规划器启动时生效。模式 2 使用 comma 1.0 融合 MPC 跟车。模式 3 使用模型原生加减速。模式 4 在模式 3 的基础上加入现有的停车起步跟车和导航减速。PV5 使用前雷达轨迹 1 至 3 时，跟踪远处目标，交叉确认后根据距离和接近速度提前减速。仅适用于 openpilot 纵向控制。未经实车验证。",
       "control": "select",
       "risk": "high",
       "min": 1,
-      "max": 3,
+      "max": 4,
       "default": 1,
       "unit": 1,
       "options": {
-        "ko": ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브"],
-        "en": ["1 Standard Carrot", "2 comma 1.0 Fusion MPC", "3 Native Model"],
-        "zh": ["1 Carrot 原版", "2 comma 1.0 融合 MPC", "3 模型原生"]
+        "ko": ["1 캐럿 순정", "2 콤마 1.0 융합 MPC", "3 모델 네이티브", "4 모델 네이티브 플러스"],
+        "en": ["1 Standard Carrot", "2 comma 1.0 Fusion MPC", "3 Native Model", "4 Native Model Plus"],
+        "zh": ["1 Carrot 原版", "2 comma 1.0 融合 MPC", "3 模型原生", "4 模型原生增强"]
       }
     },
     {
