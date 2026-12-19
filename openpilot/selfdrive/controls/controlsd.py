@@ -17,6 +17,7 @@ from collections import deque
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.hyundai.stop_object import signal_stop_object_requested
+from opendbc.car.hyundai.stopping import ENTRY_SPEED as CANFD_STOP_ENTRY_SPEED
 from opendbc.car.hyundai.pv5_ccnc_display import PLAN_MAX_AGE_NS, plan_signal_state, supported as pv5_ccnc_supported
 from opendbc.car.hyundai.scc_decel import feedback_active as scc_decel_feedback_active, eligible as scc_decel_eligible, stock_cancel_only
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
@@ -265,6 +266,13 @@ class Controls:
         if selected is not None:
           long_plan, pid_accel_limits, self.model_selected = selected
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'])
+    # A fresh mode 4 model brake can be stronger than both the assist ceiling
+    # and LongControl's approach ramp. Bound this tick only: tracking it back
+    # into the one-way stopping ramp would latch a transient model request.
+    if (self.model_selected and self.is_real_pv5 and selector.mode == 4 and selector.accel < 0.
+        and self.LoC.long_control_state in (LongCtrlState.pid, LongCtrlState.stopping)
+        and CS.vEgo > CANFD_STOP_ENTRY_SPEED and not CS.standstill and not CS.cruiseState.standstill):
+      accel = min(accel, max(pid_accel_limits[0], selector.accel))
     if self.pv5_accel_guard is not None:
       limited = self.pv5_accel_guard.apply(
         accel, self.sm, time.monotonic_ns(), CC.longActive and self.LoC.long_control_state == LongCtrlState.pid,

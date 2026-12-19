@@ -16,6 +16,15 @@ during holds, forced deceleration or collision warnings. Driver pedal paths
 retain their normal priority. Mode 4 does not enable DEC or fusion mode 2.
 Existing independently enabled vehicle safety restrictions continue to apply.
 
+On a moving PV5 above the CAN FD stop-entry speed, a fresh, selected mode 4
+model brake request also caps the actuator command on that control tick.
+This covers the transition from PID to the stopping ramp, which uses the
+previous output instead of the newly selected feedforward target. Stronger
+existing deceleration wins. The temporary cap leaves the ramp history intact
+so a brief model request cannot become a persistent stopping command.
+Pedals, fallback, standstill, hold, vehicle acceleration limits and SCC jerk
+limits retain their existing behavior. The ECU may respond later.
+
 1. Stop and go. Keep the planner stop veto. At up to 5 m/s, a selected lead0
    within 12 m moving at most 0.30 m/s can lower the model request using the
    plan's target and speed. At rest both model and plan normally must support departure.
