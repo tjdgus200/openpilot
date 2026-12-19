@@ -9,6 +9,7 @@ from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import RadarStateOverride
+from openpilot.selfdrive.controls.lib.longitudinal_mode import read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import StoppingLeadFilter
 
 
@@ -67,15 +68,17 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
 
   sm = SubMaster()
   sub_master_factory = mocker.Mock(return_value=sm)
-  cp = SimpleNamespace(brand=brand, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True)
+  cp = SimpleNamespace(brand=brand, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True,
+                       notCar=False, passive=False)
   params = mocker.Mock()
   params.get_int.return_value = configured_mode
+  params.get.return_value = 1  # Standard Carrot longitudinal control
   fast_radar = mocker.Mock()
   fast_radar.lead_one_ready.return_value = True
   fast_radar.build.return_value = SimpleNamespace(
     radar_state=radar_state, lead_mask=1, lead_one_track_id=35, lead_one_reason='active',
   )
-  planner = mocker.Mock()
+  planner = mocker.Mock(lead_fusion=None)
   calls = []
   planner.publish.side_effect = lambda *args, **kwargs: calls.append((sm.now, kwargs))
   namespace = {
@@ -91,6 +94,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
     'FastRadarOverlay': mocker.Mock(return_value=fast_radar),
     'RadarStateOverride': RadarStateOverride,
     'StoppingLeadFilter': StoppingLeadFilter,
+    'read_longitudinal_mode': read_longitudinal_mode,
     'LaneDepartureWarning': mocker.Mock(),
     'CarrotPlanner': lambda: SimpleNamespace(mode='acc'),
     'effective_radar_track_mode': effective_radar_track_mode,

@@ -2,8 +2,13 @@
 import math
 
 from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelPlan
+from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import DEPARTURE_DISTANCE, DEPARTURE_TIME
 from openpilot.selfdrive.controls.lib.native_plus_nav import navigation_limit
 from openpilot.selfdrive.controls.lib.pv5_stationary import stationary_request
+
+
+# One least-significant step in the four-wheel mean (Hyundai CAN FD).
+PV5_ZERO_RESIDUAL = .03125 / 3.6 / 4.
 
 
 def _stationary(cs):
@@ -19,12 +24,15 @@ def _radar_ok(radar):
 class NativePlus:
   def __init__(self):
     self.pv5_stationary = False
+    self.pv5_queue_start = False
     self.reset()
 
   def reset(self):
     self.queue_track = None
     self.released_track = -1
     self.release_until = 0
+    self.carrot_launch = False
+    self.launch_sample = None
     self.resume_allowed = False
     self.nav_kph = 0
 
@@ -50,6 +58,8 @@ class NativePlus:
 
   def fallback(self, cs, plan, limits, model):
     self.released_track = -1
+    self.carrot_launch = False
+    self.launch_sample = None
     lower, upper = limits
     upper = max(lower, min(0., upper, model))
     if _stationary(cs) or not all(map(math.isfinite, (plan.aTarget, plan.vTargetNow, plan.jTargetNow))):
@@ -70,6 +80,42 @@ class NativePlus:
             and (self.queue_track == plan.modelPlusGoTrack or (now <= self.release_until and self.queue_track == self.released_track))
             and all(map(math.isfinite, (lead.dRel, lead.vRel, lead.vLead)))
             and lead.dRel > .2 and lead.vRel > 0. and lead.vLead > 0.)
+
+  def stopped_speed_residual(self, sm):
+    # The speed filter can decay through zero at rest. This exception
+    # requires four zero readings and a previously selected front track.
+    cs = sm['carState']
+    if not (self.pv5_queue_start and self.queue_track is not None and 32 <= self.queue_track <= 63
+            and cs.standstill and cs.gearShifter == 'drive' and -PV5_ZERO_RESIDUAL <= cs.vEgo < 0. and cs.vEgoRaw == 0.):
+      return False
+    wheels, lead = cs.wheelSpeeds, sm['radarState'].leadOne
+    return (wheels.fl == wheels.fr == wheels.rl == wheels.rr == 0.
+            and lead.status and lead.radar and lead.radarTrackId == self.queue_track)
+
+  def _carrot_queue_start(self, sm, now, needs_acc):
+    """Only after _depart confirms the original measured lead, never on an empty road."""
+    cs, plan, radar = sm['carState'], sm['longitudinalPlan'], sm['radarState']
+    lead, other = radar.leadOne, radar.leadTwo
+    action = sm['modelV2'].action
+    if self.released_track >= 0 and now > self.release_until:
+      return False
+    # Carrot can report cruise as the limiting obstacle while following a
+    # departing lead. Require XState.lead and the actual measured identity.
+    # Raw wheel speed can cross the launch threshold before standstill
+    # clears. Do not reapply a stop once the native model is driving.
+    at_rest = cs.standstill and cs.vEgo <= .1 and cs.vEgoRaw <= .1
+    return ((at_rest or not needs_acc) and math.isfinite(cs.vEgoRaw) and cs.vEgoRaw >= 0. and cs.gearShifter == 'drive'
+            and not cs.cruiseState.standstill and not sm['selfdriveState'].experimentalMode
+            and plan.xState == 0 and plan.longitudinalPlanSource in ('lead0', 'cruise')
+            and plan.signalAssistAction in (0, 3) and plan.trafficState in (0, 2) and plan.signalObservationColor in (0, 2)
+            and not plan.shouldStop and 0. < plan.aTarget <= 2.5 and plan.vTargetNow >= 0.
+            and len(plan.speeds) > 0 and math.isfinite(plan.speeds[-1]) and plan.speeds[-1] > .1
+            and action.desiredAcceleration >= 0. and action.desiredVelocity > .1
+            and 32 <= lead.radarTrackId <= 63 and lead.dRel <= 12. and lead.vLead > .3
+            and .7 <= lead.modelProb <= 1. and lead.cutOutConfidence == 0. and not radar.leadCutInRisk.status
+            and (not other.status or (math.isfinite(other.dRel) and other.dRel > lead.dRel))
+            and (not (plan.fastLeadMask & 1) or plan.fastLeadTrackId == lead.radarTrackId)
+            and plan.deprecated.radarStateMonoTime <= sm.logMonoTime['radarState'])
 
   def select(self, sm, now, target, jerk, limits, ratio):
     cs, plan, radar = sm['carState'], sm['longitudinalPlan'], sm['radarState']
@@ -117,9 +163,33 @@ class NativePlus:
 
     if _stationary(cs):
       stale_lead = not current and (self.queue_track is not None or plan.hasLead)
-      if stop or min(target, upper) <= 0. or stale_lead or not self._depart(cs, radar, plan, now):
+      departing = not stale_lead and self._depart(cs, radar, plan, now)
+      # A short-horizon model stop can lag a confirmed queue departure.
+      # Borrow only this cycle's Carrot ACC request, including its PID speed
+      # reference. Never synthesize a launch pulse or relax a brake request.
+      if self.pv5_queue_start and self.queue_track is not None and departing and upper > 0.:
+        needs_acc = stop or target == 0.
+        if self.launch_sample is not None or needs_acc or cs.vEgo < 0.:
+          if not self._carrot_queue_start(sm, now, needs_acc):
+            departing = False
+          elif needs_acc and (self.released_track < 0 or self.carrot_launch):
+            if self.launch_sample is None:
+              self.launch_sample = radar_time, lead.dRel
+            self.carrot_launch = True
+            upper = min(upper, plan.aTarget)
+            target, speed, jerk, stop = upper, plan.vTargetNow, plan.jTargetNow, False
+          elif self.carrot_launch:
+            # Native has caught up. Permit its normal one-second handoff
+            # once, only with new same-track motion since the ACC release.
+            stamp, distance = self.launch_sample
+            if radar_time - stamp >= DEPARTURE_TIME * 1e9 and lead.dRel - distance >= DEPARTURE_DISTANCE:
+              self.release_until = now + 1_000_000_000
+            self.carrot_launch = False
+      if stop or min(target, upper) <= 0. or not departing:
         stop = True
         self.released_track = -1
+        self.carrot_launch = False
+        self.launch_sample = None
       elif self.queue_track is not None and self.released_track != self.queue_track:
         self.release_until = now + 1_000_000_000
         self.released_track = self.queue_track

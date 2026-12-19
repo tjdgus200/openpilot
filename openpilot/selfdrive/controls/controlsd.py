@@ -94,6 +94,7 @@ class Controls:
     self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
     if mode == 4 and self.is_real_pv5 and self.CP.brand == 'hyundai' and not self.CP.radarUnavailable:
       self.model_long.plus.pv5_stationary = True
+      self.model_long.plus.pv5_queue_start = self.pv5_scc_supported
     if self.is_real_pv5:
       if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.pv5_steering_resume = Pv5SteeringResumeGate()

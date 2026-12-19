@@ -59,7 +59,8 @@ class ModelLongitudinal:
     if not (sm.all_checks(['modelV2', 'carState']) and cs.canValid and not cs.canTimeout and
             str(cs.gearShifter) in FORWARD_GEARS and 0 < eof <= stamp <= now <= eof + MAX_AGE_NS and
             0 < sm.logMonoTime['carState'] <= now <= sm.logMonoTime['carState'] + MAX_AGE_NS and
-            model._has('action') and math.isfinite(cs.vEgo) and cs.vEgo >= 0. and
+            model._has('action') and math.isfinite(cs.vEgo) and
+            (cs.vEgo >= 0. or (self.plus is not None and self.plus.stopped_speed_residual(sm))) and
             math.isfinite(action.desiredAcceleration) and
             math.isfinite(action.desiredVelocity) and action.desiredVelocity >= 0.):
       self.ready = self.primed = False

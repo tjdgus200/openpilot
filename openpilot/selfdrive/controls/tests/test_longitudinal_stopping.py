@@ -43,6 +43,7 @@ def test_planner_uses_current_mpc_or_model_stop_without_early_override(mode, mpc
   exec(compile(cls_module, str(path), 'exec'), scope)
   state = scope['LongitudinalPlanner']()
   state.mpc = SimpleNamespace(mode=mode)
+  state.longitudinal_assist = None
   state.j_desired_trajectory = [0.]
   state.coasting_percent = 0
   state.coasting = CruiseCoastingPlan()
@@ -75,7 +76,7 @@ def test_controlsd_publishes_new_longitudinal_state_in_same_cycle():
     return -.5, -.5, 0.
   control.update = update
   actuators = SimpleNamespace(longControlState='pid')
-  ns = {'self': SimpleNamespace(LoC=control, sm={'radarState': None}), 'CC': SimpleNamespace(longActive=True),
+  ns = {'self': SimpleNamespace(LoC=control, pv5_accel_guard=None, sm={'radarState': None}), 'CC': SimpleNamespace(longActive=True),
         'CS': None, 'long_plan': None, 'pid_accel_limits': None, 't_since_plan': 0., 'actuators': actuators}
   exec(compile(ast.Module(body=method.body[start:end+1], type_ignores=[]), str(path), 'exec'), ns)
   assert actuators.longControlState == 'stopping'

@@ -18,7 +18,7 @@ Existing independently enabled vehicle safety restrictions continue to apply.
 
 1. Stop and go. Keep the planner stop veto. At up to 5 m/s, a selected lead0
    within 12 m moving at most 0.30 m/s can lower the model request using the
-   plan's target and speed. At rest both model and plan must support departure.
+   plan's target and speed. At rest both model and plan normally must support departure.
    For a queue, require the same measured radar identity, positive relative
    and absolute lead velocity, and the original stopping filter's departure
    evidence. The filter uses a stable 0.20 s hold, 0.15 m range opening and
@@ -26,6 +26,36 @@ Existing independently enabled vehicle safety restrictions continue to apply.
    out of stopping only while the same lead keeps opening. A lost, replaced,
    unmeasured or ambiguous queue lead may require driver intervention. The
    planner's radar ACC departure evidence is unavailable in blended mode.
+
+   PV5 camera SCC with openpilot longitudinal control has one exception at
+   standstill. If the model still predicts a short-horizon stop or requests
+   zero acceleration, the current Carrot ACC plan can supply the launch
+   acceleration, speed reference and jerk. This follows carrot-wip 342659560a
+   ACC selection. The existing planner stop veto remains. The model must
+   still predict some future motion and must not request braking. The ACC
+   trajectory must predict motion and request positive acceleration. Both
+   the request and PID output are capped by that acceleration and the
+   existing navigation, speed and vehicle limits.
+
+   Require the same opening front track within 12 m, visual support, lead
+   following state and no conflicting closer lead, cut-in, cut-out or
+   red/mixed signal. Carrot may label the limiting obstacle cruise or lead0.
+   Recheck the current inputs throughout the existing one-second handoff.
+   Stop borrowing as soon as the native request supports departure, the car
+   moves or any check fails. Only if the same front track has opened a
+   further 0.15 m over at least 0.10 s can the native request receive its
+   own one-second handoff, once. It cannot restart the ACC phase. Recheck
+   the launch conditions throughout. No cached acceleration or RES button
+   sequences. A negative filtered speed within one step of the four-wheel mean
+   (0.03125 km/h divided by four, about 0.00217 m/s) is accepted at a queue
+   stop only in Drive with zero raw speed, four zero wheel speeds, actual
+   standstill and the original measured front track.
+   A lost track, model braking or a missing departure observation may still
+   require driver intervention. PC checks cover the real stopping filter,
+   selector, LongControl and SCC field calculations with synthetic inputs.
+   Fixed-input replay of three standard Carrot queue departures reconstructed
+   mode 4 with a successful solve assumed. This does not validate the native
+   solver, brake release, driver response or obstacle recognition in traffic.
 2. Navigation. Publish an independent speed profile using the existing enabled
    camera, section, bump, school and qualified road-limit candidates. Do not
    copy turn, map curve, ATC or generic desired speed into this cap. Respect the
