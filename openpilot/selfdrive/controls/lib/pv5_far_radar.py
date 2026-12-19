@@ -122,6 +122,18 @@ def _echo(md, tracks, rt, v, delay, plus):
   return _Echo(p.trackId, stamp, d, y, -p.vRel, pair, matched, x, quality)
 
 
+def _continuous(p, e, md, scan, previous_mt, previous_frame, previous_scan, *, first_overlay=False):
+  dt = (md.timestampEof-previous_mt)*1e-9
+  next_frame = md.frameId == previous_frame+1 and 0 < dt <= .09
+  # On the clock switch a NEW radar scan can arrive before the next camera
+  # frame. Both ranges are projected to the same EOF. No camera time accrues.
+  same_frame = first_overlay and dt == 0 and md.frameId == previous_frame and e.visual_x == p.visual_x
+  return (p.slot == e.slot and (next_frame or same_frame)
+          and 0 < e.stamp-p.stamp <= 100_000_000 and scan > previous_scan
+          and abs(e.d-p.d+p.closing*dt) <= 1 and abs(e.y-p.y) <= .6 and abs(e.closing-p.closing) <= 1.5
+          and not (p.matched and e.matched and abs((e.visual_x-p.visual_x)-(e.d-p.d)) > 2))
+
+
 class FarRadarApproach:
   def __init__(self, delay, *, plus=False):
     self.plus = plus
@@ -130,6 +142,7 @@ class FarRadarApproach:
 
   def reset(self):
     self.last_call = 0
+    self.vision_handoff = 0
     self.ceiling = None
     self._forget_target()
 
@@ -148,13 +161,8 @@ class FarRadarApproach:
 
     mt = md.timestampEof
     p = self.previous
-    if p is not None:
-      dt = (mt-self.mt)*1e-9
-      if (p.slot != e.slot or md.frameId != self.frame+1 or not 0 < dt <= .09
-          or not 0 < e.stamp-p.stamp <= 100_000_000 or tracks.pv5FrontScanMonoTime <= self.scan
-          or abs(e.d-p.d+p.closing*dt) > 1 or abs(e.y-p.y) > .6 or abs(e.closing-p.closing) > 1.5
-          or (p.matched and e.matched and abs((e.visual_x-p.visual_x)-(e.d-p.d)) > 2)):
-        self._forget_target()
+    if p is not None and not _continuous(p, e, md, tracks.pv5FrontScanMonoTime, self.mt, self.frame, self.scan):
+      self._forget_target()
     if self.previous is None:
       if e.d < 120:
         return False
@@ -218,7 +226,12 @@ class FarRadarApproach:
     # on ordinary loss of evidence. Driver, lead and fault handoffs above win.
     step = min((now-self.last_call)*1e-9, .05)
     self.last_call = now
+    # A vision veto may bridge an existing observation, never a signed command.
+    # All other planner, driver and sensor resets clear this one-frame marker.
+    self.vision_handoff = 0
     if any(a.prob >= .40 for a in md.leadsV3):
+      if self.plus:
+        self.vision_handoff = mt
       self._forget_target()
       confirmed = False
     else:

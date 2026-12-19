@@ -117,6 +117,21 @@ limits retain their existing behavior. The ECU may respond later.
    least 0.5 m/s closing speed for 0.5 s. A continuous far-to-primary handoff
    may reuse the same track history for at most 120 ms, with no output while
    waiting for the fast overlay. Dropping evidence removes authority.
+   Mode 4 also counts unfinished observations of the same moving front track
+   through the 40% vision transition. Start with a weak visual match and a
+   qualified far measurement. Recheck the current primary vision hypothesis
+   (at least 40% at the transition), both lane lines, path, conflicts, source
+   identity, position and closing speed on each new observation. A forecast
+   alone cannot promote a return. The first liveTracks update can reuse the
+   pending camera frame without adding camera time. The scan must advance.
+   Both clocks must cover 0.5 s before this history can shorten the wait.
+   The first fast overlay must follow within 120 ms of the last unselected
+   scan, with at most one intervening pending selection. No command is
+   issued from this history before the overlay. A new profile starts from
+   the current model request, with zero as its minimum seed. On evidence
+   loss, the ordinary selected-lead timer retains only its own valid samples.
+   Existing full far profiles require a fresh direct point even while pending.
+
    The native selector rechecks identity before accepting modelPlusGapLimit
    (default -1, inactive). It can only lower the request. It cannot increase
    acceleration, soften stronger braking, engage, start or stop the car.
