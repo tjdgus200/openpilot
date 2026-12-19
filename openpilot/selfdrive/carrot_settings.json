@@ -1119,23 +1119,23 @@
       "group": "조향일반",
       "name": "LateralControlMode",
       "title": "조향 선택 모드",
-      "descr": "기본값은 1 캐럿 순정입니다. 2 모델 네이티브는 캐럿의 차선 기반 목표와 추가 평활화를 건너뛰고 모델의 원본 목표 곡률에 기존 조향 제한을 적용합니다. 재시작 후 적용되며, 가감속은 바뀌지 않습니다. 모델이나 차량 입력에 이상이 생기면 조향 보조가 중단됩니다. 정상 프레임 두 개와 기존 작동 조건을 확인한 후 재개합니다. 2는 실차 미검증 실험 모드이며 조향이 급해질 수 있습니다.",
+      "descr": "1 캐럿 순정이 기본입니다. 2는 차선 기반 목표와 추가 평활화를 건너뛰고 모델이 출력한 곡률을 사용합니다. PV5 전용 3은 2의 출력에 조향감의 LatSmoothSec 시간으로 한 번 더 평활화합니다. 13은 0.13초입니다. 모드는 재시작 후 적용됩니다. 2와 3은 실차 미검증으로 2는 조향이 급할 수 있고 3은 반응이 늦을 수 있습니다. 입력 이상 시 보조가 중단되며 유효한 두 프레임과 기존 작동 조건을 확인한 후 재개합니다. 조향 제한과 가감속은 그대로입니다.",
       "egroup": "LAT",
       "etitle": "Steering target mode",
-      "edescr": "Defaults to 1, standard Carrot. Mode 2 bypasses Carrot's lane-based target and additional smoothing, applying the existing steering limits to the raw model target curvature. Changes take effect after restart. Longitudinal control is unchanged. Missing or stale model input suspends steering assist until two fresh frames arrive. Mode 2 is experimental, has no vehicle validation, and may cause abrupt steering.",
+      "edescr": "1 is standard Carrot. Mode 2 uses the published model curvature without the lane target or additional filtering. PV5 mode 3 adds one filter to mode 2 using LatSmoothSec in Steering Feel (13 means 0.13 s). Restart to change modes. Both are experimental and unverified on the vehicle. Mode 2 can be abrupt and mode 3 can delay steering. Invalid inputs suspend assist until two fresh frames and the usual conditions are met. Steering limits and longitudinal control are unchanged.",
       "cgroup": "转向",
       "ctitle": "转向模式选择",
-      "cdescr": "默认为 1，即 Carrot 原版。模式 2 跳过 Carrot 的车道目标和额外平滑，对模型输出的原始目标曲率应用现有转向限制。重启后生效。加减速控制不变。模型输入缺失或过期时暂停转向辅助，收到连续两帧有效数据后方可恢复。模式 2 为实验模式，未经实车验证，转向可能较急。",
+      "cdescr": "默认 1 为原版 Carrot。2 直接使用模型发布的曲率，跳过车道目标和额外平滑。PV5 专用模式 3 在模式 2 的输出上按转向手感中的 LatSmoothSec 再平滑一次，13 表示 0.13 秒。重启后切换模式。2 和 3 均未经实车验证，2 可能转向较急，3 可能响应较慢。输入异常时暂停辅助，连续两帧有效且满足原条件后恢复。转向限制和纵向控制不变。",
       "control": "select",
       "risk": "high",
       "min": 1,
-      "max": 2,
+      "max": 3,
       "default": 1,
       "unit": 1,
       "options": {
-        "ko": ["1 캐럿 순정", "2 모델 네이티브"],
-        "en": ["1 Standard Carrot", "2 Native Model"],
-        "zh": ["1 Carrot 原版", "2 模型原生"]
+        "ko": ["1 캐럿 순정", "2 모델 네이티브", "3 모델 네이티브 + 평활화 (PV5)"],
+        "en": ["1 Standard Carrot", "2 Native Model", "3 Native Model + Smoothing (PV5)"],
+        "zh": ["1 Carrot 原版", "2 模型原生", "3 模型原生 + 平滑（PV5）"]
       }
     },
     {

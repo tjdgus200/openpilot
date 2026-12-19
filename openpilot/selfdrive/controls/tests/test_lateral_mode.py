@@ -1,9 +1,10 @@
 """Shared steering selector, model frame validity, and the actual state_control target path."""
+import math
 from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.cereal import log
+from openpilot.cereal import car, log
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -99,8 +100,11 @@ def test_lane_plan_and_raw_model_can_request_opposite_directions():
 
 
 @pytest.mark.parametrize('bad', ['gap', 'replayed', 'duplicate', 'future', 'stale', 'can', 'missing', 'nan', 'infinite', 'range'])
-def test_bad_frame_cannot_steer_and_recovery_requires_fresh_frames(bad):
-  ctrl, step, frame = fixture()
+@pytest.mark.parametrize("mode", [2, 3])
+def test_bad_frame_cannot_steer_and_recovery_requires_fresh_frames(bad, mode):
+  ctrl, step, frame = fixture("angle")
+  ctrl.model_lat = ModelLateral(mode)
+  ctrl.params.get = lambda key: 13
   sm = ctrl.sm
   frame(.001)
   assert frame(.001).latActive
@@ -153,13 +157,59 @@ def test_model_clock_after_suspend_requalifies_and_rejects_bad_ages():
     assert sample(suspend) == pytest.approx(.001)
 
 
-def test_requested_mode_is_distinct_from_active_steering():
+@pytest.mark.parametrize("mode", [2, 3])
+def test_requested_mode_is_distinct_from_active_steering(mode):
   from openpilot.selfdrive.controls.tests.test_controlsd_publish import publish_fixture
 
   ctrl, sent, publish = publish_fixture('hyundai', 0, True)
-  ctrl.model_lat = ModelLateral()
+  ctrl.model_lat = ModelLateral(mode)
   publish()
   with log.Event.from_bytes(sent['controlsState'].to_bytes()) as msg:
-    assert msg.controlsState.lateralControlMode == 2
+    assert msg.controlsState.lateralControlMode == mode
     assert not msg.controlsState.modelLateralActive
     assert msg.controlsState.longitudinalControlMode == 1
+
+
+def test_smoothed_native_requires_real_pv5_angle_and_exact_mode():
+  cp = car.CarParams.new_message(brand='hyundai', carFingerprint='KIA_PV5', steerControlType='angle')
+  for value in (1, 2, 3, 4, "3", 3., True, None):
+    assert read_lateral_mode(cp, NS(get=lambda key: value)) == (value if type(value) is int and value in (2, 3) else 1)
+  for key, value in (('brand', 'ford'), ('carFingerprint', 'KIA_EV6'), ('steerControlType', 'torque'),
+                     ('notCar', True), ('passive', True)):
+    other = cp.as_reader().as_builder()
+    setattr(other, key, value)
+    assert read_lateral_mode(other, NS(get=lambda key: 3)) == 1
+
+
+@pytest.mark.parametrize('value', [*range(1, 31), 0, 31, None, "13", True, 5.5, float('nan')])
+def test_model_output_gets_exactly_one_extra_fixed_filter_then_shared_limits(value):
+  ctrl, step, frame = fixture('angle')
+  ctrl.model_lat = ModelLateral(3)
+  ctrl.is_real_pv5 = True
+  plan = ctrl.sm['lateralPlan']
+  plan.useLaneLines, plan.mpcSolutionValid = True, True
+  plan.curvatures, plan.psis, plan.distances = [-.01] * 17, [-.01] * 17, list(range(17))
+  reads = []
+  ctrl.params.get = lambda k: (reads.append(k), value)[1]
+  tau = .01 * (value if type(value) is int and 1 <= value <= 30 else 13)
+  assert not frame(.0001).latActive and not reads
+  prev = ctrl.curvature  # first lateral activation starts from measured curvature
+  for i, raw in enumerate((.0001, .0001, -.0001, .03, -.03)):
+    cc = step()[0] if i == 1 else frame(raw)
+    assert cc.latActive and not ctrl.lanefull_mode_enabled
+    target = ctrl.sm['modelV2'].action.desiredCurvature
+    expected = target + (prev - target) * math.exp(-.01 / tau)
+    prev, _ = clip_curvature(16., prev, expected, 0.)
+    assert ctrl.desired_curvature == pytest.approx(prev, abs=1e-12)
+    assert cc.actuators.curvature == pytest.approx(prev)
+  assert reads == ['LatSmoothSec']
+
+
+def test_filter_time_is_live_only_in_smoothed_mode_and_has_no_hidden_curvature():
+  gate = ModelLateral(3)
+  values = iter([1, 30])
+  params = NS(get=lambda name: next(values))
+  assert ModelLateral().control_target(.01, .001, params, 2) == .01
+  assert gate.control_target(.01, 0., params, 2) == pytest.approx(.01 * (1 - math.exp(-1)))
+  assert gate.control_target(0., 0., params, 26) == 0.
+  assert gate.control_target(-.01, 0., params, 27) == pytest.approx(-.01 * (1 - math.exp(-1 / 30)))

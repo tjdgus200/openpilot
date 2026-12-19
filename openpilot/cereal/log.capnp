@@ -941,7 +941,7 @@ struct ControlsState @0x97ff69c53601abf1 {
   longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native, 4 native plus
   modelLongitudinalActive @73 :Bool;
   fusionLeadLimited @74 :Bool;
-  lateralControlMode @75 :UInt8 = 1;  # 1 Carrot, 2 native model curvature
+  lateralControlMode @75 :UInt8 = 1;  # 1 Carrot, 2 native model curvature, 3 PV5 smoothed native curvature
   modelLateralActive @76 :Bool;  # target selected before shared limits
 
   enum Pv5LaneCenterStatus {

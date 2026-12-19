@@ -125,6 +125,12 @@ async def api_param_set(request: web.Request) -> web.Response:
   except Exception:
     pass
 
+  # A stale PV5 page must never turn a request for smoothed mode 3 into raw mode 2.
+  if name == "LateralControlMode":
+    allowed = ("1", "2", "3") if p and p.get("max") == 3 else ("1", "2")
+    if str(value) not in allowed:
+      return web.json_response({"ok": False, "error": "unsupported steering mode"}, status=400)
+
   # Read the old value before writing so the history can show what it replaced.
   previous = None
   try:

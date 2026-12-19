@@ -16,6 +16,7 @@ from openpilot.selfdrive.carrot.server.services.settings import (
   filter_settings_catalog_for_brand,
   group_index,
   with_vehicle_gap_limits,
+  with_vehicle_lateral_mode,
 )
 
 SETTINGS_PATH = Path(__file__).resolve().parents[3] / "carrot_settings.json"
@@ -890,7 +891,8 @@ def test_shared_lateral_mode(settings, brand):
   assert key in {item["name"] for items in filtered.values() for item in items}
   paths = [(c["ko"], g["id"], g["ko"], s["ko"]) for c in visible for g in c["groups"] for s in g["sections"] if key in s["items"]]
   assert paths == [("추가 기능", "EXTRA_LAT", "조향", None)]
-  item = by_name[key]
+  parts = (settings, groups, by_name, groups_list)
+  item = with_vehicle_lateral_mode(parts, (brand, "OTHER", False, False))[2][key]
   assert (item["control"], item["min"], item["max"], item["default"]) == ("select", 1, 2, 1)
   assert item["options"] == {
     "ko": ["1 캐럿 순정", "2 모델 네이티브"],
@@ -913,3 +915,45 @@ def test_added_settings_grouped_once(settings):
   assert {k for k, item in by_name.items() if item["group"] == "PV5"} <= {k for keys in groups.values() for k in keys}
   menu = [k for c in categories for g in c["groups"] for s in g["sections"] for k in s["items"]]
   assert sorted(menu) == sorted(by_name)
+
+
+def test_pv5_smoothed_steering_catalog_and_existing_time(settings):
+  groups, by_name, groups_list = group_index(settings)
+  parts = settings, groups, by_name, groups_list
+  key = "LateralControlMode"
+  for identity in (None, ("hyundai", "KIA_PV5", True, False), ("hyundai", "KIA_PV5", False, True),
+                   ("hyundai", "KIA_EV6", False, False), ("hyundai", "KIA_PV5", False, False)):
+    data, view, names, _ = with_vehicle_lateral_mode(parts, identity)
+    maximum = 3 if identity == ("hyundai", "KIA_PV5", False, False) else 2
+    item = names[key]
+    assert item["max"] == maximum and item["default"] == 1 and item["risk"] == "high"
+    assert all(len(labels) == maximum for labels in item["options"].values())
+    assert next(p for p in data["params"] if p["name"] == key) is item
+    assert next(p for p in view[item["group"]] if p["name"] == key) is item
+    assert by_name[key]["max"] == 3
+  assert "평활화" in by_name[key]["options"]["ko"][2]
+  assert all("LatSmoothSec" in by_name[key][k] for k in ("descr", "edescr", "cdescr"))
+  assert [by_name["LatSmoothSec"][k] for k in ("min", "max", "default", "unit")] == [1, 30, 13, 1]
+
+
+@pytest.mark.parametrize("maximum,value,status", [(3, 3, 200), (3, "3", 200), (2, 3, 400), (2, 2, 200), (3, 4, 400)])
+def test_steering_web_write_cannot_clamp_a_stale_selection_to_raw(monkeypatch, maximum, value, status):
+  import asyncio
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.features import params as api
+
+  key = "LateralControlMode"
+  writes = []
+  item = {"min": 1, "max": maximum, "default": 1}
+  monkeypatch.setattr(api, "get_settings_cached", lambda: ({}, {}, {key: item}, []))
+  monkeypatch.setattr(api, "get_param_values", lambda *args: {key: 1})
+  monkeypatch.setattr(api, "set_param_value", lambda name, v, p: writes.append((name, v)))
+  monkeypatch.setattr(api, "is_drive_engaged", lambda request: False)
+  monkeypatch.setattr(api, "append_param_change", lambda *args, **kwargs: None)
+
+  async def body():
+    return {"name": key, "value": value}
+
+  response = asyncio.run(api.api_param_set(SimpleNamespace(json=body)))
+  assert response.status == status
+  assert writes == ([(key, int(value))] if status == 200 else [])

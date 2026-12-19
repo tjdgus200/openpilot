@@ -1,6 +1,8 @@
 """Optional model curvature source. No controller, actuator or engagement policy here."""
 import math
 
+from openpilot.cereal import car
+from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import MAX_CURVATURE
 
 MAX_SAMPLE_AGE_NS = 200_000_000
@@ -11,14 +13,35 @@ def read_lateral_mode(cp, params):
   if cp.notCar or cp.passive:
     return 1
   mode = params.get("LateralControlMode")
-  return 2 if type(mode) is int and mode == 2 else 1
+  if type(mode) is not int:
+    return 1
+  if (mode == 3 and cp.brand == "hyundai" and getattr(cp, "carFingerprint", None) == "KIA_PV5"
+      and cp.steerControlType == car.CarParams.SteerControlType.angle):
+    return 3
+  return 2 if mode == 2 else 1
 
 
 class ModelLateral:
-  def __init__(self):
+  def __init__(self, mode=2):
+    self.mode = mode
+    self._next_read = 0
+    self._alpha = 1.
     self.stamp = self.eof = self.frame = 0
     self.target = None
     self.ready = False
+
+  def control_target(self, target, previous, params, frame):
+    """One optional filter on the published action, before the common limits."""
+    if self.mode != 3:
+      return target
+    if frame >= self._next_read:
+      # Same hundredths of a second as the web control. No settings I/O per tick.
+      value = params.get("LatSmoothSec")
+      ticks = value if type(value) is int and 1 <= value <= 30 else 13
+      self._alpha = -math.expm1(-DT_CTRL / (ticks * 0.01))
+      self._next_read = frame + 25
+    # Use the last limited command. No independent filter state survives a dropout.
+    return previous + self._alpha * (target - previous)
 
   def observe(self, sm, now, boot):
     """Accept controller repeats, never a re-stamped old camera frame.

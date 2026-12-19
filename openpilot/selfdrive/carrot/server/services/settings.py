@@ -301,20 +301,36 @@ def current_max_gap_levels(params=None) -> int:
 
 
 def with_vehicle_gap_limits(cache_parts: tuple, maximum: int) -> tuple:
-  data, groups, by_name, groups_list = cache_parts
-  setting = by_name.get("CruiseGapLevels")
+  setting = cache_parts[2].get("CruiseGapLevels")
   if setting is None:
     return cache_parts
   maximum = supported_gap_levels(maximum)
   setting = {**setting, "max": maximum, "default": maximum,
              "options": {locale: options[:maximum - 1] for locale, options in setting["options"].items()}}
+  return _replace_catalog_item(cache_parts, setting)
+
+
+def with_vehicle_lateral_mode(cache_parts: tuple, identity) -> tuple:
+  """Only offer the extra native filter on an identified, active PV5."""
+  setting = cache_parts[2].get("LateralControlMode")
+  if setting is None or setting.get("max") != 3 or identity == ("hyundai", "KIA_PV5", False, False):
+    return cache_parts
+  return _replace_catalog_item(cache_parts, {
+    **setting, "max": 2, "options": {locale: labels[:2] for locale, labels in setting["options"].items()},
+  })
+
+
+def _replace_catalog_item(cache_parts: tuple, setting: dict) -> tuple:
   # Keep the process cache neutral when vehicle identification changes.
+  data, groups, by_name, groups_list = cache_parts
+  name = setting["name"]
+
   def adapted(items):
-    return [setting if item.get("name") == "CruiseGapLevels" else item for item in items]
+    return [setting if item.get("name") == name else item for item in items]
   return (
     {**data, "params": adapted(data["params"])},
     {group: adapted(items) for group, items in groups.items()},
-    {**by_name, "CruiseGapLevels": setting},
+    {**by_name, name: setting},
     groups_list,
   )
 
@@ -334,9 +350,10 @@ def get_settings_cached() -> Tuple[Dict[str, Any], Dict[str, list], Dict[str, Di
       "groups_list": groups_list,
       "categories": build_menu_categories(data, by_name),
     })
-  return with_vehicle_gap_limits((
+  parts = with_vehicle_gap_limits((
     settings_cache["data"],
     settings_cache["groups"],
     settings_cache["by_name"],
     settings_cache["groups_list"],
   ), current_max_gap_levels())
+  return with_vehicle_lateral_mode(parts, _current_car_params_identity())

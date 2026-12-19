@@ -77,8 +77,9 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
-    if read_lateral_mode(self.CP, self.params) == 2:
-      self.model_lat = ModelLateral()
+    lateral_mode = read_lateral_mode(self.CP, self.params)
+    if lateral_mode in (2, 3):
+      self.model_lat = ModelLateral(lateral_mode)
     mode = read_longitudinal_mode(self.CP, self.params)
     if mode != 1:
       from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
@@ -293,7 +294,7 @@ class Controls:
       new_desired_curvature = self.curvature
     elif native_curvature is not None:
       # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.
-      new_desired_curvature = native_curvature
+      new_desired_curvature = model_lat.control_target(native_curvature, self.desired_curvature, self.params, self.sm.frame)
     elif self.is_vw_meb:
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
@@ -577,7 +578,7 @@ class Controls:
 
     cs.activeLaneLine = self.lanefull_mode_enabled
     if getattr(self, 'model_lat', None) is not None:
-      cs.lateralControlMode = 2
+      cs.lateralControlMode = self.model_lat.mode
       cs.modelLateralActive = CC.latActive
     if getattr(self, 'model_long', None) is not None:
       cs.longitudinalControlMode = self.model_long.mode
