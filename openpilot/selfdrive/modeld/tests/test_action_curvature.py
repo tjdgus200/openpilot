@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from openpilot.cereal import car
+from openpilot.selfdrive.controls.lib.lateral_mode import pv5_filter_delay, supports_pv5_smoothing
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 
 
@@ -73,3 +75,84 @@ def test_curvature_is_continuous_at_floor(action_functions):
   before = run_action(action_functions, 2.5 - 1e-8, .1).desiredCurvature
   after = run_action(action_functions, 2.5 + 1e-8, .1).desiredCurvature
   assert abs(after - before) < 1e-9
+
+
+@pytest.fixture(scope='module')
+def timing_code():
+  # Match the existing CPU action tests. Run the actual producer's gate, dynamic
+  # delay selection and inference input assembly without a camera or GPU.
+  path = Path(__file__).parents[1] / 'modeld.py'
+  main = next(n for n in ast.parse(path.read_text(encoding='utf8')).body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+
+  def sets(node, name):
+    return isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+
+  [gate] = [n for n in main.body if sets(n, 'pv5_filter_supported')]
+  [delay] = [n for n in ast.walk(main) if isinstance(n, ast.If) and any(sets(t, 'lat_delay_dynamic') for t in n.body)]
+  [loop] = [n for n in ast.walk(main) if isinstance(n, ast.While) and any(sets(t, 'lat_action_t') for t in n.body)]
+  begin = next(i for i, n in enumerate(loop.body) if sets(n, 'frame_delay'))
+  end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.AnnAssign) and ast.unparse(n.target) == 'inputs')
+  return compile(ast.Module(body=[gate, delay, *loop.body[begin:end+1]], type_ignores=[]), str(path), 'exec')
+
+
+def action_times(code, ticks, *, manual=.3, live=.18, dynamic=.13, age=1_000_000, active=True, alive=True, valid=True,
+                 demo=False, simulation=False, **vehicle):
+  now = 1_000_000_000
+  cp = car.CarParams.new_message(**dict(dict(brand='hyundai', carFingerprint='KIA_PV5', steerControlType='angle'), **vehicle))
+  cc = car.CarControl.new_message(latActive=active, pv5LateralFilterCs=ticks)
+
+  class Messages(dict):
+    pass
+  sm = Messages(carControl=cc, liveDelay=SimpleNamespace(lateralDelay=live))
+  sm.valid, sm.alive, sm.logMonoTime = {'carControl': valid}, {'carControl': alive}, {'carControl': now - age}
+  ns = dict(CP=cp, sm=sm, supports_pv5_smoothing=supports_pv5_smoothing, pv5_filter_delay=pv5_filter_delay,
+            np=np, demo=demo, SIMULATION=simulation, time=SimpleNamespace(monotonic_ns=lambda: now),
+            lat_smooth_seconds_dynamic=dynamic, custom_lat_delay=manual, long_delay=.345, DT_MDL=.05,
+            vec_desire=None, traffic_convention=None)
+  exec(code, ns)
+  assert ns['lat_delay_dynamic'] == (manual or live) + dynamic
+  lat, lon = ns['lat_action_t'], ns['long_action_t']
+  np.testing.assert_array_equal(ns['inputs']['action_t'], np.array([lat, lon], np.float32))
+  assert lon == pytest.approx(.42)
+  return lat, lon
+
+
+@pytest.mark.parametrize('manual', [0., .3])
+@pytest.mark.parametrize('dynamic', [0., .13, .39, .6])
+def test_exact_filter_time_added_once_to_manual_or_live_delay(timing_code, manual, dynamic):
+  base = (manual or .18) + dynamic + .075
+  for ticks in range(1, 31):
+    lat, _ = action_times(timing_code, ticks, manual=manual, dynamic=dynamic)
+    assert lat == pytest.approx(base + ticks * .01)
+
+
+@pytest.mark.parametrize('fault', [
+  dict(active=False), dict(valid=False), dict(alive=False), dict(age=-1), dict(age=200_000_001), dict(age=1_000_000_000),
+  dict(demo=True), dict(simulation=True), dict(passive=True), dict(notCar=True), dict(brand='ford'),
+  dict(carFingerprint='KIA_EV6'), dict(steerControlType='torque'),
+])
+def test_no_preview_on_invalid_feedback_or_ineligible_vehicle(timing_code, fault):
+  assert action_times(timing_code, 13, **fault) == action_times(timing_code, 0)
+
+
+def test_zero_legacy_and_out_of_range_do_not_advance(timing_code):
+  for ticks in (car.CarControl.new_message().pv5LateralFilterCs, 31, 255):
+    assert action_times(timing_code, ticks)[0] == pytest.approx(.505)
+  assert action_times(timing_code, 13, age=200_000_000)[0] == pytest.approx(.635)
+
+
+def test_plan_preview_uses_same_lateral_time_and_leaves_longitudinal_time_alone(timing_code, action_functions):
+  plan = np.zeros((1, ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH))
+  t = np.asarray(ModelConstants.T_IDXS)
+  plan[0, :, Plan.VELOCITY][:, 0] = 15. - t
+  plan[0, :, Plan.T_FROM_CURRENT_EULER][:, 2] = .01 * t ** 2
+  prev = SimpleNamespace(desiredCurvature=0., desiredAcceleration=.1, desiredVelocity=15.)
+  outputs = []
+  for ticks in (0, 13):
+    lat, lon = action_times(timing_code, ticks)
+    out = action_functions.get_action_from_model({'plan': plan}, prev, lat, lon, 15., 0., .05)
+    assert out.desiredCurvature == pytest.approx(2 * np.interp(lat, t, .01 * t ** 2) / (15. * lat))
+    outputs.append(out)
+  assert outputs[1].desiredCurvature > outputs[0].desiredCurvature
+  for attr in ('desiredAcceleration', 'desiredVelocity', 'shouldStop'):
+    assert getattr(outputs[1], attr) == getattr(outputs[0], attr)

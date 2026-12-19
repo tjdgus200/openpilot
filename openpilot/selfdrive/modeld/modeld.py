@@ -23,6 +23,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.lateral_mode import pv5_filter_delay, supports_pv5_smoothing
 from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_lane_change_sensors_valid, pv5_oem_bsd_valid
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
 from openpilot.selfdrive.carrot.xiaoge.jetson_lane import JetsonLaneObservation
@@ -518,6 +519,7 @@ def main(demo=False):
                     boundary_indicator_supported=CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
   pv5_lane_source = CP.carFingerprint == 'KIA_PV5' and not CP.notCar
+  pv5_filter_supported = not (demo or SIMULATION) and supports_pv5_smoothing(CP)
   # Latch once at modeld startup. Do not switch coordinate systems mid-maneuver.
   pv5_lane_height = (pv5_lane_source and CP.brand == 'hyundai' and not (demo or SIMULATION)
                      and params.get_bool('Pv5LaneHeightCorrection'))
@@ -692,6 +694,9 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay_dynamic + frame_delay + action_delay
+    if pv5_filter_supported:
+      # Add the active controls filter once. Keep it out of the next frame's dynamic delay.
+      lat_action_t += pv5_filter_delay(sm, time.monotonic_ns())
     long_action_t = long_delay + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,

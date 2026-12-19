@@ -192,11 +192,13 @@ def test_model_output_gets_exactly_one_extra_fixed_filter_then_shared_limits(val
   reads = []
   ctrl.params.get = lambda k: (reads.append(k), value)[1]
   tau = .01 * (value if type(value) is int and 1 <= value <= 30 else 13)
-  assert not frame(.0001).latActive and not reads
+  initial = frame(.0001)
+  assert not initial.latActive and not initial.pv5LateralFilterCs and not reads
   prev = ctrl.curvature  # first lateral activation starts from measured curvature
   for i, raw in enumerate((.0001, .0001, -.0001, .03, -.03)):
     cc = step()[0] if i == 1 else frame(raw)
     assert cc.latActive and not ctrl.lanefull_mode_enabled
+    assert cc.pv5LateralFilterCs == round(tau * 100)
     target = ctrl.sm['modelV2'].action.desiredCurvature
     expected = target + (prev - target) * math.exp(-.01 / tau)
     prev, _ = clip_curvature(16., prev, expected, 0.)
@@ -212,4 +214,23 @@ def test_filter_time_is_live_only_in_smoothed_mode_and_has_no_hidden_curvature()
   assert ModelLateral().control_target(.01, .001, params, 2) == .01
   assert gate.control_target(.01, 0., params, 2) == pytest.approx(.01 * (1 - math.exp(-1)))
   assert gate.control_target(0., 0., params, 26) == 0.
+  assert gate.filter_cs == 1
   assert gate.control_target(-.01, 0., params, 27) == pytest.approx(-.01 * (1 - math.exp(-1 / 30)))
+  assert gate.filter_cs == 30
+
+
+@pytest.mark.parametrize('mode', [1, 2, 3])
+def test_filter_delay_is_sent_only_during_active_smoothed_steering(mode):
+  ctrl, step, frame = fixture('angle', native=mode != 1)
+  ctrl.is_real_pv5 = True
+  ctrl.params.get = lambda key: 13
+  if mode != 1:
+    ctrl.model_lat = ModelLateral(mode)
+  frame(.001)
+  active = frame(.001)
+  assert active.latActive
+  with car.CarControl.from_bytes(active.to_bytes()) as cc:
+    assert cc.pv5LateralFilterCs == (13 if mode == 3 else 0)
+  ctrl.sm['carState'].steerFaultTemporary = True
+  paused = step()[0]
+  assert not paused.latActive and not paused.pv5LateralFilterCs

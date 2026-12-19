@@ -568,6 +568,7 @@ struct CarControl {
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
   pv5LateralState @18 :Pv5LateralState; # comma display only, unknown on legacy messages
+  pv5LateralFilterCs @19 :UInt8; # active PV5 mode 3 filter time in centiseconds, 0 if inactive or unknown
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;

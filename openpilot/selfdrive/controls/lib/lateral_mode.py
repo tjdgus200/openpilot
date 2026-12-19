@@ -8,6 +8,22 @@ from openpilot.selfdrive.controls.lib.drive_helpers import MAX_CURVATURE
 MAX_SAMPLE_AGE_NS = 200_000_000
 
 
+def supports_pv5_smoothing(cp):
+  return (not cp.notCar and not cp.passive and cp.brand == "hyundai" and getattr(cp, "carFingerprint", None) == "KIA_PV5"
+          and cp.steerControlType == car.CarParams.SteerControlType.angle)
+
+
+def pv5_filter_delay(sm, now_ns):
+  """Additional seconds for this inference only, from the active filter, never a second Params poll."""
+  cc = sm['carControl']
+  stamp = sm.logMonoTime['carControl']
+  if not (sm.valid['carControl'] and sm.alive['carControl'] and cc.latActive
+          and 0 < stamp <= now_ns <= stamp + MAX_SAMPLE_AGE_NS):
+    return 0.
+  ticks = cc.pv5LateralFilterCs  # UInt8, zero on older senders and all other modes
+  return ticks * .01 if 1 <= ticks <= 30 else 0.
+
+
 def read_lateral_mode(cp, params):
   """Read once at startup, independent of stock ACC and longitudinal mode."""
   if cp.notCar or cp.passive:
@@ -15,8 +31,7 @@ def read_lateral_mode(cp, params):
   mode = params.get("LateralControlMode")
   if type(mode) is not int:
     return 1
-  if (mode == 3 and cp.brand == "hyundai" and getattr(cp, "carFingerprint", None) == "KIA_PV5"
-      and cp.steerControlType == car.CarParams.SteerControlType.angle):
+  if mode == 3 and supports_pv5_smoothing(cp):
     return 3
   return 2 if mode == 2 else 1
 
@@ -24,6 +39,7 @@ def read_lateral_mode(cp, params):
 class ModelLateral:
   def __init__(self, mode=2):
     self.mode = mode
+    self.filter_cs = 0
     self._next_read = 0
     self._alpha = 1.
     self.stamp = self.eof = self.frame = 0
@@ -37,8 +53,8 @@ class ModelLateral:
     if frame >= self._next_read:
       # Same hundredths of a second as the web control. No settings I/O per tick.
       value = params.get("LatSmoothSec")
-      ticks = value if type(value) is int and 1 <= value <= 30 else 13
-      self._alpha = -math.expm1(-DT_CTRL / (ticks * 0.01))
+      self.filter_cs = value if type(value) is int and 1 <= value <= 30 else 13
+      self._alpha = -math.expm1(-DT_CTRL / (self.filter_cs * 0.01))
       self._next_read = frame + 25
     # Use the last limited command. No independent filter state survives a dropout.
     return previous + self._alpha * (target - previous)

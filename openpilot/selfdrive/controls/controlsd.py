@@ -297,6 +297,8 @@ class Controls:
     elif native_curvature is not None:
       # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.
       new_desired_curvature = model_lat.control_target(native_curvature, self.desired_curvature, self.params, self.sm.frame)
+      if self.is_real_pv5 and model_lat.mode == 3:
+        CC.pv5LateralFilterCs = model_lat.filter_cs
     elif self.is_vw_meb:
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
