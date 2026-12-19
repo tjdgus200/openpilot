@@ -55,6 +55,13 @@ def main():
     # Mode 4 owns this one radar option. Do not inherit saved DEC selectors.
     longitudinal_planner.longitudinal_assist = None
     longitudinal_planner.far_radar = create_far_radar(CP, params, plus=True)
+    if longitudinal_planner.far_radar is not None:
+      from openpilot.selfdrive.controls.lib.pv5_gap import GapFollower, load_profile
+      from openpilot.selfdrive.controls.lib.pv5_stationary import StationaryLead
+      longitudinal_planner.stationary_lead = StationaryLead()
+      profile = load_profile()
+      if profile is not None:
+        longitudinal_planner.gap_follower = GapFollower(profile)
   if longitudinal_planner.control_mode == 2:
     from openpilot.selfdrive.controls.lib.lead_fusion import LeadLimit
     longitudinal_planner.lead_fusion = LeadLimit(CP)

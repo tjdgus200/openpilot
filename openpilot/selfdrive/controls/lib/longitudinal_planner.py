@@ -96,6 +96,8 @@ class LongitudinalPlanner:
     self.params = Params()
     self.longitudinal_assist = create_longitudinal_assist(CP, self.params)
     self.far_radar = create_far_radar(CP, self.params)
+    self.gap_follower = None
+    self.stationary_lead = None
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
@@ -516,7 +518,12 @@ class LongitudinalPlanner:
       if self.mpc.mode == 'acc' and not sm['selfdriveState'].experimentalMode:
         longitudinalPlan.modelPlusGoTrack = self.departed_track
         if self.far_radar is not None and self.far_radar.ceiling is not None:
-          longitudinalPlan.modelPlusFarLimit = float(self.far_radar.ceiling)
+          # With the Rust profile loaded, a moving target gets a signed limit
+          # only after fresh post-solve checks. Keep the stationary policy.
+          echo = self.far_radar.previous
+          moving = echo is not None and sm['carState'].vEgo - echo.closing > 1.5
+          ceiling = self.far_radar.ceiling
+          longitudinalPlan.modelPlusFarLimit = float(max(0., ceiling) if self.gap_follower and moving else ceiling)
     if self.lead_fusion is not None:
       self.lead_fusion.publish(longitudinalPlan)
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
@@ -566,5 +573,22 @@ class LongitudinalPlanner:
     longitudinalPlan.desiredDistance = float(self.mpc.desired_distance)
     longitudinalPlan.events = carrot.events.to_msg()
     longitudinalPlan.myDrivingMode = carrot.myDrivingMode.value
+
+    # Use this solve's effective time gap without advancing Carrot's state twice.
+    if self.gap_follower is not None:
+      if (self.control_mode == 4 and self.mpc.mode == 'acc' and plan_send.valid and not self.mpc.crash_cnt
+          and self.far_radar is not None and not self.reset_decel_timer):
+        self.gap_follower.publish(sm, longitudinalPlan, carrot, self.far_radar, time.monotonic_ns())
+      else:
+        self.gap_follower.reset()
+
+    if self.stationary_lead is not None:
+      # The same ACC solve, fast overlay and primary identity own this request.
+      # Before FCW, crash_cnt is not a reason to discard a valid braking plan.
+      if (self.control_mode == 4 and self.mpc.mode == 'acc' and plan_send.valid
+          and self.far_radar is not None and not self.reset_decel_timer):
+        self.stationary_lead.publish(sm, longitudinalPlan, carrot, time.monotonic_ns())
+      else:
+        self.stationary_lead.reset()
 
     pm.send('longitudinalPlan', plan_send)

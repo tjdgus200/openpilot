@@ -77,7 +77,9 @@ def _echo(md, tracks, rt, v, delay, plus):
     dt = (md.timestampEof-rt)*1e-9 + (delay if front else .05)
     d, y = p.dRel+p.vRel*dt, p.yRel+p.yvRel*dt
     offset = _at(path, d) + y  # model is right-positive, radar is left-positive
-    if .5 < d <= 172 and abs(offset) <= 1.6:
+    # Only mode 4 scans the entire available path. Keep mode 1 at 160 m + 12 m for conflicts.
+    # _at rejects out-of-range points without extrapolating the model path.
+    if d > .5 and (plus or d <= 172.) and abs(offset) <= 1.6:
       (fronts if front else corners).append((p, d, y, offset))
   if not fronts:
     return None
@@ -89,7 +91,7 @@ def _echo(md, tracks, rt, v, delay, plus):
   # (VALID == 2 and VALID_CNT > 0) in the receiver. IN_MYLANE is separate.
   # Start tracking immediately. Tentative states cannot trigger deceleration.
   quality = p.trackState == 2 and p.pv5Substate == 3
-  if (not 80 <= d <= 160 or abs(offset) > .8
+  if (d < 80 or (not plus and d > 160.) or abs(offset) > .8
       or (not plus and (abs(speed) > 1.5 or not quality))
       or (plus and (speed < -1.5 or p.vRel > -2. or p.pv5Substate == 255))
       or not 32 <= p.trackId <= 63
@@ -174,12 +176,15 @@ class FarRadarApproach:
     supported = self.matched_frames >= 3 or (self.pair_start > 0 and mt-self.pair_start >= 500_000_000)
     return mt-self.start >= 500_000_000 and supported and (not self.plus or e.confirmed_state)
 
-  def _approach_target(self, mt):
+  def brake_supported(self, mt):
     # Positive headroom first. Actual preview slowing requires a full 0.5 s
     # of high-quality front measurements AND continuous corroboration.
     corner = self.pair_start and mt-self.pair_start >= 500_000_000
     weak = self.weak_since and mt-self.weak_since >= 500_000_000
-    if not (self.quality_since and mt-self.quality_since >= 500_000_000 and (corner or weak)):
+    return bool(self.quality_since and mt-self.quality_since >= 500_000_000 and (corner or weak))
+
+  def _approach_target(self, mt):
+    if not self.brake_supported(mt):
       return 0.
     e = self.previous
     # Constant lead speed, distance budget ending 5.5 m short of the target.

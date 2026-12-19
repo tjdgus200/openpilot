@@ -35,6 +35,7 @@ __pycache__/
 *.os
 *.os-*
 *.so
+!openpilot/selfdrive/controls/lib/libpv5_gap.so
 *.a
 *.clb
 *.class

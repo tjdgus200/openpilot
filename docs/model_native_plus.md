@@ -35,8 +35,15 @@ Existing independently enabled vehicle safety restrictions continue to apply.
 3. Far preview. Only on PV5 with front tracks enabled (1 through 3), mode 4
    selects the preview without requiring mode 1's separate opt-in. Retain the
    cruise, driver, lane, fault, freshness, conflict and selected-lead exclusions.
-   Require at least 10 m/s ego speed. Acquire at 120 to 160 m and follow down to
-   80 m. Use the existing measured-point admission (VALID_CNT > 10 or a current
+   Require at least 10 m/s ego speed. Acquire at a time-aligned distance of
+   at least 120 m and follow the same target down to 80 m. Check all measured
+   front slots for the nearest in-path return and conflicts within 12 m.
+   Do not skip a nearer conflicting return to select a more distant one.
+   Only mode 4 drops the fixed upper acquisition and search cutoffs.
+   Mode 1 retains its 160 m acquisition and 172 m conflict scan ceilings.
+   Both lane lines and the predicted path must cover the target without
+   extrapolation. The current lane grid ends at 192 m and the path can end
+   sooner. Use the existing measured-point admission (VALID_CNT > 10 or a current
    intact VALID 2 observation with a positive count) and same-lane values 1 or
    2. These fields are independent. Early tracking is local to the preview.
    The radar interface and the primary lead are unchanged.
@@ -47,7 +54,8 @@ Existing independently enabled vehicle safety restrictions continue to apply.
    position and speed) or 0.5 s of consistent contracting corner ranges to
    reduce positive headroom. Negative acceleration additionally requires
    0.5 s of continuous quality and corroboration. For distance d in metres
-   and positive closing speed u in m/s, the trial target is
+   and positive closing speed u in m/s, the legacy target for stationary
+   returns and systems without the verified gap library is
    −min(0.5, u² / (2 × (d − 5.5))) m/s². Ramp the preview ceiling at up to
    1 m/s³ with a 0.05 m/s² maximum step. Release signed braking when evidence
    is lost. Faults and ordinary lead handoffs reset the preview. Keep the
@@ -55,20 +63,79 @@ Existing independently enabled vehicle safety restrictions continue to apply.
    request. It never commands a stop or start. This is no guarantee of
    stopping distance, comfort, or correct detection.
 
-## PC evidence and limits
+4. PV5 moving lead. After a successful ACC solve, the Rust profile uses the
+   current effective tFollow in seconds and StopDistanceCarrot in metres.
+   At equal speeds the requested separation is stop distance plus tFollow
+   times lead speed. Recompute this arrival target every observation using
+   lead speed = ego speed + radar vRel. This is a terminal headway target,
+   distinct from the dynamic obstacle cost inside the MPC.
 
-The unit tests use synthetic inputs, controller code and SCC field capture
-with a substitute packer. They do not exercise the native optimizer or ECU.
-A retrospective check used 1,388 archived segments, including a taxi control.
-13 lacked unambiguous vehicle configuration and 194 lacked plans. Of 1,368,640
-time-aligned valid Carrot samples, 111,786 eligible samples had a complete
-32-slot reconstruction for the preview test. With fixed 1 m/s² headroom,
-3,790 candidate frames and 52 weak matches produced no qualified intervention.
-This gives no positive real-world evidence for the new braking profile.
+   A corroborated moving far echo uses the existing preview admission.
+   Only a selected, visually supported measured primary front radar lead
+   can continue inside 80 m. Check the fast overlay identity, measured state,
+   scan freshness, lane, conflicts, errors, maneuvers and driver status.
+   A newly acquired primary must approach from outside the target with at
+   least 0.5 m/s closing speed for 0.5 s. A continuous far-to-primary handoff
+   may reuse the same track history for at most 120 ms, with no output while
+   waiting for the fast overlay. Dropping evidence removes authority.
+   The native selector rechecks identity before accepting modelPlusGapLimit
+   (default -1, inactive). It can only lower the request. It cannot increase
+   acceleration, soften stronger braking, engage, start or stop the car.
+   Model, speed and navigation limits remain in effect. No changes to
+   driver priority, stock collision warnings, CAN, Panda, or other modes.
 
-In 41 previously observed same-lead departures, the isolated stationary
-filter and target selection allowed 39 departures on recorded inputs. One
-lacked positive model agreement and another lacked confirmed range opening.
-This fixed-input comparison cannot predict later motion. No full closed-loop,
-vehicle, sensor, brake or hardware validation has been performed. All new
-numerical thresholds are PC trials. Leave the default unchanged.
+   For remaining range e and closing speed u, the approach term is
+   -u²/(2e - 3u). It blends into e/9 - 2u/3 between e = 4.5u and e = 3u
+   (SI units). A small positive allowance below 1 m/s closing permits the
+   model to approach a slower lead when still far away. The added bound
+   is limited to -0.5 m/s² with at most 1 m/s³ slew and 0.05 m/s² per
+   sample. The limit is withdrawn immediately on loss of evidence. The
+   slew bound cannot constrain other requests or abrupt disengagement.
+   A receding lead cannot initiate additional braking. Only ego speed
+   >= 10 m/s and moving leads above 1.5 m/s qualify. A missing or invalid
+   AArch64 library disables only the moving-gap profile. The existing far
+   preview and separate stationary rule remain. See tools/pv5_radar_preview.
+
+5. PV5 stationary primary lead. On an eligible PV5 with front radar tracks,
+   mode 4 can use a successful Carrot ACC lead0 plan before shouldStop or
+   FCW. A model holding speed used to ignore this request at highway speed
+   after the far preview handed off to a selected stationary lead. This
+   path is independent of the optional moving-lead library.
+
+   Require a measured primary front slot, same-lane value 2, state 2,
+   substate 3, no misses, fresh fast overlay and visual support for the
+   same position and speed. Both confidence values must reach 0.70. Check
+   the two lane lines and path without extrapolation. Require absolute
+   radar ground speed up to 1.5 m/s, vision speed up to 4 m/s and at
+   least three consecutive observations spanning at least 100 ms.
+   Acquire and recheck the stationary lead at ego speeds of 5 m/s
+   (18 km/h) or above. Below that speed, discard the history and require
+   fresh confirmation on re-entry. At exactly 5 m/s both this rule and
+   the existing close-queue rule may qualify. Both take the minimum with
+   the same ACC target, so the acceleration limits never add together.
+   The queue speed target and stop logic are unchanged. The separate
+   far and moving-lead features still require 10 m/s.
+   Stationary roadside objects can still be misclassified. Poor lane
+   coverage, sensor disagreement or a missed frame can prevent braking.
+
+   modelPlusStationaryDistance carries only this solve's qualified range
+   in metres. Zero is inactive, including messages from older planners.
+   Recheck the current identity, range, visual support, driver state,
+   freshness and conflicts at selection. Apply the current negative ACC
+   target to the native acceleration and PID upper bound within existing
+   limits. Stronger model braking keeps priority. Do not retain the
+   request across lost evidence or change stop, restart or FCW handling.
+
+   PC tests used a simulated 110 km/h approach from 160 m with the model
+   requesting zero and a supplied ACC target of -3 m/s². After confirmation
+   the selected target changed from zero to -3 m/s² with StopReq clear.
+   Tests covered 300 combinations of speed, range, radar delay and request.
+   An offline replay assumed mode 4 and valid solves on 1,181 usable
+   segments out of 1,388. It used recorded ACC targets and reconstructed
+   missing front-scan fields from CAN, without revalidating all counters
+   or checksums. Of 415 candidate frames, 298 were between 18 km/h
+   inclusive and 36 km/h exclusive. No frame passed all checks, including
+   coverage and lane confidence. The speed threshold change did not alter
+   any of 2,077 compared control ticks. There was no positive highway
+   case. False detections, stopping distance, native solver behavior and
+   physical braking response have not been established.

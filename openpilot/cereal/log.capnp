@@ -1423,6 +1423,8 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   modelPlusReady @73 :Bool;  # current solve and radar input usable
   modelPlusFarLimit @74 :Float32 = -1;  # signed upper bound >= -0.5, -1 inactive
   modelPlusGoTrack @75 :Int32 = -1;  # confirmed opening from the stopping filter, -1 absent
+  modelPlusGapLimit @76 :Float32 = -1;  # PV5 confirmed fastLeadTrackId only, -1 inactive
+  modelPlusStationaryDistance @77 :Float32;  # PV5 verified lead0 range (m) for this solve only, 0 inactive
 
   solverExecutionTime @35 :Float32;
 

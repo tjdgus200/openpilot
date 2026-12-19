@@ -3,6 +3,7 @@ import math
 
 from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelPlan
 from openpilot.selfdrive.controls.lib.native_plus_nav import navigation_limit
+from openpilot.selfdrive.controls.lib.pv5_stationary import stationary_request
 
 
 def _stationary(cs):
@@ -17,6 +18,7 @@ def _radar_ok(radar):
 
 class NativePlus:
   def __init__(self):
+    self.pv5_stationary = False
     self.reset()
 
   def reset(self):
@@ -83,6 +85,27 @@ class NativePlus:
         and 0 < tracks <= sm.logMonoTime['longitudinalPlan'] <= now <= tracks + 150_000_000
         and -.5 <= plan.modelPlusFarLimit <= 2.):
       upper = min(upper, plan.modelPlusFarLimit)
+
+    # The far limit never follows a selected lead. Check the new plan's
+    # *separate* limit against the current primary identity before each use.
+    gap_limit = getattr(plan, 'modelPlusGapLimit', -1.)
+    if (-.5 <= gap_limit <= 2. and current and cs.vEgo >= 10. and _radar_ok(radar)
+        and plan.hasLead and (plan.fastLeadMask & 1) and lead.status and lead.radar
+        and 32 <= plan.fastLeadTrackId == lead.radarTrackId <= 63
+        and 0 < tracks <= sm.logMonoTime['longitudinalPlan'] <= now <= tracks + 150_000_000
+        and 0 < plan.deprecated.radarStateMonoTime <= sm.logMonoTime['radarState']
+        and .4 <= lead.modelProb <= 1. and lead.cutOutConfidence == 0. and not radar.leadCutInRisk.status
+        and (not radar.leadTwo.status or radar.leadTwo.dRel >= lead.dRel)
+        and cs.vEgo + lead.vRel > 1.5 and .2 < lead.dRel <= 409.55
+        and lead.vRel <= .5 and (lead.vRel < 0. or gap_limit >= 0.)
+        and abs(cs.steeringAngleDeg) <= 5. and not (cs.leftBlinker or cs.rightBlinker or cs.standstill)
+        and not (sm['selfdriveState'].experimentalMode or plan.shouldStop or sm['modelV2'].action.shouldStop)):
+      upper = min(upper, gap_limit)
+
+    # Keep the native stop/start decision. Bound both the target and PID
+    # headroom with this plan's existing ACC request, never a held command.
+    if self.pv5_stationary and current and stationary_request(sm, plan, now):
+      upper = min(upper, plan.aTarget)
 
     stop = plan.shouldStop or sm['modelV2'].action.shouldStop
     speed = cs.vEgo

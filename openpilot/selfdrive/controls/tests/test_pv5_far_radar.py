@@ -13,11 +13,11 @@ class Messages(dict):
   pass
 
 
-def inputs(i, *, prob=.2, corner=False, moving=0., action=-1., start=150.):
+def inputs(i, *, prob=.2, corner=False, moving=0., action=-1., start=150., coverage=170.):
   t = 1_000_000_000 + i*50_000_000
   d = start - (25.-moving)*.05*i
   def line(y):
-    return NS(x=[0., 10., 30., 170.], y=[y]*4)
+    return NS(x=[0., 10., 30., coverage], y=[y]*4)
   front = NS(radarSource='frontRadar', trackId=32, measured=True, dRel=d, yRel=0., vRel=moving-25., yvRel=0.,
              pv5InMyLane=1, pv5InMyLaneMonoTime=t, trackState=2, pv5MissCount=0, pv5Substate=3)
   points = [front]
@@ -180,6 +180,115 @@ class TestFarRadar(unittest.TestCase):
         def change(sm, i):
           getattr(sm, name)[topic] = value
         self.assertEqual(series(14, change=change), [.4]*14)
+
+
+class TestOpenEndedFarRange(unittest.TestCase):
+  def run_preview(self, plus, start, *, change=None, frames=20, coverage=300., **kwargs):
+    gate = far.FarRadarApproach(0., plus=plus)
+    results = []
+    for i in range(frames):
+      sm, now = inputs(i, start=start, coverage=coverage, **kwargs)
+      sm.logMonoTime['liveTracks'] = sm['modelV2'].timestampEof
+      if change:
+        change(sm)
+      limited = gate.limit(sm, now, .4)
+      slot = gate.previous.slot if gate.previous is not None else None
+      results.append((limited, gate.ceiling, slot))
+    return results
+
+  def test_standard_carrot_retains_160_metre_acquisition_ceiling(self):
+    self.assertEqual(self.run_preview(False, 192., coverage=192.), [(.4, None, None)] * 20)
+    self.assertEqual(self.run_preview(False, 160.01, frames=1)[0], (.4, None, None))
+    self.assertEqual(self.run_preview(False, 160., frames=1)[0][2], 32)
+
+  def test_synthetic_extended_geometry_acquires_above_former_cutoffs(self):
+    plus = True
+    for start in (170., 205., 270.):
+      with self.subTest(plus=plus, start=start):
+        out = self.run_preview(plus, start)
+        self.assertEqual(out[9], (.4, None, 32))
+        limited, ceiling, slot = out[10]
+        self.assertEqual(slot, 32)
+        self.assertAlmostEqual(limited, 0.)
+        self.assertAlmostEqual(ceiling, -.05)
+
+  def test_nearest_supported_front_slot_is_selected(self):
+    def other_slots(sm):
+      points = sm['liveTracks'].points
+      near = points[0]
+      points[:] = [NS(**(vars(near) | {'trackId': 32, 'dRel': near.dRel+35.})),
+                   NS(**(vars(near) | {'trackId': 48, 'dRel': near.dRel+25.})),
+                   NS(**(vars(near) | {'trackId': 63}))]
+    plus = True
+    with self.subTest(plus=plus):
+      out = self.run_preview(plus, 200., change=other_slots)
+      self.assertEqual(out[-1][2], 63)
+      self.assertEqual(out[-1][0], 0.)
+
+  def test_in_range_coverage_is_still_required(self):
+    def short_path(sm):
+      sm['modelV2'].position.x[-1] = 175.
+
+    def short_lane(sm):
+      sm['modelV2'].laneLines[2].x[-1] = 175.
+
+    plus = True
+    for change in (short_path, short_lane):
+      with self.subTest(plus=plus, change=change.__name__):
+        self.assertEqual(self.run_preview(plus, 205., change=change), [(.4, None, None)]*20)
+
+  def test_production_geometry_endpoint_is_inclusive(self):
+    plus = True
+    with self.subTest(plus=plus):
+      out = self.run_preview(plus, 192., coverage=192.)
+      self.assertEqual(out[0][2], 32)
+      self.assertLess(out[10][0], .4)
+      out = self.run_preview(plus, 192.01, coverage=192.)
+      self.assertEqual(out[0], (.4, None, None))
+      self.assertEqual(out[10], (.4, None, 32))
+      self.assertLess(out[11][0], .4)
+
+  def test_conflicts_beyond_former_scan_cutoff(self):
+    def conflict(source, slot, gap):
+      def change(sm):
+        points = sm['liveTracks'].points
+        near = points[0]
+        points.append(NS(**(vars(near) | {'radarSource': source, 'trackId': slot, 'dRel': near.dRel+gap})))
+      return change
+
+    plus = True
+    for source, slot, gap in (('frontRadar', 63, 11.), ('corner235', 80, 8.)):
+      with self.subTest(plus=plus, source=source):
+        out = self.run_preview(plus, 168., coverage=192., change=conflict(source, slot, gap))
+        self.assertEqual(out, [(.4, None, None)]*20)
+
+  def test_far_radar_quality_is_still_required(self):
+    def reject(attr, value):
+      def change(sm):
+        setattr(sm['liveTracks'].points[0], attr, value)
+      return change
+
+    plus = True
+    for attr, value in (('measured', False), ('pv5MissCount', 1), ('pv5InMyLane', 255),
+                        ('pv5Substate', 255), ('pv5InMyLaneMonoTime', 0), ('trackId', 64)):
+      with self.subTest(plus=plus, attr=attr):
+        out = self.run_preview(plus, 205., change=reject(attr, value))
+        self.assertEqual(out, [(.4, None, None)]*20)
+    with self.subTest(plus=plus, attr='trackState'):
+      out = self.run_preview(plus, 205., change=reject('trackState', 1))
+      self.assertTrue(all(limited == .4 and ceiling is None for limited, ceiling, _ in out))
+
+  def test_acquisition_threshold_and_continuation_floor(self):
+    for plus in (False, True):
+      with self.subTest(plus=plus):
+        self.assertEqual(self.run_preview(plus, 119.99), [(.4, None, None)]*20)
+        out = self.run_preview(plus, 120., frames=34)
+        self.assertEqual(out[0][2], 32)
+        self.assertEqual(out[10][2], 32)
+        self.assertEqual(out[32][2], 32)
+        self.assertEqual(out[32][0], 0.)
+        self.assertIsNone(out[33][2])
+        self.assertAlmostEqual(out[33][0], 0. if plus else .05)
 
 
 class PlannerHandoff(unittest.TestCase):
