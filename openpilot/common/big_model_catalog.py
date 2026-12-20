@@ -59,6 +59,8 @@ def available():
   """Curator-owned choices; retired metadata stays for safe cache cleanup."""
   models = {key: entry for key, entry in catalog().items() if entry.get('retired') is not True and
             (not entry.get('requires_pv5_usb') or USB_PIN.is_file())}
+  if "springbock-noo-v8" in models and not signed_parallax(noo=True):
+    del models["springbock-noo-v8"]
   if USB_PIN.exists():
     # Only a separately pinned PV5 package may expose another model. Its HUD
     # extensions must not be replaced by the official non-PV5 host bundle.
@@ -68,7 +70,10 @@ def available():
     # commit. Same-commit model variants would be mistaken for the active model.
     if len({value['source_commit'] for value in releases.values()}) != len(releases):
       raise ValueError('PV5 model packages require distinct source commits')
-    models = {key: entry for key, entry in models.items() if (key in releases or key == "springbock") and
+    # The stock NOO alias uses the signed upstream Parallax host, never a
+    # custom PV5 USB profile. Keep it hidden without the exact release pin.
+    stock = {'springbock', 'springbock-noo-v8'}
+    models = {key: entry for key, entry in models.items() if (key in releases or key in stock) and
               (not entry.get('pv5_only') or not Path('/TICI').is_file() or last_vehicle_is_pv5())}
   if DEFAULT not in models:
     raise ValueError('catalog must retain an available default model')
@@ -178,8 +183,8 @@ def parallax_requested():
     return False
 
 
-def signed_parallax():
-  release = read_json(DIRECTORY / 'parallax-release.json')
+def signed_parallax(*, noo=False):
+  release = read_json(DIRECTORY / ('noo-release.json' if noo else 'parallax-release.json'))
   spec = read_json(DIRECTORY / 'parallax.json')
   model = release.get('model')
   # Match a committed pin here. The Jetson authenticates the entire manifest.
@@ -198,7 +203,9 @@ def freeze_boot():
     value = {'boot': boot_id(), 'selected': preferences()['selected'], 'internal': internal_id(pending=True)}
     # A locally provisioned experiment must never replace another selection
     # or change the protocol halfway through a boot.
-    if value['selected'] == 'springbock':
+    if value['selected'] == 'springbock-noo-v8':
+      value['parallax'] = signed_parallax(noo=True)
+    elif value['selected'] == 'springbock':
       local = read_json(storage() / 'parallax-jetson.json')
       if local and local == read_json(DIRECTORY / 'parallax-local.json'):
         value['parallax'] = local
@@ -210,8 +217,9 @@ def freeze_boot():
 
 def parallax_profile():
   boot = read_json(storage() / 'boot-selection.json')
-  if boot.get('boot') == boot_id() and boot.get('selected') == 'springbock' and boot.get('parallax'):
-    if boot['parallax'] == read_json(DIRECTORY / 'parallax-local.json') or boot['parallax'] == signed_parallax():
+  if boot.get('boot') == boot_id() and boot.get('parallax'):
+    if ((boot.get('selected') == 'springbock-noo-v8' and boot['parallax'] == signed_parallax(noo=True)) or
+        (boot.get('selected') == 'springbock' and boot['parallax'] in (signed_parallax(), read_json(DIRECTORY / 'parallax-local.json')))):
       return boot['parallax']
   return None
 
@@ -234,6 +242,8 @@ def model_spec(key):
 
 
 def noo(key):
+  if key == "springbock-noo-v8":
+    return True
   inputs = model_spec(key)['input_shapes']
   return inputs.get('nav_map') == [1, 1, 256, 256] and inputs.get('navigation') == [1, 47]
 

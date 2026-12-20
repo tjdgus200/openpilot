@@ -1090,11 +1090,19 @@ def main():
           owner.enable_read_pipeline()
         # Warm independently of camera/modeld; every real session resets state.
         usb_priority.start(peer, bulk_usb=transport is owner)
-        for frame in range(10):
+        def check_warmup():
           wait_for_park_exit()
           if needs_setup and not setup_allowed():
             raise PreparationDeferred('Jetson setup requires fresh Park/zero-speed state or offroad')
-          client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.wire_packed_nelem, np.float32), frame, reset=True)
+
+        from jetlink import parallax_wire as px
+        if px.V8 and spec.sha256 == px.MODEL_SHA and params.get_int('CarrotCruiseMode') in (1, 2, 3):
+          from openpilot.selfdrive.modeld.jetlink.noo_v8 import warm_parallax
+          log.warning('Jetlink v8 synthetic Parallax warmup before IPC: %s', warm_parallax(client, check_warmup))
+        else:
+          for frame in range(10):
+            check_warmup()
+            client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.wire_packed_nelem, np.float32), frame, reset=True)
         if needs_setup and not setup_allowed():
           raise PreparationDeferred('Jetson setup permission expired')
         log.info('Jetlink ready: %s', peer)

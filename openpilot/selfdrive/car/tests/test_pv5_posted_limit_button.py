@@ -4,6 +4,7 @@ import pytest
 
 from openpilot.cereal import car
 from openpilot.selfdrive.car import cruise
+from openpilot.selfdrive.carrot import carrot_man_input
 
 
 class CruiseHarness:
@@ -27,10 +28,12 @@ class CruiseHarness:
       canValid=True, vEgo=20, vEgoCluster=20, gearShifter="drive", cruiseState={"available": True},
     )
     self.sm = ButtonInputs(self.control, limit, self.start_ns)
+    # Use the same clock for CarrotMan freshness and physical button samples.
+    monkeypatch.setattr(carrot_man_input, "time", SimpleNamespace(monotonic=lambda: self.now_ns * 1e-9))
 
   def tick(self, ms, physical=None, *, events=(), source_ms=None):
     self.state.buttonEvents = [{"type": name, "pressed": pressed} for name, pressed in events]
-    now_ns = self.start_ns + ms * 1_000_000
+    self.now_ns = now_ns = self.start_ns + ms * 1_000_000
     self.sm.recv_time["carrotMan"] = now_ns * 1e-9
     sample_ns = now_ns if source_ms is None else self.start_ns + source_ms * 1_000_000
     sample = None if physical is None else (getattr(cruise.ButtonType, physical), sample_ns)
@@ -49,6 +52,7 @@ class ButtonInputs:
     self.messages = {
       "carControl": control,
       "carrotMan": SimpleNamespace(postedSpeedLimitKph=limit, postedSpeedLimitMonoTime=posted_ns,
+                                   activeCarrot=1, externalRouteActive=False,
                                    desiredSpeed=250, nRoadLimitSpeed=limit, carrotCmdIndex=0, carrotCmd="", carrotArg=""),
     }
 

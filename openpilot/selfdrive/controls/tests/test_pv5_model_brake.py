@@ -44,7 +44,8 @@ class TestPv5ModelBrake(unittest.TestCase):
     else:
       f.plan.liveTracksMonoTime = f.plan.modelMonoTime = f.plan.deprecated.radarStateMonoTime = f.now
     actuators = NS()
-    env = dict(parallax=None, self=self.controls, CS=f.cs, CC=NS(longActive=active), long_plan=f.plan,
+    env = dict(parallax=None, decel_only=stock.parallax.decel_only,
+               self=self.controls, CS=f.cs, CC=NS(longActive=active), long_plan=f.plan,
                actuators=actuators, pid_accel_limits=(lower, 2.5), t_since_plan=0.,
                selfdrive=NS(state=forced), State=NS(softDisabling=True), time=NS(monotonic_ns=lambda: f.now),
                CANFD_STOP_ENTRY_SPEED=stock.stopping["ENTRY_SPEED"], LongCtrlState=stock.state)

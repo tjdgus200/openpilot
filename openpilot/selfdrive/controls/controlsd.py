@@ -31,7 +31,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlSt
 from openpilot.selfdrive.controls.lib.lateral_mode import ModelLateral, read_lateral_mode
 from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelLongitudinal, read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
-from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate
+from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate, decel_only, uses_steering
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
@@ -267,14 +267,14 @@ class Controls:
         selector.plus.reset()
       if not CC.longActive and selector.queue is not None:
         selector.queue.reset()
-      if CC.longActive and parallax is None:
+      if CC.longActive and (parallax is None or decel_only(parallax)):
         dm = self.sm['driverMonitoringState']
         forced = selfdrive.state == State.softDisabling or (not dm.dm2Disabled and dm.alertLevel == log.DriverMonitoringState.AlertLevel.three)
         selected = selector.longitudinal(self.sm, now, forced, pid_accel_limits)
         if selected is not None:
           long_plan, pid_accel_limits, self.model_selected = selected
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'], *((parallax,) if parallax is not None else ()))
-    actuators.parallaxActive = parallax is not None
+    actuators.parallaxActive = self.LoC.parallax_trim > 0. if decel_only(parallax) else parallax is not None
     # A fresh mode 4 model brake can be stronger than both the assist ceiling
     # and LongControl's approach ramp. Bound this tick only: tracking it back
     # into the one-way stopping ramp would latch a transient model request.
@@ -312,7 +312,7 @@ class Controls:
 
     if not CC.latActive:
       new_desired_curvature = self.curvature
-    elif parallax is not None and parallax.parallaxMode in (2, 3):
+    elif uses_steering(parallax):
       new_desired_curvature = parallax.parallaxCurvature
     elif native_curvature is not None:
       # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.

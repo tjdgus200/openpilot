@@ -513,7 +513,7 @@ struct CarState {
   stockSccLeadUnavailable @179 :Bool; # sustained or repeated loss of SCC11 data
   stockSccLeadFrozen @180 :Bool; # fresh SCC11 frames with implausibly frozen object data
   stockSccLeadInvalid @181 :Bool; # raw SCC11 interruption; blocks recovery only, never trips a fault alone
-  parallaxAutoState @182 :UInt8; # 0 other modes, 1 section request, 2 off, 6 ready. Does not engage cruise.
+  parallaxAutoState @182 :UInt8; # 0 other modes, 1 section, 2 off, 3 crossing, 4 curve, 5 stopped lead, 6 ready. Does not engage cruise.
 
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)

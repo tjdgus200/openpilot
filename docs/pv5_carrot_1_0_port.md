@@ -1,6 +1,42 @@
 # PV5 on Carrot 1.0 — experimental integration branch
 
-**For PC review only. Do not install, flash, or use on a vehicle.** The upstream branch is
+**For PC review only. Do not install, flash, or use on a vehicle.**
+
+## 2026-12-21 update
+
+The PV5 base is d607e14921de2ce57bbdf5ffb750b5048a09dfbf. This update
+integrates the 17 carrot-wip commits from the original port through
+be96b293a34a97c1ec8b6e793913885e0b1da7a2. The original integration notes
+and unresolved identification, build and hardware issues remain below.
+
+* The registration-only command now accepts either qualified detached Home
+  evidence or the existing stationary Park conditions. It registers the
+  separate Park node with SSH disabled. Losing the admitted mode stops login.
+  It does not activate remote access, change Home, or grant Park qualification.
+* Stock Springbock and its explicit NOO v8 option use the signed Parallax
+  4.1.1 profiles. Preserve the default N16 and the independent PV5 USB pins.
+  Match both endpoints before use. The PC suite checked signatures and
+  negotiation, not installed Jetson binaries. The new head uses 16 past
+  vision samples 0.4 seconds apart and blind-spot history. The upstream
+  comparison flags worse acceleration agreement near leads and lights,
+  possible excessive steering at launch and late unwind after turns.
+* Extra mode 3 sections require an active Hyundai KIA_PV5 with openpilot
+  longitudinal control, PCM cruise off and explicit readiness. Straight
+  departure after a confirmed signal stop may use both axes. Curve and
+  stopped-lead approaches use deceleration only. Paired 100-tick PC cases
+  checked the 0.35 m/s² additional trim limit, unchanged integral and stop
+  handling, and cancellation. These are software tests, not road results.
+* The C3X display skips an extra correction only with the matching OS,
+  library and a successful calibration in the current service invocation.
+* Local regression results were 7,497 Python tests and 599 subtests passed,
+  plus 933 web tests. The protocol 3 comparison needs a separate JetLink
+  reference checkout and was skipped. Linux PC tests used isolated Params,
+  synthetic data, native strip and safety libraries and mocked device APIs.
+  No vehicle log replay, device login, vehicle test or installation was performed.
+
+## Initial port
+
+The upstream branch is
 ajouatom/openpilot carrot-wip at 683732e118dd280a1ee40b8b84d94c2862a55911.
 The donor is tjdgus200/openpilot carrot-nav-pv5 at 0679c6c76986eb22c3927be072059b2ed069ec6c.
 The 2026-12-18 porting inventory predates both revisions.

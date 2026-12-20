@@ -2,7 +2,35 @@
 
 공개 브랜치 [`carrot-wip`](https://github.com/ajouatom/openpilot/commits/carrot-wip/)에서 사용자가 체감할 만한 변경을 최신순으로 정리합니다. 날짜는 한국 시간 기준입니다.
 
+## 2026년 12월 21일
+
+### Jetson Parallax V4.1.1
+
+일반 Springbock과 NOO v8에 최근 운전자 개입 사례를 추가로 학습한 [Parallax V4.1.1](docs/user/ko/cruise-gap.md)을 적용했습니다. 당근웹 [모델 변경 창](docs/user/ko/carrot-web.md)에서 주의 사항을 확인하고 이전 버전과의 비교를 펼쳐 볼 수 있습니다. 출발할 때 핸들이 과하게 돌아가거나 회전 후 늦게 풀릴 수 있습니다. V4.1.0과 혼용할 수 없으므로 주차 후 콤마와 Jetson을 함께 업데이트하고 재시작하세요.
+
 ## 2026년 12월 20일
+
+### Jetson Parallax V4.1.0
+
+일반 Springbock과 NOO v8에서 [Parallax](docs/user/ko/cruise-gap.md)가 영상으로 움직임을 추정하고 좌우 사각지대 신호 이력을 읽습니다. 조향과 가감속이 달라질 수 있습니다. 당근웹의 모델 변경 창에 버전과 주의 사항을 표시합니다. V4.0.7과 혼용할 수 없어 콤마와 Jetson을 함께 업데이트해야 합니다.
+
+### Jetson 모델 변경과 영상 처리
+
+Jetson에 Springbock NOO v8이 실행 중일 때 콤마에서 같은 버전의 일반 Springbock과 Parallax를 요청하면 경로 보정 없이 일반 모델로 연결합니다. 측면 영상과 마이크 입력 준비 시간을 줄이고 지연 측정 항목을 추가했습니다. 설치 후에는 [모델 변경 안내](docs/user/ko/carrot-web.md)에 따라 정차 상태에서 콤마와 Jetson을 함께 업데이트하고 재시작하세요.
+
+### C3X 화면 색상 보정
+
+C3X에서 AGNOS 20.8-carrot-bt1 업데이트 후 화면 전체가 누렇게 보인다는 제보가 있었습니다. AGNOS의 색상 보정 성공 기록이 확인되면 당근 UI에서 같은 보정을 한 번 더 적용하지 않도록 변경했습니다. C3와 C4는 기존 방식을 유지합니다.
+
+### Jetson용 Springbock NOO v8과 Parallax V4.0.7
+
+일반 Springbock과 NOO v8에서 Parallax가 참조하는 과거 영상 16장의 간격을 학습 조건에 맞춰 0.2초에서 0.4초로 수정했습니다. 같은 V4.0.7 표기에서도 조향과 가감속 예측이 달라질 수 있습니다. 이전 V4.0.7을 설치한 경우에도 콤마와 Jetson을 함께 업데이트하세요.
+
+당근웹 **도구 → 모델 변경 → 외부 모델**에 **⚠ 주의 · Springbock NOO v8**을 추가했습니다. 내비 경로에 따라 조향이 달라질 수 있는 실험 모델입니다. 선택할 때 경고를 확인해야 저장됩니다. eGPU에서는 일반 Springbock이 실행됩니다. 기본 선택은 N16 Nav로 유지됩니다.
+
+Jetson 전환 전에 영상 처리를 예열하고 v8에서 측면 영상 처리를 병렬로 실행합니다. Parallax V4.0.7은 이전 프레임을 활용해 예측을 일찍 시작하며 차선·도로 경계와 선행차 예측을 화면에 반영합니다. 모드 3은 시동 때 꺼져 있습니다. LFA 버튼 모드 2에서 짧게 눌러 PX READY를 켜면 조건에 따라 교차로 통과를 보조하고 커브나 정지한 앞차에 접근할 때 감속을 보조합니다.
+
+정차 후 시동을 끄고 인터넷에 연결한 상태에서 콤마와 Jetson을 모두 재부팅하세요. 도로 주행 성능은 검증되지 않았습니다. [모델 선택과 지원 환경](docs/user/ko/carrot-web.md) · [당근 크루즈 모드](docs/user/ko/cruise-gap.md#carrot-cruise)
 
 ### 내부 모델에 K-model Nav 추가
 

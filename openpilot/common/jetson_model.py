@@ -50,12 +50,17 @@ def matching_release(path, required=False):
 def selected_release(path, required=False):
   if Path('/TICI').is_file():
     from openpilot.common.big_model_catalog import DIRECTORY, effective_id, parallax_profile, selected
-    if effective_id() == 'springbock' and not Path(path).with_name('local_host_release.json').exists():
+    key = effective_id()
+    if key in ('springbock', 'springbock-noo-v8') and not Path(path).with_name('local_host_release.json').exists():
       # Explicit stock selection only. Do not repurpose a pinned PV5 host or its identity.
       profile = parallax_profile()
       if profile is not None:
         read_spec()  # reject an inconsistent graph before advertising the release
         return profile
+      if key == 'springbock-noo-v8':
+        if required:
+          raise ValueError('NOO v8 requires its matching boot profile')
+        return None
       return matching_release(DIRECTORY / selected()['jetson_release'], required)
   if Path('/TICI').is_file() and not any(Path(path).with_name(name).exists() for name in
       ('usb_host_sha256_release.json', 'local_host_release.json')):

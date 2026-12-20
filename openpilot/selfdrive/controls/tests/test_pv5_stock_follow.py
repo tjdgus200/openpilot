@@ -50,12 +50,17 @@ mode = _load(CONTROL / "longitudinal_mode.py", ("read_longitudinal_mode",))
 plan = _load(CONTROL / "drive_helpers.py", ("get_accel_from_plan",), np=np, DT_MDL=.05)
 signal = _load(CONTROL / "longitudinal_planner.py", ("apply_signal_start_guard",), owner="LongitudinalPlanner")
 pid = _load(Path("openpilot/common/pid.py"), ("PIDController",), np=np, Number=Number)
+coasting = _load(CONTROL / "cruise_coasting.py", ("MAX_PLAN_AGE",))
+parallax = _load(CONTROL / "carrot_cruise.py", ("decel_only", "brake_trim", "longitudinal_targets"),
+                 DECEL_ONLY=runpy.run_path(str(REPO / "openpilot/selfdrive/car/parallax_auto.py"))["DECEL_ONLY"])
 long = _load(
   CONTROL / "longcontrol.py",
   ("LongControl", "long_control_state_trans", "HYUNDAI_LONGITUDINAL_KP", "HYUNDAI_LONGITUDINAL_KI",
    "HYUNDAI_LONGITUDINAL_KF", "STOPPING_ACCEL_DEFAULT", "STOPPING_ACCEL_MIN", "STOPPING_ACCEL_MAX"),
   np=np, math=math, DT_CTRL=.01, LongCtrlState=state, PIDController=pid.PIDController,
   Params=lambda: NS(get_float=lambda _: 50), CruiseCoastingControl=lambda: NS(reset=lambda: None),
+  MAX_PLAN_AGE=coasting.MAX_PLAN_AGE, decel_only=parallax.decel_only, brake_trim=parallax.brake_trim,
+  longitudinal_targets=parallax.longitudinal_targets,
 )
 stopping = runpy.run_path(str(REPO / HYUNDAI / "stopping.py"))
 sender = _load(

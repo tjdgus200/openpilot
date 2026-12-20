@@ -4,6 +4,7 @@ camera DMA, GPU inference, CAN, clocks and settings are fixture boundaries.
 import ast
 import base64
 import json
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -95,10 +96,8 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
   parse = adapter.parse_outputs
   joined = joining_model(monkeypatch)
   monkeypatch.setattr(adapter, 'parse_outputs', parse)
-  joined.spec, joined.parser = model_spec, Parser()
-  joined.packed = np.zeros(model_spec.packed_nelem, np.float32)
-  joined.views = {key: array.reshape(shape) for (key, shape), array in zip(
-    model_spec.packed_shapes.items(), np.split(joined.packed, np.cumsum(model_spec.packed_sizes[:-1])), strict=True)}
+  joined.parser = Parser()
+  joined.parallax_input = joined.noo_motion = None
   warp, bufs, _ = fake_warp(monkeypatch, [])
   pixels = np.zeros(model_spec.warped_shape, np.uint8)
   warp.run_warp = lambda **kwargs: NS(numpy=lambda: pixels, shape=pixels.shape)
@@ -108,11 +107,14 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
     np.testing.assert_array_equal(warp.transforms['tfm'], narrow)
     np.testing.assert_array_equal(warp.transforms['big_tfm'], expected)
     assert image.shape == model_spec.warped_shape and image.dtype == np.uint8
-    assert packed.size == model_spec.packed_nelem
+    assert packed.size == model_spec.wire_packed_nelem and reset
     calls.append(frame)
-    return np.zeros(model_spec.output_nelem, np.float32)
-  joined.client = NS(image_buffer=lambda: None, infer=infer, timings=(0, 0, 0),
-                     close=lambda: pytest.fail('unexpected fallback'))
+    return np.zeros(model_spec.wire_output_nelem, np.float32)
+  # Let the completed handshake install the model's live input layout.
+  ready = Future()
+  ready.set_result(NS(spec=model_spec, image_buffer=lambda: None, infer=infer, timings=(0, 0, 0),
+                      close=lambda: pytest.fail('unexpected fallback')))
+  joined.connection = NS(future=ready)
   parsed = joined.run(bufs, namespace['transforms'], {
     'desire_pulse': np.zeros(8, np.float32), 'traffic_convention': np.array([1, 0], np.float32),
     'action_t': np.array([.1, .1], np.float32)}, False)
@@ -125,7 +127,7 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
 
 
 def model_message(spec):
-  parsed = parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))
+  parsed = parse_outputs(Parser(), spec, np.zeros(spec.wire_output_nelem, np.float32))
   event = log.Event.new_message()
   event.init('modelV2')
   action = log.ModelDataV2.Action.new_message(desiredAcceleration=0., desiredCurvature=0.)
@@ -149,7 +151,7 @@ def eligible_model(spec, offset):
 
 
 def offset_scenario(spec, offset):
-  parsed = parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))
+  parsed = parse_outputs(Parser(), spec, np.zeros(spec.wire_output_nelem, np.float32))
   geometry = blendful_frame(center=offset, probs=(.99, .99))
   for key in ('lane_lines', 'lane_lines_stds', 'lane_lines_prob'):
     parsed[key] = geometry[key]

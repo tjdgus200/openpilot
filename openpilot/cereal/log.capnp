@@ -1184,6 +1184,30 @@ struct ModelDataV2 {
     goingAround @6 :Bool;
   }
 
+  # the Parallax head's lane lines, road edges and leads (trained on the driving model's), for the UI only: no other process reads them
+  parallaxScene @32 :ParallaxScene;
+
+  struct ParallaxScene {
+    x @0 :List(Float32);  # metres ahead of each point
+    # 4 lines (far left, left, right, far right) x len(x) points, flattened by line: y right (m) and its std
+    laneLinesY @1 :List(Float32);
+    laneLineStds @2 :List(Float32);
+    laneLineProbs @3 :List(Float32);
+    # 2 road edges (left, right) x len(x) points, flattened by edge
+    roadEdgesY @4 :List(Float32);
+    roadEdgeStds @5 :List(Float32);
+    leads @6 :List(Lead);
+
+    struct Lead {
+      prob @0 :Float32;
+      t @1 :List(Float32);  # seconds from the frame
+      x @2 :List(Float32);  # m ahead
+      y @3 :List(Float32);  # m, right positive
+      v @4 :List(Float32);  # m/s
+      a @5 :List(Float32);  # m/s^2
+    }
+  }
+
   lateralPlannerSolutionDEPRECATED @25: Deprecated.LateralPlannerSolution;
 
   struct LeadDataV2 {
@@ -1310,6 +1334,7 @@ struct ModelDataV2 {
     parallaxAcceleration @5 :Float32;
     parallaxCurvature @6 :Float32;
     parallaxShouldStop @7 :Bool;
+    parallaxSection @8 :UInt8; # echo the selected mode 3 section to reject late replies
   }
 
   deprecated :group {
@@ -1318,7 +1343,7 @@ struct ModelDataV2 {
     navEnabled @22 :Bool;
     locationMonoTime @24 :UInt64;
   }
-  parallaxHead @31 :Text; # accepted candidate version, empty for history-only or stock
+  parallaxHead @31 :Text; # actual Jetlink prediction for this frame, empty for history-only or stock
 }
 
 struct EncodeIndex {

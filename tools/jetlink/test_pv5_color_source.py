@@ -35,6 +35,11 @@ def test_all_current_selector_pins_provision_the_original_color_weights():
   from openpilot.common import big_model_catalog as catalog
   for key in catalog.available():
     release = catalog.usb_release(key)
+    if key in ('springbock', 'springbock-noo-v8'):
+      # Both explicit stock selections use the signed host, not a PV5 USB package.
+      assert release is None
+      assert catalog.signed_parallax(noo=key == 'springbock-noo-v8') is not None
+      continue
     record = usb.validate(source.source_manifest(release))
     assert record['model'] == {'size': source.MODEL_BYTES, 'sha256': source.MODEL_SHA, 'url': source.MODEL_URL}
     assert release['source_commit'] in record['bundle']['url']

@@ -128,5 +128,18 @@
     "source_ref": "commaai/openpilot@v1.0",
     "jetson_spec": "springbok.json",
     "pv5_only": true
+  },
+  "springbock-noo-v8": {
+    "name": "Springbock NOO v8 (Jetson)",
+    "manifest_url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/manifest.json",
+    "egpu": {
+      "model_id": "comma-springbock-83fa09bf-165e00a3",
+      "filename": "big_driving_tinygrad.pkl",
+      "size": 764648487,
+      "sha256": "165e00a350b6361bf8fb06c296fb8e5f1f5b65464b48836bb88080f32d2b1ed0",
+      "url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/big_driving_tinygrad.pkl"
+    },
+    "jetson_spec": "parallax.json",
+    "jetson_release": "noo-release.json"
   }
 }

@@ -81,7 +81,7 @@ def test_publish_state_only_adds_metadata_and_uses_existing_id_timestamp():
 
   for name in catalog.available():
     spec = ModelSpec.from_dict(catalog.model_spec(name))
-    parsed = parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, dtype=np.float32))
+    parsed = parse_outputs(Parser(), spec, np.zeros(spec.wire_output_nelem, dtype=np.float32))
     state = PublishState()
     reference = PublishState()
     reference.frame_drops = SimpleNamespace(update=lambda *_: None)

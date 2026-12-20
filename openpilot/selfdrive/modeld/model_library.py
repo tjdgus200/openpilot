@@ -27,6 +27,9 @@ def protected_ids():
     # An unreadable active identity must never authorize cache cleanup.
     return set(C.catalog())
   protected.update(key for key, entry in C.catalog().items() if 'egpu' in entry and entry['egpu']['sha256'] == active.get('sha256'))
+  # Never evict the base PKL or shared Parallax engine through an alias.
+  if protected.intersection({'springbock', 'springbock-noo-v8'}):
+    protected.update({'springbock', 'springbock-noo-v8'})
   return protected
 
 

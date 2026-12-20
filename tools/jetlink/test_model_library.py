@@ -31,7 +31,7 @@ def pv5_manifest(key='n16'):
 
 def test_pv5_usb_package_exposes_only_matching_models(store):
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
-  assert set(C.available()) == {'n16', 'springbock'}
+  assert set(C.available()) == {'n16', 'springbock', 'springbock-noo-v8'}
   assert C.freeze_boot() == 'n16'
   with pytest.raises(ValueError, match='not available'):
     C.select('flip-flop')
@@ -58,7 +58,7 @@ def test_per_model_pv5_packages_preserve_reboot_selection(store, monkeypatch):
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
   for key in ('n16', 'flip-flop'):
     (C.USB_DIRECTORY / ('pv5-usb-' + key + '.json')).write_text(json.dumps(pv5_manifest(key)))
-  assert set(C.available()) == {'n16', 'flip-flop', 'springbock'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'springbock', 'springbock-noo-v8'}
   assert C.freeze_boot() == 'n16'
   C.select('flip-flop')
   assert C.effective_id() == C.freeze_boot() == 'n16'
@@ -100,7 +100,7 @@ def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, mon
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
   for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'):
     (C.USB_DIRECTORY / ('pv5-usb-' + model + '.json')).write_text(json.dumps(pv5_manifest(model)))
-  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'springbock'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'springbock', 'springbock-noo-v8'}
   assert C.freeze_boot() == 'n16'
   C.select(key)
   assert C.freeze_boot() == C.effective_id() == 'n16'
@@ -164,10 +164,10 @@ def test_springbok_is_pv5_jetson_only_and_uses_its_own_spec():
 
 
 def test_official_inputs_and_retired_legacy_alias():
-  assert set(C.available()) == {'n16', 'flip-flop', 'springbock'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'springbock', 'springbock-noo-v8'}
   assert C.catalog()['md-v3']['retired']
   assert C.noo('n16')
-  assert not C.noo('md-v3') and not C.noo('flip-flop')
+  assert {key for key in C.catalog() if C.noo(key)} == {'n16', 'n16-kr-v8', 'springbock-noo-v8'}
   assert C.model_spec('md-v3') == C.model_spec('flip-flop')
   assert C.catalog()['md-v3']['egpu']['sha256'] != C.catalog()['flip-flop']['egpu']['sha256']
   sys.path.insert(0, str(C.ROOT / 'third_party/jetlink'))
@@ -183,7 +183,11 @@ def test_official_inputs_and_retired_legacy_alias():
       assert C.model_spec(key) == C.model_spec('springbock')
       assert C.catalog()[key]['jetson_spec'] != C.catalog()['springbock']['jetson_spec']
     label = {'md-v3': 'flip-flop', 'springbok': 'springbock'}.get(key, key)
-    assert model_name(spec) == C.catalog()[label]['display_name']
+    if key == 'springbock-noo-v8':
+      from jetlink import parallax_wire as px
+      assert model_name(spec) == ('Springbock NOO v8 / Parallax V4.1.1' if px.V8 else 'Springbock + Parallax V4.1.1')
+    else:
+      assert model_name(spec) == C.catalog()[label]['display_name']
   from openpilot.selfdrive.modeld.generic_model_runtime import model_metadata
 
   for key, fixture in [('md-v3', 'md_v3_metadata.json'), ('flip-flop', 'flip_flop_metadata.json'), ('light-speed', 'light_speed_metadata.json'), ('light-speed-2', 'light_speed_2_metadata.json')]:
@@ -497,7 +501,7 @@ import sys
 from pathlib import Path
 from openpilot.common import big_model_catalog as C
 key=sys.argv[1]
-assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok', 'springbock'}
+assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok', 'springbock', 'springbock-noo-v8'}
 C.select(key)
 assert C.freeze_boot() == key
 original=Path.is_file
@@ -615,7 +619,7 @@ def test_parallax_signed_boot_selection(store, monkeypatch, mode, legacy_v4):
   assert pin == C.read_json(C.DIRECTORY / expected)
   if mode in (1, 2, 3):
     from openpilot.selfdrive.modeld.jetlink.contracts import model_name
-    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.0.4')
+    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.1.1')
   monkeypatch.setattr(C, 'boot_id', lambda: 'next')
   C.freeze_boot()
   assert C.parallax_profile() == (C.signed_parallax() if setting[0] == 2 else None)
@@ -634,3 +638,81 @@ def test_old_parallax_pin_is_ignored_until_reboot(store, monkeypatch):
   C.freeze_boot()
   assert C.parallax_profile() == C.signed_parallax()
   assert 'parallax_v4' not in C.read_json(store / 'boot-selection.json')
+
+
+@pytest.mark.parametrize('pv5_usb', [False, True])
+def test_v8_explicit_boot_and_rollback(store, monkeypatch, pv5_usb):
+  from pathlib import Path
+  from update_host import validate_manifest, verify_signature
+  from openpilot.common import jetson_model as jet
+
+  if pv5_usb:
+    C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  original = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda path: path.as_posix() == '/TICI' or original(path))
+  pin_path = C.USB_PIN.with_name('host_release.json')
+  assert C.signed_parallax(noo=True) is not None
+  with monkeypatch.context() as unsigned:
+    read_json = C.read_json
+    unsigned.setattr(C, 'read_json', lambda path: {} if path.name == 'noo-release.json' else read_json(path))
+    assert 'springbock-noo-v8' not in C.available()
+  monkeypatch.setattr(C, 'parallax_requested', lambda: True)
+  C.select('springbock')
+  C.freeze_boot()
+  C.select('springbock-noo-v8')
+  assert C.parallax_profile() == C.signed_parallax()
+  monkeypatch.setattr(C, 'boot_id', lambda: 'second')
+  assert C.freeze_boot() == 'springbock-noo-v8'
+  assert C.parallax_profile() == C.signed_parallax(noo=True) != C.signed_parallax()
+  assert C.noo(C.effective_id())
+  assert jet.selected_release(pin_path, required=True) == C.signed_parallax(noo=True)
+  assert jet.read_spec() == C.model_spec('springbock-noo-v8')
+  validate_manifest(C.parallax_profile())
+  verify_signature(C.parallax_profile())
+  with monkeypatch.context() as invalid:
+    invalid.setattr(C, 'parallax_profile', lambda: None)
+    assert jet.selected_release(pin_path) is None
+    with pytest.raises(ValueError, match='matching boot profile'):
+      jet.selected_release(pin_path, required=True)
+  C.select('springbock')
+  assert C.freeze_boot() == 'springbock-noo-v8'
+  monkeypatch.setattr(C, 'boot_id', lambda: 'third')
+  assert C.freeze_boot() == 'springbock'
+  assert C.parallax_profile() == C.signed_parallax()
+  assert jet.selected_release(pin_path, required=True) == C.signed_parallax()
+
+
+def test_v8_wire_and_clear():
+  import time
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.noo_v8 import Navigation, px
+  nav = Navigation()
+  wire = np.zeros(px.PIXELS.stop, np.float32)
+  nav.views['nav_map'][:] = np.arange(256)
+  nav.views['navigation'][10] = 1.
+  nav.pack(wire, (77, 1, time.monotonic_ns() + 10**9), (1, 10**9, 5., .03))
+  assert nav.route == (77, 10)
+  assert np.array_equal(wire[px.PIXELS].astype('<u2').view(np.uint8).reshape(256, 256), nav.views['nav_map'])
+  row = np.zeros(px.REPLY, np.float32)
+  assert nav.predict(row)[0] is not None
+  nav.pack(wire, None, None)
+  assert not wire.any() and nav.route is None and nav.predict(row) is None
+
+
+def test_v8_map_exact_usb_roundtrip():
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.noo_v8 import px
+  from jetlink.spec import ModelSpec
+  spec = ModelSpec.from_dict(C.model_spec('springbock-noo-v8'))
+  buf = np.zeros(spec.packed_nelem + px.PIXELS.stop, np.float32)
+  original = memoryview(buf).cast('B')
+  empty = b''.join(px.compact_noo(original, spec))
+  assert bytes(px.expand_noo(empty, spec)) == original
+  buf[spec.packed_nelem + px.ROUTE.start] = 43.
+  buf[-32768:] = np.arange(32768) * 2 + 1
+  packed = b''.join(px.compact_noo(original, spec))
+  assert len(packed) == len(empty) + 65536
+  assert bytes(px.expand_noo(packed, spec)) == original
+  for bad in (empty + b'x', packed[:-65536], packed[:-1], packed + b'0'):
+    with pytest.raises(ValueError):
+      px.expand_noo(bad, spec)

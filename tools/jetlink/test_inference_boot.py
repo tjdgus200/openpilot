@@ -107,13 +107,22 @@ def test_pending_boot_selection_ignored_only_before_runtime_hello(monkeypatch):
   from types import SimpleNamespace as NS
   from jetlink.server.session import Session
   from server import CarrotSession
+  from jetlink import deferred_map, protocol as P, request_chunks
+  from jetlink.transport.usbbulk import UsbBulkTransport
   session = object.__new__(CarrotSession)
+  session.t = UsbBulkTransport(handle=None)
+  session.t.protocol_version = 2
+  session.request_chunks = request_chunks.Receiver()
+  session.deferred_maps = deferred_map.Receiver()
   session.client = ''
   calls = []
   monkeypatch.setattr(Session, 'handle', lambda self, msg: calls.append(msg.msg_type))
   msg = NS(msg_type=0x4003)
   session.handle(msg)
   assert not calls
+  session.handle(NS(msg_type=P.Msg.HELLO_REQ, payload=b'{}'))
+  assert calls == [P.Msg.HELLO_REQ]
+  calls.clear()
   session.client = 'connected'
   session.handle(msg)
   assert calls == [0x4003]

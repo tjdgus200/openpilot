@@ -184,8 +184,9 @@ class VCruiseCarrot:
 
   def __init__(self, CP):
     self.CP = CP
-    self.pv5_posted_limit_enabled = (str(getattr(CP, "carFingerprint", "")) == "KIA_PV5" and not CP.notCar and not CP.passive and
-                                     CP.openpilotLongitudinalControl and not CP.pcmCruise)
+    pv5_openpilot_long = (str(getattr(CP, "carFingerprint", "")) == "KIA_PV5" and not CP.notCar and not CP.passive and
+                          CP.openpilotLongitudinalControl and not CP.pcmCruise)
+    self.pv5_posted_limit_enabled = pv5_openpilot_long
     self._posted_limit_hold = None
     self.pv5_no_remote = str(getattr(CP, "carFingerprint", "")) == "KIA_PV5"
     self.bluetooth_commands = CommandReader('cruise')
@@ -218,9 +219,11 @@ class VCruiseCarrot:
     self._cruise_speed_unit_basic = 1
     self._cruise_button_mode = 2
     self._carrot_cruise_mode = 0
-    self.parallax_auto = ParallaxAuto()
+    self.parallax_extra_sections = pv5_openpilot_long and CP.brand == "hyundai"
+    self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
     self._cancel_button_mode = 0
     self._lfa_button_mode = 0
+    self.parallax_curves = False
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
 
     self._gas_pressed_count = 0
@@ -327,13 +330,15 @@ class VCruiseCarrot:
       self._cruise_button_mode = self.params.get_int("CruiseButtonMode")
       mode = self.params.get_int("CarrotCruiseMode")
       if mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode):
-        self.parallax_auto = ParallaxAuto()
+        self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
         self.carrot_cruise_active = False
       self._carrot_cruise_mode = mode
       self._cancel_button_mode = self.params.get_int("CancelButtonMode")
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
       if mode == 3 and self._lfa_button_mode != 2 and not self.parallax_auto.paused:
-        self.parallax_auto = ParallaxAuto()
+        self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
+      self.parallax_curves = (self.parallax_extra_sections and mode == 3 and
+                              self.params.get_int("TurnSpeedControlMode") in (1, 2))
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.autoRoadSpeedLimitOffset = self.params.get_int("AutoRoadSpeedLimitOffset")
       self.autoNaviSpeedSafetyFactor = self.params.get_float("AutoNaviSpeedSafetyFactor") * 0.01

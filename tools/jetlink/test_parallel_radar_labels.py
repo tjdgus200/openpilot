@@ -291,6 +291,7 @@ def test_aux_offer_is_after_main_launch_before_only_main_fence(engine_runtime, g
   engine = rt.engine.TrtEngine.__new__(rt.engine.TrtEngine)
   engine.stream, engine.graph_exec, engine.outputs = 1, (7 if graph else None), {}
   engine.device_state = SimpleNamespace(before_run=lambda: None, reply=3) if short_reply else None
+  engine.state_taps = ()
   engine._enqueue = lambda: calls.append('main enqueue')
   assert engine.run(after_enqueue=lambda: calls.append('wide offer')) == {}
   assert calls == ['main graph' if graph else 'main enqueue', 'wide offer',
@@ -308,8 +309,8 @@ def test_validated_session_frame_is_identical_for_both_camera_encodings(compress
   flags = P.WIDE_LABELS_FLAG | (block_codec.FLAG if compressed else 0)
   if lane:
     flags |= P.LANE_RIGHT_FLAG
-  spec = SimpleNamespace(stateful=True, warped_nbytes=image.nbytes, warped_shape=image.shape,
-                         packed_nbytes=4, packed_nelem=1, output_slices={})
+  spec = SimpleNamespace(sha256='0' * 64, stateful=True, warped_nbytes=image.nbytes, warped_shape=image.shape,
+                         packed_nbytes=4, wire_packed_nbytes=4, packed_nelem=1, output_slices={})
   def run_with_labels(engine, warped, frame, got_flags, msg):
     frames.append((frame, got_flags, bytes(warped[1])))
     return {'outputs': np.zeros(1, dtype=np.float32)}
@@ -325,7 +326,7 @@ def test_validated_session_frame_is_identical_for_both_camera_encodings(compress
     offers.append((frame, stamp, bytes(warp[0])))
 
   session = SimpleNamespace(t=SimpleNamespace(protocol_version=2), frames=0, hud_inference_timing=False,
-                            _resolve_context=lambda spec, flags, ctx: (flags, ctx), run_with_labels=run_with_labels,
+                            _policy=None, _resolve_context=lambda spec, flags, ctx: (flags, ctx), run_with_labels=run_with_labels,
                             _send=sent, lane_review_result=lambda: (2, 2, 1, .875), lane_review_offer=offer)
   queues = SimpleNamespace(step_into=lambda *args: None, feedback=lambda _: None)
   loaded = SimpleNamespace(spec=spec, queues=queues, host_inputs={}, engine=SimpleNamespace(last_gpu_us=0))
