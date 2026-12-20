@@ -65,3 +65,9 @@ class AlertManager:
         ae = v
 
     self.current_alert = ae.alert if ae.alert is not None else EmptyAlert
+
+
+  def top_alert_without(self, frame: int, excluded_type: str) -> Alert:
+    entry = max((v for name, v in self.alerts.items() if name != excluded_type and v.alert is not None and v.active(frame)),
+                key=lambda v: (v.alert.priority, v.start_frame), default=None)
+    return entry.alert if entry is not None else EmptyAlert

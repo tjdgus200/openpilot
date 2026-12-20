@@ -1,3 +1,5 @@
+> Upstream history from ajouatom/openpilot, pinned at 4a555c75b81c4ba80bfbf2260007a6baa645fcac. Owner approvals, private-drive evidence, CI counts and releases below belong to that upstream history, not PV5 authorization or validation. PV5 integration differences and deferred package delivery are recorded in pv5_wip_sync_20261102.md.
+
 # Indicator reconstruction ? 2026-11-01
 
 The owner approved separate model-desire and model-path indication, a 10% target-line admission threshold, recent-intent manual indication, low-speed 250m indication, and distance-anchored TBT turn holding. Opposite steering means a deliberate driver abort with measured reverse heading, not merely crossing steering angle zero.

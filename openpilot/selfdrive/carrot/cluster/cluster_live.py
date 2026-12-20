@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cluster_config import BLUE, DEFAULT_LANE_WIDTH_M, SHOW_PLOT_MODE_PARAM
+from cluster_scene import apply_traffic_projection
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -19,10 +20,12 @@ from cluster_models import (
     NaviDebugInfo,
     NaviGuidanceImage,
     NaviTrafficLightInfo,
+    VehicleNaviTurn,
 )
-from cluster_navi import fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
+from cluster_navi import MAX_ROAD_LIMIT_KPH, fresh_carrot_navi, parse_carrot_navi, resolve_navi_speed_limit
 from cluster_navi_source import NaviIpcMediaSource
-from cluster_route_replay import RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
+from cluster_radar_roles import CAR_AGE_NS, CONTROL_AGE_NS, CUT_IN_AGE_NS, MODEL_AGE_NS, PLAN_AGE_NS, RADAR_AGE_NS
+from cluster_route_replay import RADAR_POINT_STALE_S, RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
 from cluster_utils import clamp
 
 
@@ -38,20 +41,35 @@ def find_openpilot_root(start: Path) -> Path | None:
 
 OPENPILOT_ROOT = find_openpilot_root(Path(__file__).resolve().parent)
 if OPENPILOT_ROOT is not None:
-    sys.path.insert(0, str(OPENPILOT_ROOT))
+    # The packaged layout needs the parent of openpilot on sys.path. Adding
+    # openpilot itself aliases its tools/ as top-level tools and hides the
+    # repository's standalone Jetson updater package in a full checkout.
+    package_root = OPENPILOT_ROOT.parent if (OPENPILOT_ROOT / "__init__.py").is_file() else OPENPILOT_ROOT
+    sys.path.insert(0, str(package_root))
 
+from openpilot.common.hud_driving_feedback import (
+    angle_steering_demand, driving_notice_events, lead_brake_sample, lane_line_probabilities, pv5_steering_warning,
+)
+from openpilot.common.hud_lane_change_complete import is_lane_change_complete_alert, lane_change_complete_fresh
+from openpilot.common.pv5_charge_display import charge_source_now_ns
+from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
+from openpilot.common.pv5_hud_lane_traffic import HudLaneTrafficCache
+from openpilot.common.pv5_nav_advisory import RoadEdgeEstimateStability, pv5_nav_advisory, pv5_position
 from openpilot.selfdrive.carrot.deceleration_source import (
+    deceleration_banner_text,
     deceleration_source_presentation,
     external_navigation_connected,
     format_vehicle_navi_junction,
     maneuver_presentation,
 )
-VEHICLE_NAVI_CURVE_SPEED_MAX_KPH = 250.0
+
+VEHICLE_NAV_TURN_AGE_NS = 2_000_000_000
+VEHICLE_NAV_TURN_ICONS = {"left": 12, "sharp left": 12, "slight left": 12, "right": 13,
+                          "sharp right": 13, "slight right": 13, "straight": 11, "uturn": 14}
 
 LIVE_NAV_ROUTE_MAX_POINTS = 4096
 LIVE_NAVI_IMAGE_BASE64_MAX_CHARS = 2 * 1024 * 1024
 LIVE_NAVI_IMAGE_MAX_DIMENSION = 2048
-ACCELERATION_DUE_TO_GRAVITY = 9.80665
 DEFAULT_MAX_LATERAL_ACCEL = 3.0
 SELFDRIVE_STATE_TIMEOUT_SECONDS = 5.0
 SELFDRIVE_UNRESPONSIVE_TIMEOUT_SECONDS = 10.0
@@ -110,6 +128,7 @@ LIVE_SERVICES_BASE = (
     "carrotMan",
     "carrotNavi",
     "wideRoadCameraState",
+    "driverMonitoringState",
 )
 LIVE_CAN_SERVICES = ("can", "sendcan")
 NAVI_TRAFFIC_LIGHT_HOLD_SECONDS = 10.0
@@ -141,6 +160,7 @@ class OpenpilotLiveSource:
             self.log = None
         self.services = list(LIVE_SERVICES_BASE + (LIVE_CAN_SERVICES if include_can else ()))
         self.sm = messaging.SubMaster(self.services)
+        self._pv5_edge_stability = RoadEdgeEstimateStability()
         self.parser = live_route_parser()
         self.parser.trip_report_tracker.set_onroad(False)
         self.timeout_ms = max(0, int(timeout_ms))
@@ -173,7 +193,7 @@ class OpenpilotLiveSource:
         self._nav_route_model_path: tuple[ModelPathPoint, ...] = ()
         self._nav_route_anchor: tuple[float, float, float] | None = None
         self._carrot_navi = None
-        self._carrot_navi_generation = -1
+        self._carrot_navi_generation = (-1, False)
         self._carrot_navi_next_expiry_s = math.inf
         try:
             self._carrot_navi_media = NaviIpcMediaSource(messaging)
@@ -311,14 +331,39 @@ class OpenpilotLiveSource:
         onroad_state = self.onroad_state()
         if onroad_state is not None:
             self.parser.trip_report_tracker.set_onroad(onroad_state)
+        oem_codes = self._pv5_oem_markings()
         if self._service_alive("carState"):
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
+            local_now = time.monotonic_ns()
+            now = local_now / 1e9
+            hud_live_tracks_now_ns = local_now + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            source_now = hud_live_tracks_now_ns
+            source_now += getattr(self.sm, "hud_role_wait_ns", 0)
+            self.parser.hud_track_roles.references = getattr(self.sm, "hud_radar_refs", ())
+            can_offset = getattr(self.sm, "source_can_offset_ns", None)
+            if hasattr(self.sm, "generations"):
+                source_can_now = source_now + can_offset if can_offset is not None else 0
+            else:
+                source_can_now = charge_source_now_ns()
+            car_stamp = (self._service_source_stamp("carState")
+                         if onroad_state is True and self._service_is_fresh("carState", now, CAR_AGE_NS / 1e9) else 0)
+            hud_alive = {
+                service: self._service_is_fresh(service, now, age / 1e9)
+                for service, age in (("radarState", RADAR_AGE_NS), ("longitudinalPlan", PLAN_AGE_NS),
+                                     ("carControl", CONTROL_AGE_NS), ("liveTracks", CUT_IN_AGE_NS),
+                                     ("modelV2", MODEL_AGE_NS))
+            }
+            hud_alive["displayLiveTracks"] = self._service_is_fresh("liveTracks", now, RADAR_POINT_STALE_S)
+            frame = self.parser._frame_from_car_state(
+                self.sm["carState"], event_t, use_legacy_lane_codes=oem_codes is None,
+                hud_now_ns=source_now, hud_car_stamp=car_stamp, hud_can_now_ns=source_can_now, hud_alive=hud_alive,
+                hud_live_tracks_now_ns=hud_live_tracks_now_ns,
+            )
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
-            state = frame_to_state(frame)
+            state = frame_to_state(frame, oem_codes=oem_codes)
             self._profile_add("source.live.frame_to_state", profile_stage)
 
             self.last_state = self._with_live_hud_state(self._with_debug_state(state))
@@ -326,11 +371,24 @@ class OpenpilotLiveSource:
             return self.last_state
 
         profile_stage = self._profile_start()
-        state = self._standby_state
+        state = self._standby_state if oem_codes is None else replace(self._standby_state, lanes=())
         self._profile_add("source.live.standby_state", profile_stage)
 
         self.last_state = self._with_live_hud_state(self._with_debug_state(state))
         return self.last_state
+
+    def _pv5_oem_markings(self) -> tuple[int, int] | tuple[()] | None:
+        cp = self._service_data("carParams")
+        if safe_get(cp, "carFingerprint") != "KIA_PV5" or safe_get(cp, "notCar", True):
+            return None
+        now_ns = time.monotonic_ns()
+        now = now_ns / 1e9
+        if not self._service_is_fresh("modelV2", now, .25):
+            return ()
+        if not self._service_valid("carParams") or not self._service_is_fresh("carState", now, .25):
+            return (-1, -1)
+        source_now_ns = now_ns + getattr(self.sm, "source_monotonic_offset_ns", 0)
+        return pv5_oem_lane_codes(self.sm["carState"], source_now_ns)
 
     def _with_live_hud_state(self, state: ClusterUiState) -> ClusterUiState:
         now = time.monotonic()
@@ -370,6 +428,15 @@ class OpenpilotLiveSource:
         car_output = self._service_data("carOutput")
         actuators_output = safe_get(car_output, "actuatorsOutput")
         controls_state = self._service_data("controlsState")
+        controls_received = self._service_receive_time("controlsState")
+        lane_center_fresh = (onroad and controls_received is not None
+                             and self._service_alive("controlsState") and self._service_valid("controlsState")
+                             and 0.0 <= time.monotonic() - controls_received <= 0.3)
+        lane_center_status = str(safe_get(controls_state, "pv5LaneCenterStatus", "off")) if lane_center_fresh else "off"
+        if lane_center_status == "waiting":
+            reason = str(safe_get(controls_state, "pv5LaneCenterWaitReason", "none"))
+            if reason != "none":
+                lane_center_status = reason
         lateral_state = safe_get(controls_state, "lateralControlState")
         try:
             lateral_kind = str(lateral_state.which()) if lateral_state is not None else ""
@@ -387,17 +454,11 @@ class OpenpilotLiveSource:
                 desired_curvature = safe_optional_float(controls_state, "desiredCurvature") or curvature
                 live_parameters = self._service_data("liveParameters")
                 roll = safe_optional_float(live_parameters, "roll") or 0.0
-                roll_weight = clamp((v_ego - 5.0) / 10.0, 0.0, 1.0)
-                desired_lateral_accel = desired_curvature * v_ego * v_ego
-                roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY * roll_weight
-                steering_output_normalized = clamp(
-                    (desired_lateral_accel - roll_compensation) / self._max_lateral_accel,
-                    -1.0,
-                    1.0,
-                )
+                steering_output_normalized = angle_steering_demand(v_ego, desired_curvature, roll, self._max_lateral_accel)
             else:
                 steering_output_normalized = 0.0
-            steering_output = steering_output_normalized * 100.0
+            if steering_output_normalized is not None:
+                steering_output = steering_output_normalized * 100.0
             steering_output_kind = "angle"
         elif lateral_kind in ("torqueState", "pidState"):
             actuator_torque = safe_optional_float(actuators_output, "torque")
@@ -448,19 +509,6 @@ class OpenpilotLiveSource:
             else None
         )
         vehicle_navi_available = bool(safe_get(carrot_man, "vehicleNaviAvailable", False))
-        raw_curve_speed = safe_optional_float(carrot_man, "vehicleNaviCurveCurrentSpeed")
-        if raw_curve_speed is None or raw_curve_speed <= 0.0 or raw_curve_speed >= VEHICLE_NAVI_CURVE_SPEED_MAX_KPH or external_nav_active:
-            vehicle_navi_curve_speed_kph = None
-        else:
-            vehicle_navi_curve_speed_kph = min(raw_curve_speed, VEHICLE_NAVI_CURVE_SPEED_MAX_KPH)
-        vehicle_navi_curve_is_ramp = bool(vehicle_navi_curve_speed_kph is not None and safe_get(carrot_man, "vehicleNaviCurveIsRamp", False))
-        vehicle_navi_junction_badge = ""
-        if not external_nav_active:
-            vehicle_navi_junction_badge = format_vehicle_navi_junction(
-                int(safe_get(carrot_man, "vehicleNaviJunctionType", 0) or 0),
-                int(safe_get(carrot_man, "vehicleNaviJunctionSide", 0) or 0),
-                float(safe_get(carrot_man, "vehicleNaviJunctionDistance", 0) or 0),
-            )
         if state.cruise_kph is not None and state.cruise_display_state != "off":
             # Keep this priority and the thresholds in sync with mici's SetSpeedOverride.
             longitudinal_plan = self._service_data("longitudinalPlan")
@@ -483,14 +531,154 @@ class OpenpilotLiveSource:
                             vehicle_navi_active=bool(vehicle_navi_available and not external_nav_active),
                         )
 
-        return replace(
+        now = time.monotonic()
+        posted_speed_limit_kph = None
+        camera_target_kph = None
+        if self._service_is_fresh("carrotMan", now, 1.0):
+            # Navigation timestamps travel on the comma's clock, including over Jetlink.
+            comma_now_ns = round(now * 1e9) + getattr(getattr(self, "sm", None), "source_monotonic_offset_ns", 0)
+            posted_stamp = safe_get(carrot_man, "postedSpeedLimitMonoTime", 0)
+            posted_limit = safe_get(carrot_man, "postedSpeedLimitKph", 0)
+            if (type(posted_limit) is int and 10 <= posted_limit <= MAX_ROAD_LIMIT_KPH
+                    and type(posted_stamp) is int and posted_stamp > 0 and 0 <= comma_now_ns - posted_stamp < 3_000_000_000):
+                posted_speed_limit_kph = posted_limit
+            if cruise_override_label in ("cam", "waze"):
+                target = safe_optional_float(carrot_man, "decelCameraTargetKph")
+                if target is not None and 0 < target < 200:
+                    camera_target_kph = target
+        left_lane_probability = right_lane_probability = None
+        deceleration_banner = None
+        steering_warning = 0
+        notices = ()
+        braking = None
+        curve_speed = None
+        lane_change_direction = None
+        pv5_hud_gear = None
+        pv5_cruise_target_kph = None
+        is_real_pv5 = False
+        nav_advisory = None
+        road_warning_fallback = None
+        trip_start_ns = None
+        trip_driving = False
+        if onroad:
+            cp = self._service_data("carParams")
+            if (self._service_valid("carParams") and safe_get(cp, "carFingerprint") == "KIA_PV5"
+                    and not safe_get(cp, "notCar", True)):
+                is_real_pv5 = True
+                if self._service_is_fresh("deviceState", now, 1.5):
+                    started = safe_get(device_state, "startedMonoTime")
+                    if type(started) is int and 0 < started < 2**64:
+                        trip_start_ns = started
+                if (self._service_is_fresh("carState", now, 0.3) and safe_get(car_state, "canValid", False)
+                        and not safe_get(car_state, "canTimeout", True)):
+                    # A section or school-zone profile alone does not identify a fixed camera.
+                    distance = safe_optional_float(car_state, "speedLimitDistance")
+                    limit = safe_optional_float(car_state, "speedLimit")
+                    if (distance is not None and distance > 0 and limit is not None and 0 < limit < 200
+                            and not safe_get(car_state, "vehicleNaviSectionActive", False)
+                            and not safe_get(car_state, "schoolZoneActive", False)):
+                        road_warning_fallback = (0, math.ceil(distance), round(limit))
+                    bump = safe_optional_float(car_state, "speedBumpDistance")
+                    if bump is not None and bump > 0 and (road_warning_fallback is None or bump < road_warning_fallback[1]):
+                        road_warning_fallback = (22, math.ceil(bump), None)
+                    gear = str(safe_get(car_state, "gearShifter", ""))
+                    trip_driving = gear in ("drive", "reverse", "neutral", "sport", "low", "brake", "eco", "manumatic")
+                    if gear == "reverse" and state.gear_text == "R":
+                        pv5_hud_gear = "R"
+                    elif gear == "park" and state.gear_text == "P" and safe_get(car_state, "standstill", False):
+                        speed = safe_optional_float(car_state, "vEgo")
+                        if speed is not None and abs(speed) * 3.6 <= 0.1:
+                            pv5_hud_gear = "P"
+                if not carrot_navi_connected and self._service_is_fresh("carrotMan", now, 1.0):
+                    code = safe_get(carrot_man, "xSpdType", -1)
+                    distance = safe_optional_float(carrot_man, "xSpdDist")
+                    if (safe_get(carrot_man, "activeCarrot", 0) > 1 and code in (0, 1, 7, 8, 22, 75, 76, 101)
+                            and distance is not None and distance > 0
+                            and (road_warning_fallback is None or distance < road_warning_fallback[1])):
+                        # Legacy xSpdLimit includes a configurable speed factor, so omit it from the sign.
+                        road_warning_fallback = (code, math.ceil(distance), None)
+                # The confirmed radarCutin alert arrives through selfdriveState.
+                # Retire continuously active risk/tracking/braking popups only.
+                notices = tuple(e for e in driving_notice_events(self.sm, now) if not e.startswith('cutin'))
+                braking = lead_brake_sample(self.sm, now)
+                if 'laneChange' in notices:
+                    lane_change_direction = str(self.sm['modelV2'].meta.laneChangeDirection)
+                if 'curve' in notices:
+                    curve_speed = safe_optional_float(carrot_man, "vTurnSpeed")
+            remote_warning = getattr(self.sm, "steering_warning", None)
+            steering_warning = pv5_steering_warning(self.sm, now) if remote_warning is None else remote_warning
+            if self._service_is_fresh("modelV2", now, 0.5):
+                model = self._service_data("modelV2")
+                left_lane_probability, right_lane_probability = lane_line_probabilities(model)
+            car_advisory_fresh = (self._service_is_fresh("carState", now, 0.3)
+                                  and safe_get(car_state, "canValid", False)
+                                  and not safe_get(car_state, "canTimeout", True))
+            model_advisory_fresh = self._service_is_fresh("modelV2", now, 0.25)
+            advisory_model = self._service_data("modelV2") if model_advisory_fresh else None
+            if hasattr(self.sm, "generations"):
+                can_offset = getattr(self.sm, "source_can_offset_ns", None)
+                can_now_ns = (round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+                              + getattr(self.sm, "hud_role_wait_ns", 0) + can_offset
+                              if type(can_offset) is int and can_offset >= 0 else 0)
+            else:
+                can_now_ns = charge_source_now_ns()
+            edge_stability = getattr(self, "_pv5_edge_stability", None)
+            if edge_stability is None:
+                self._pv5_edge_stability = edge_stability = RoadEdgeEstimateStability()
+            nav_advisory = pv5_nav_advisory(
+                car_state, advisory_model, can_now_ns, is_real_pv5=is_real_pv5,
+                car_fresh=car_advisory_fresh, model_fresh=model_advisory_fresh,
+                model_stamp_ns=self._service_source_stamp("modelV2"),
+                edge_stability=edge_stability,
+            )
+            pv5_target_visible = is_real_pv5 and state.cruise_display_state == "engaged" and state.cruise_kph is not None
+            banner_candidate = cruise_override_label is not None and cruise_override_label != "eco"
+            if ((pv5_target_visible or banner_candidate)
+                    and self._service_is_fresh("carState", now, 0.3)
+                    and self._service_is_fresh("carControl", now, 0.3)
+                    and self._service_is_fresh("longitudinalPlan", now, 0.5)
+                    and bool(safe_get(self._service_data("carControl"), "longActive", False))):
+                plan = self._service_data("longitudinalPlan")
+                plan_target = safe_optional_float(plan, "cruiseTarget")
+                # Cruise target zero is uninitialized. Stops use separate plan fields.
+                if pv5_target_visible and plan_target is not None and 0 < plan_target < state.cruise_kph - 0.5:
+                    pv5_cruise_target_kph = plan_target
+                if banner_candidate and self._service_is_fresh("carrotMan", now, 1.0):
+                    deceleration_banner = deceleration_banner_text(
+                        carrot_man, state.speed_kph, state.cruise_kph, plan_target, safe_optional_float(plan, "aTarget"),
+                    )
+
+
+        decorated = replace(
             state,
             onroad=onroad,
-            alert=self._live_cluster_alert(state.alert, onroad),
+            road_edges_fresh=state.road_edges_fresh and self._service_is_fresh("modelV2", now, .25),
+            trip_start_ns=trip_start_ns,
+            trip_driving=trip_driving,
+            pv5_hud_gear=pv5_hud_gear,
+            is_real_pv5=is_real_pv5,
+            pv5_stop_motion=self.sm.stop_motion(now)
+            if is_real_pv5 and callable(getattr(self.sm, 'stop_motion', None)) else None,
+            left_lane_probability=left_lane_probability,
+            right_lane_probability=right_lane_probability,
+            deceleration_banner=deceleration_banner,
+            steering_warning=steering_warning,
+            driving_notices=notices,
+            lead_brake_sample=braking,
+            driving_lane_change_direction=lane_change_direction,
+            curve_approach_speed_kph=curve_speed,
+            alert=self._live_cluster_alert(state.alert, onroad, is_real_pv5, steering_warning),
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
             vehicle_navi_available=vehicle_navi_available,
+            road_warning_fallback=road_warning_fallback,
+            vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
+            pv5_map_lane_count=nav_advisory.map_lane_count if nav_advisory is not None else None,
+            pv5_estimated_lane=nav_advisory.estimated_lane if nav_advisory is not None else None,
+            pv5_tbt_turn_label=nav_advisory.turn_label if nav_advisory is not None else None,
+            pv5_tbt_distance_m=nav_advisory.turn_distance_m if nav_advisory is not None else None,
+            pv5_visual_edge_side=nav_advisory.road_edge_side if nav_advisory is not None else None,
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
             navi_live=navi_live,
@@ -498,6 +686,8 @@ class OpenpilotLiveSource:
             steering_output=steering_output,
             steering_output_normalized=steering_output_normalized,
             steering_output_kind=steering_output_kind,
+            pv5_lane_center_status=lane_center_status,
+            pv5_lane_center_fraction=(safe_optional_float(controls_state, "pv5LaneCenterFraction") or 0.0) if lane_center_fresh else 0.0,
             fuel_gauge=fuel_gauge,
             energy_gauge_label=energy_gauge_label,
             urea_gauge=urea_gauge,
@@ -505,13 +695,44 @@ class OpenpilotLiveSource:
             cruise_override_kph=cruise_override_kph,
             cruise_override_label=cruise_override_label,
             cruise_override_color_mode=cruise_override_color_mode,
-            vehicle_navi_curve_speed_kph=vehicle_navi_curve_speed_kph,
-            vehicle_navi_curve_is_ramp=vehicle_navi_curve_is_ramp,
-            vehicle_navi_junction_badge=vehicle_navi_junction_badge,
+            camera_target_kph=camera_target_kph,
+            pv5_cruise_target_kph=pv5_cruise_target_kph,
+            posted_speed_limit_kph=posted_speed_limit_kph,
         )
+        # The remote renderer consumes complete event snapshots here. Keep the
+        # projection in this display producer so comma and Jetson share the
+        # same VehicleBox/neutral-point decision, and clear raw front points
+        # whenever the model/radar source is invalid or expired.
+        if not is_real_pv5:
+            return decorated
+        source_now_ns = round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+        car_fresh = (self._service_is_fresh("carState", now, .5) and safe_get(car_state, "canValid", False)
+                     and not safe_get(car_state, "canTimeout", True) and str(safe_get(car_state, "gearShifter", "")) != "reverse")
+        model_fresh = self._service_is_fresh("modelV2", now, .25)
+        tracks_fresh = self._service_is_fresh("liveTracks", now, .2)
+        if not hasattr(self, "_traffic_cache"):
+            self._traffic_cache = HudLaneTrafficCache()
+        projection = self._traffic_cache.project(
+            self._service_data("modelV2"),
+            self._service_data("liveTracks"),
+            now_ns=source_now_ns,
+            model_event_ns=self._service_source_stamp("modelV2"),
+            tracks_event_ns=self._service_source_stamp("liveTracks"),
+            model_valid=model_fresh,
+            tracks_valid=car_fresh and tracks_fresh,
+            suppress_outside_road=True,
+        )
+        return apply_traffic_projection(decorated, projection)
 
-    def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool) -> ClusterAlert | None:
+    def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool,
+                            is_real_pv5: bool = False, steering_warning: int = 0) -> ClusterAlert | None:
         now = time.monotonic()
+        if is_lane_change_complete_alert(current_alert):
+            source_now_ns = round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+            if (not onroad or not is_real_pv5 or steering_warning
+                    or not self._service_is_fresh("selfdriveState", now, .5)
+                    or not lane_change_complete_fresh(self._service_data("selfdriveState"), source_now_ns, self.sm)):
+                current_alert = None
         was_onroad = bool(getattr(self, "_alert_onroad", False))
         if not onroad:
             self._alert_onroad = False
@@ -564,6 +785,28 @@ class OpenpilotLiveSource:
                     status=0,
                     alert_type="clusterSelfdriveReboot",
                 )
+        if current_alert is not None and current_alert.size > 0:
+            return current_alert
+        model_received = self._service_receive_time("modelV2")
+        if (model_received is None or not 0 <= now - model_received <= 0.5
+                or not self._service_alive("modelV2") or not self._service_valid("modelV2")):
+            return current_alert
+        meta = safe_get(self._service_data("modelV2"), "meta")
+        if str(safe_get(meta, "laneChangeState")) != "preLaneChange":
+            return current_alert
+        direction = {"left": "왼쪽", "right": "오른쪽"}.get(str(safe_get(meta, "laneChangeDirection")))
+        reason = {
+            "blindspot": "사각지대 차량",
+            "blindspotHold": "사각지대가 비었는지 재확인 중",
+            "adjacentVehicle": "옆 차선 차량",
+            "navigationUnavailable": "경로 안내 데이터 수신 확인 중",
+            "laneSensorsUnavailable": "사각지대·전방 레이더 수신 확인 중",
+            "adjacentLaneUnavailable": "옆 차선 확인 안 됨",
+            "laneBoundary": "차선 경계 조건 미충족",
+        }.get(str(safe_get(meta, "laneChangeWaitReason")))
+        if direction and reason:
+            return ClusterAlert(text1=f"{direction} 차선 변경 대기", text2=reason,
+                                size=3, status=0, alert_type="clusterLaneChangeWait")
         return current_alert
 
     def onroad_state(self) -> bool | None:
@@ -633,10 +876,13 @@ class OpenpilotLiveSource:
 
     def _apply_service_update(self, service: str, event_t: float) -> None:
         data = self.sm[service]
+        hud_stamp = self._service_source_stamp(service) if self._service_valid(service) else 0
+        if service in ("radarState", "longitudinalPlan", "carControl", "liveTracks"):
+            self.parser.hud_track_roles.observe(service, data, hud_stamp)
         if service == "drivingModelData":
             self.parser._update_driving_model(data)
         elif service == "modelV2":
-            self.parser._update_model_v2(data, event_t)
+            self.parser._update_model_v2(data, event_t, hud_stamp=hud_stamp)
         elif service == "lateralPlan":
             self.parser._update_lateral_plan(data)
         elif service in ("navInstruction", "navInstructionCarrot"):
@@ -668,7 +914,7 @@ class OpenpilotLiveSource:
         elif service == "radarState":
             self.parser._update_radar_state(data, event_t)
         elif service == "liveTracks":
-            self.parser._update_live_tracks(data, event_t)
+            self.parser._update_live_tracks(data, event_t, valid=bool(hud_stamp), source_t=hud_stamp / 1e9)
         elif service in ("can", "sendcan"):
             self.parser._update_can_detections(data, event_t, service)
 
@@ -677,17 +923,24 @@ class OpenpilotLiveSource:
             generation = int(data.generation)
         except Exception:
             generation = -1
-        if generation == self._carrot_navi_generation:
+        cache_key = generation, getattr(self.sm, "carrot_navi_local_clock", False)
+        if cache_key == self._carrot_navi_generation:
             return
         now = time.monotonic()
-        self._carrot_navi_generation = generation
+        self._carrot_navi_generation = cache_key
         self._carrot_navi = parse_carrot_navi(data, now, self._carrot_navi)
         self._carrot_navi, self._carrot_navi_next_expiry_s = fresh_carrot_navi(self._carrot_navi, now)
 
     def _current_carrot_navi(self, now: float):
         if now >= self._carrot_navi_next_expiry_s:
             self._carrot_navi, self._carrot_navi_next_expiry_s = fresh_carrot_navi(self._carrot_navi, now)
-        return self._carrot_navi
+        navi = self._carrot_navi
+        if navi is not None and navi.traffic_light is not None and not (
+            self._service_alive("carrotNavi") and self._service_valid("carrotNavi")
+            and safe_get(self._service_data("carrotNavi"), "connected", False)
+        ):
+            return replace(navi, traffic_light=None)
+        return navi
 
     def _with_debug_state(self, state: ClusterUiState) -> ClusterUiState:
         force_debug_ui = self._hud_debug_mode in (2, 3)
@@ -1059,6 +1312,35 @@ class OpenpilotLiveSource:
         except Exception:
             return None
 
+    def _vehicle_navi_turn(self, now: float) -> VehicleNaviTurn | None:
+        service = "navInstructionCarrot"
+        if not self._service_is_fresh(service, now, VEHICLE_NAV_TURN_AGE_NS / 1e9):
+            return None
+        if not self._service_alive("navRoute") or not self._service_valid("navRoute"):
+            return None
+        instruction = self._service_data(service)
+        route = self._service_data("navRoute")
+        route_id = safe_get(instruction, "pv5VehicleRouteId", 0)
+        if not (route_id and safe_get(route, "pv5VehicleGuidance", False)
+                and route_id == safe_get(route, "carrotRouteId", 0)):
+            return None
+
+        # The publisher puts the CAN sample time in the comma's monotonic domain.
+        comma_now_ns = (round(now * 1e9) + getattr(self.sm, "source_monotonic_offset_ns", 0)
+                        + getattr(self.sm, "hud_role_wait_ns", 0))
+        stamp = safe_get(instruction, "pv5VehicleMonoTime", 0)
+        if not (stamp > 0 and 0 <= comma_now_ns - stamp < VEHICLE_NAV_TURN_AGE_NS):
+            return None
+        distance = safe_optional_float(instruction, "maneuverDistance")
+        text = str(safe_get(instruction, "maneuverPrimaryText", "")).strip()[:96]
+        if distance is None or distance < 0 or not text:
+            return None
+        modifier = safe_get(instruction, "maneuverModifier", "")
+        turn_type = safe_get(instruction, "maneuverType", "")
+        icon = (0 if turn_type in ("", "invalid", "arrive", "notification")
+                else VEHICLE_NAV_TURN_ICONS.get(modifier, 0))
+        return VehicleNaviTurn(distance, icon, text)
+
     def _update_nav_route(self, data: Any) -> None:
         coords = safe_get(data, "coordinates")
         if not coords:
@@ -1138,6 +1420,10 @@ class OpenpilotLiveSource:
 
     def _nav_route_anchor_from_carrot_man(self) -> tuple[float, float, float] | None:
         carrot_man = self._service_data("carrotMan")
+        now = time.monotonic()
+        handled, anchor = pv5_position(carrot_man, now, self._service_is_fresh("carrotMan", now, .5))
+        if handled:
+            return anchor[:3] if anchor else None
         lat = self._finite_attr(carrot_man, "xPosLat", 0.0)
         lon = self._finite_attr(carrot_man, "xPosLon", 0.0)
         heading = self._finite_attr(carrot_man, "xPosAngle", 0.0)
@@ -1302,6 +1588,14 @@ class OpenpilotLiveSource:
         except Exception:
             return
 
+    def _service_source_stamp(self, service: str) -> int:
+        # Jetlink rebases logMonoTime every snapshot, but the embedded plan/radar
+        # references and generations stay in the publishing comma's clock.
+        generations = getattr(self.sm, "generations", None)
+        if generations is not None:
+            return generations.get(service, 0)
+        return getattr(self.sm, "logMonoTime", {}).get(service, 0)
+
     def _service_time(self, service: str) -> float:
         try:
             mono_time = self.sm.logMonoTime.get(service, 0)
@@ -1321,6 +1615,11 @@ class OpenpilotLiveSource:
             return bool(self.sm.alive.get(service, False))
         except AttributeError:
             return False
+
+    def _service_is_fresh(self, service: str, now: float, max_age: float) -> bool:
+        received = self._service_receive_time(service)
+        return (received is not None and 0 <= now - received <= max_age
+                and self._service_alive(service) and self._service_valid(service))
 
     def _service_updated(self, service: str) -> bool:
         try:

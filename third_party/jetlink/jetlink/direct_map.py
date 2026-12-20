@@ -1,5 +1,6 @@
 """Experimental compact-map scatter; no image conversion or wire-format change."""
 import numpy as np
+from jetlink import pv5_fast
 
 from jetlink.packed_codec import MAP_PIXELS, _layout
 
@@ -52,6 +53,7 @@ class DirectMap:
     for name, value, is_map in fields:
       target = self.dest[name]
       if is_map and target.dtype == np.float16:
-        np.take(U8_F16_BITS, value, out=target.reshape(-1).view(np.uint16), mode='clip')
+        if not pv5_fast.image(value, target):
+          np.take(U8_F16_BITS, value, out=target.reshape(-1).view(np.uint16), mode='clip')
       else:
         target[...] = value.reshape(target.shape)

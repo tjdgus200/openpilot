@@ -607,6 +607,9 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
     clocks: { fields: { wallTimeNanos: { kind: "uint64", offset: 3 } } },
     carParams: {
       fields: {
+        brand: { kind: "text", offset: 0 },
+        carFingerprint: { kind: "text", offset: 1 },
+        notCar: { kind: "bool", offset: 992 },
         wheelbase: { kind: "float32", offset: 5 },
         steerRatio: { kind: "float32", offset: 7 },
       },
@@ -629,6 +632,7 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
   const EVENT_SERVICE_BY_DISCRIMINANT = new Map([
     [0, "initData"],
     [1, "roadCameraState"],
+    [4, "can"],
     [5, "deviceState"],
     [6, "controlsState"],
     [12, "radarState"],
@@ -846,6 +850,7 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
         return message.view.getUint16(base + offset * 2, true);
       case "bool": {
         const byteOffset = Math.floor(offset / 8);
+        if (byteOffset >= structRef.dataWords * 8) return false;
         const bitIndex = offset % 8;
         return ((message.view.getUint8(base + byteOffset) >>> bitIndex) & 0x1) === 1;
       }
@@ -900,7 +905,7 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
     return out;
   }
 
-  function readStructList(message, structRef, slotIndex) {
+  function readStructList(message, structRef, slotIndex, minDataWords = 0) {
     const listRef = readListSlot(message, structRef, slotIndex);
     if (!listRef) return [];
     if (listRef.elementSizeCode !== 7) {
@@ -918,6 +923,11 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
     const pointerCount = hi >>> 16;
     const strideWords = dataWords + pointerCount;
     const firstElementWordOffset = listRef.wordOffset + 1;
+    if (dataWords < minDataWords) return [];
+    if (strideWords > 0 && (elementCount * strideWords > listRef.elementCount ||
+        firstElementWordOffset + listRef.elementCount > getSegment(message, listRef.segmentIndex).byteLength / 8)) {
+      throw new Error("Cap'n Proto composite list exceeds its declared bounds");
+    }
     const out = [];
     for (let i = 0; i < elementCount; i++) {
       out.push({
@@ -1010,6 +1020,38 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
     return decoded;
   }
 
+  function decodePv5LdwCan(message, eventRef, valid) {
+    let result = null;
+    for (const frame of readStructList(message, eventRef, 0, 1)) {
+      if (readScalar(message, frame, "uint32", 0) !== 0x1b5) continue;
+      const offset = structDataByteOffset(message, frame);
+      if (message.view.getUint8(offset + 6) !== 2) continue; // CanData.src; receive camera bus only.
+      result = { mask: 0, counter: null };
+      if (!valid) continue;
+      const payload = readListSlot(message, frame, 0);
+      if (payload?.elementSizeCode !== 2 || payload.elementCount !== 32) continue;
+      const segment = getSegment(message, payload.segmentIndex);
+      const payloadOffset = payload.wordOffset * 8;
+      if (payloadOffset < 0 || payloadOffset + 32 > segment.byteLength) continue;
+      const start = segment.byteOffset + payloadOffset;
+      const data = message.bytes.subarray(start, start + 32);
+      let crc = 0;
+      for (let i = 2; i < 34; i += 1) {
+        const byte = i < 32 ? data[i] : (i === 32 ? 0xb5 : 0x01);
+        crc ^= byte << 8;
+        for (let bit = 0; bit < 8; bit += 1) {
+          crc = ((crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0)) & 0xffff;
+        }
+      }
+      if ((crc ^ 0x9f5b) !== (data[0] | (data[1] << 8))) continue;
+      // A 1 is the observed warning code. Unrecognized 2/3 are unknown per side.
+      result.counter = data[2];
+      result.mask = Number(((data[3] >>> 3) & 3) === 1) |
+        (Number(((data[12] >>> 3) & 3) === 1) << 1);
+    }
+    return result;
+  }
+
   function decodeReplayEvent(data, expectedService = "", excludedService = "", includedServices = null) {
     const message = parseMessage(data);
     const eventRef = readStructPointer(message, 0, 0);
@@ -1025,6 +1067,13 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
     const logMonoTime = readScalar(message, eventRef, "uint64", 0);
     // Event.valid has a wire default of true, so the stored bit is inverted.
     const valid = !readScalar(message, eventRef, "bool", 80);
+    // This specialized decoder is opt-in. Route summaries and sensor workers
+    // must not materialize unrelated CAN data.
+    if (service === "can") {
+      if (!includedServices?.has("can")) return null;
+      const ldwMask = decodePv5LdwCan(message, eventRef, valid);
+      return ldwMask === null ? null : { service, logMonoTime, valid, decoded: ldwMask };
+    }
     const schema = REPLAY_SCHEMAS[service];
     let decoded;
     if (schema?.rootKind === "list<struct>") {

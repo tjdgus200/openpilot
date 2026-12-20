@@ -42,15 +42,15 @@ def test_relight_once_only_after_confirmed_sustained_lamp_loss():
   assert new != old and p.hold['time'] == 14.51 and p.started == 11.
   assert not p.relight(20., new, True, False, False)
   assert not p.relight(30., new, True, False, False)
-  assert update(p, t=11.+MAX_HOLD, automatic=('turn', 'left'))[1] is None
+  assert update(p, t=11.+MAX_HOLD, automatic=('turn', 'left')) is None
 
 
-@pytest.mark.parametrize('fault', ['unconfirmed', 'stale', 'opposite', 'manual', 'lane', 'cancel', 'driver', 'expiry'])
+@pytest.mark.parametrize('fault', ['unconfirmed', 'stale', 'opposite', 'lane', 'cancel', 'driver', 'expiry'])
 def test_relight_does_not_override_other_conditions(fault):
   p = owned_turn()
   ident = p.hold['id']
-  if fault in ('manual', 'lane'):
-    p.hold['source'] = 'bluetooth' if fault == 'manual' else 'lane'
+  if fault == 'lane':
+    p.hold['source'] = 'lane'
   elif fault == 'cancel':
     update(p, t=12., automatic=None)
   elif fault == 'driver':
@@ -110,14 +110,8 @@ def test_diagnostic_transitions_are_bounded_and_excluded_from_wire(monkeypatch):
   source = {'stamp':1., 'ok':True, 'events':[], 'activated':True, 'relights':1,
             'turn_phase':'approach', 'turn_position':True,
             'hold':{'id':'secret-id', 'time':1., 'source':'turn', 'direction':'left'}}
-  monkeypatch.setattr(protocol, 'Process', lambda *a:NS(latest=lambda:source, close=lambda:None, send=lambda _:True,
-                                                    process=NS(poll=lambda:None)))
-  owner = NS(held=False, name='USB CAN')
-  owner.acquire = lambda ready: setattr(owner, 'held', ready) or ready
-  owner.release = lambda: setattr(owner, 'held', False)
-  monkeypatch.setattr(protocol, 'Owner', lambda _: owner)
-  client = NS(last_state={'carrot_blinker':{'token':'secret', 'clock':100., 'state':'ready', 'accepted_id':'secret-id',
-                                         'available':True, 'idle':True, 'generation':'one'}},
+  monkeypatch.setattr(protocol, 'Process', lambda *a:NS(latest=lambda:source, close=lambda:None, send=lambda _:True))
+  client = NS(last_state={'carrot_blinker':{'token':'secret', 'clock':100., 'state':'ready', 'accepted_id':'secret-id'}},
               _next_seq=lambda:1, _expect=lambda *a:NS(payload=protocol.encode({'ready':True,'token':'secret','clock':100.})),
               t=NS(send_json=lambda *a:None, send=lambda *a:sent.append(a)))
   sender = protocol.Sender(client, {'carrot_host':'jetson', protocol.CAPABILITY:True})
@@ -134,7 +128,6 @@ def test_diagnostic_transitions_are_bounded_and_excluded_from_wire(monkeypatch):
     assert 'turn_phase' not in wire and 'turn_position' not in wire
   clock[0] = 1.6
   source['stamp'] = 1.6
-  client.last_state['carrot_blinker']['clock'] = 100.6
   client.last_state['carrot_blinker']['state'] = 'late_request'
   sender.send(client)
   assert records[-1][1]['peer_state'] == 'late_request'
@@ -172,7 +165,7 @@ def test_next_turn_cue_waits_for_physical_completion(sign, direction, next_direc
   def step(t, cue, d, angle, heading):
     auto = a.update(t, 1, True, cue, d, 'turn '+d, 'turn'+d.title(),
                     angle=angle*sign, heading=heading*-sign, speed=5, distance=20)
-    return update(p, t=t, automatic=auto)[1]
+    return update(p, t=t, automatic=auto)
   assert step(11, 11, direction, 0, 0)['direction'] == direction
   assert step(11.5, 11, direction, 60, .6)['direction'] == direction
   assert step(12, 12, next_direction, 50, .8)['direction'] == direction

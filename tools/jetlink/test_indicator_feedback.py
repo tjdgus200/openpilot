@@ -107,16 +107,14 @@ def test_early_prediction_does_not_trigger_far_from_boundary_even_at_high_rate()
     update(d,now,cs,md,enabled=True,valid=True,busy=False)
     assert not d.request_direction
 
-@pytest.mark.parametrize('stopped_noise',[False,True])
 @pytest.mark.parametrize('driver_override',[False,True])
 @pytest.mark.parametrize('complete_ack',[False,True])
-def test_actual_source_model_roundtrip_survives_echo_and_waits_for_ack(monkeypatch,driver_override,complete_ack,stopped_noise):
+def test_actual_source_model_roundtrip_survives_echo_and_waits_for_ack(monkeypatch,driver_override,complete_ack):
   import sys,json,types
   from contextlib import nullcontext
   import blink_source as source
   from test_blinker import Vehicle
-  from openpilot.selfdrive.carrot.bluetooth import model
-  from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
+  from openpilot.common.physical_indicator import HOLD_PATH
   clock,sent,saved=[10.],[],{}
   sm=Vehicle();cs,md=scene();cs.leftBlinkerStalkCount=0;cs.rightBlinkerStalkCount=0
   sm['carState']=cs;sm['modelV2']=md
@@ -131,7 +129,6 @@ def test_actual_source_model_roundtrip_survives_echo_and_waits_for_ack(monkeypat
     cs.blinkerLever=1 if i in (6,8) else 0
     cs.rightBlinkerStalkCount=0 if i<6 else 1 if i<8 else 2
     cs.rightBlinker=6<=i<=8
-    if stopped_noise and i>=14:cs.vEgo=-.002;cs.standstill=True
     if driver_override and i>=18:cs.blinkerLever=2;cs.leftBlinkerStalkCount=1
     sm['selfdriveState'].atcTurnStartMonoTime=0;sm['selfdriveState'].atcTurnDirection='none'
     isolation.request_time=10.1
@@ -146,8 +143,7 @@ def test_actual_source_model_roundtrip_survives_echo_and_waits_for_ack(monkeypat
   fake_params.Params=lambda:N(get=lambda _:b'cp',get_int=lambda k:1 if k=='AutoBlinkerControl' else 0,
     get_bool=lambda k:k=='ManualLaneChangeIndicator')
   fake_cereal=types.ModuleType('openpilot.cereal');fake_cereal.messaging=N(SubMaster=lambda _:sm)
-  fake_cereal.car=N(CarParams=N(from_bytes=lambda _:nullcontext(N(carFingerprint='PROTOCOL_MATCHED_CAR',
-      brand='hyundai', passive=False, openpilotLongitudinalControl=True, extFlags=1 << 19))))
+  fake_cereal.car=N(CarParams=N(from_bytes=lambda _:nullcontext(N(carFingerprint='HYUNDAI_IONIQ_5_PE'))))
   monkeypatch.setitem(sys.modules,'openpilot.common.params',fake_params);monkeypatch.setitem(sys.modules,'openpilot.cereal',fake_cereal)
   fed=[-1]
   def recv(_):
@@ -161,11 +157,11 @@ def test_actual_source_model_roundtrip_survives_echo_and_waits_for_ack(monkeypat
   monkeypatch.setattr(source.socket,'socket',lambda **kw:sock)
   monkeypatch.setattr(source.select,'select',lambda *a:([sock] if len(sent)>=22 or fed[0]!=len(sent) else [],[],[]))
   monkeypatch.setattr(source.time,'monotonic',lambda:clock[0]);monkeypatch.setattr(source.time,'sleep',lambda _:None)
-  monkeypatch.setattr(model,'read_json',lambda path,*a:saved.get(path,{}));monkeypatch.setattr(model,'config',dict)
+  monkeypatch.setattr(source,'read_json',lambda path,*a:saved.get(path,{}))
   def write(path,value):
     saved[path]=value
     if path==HOLD_PATH:held.append((len(sent)-1,value))
-  monkeypatch.setattr(model,'atomic_json',write)
+  monkeypatch.setattr(source,'atomic_json',write)
   source.main(0)
   assert all(sent[i]['hold'] for i in range(2,18))
   assert len({sent[i]['hold']['id'] for i in range(2,18)})==1

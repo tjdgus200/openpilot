@@ -19,6 +19,7 @@ Bring-up (scripts/setup_gadget.sh does all of this):
 from __future__ import annotations
 
 import _signal
+from jetlink import pv5_fast
 import errno
 import logging
 import os
@@ -203,6 +204,7 @@ class FfsTransport(StreamTransport):
     # padding, and the upload goes the other way. 256 KB is a 3x margin the
     # memory-tight comma can spare, and RxBuffer grows past it on demand.
     super().__init__(rx_size=256 << 10)
+    self._native_endpoint = pv5_fast._endpoint is not None
     self.mount = mount
     self.gadget = gadget
     self.bound_udc: str | None = None
@@ -223,6 +225,7 @@ class FfsTransport(StreamTransport):
     self._open_lock = threading.Lock()
     self._write_aborted = False
     self._reader: threading.Thread | None = None
+    self._close_threads: list[threading.Thread] = []
     self._write_guard = WriteWatchdog(self._abort_write)
 
   def _udc_state(self) -> str | None:
@@ -496,7 +499,9 @@ class FfsTransport(StreamTransport):
       if self.protocol_version != 2 or self.tx_align != request_chunks.P.GADGET_TX_ALIGN:
         raise LinkError('bounded native requests require protocol-2 gadget framing')
       self._lock_protocol_version()
-      packets = request_chunks.packets(msg_type, seq, parts, flags)
+      from jetlink.transport.request_writer import Writer
+      packets = request_chunks.packets(msg_type, seq, parts, flags, contiguous=type(writer) is Writer,
+                                       workspace=writer.workspace if type(writer) is Writer else None)
       budget = deadline - time.monotonic()
       if budget <= 0:
         raise LinkTimeout('bounded request preparation deadline exceeded')
@@ -530,7 +535,9 @@ class FfsTransport(StreamTransport):
         raise LinkError('gadget write watchdog already expired or closed')
       while True:
         try:
-          n = os.writev(self.ep_in, bufs)
+          n = pv5_fast.endpoint(self.ep_in, bufs, True) if getattr(self, '_native_endpoint', False) else None
+          if n is None:
+            n = os.writev(self.ep_in, bufs)
           self._had_host = True
           return n
         except OSError as e:
@@ -588,7 +595,8 @@ class FfsTransport(StreamTransport):
       self._finish_reads()
 
   def _read_packet(self, buf) -> int:
-    return os.readv(self.ep_out, [buf])
+    n = pv5_fast.endpoint(self.ep_out, [buf], False) if getattr(self, '_native_endpoint', False) else None
+    return os.readv(self.ep_out, [buf]) if n is None else n
 
   def _finish_reads(self) -> None:
     pass
@@ -737,8 +745,8 @@ class FfsTransport(StreamTransport):
       # every descriptor write after it answered ESRCH. unbind() is
       # idempotent, so a late abort finds nothing left to let go of; the leak
       # was the worse half by far.
-      log.warning("jetlink: gadget watchdog teardown did not finish in %.0f s, "
-                  "closing the endpoints anyway", READER_JOIN_TIMEOUT)
+      log.warning("jetlink: gadget watchdog teardown did not finish in %.0f s, closing the endpoints anyway",
+                  READER_JOIN_TIMEOUT)
     # Unbinding disables the endpoints, which completes the reader's pending
     # request with ESHUTDOWN and lets the thread exit before its fd goes away.
     self.unbind()
@@ -775,7 +783,13 @@ class FfsTransport(StreamTransport):
       if fd is None or fd < 0:
         continue
       if name == 'ep_out' and reader is not None and reader.is_alive():
-        threading.Thread(target=_close_quietly, args=(fd,), daemon=True).start()
+        worker = threading.Thread(target=_close_quietly, args=(fd,), name='jetlink-ffs-close', daemon=True)
+        try:
+          worker.start()
+        except BaseException:
+          setattr(self, name, fd)  # Preserve ownership if no closer was started.
+          raise
+        self._close_threads.append(worker)
         continue
       _close_quietly(fd)
 

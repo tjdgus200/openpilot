@@ -2,6 +2,7 @@
 import threading
 
 from jetlink.transport.base import LinkError
+from jetlink import pv5_fast
 
 
 class BulkInput:
@@ -30,6 +31,11 @@ class BulkInput:
       return
     if (msg.msg_type != C.MESSAGE or msg.flags or len(msg.payload) < C.HEADER.size or
         (self.prefetch_seq is not None and msg.seq <= self.prefetch_seq)):
+      return
+    wire = pv5_fast.prefetch(msg.payload)
+    if wire is not None:
+      if wire >= 0:
+        self.prefetch_seq, self.prefetch_remaining = msg.seq, wire
       return
     kind, flags, total, offset, checksum = C.HEADER.unpack_from(msg.payload)
     body = len(msg.payload) - C.HEADER.size

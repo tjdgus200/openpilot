@@ -1,3 +1,8 @@
+> Imported ajouatom/carrot-wip history through 0bb1ab7db6a2e5fd115ea6603afc6d9dc4aa9ec1.
+> Remote approvals, drive/CI/publication results below are upstream attribution, not PV5 authorization or this run's validation.
+> PV5 retains the 30-degree wheel-return threshold and original receiver/driver cancellation.
+> Only the distance-setting portion is adopted; see pv5_wip_sync_20261104.md.
+
 # Morning indicator review and configurable ATC distance — 2026-11-03
 
 The owner requests morning TBT dropout diagnosis, manual steering-force/approach

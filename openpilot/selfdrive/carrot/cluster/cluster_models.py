@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from openpilot.common.hud_driving_feedback import LeadBrakeSample
+
+from cluster_battery import BatteryPanelData, ChargeHistory
 from cluster_config import DEFAULT_LANE_WIDTH_M, WHITE
 
 CruiseDisplayState = Literal["off", "paused", "engaged"]
@@ -49,6 +52,7 @@ class LaneMarking:
     width: int = 5
     model_points: tuple[ModelPathPoint, ...] = ()
     model_lateral_shift_m: float = 0.0
+    model_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +101,8 @@ class TripReportState:
     hard_accel_count: int = 0
     hard_brake_count: int = 0
     hard_corner_count: int = 0
+    soc_history: tuple[tuple[float, float | None], ...] = ()
+    soc_elapsed_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +134,13 @@ class NaviGuidanceInfo:
     near_direction: str = ""
     mid_direction: str = ""
     far_direction: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VehicleNaviTurn:
+    distance_m: float
+    turn_type: int
+    main_text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +314,10 @@ class DetectedVehicle:
     x_std_m: float | None = None
     y_std_m: float | None = None
     radar_track_id: int | None = None
+    front_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +336,17 @@ class RadarPoint:
     in_my_lane: int | None = None
     motion_consistent: bool | None = None
     promotion_held: bool = False
+    front_track_id: int | None = None
+    radar_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
+    # PV5-only, display-time lane relation from measured front radar plus a
+    # fresh model frame. None retains the established legacy classification.
+    lane_relation: str | None = None
+    # True only for an unmeasured frontRadar liveTracks point. This provenance
+    # lets PV5 projection mode clear it without touching SCC or corner returns.
+    unmeasured_front_radar: bool = False
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3
@@ -393,7 +421,6 @@ class ClusterUiState:
     surround_view_active: bool
     lanes: tuple[LaneMarking, ...]
     onroad: bool = False
-    car_fingerprint: str = ""
     active_lane_line: bool | None = None
     camera_view_mode: int = 0
     extra_left_lane_visible: bool = False
@@ -402,6 +429,7 @@ class ClusterUiState:
     right_road_edge_offset: float | None = None
     left_road_edge_points: tuple[ModelPathPoint, ...] = ()
     right_road_edge_points: tuple[ModelPathPoint, ...] = ()
+    road_edges_fresh: bool = True
     left_road_edge_lateral_shift_m: float = 0.0
     right_road_edge_lateral_shift_m: float = 0.0
     throttle: float = 0.0
@@ -418,8 +446,11 @@ class ClusterUiState:
     live_debug: LiveDebugInfo | None = None
     debug_plot: DebugPlotSnapshot | None = None
     trip_report: TripReportState | None = None
+    trip_start_ns: int | None = None
+    trip_driving: bool = False
     navi_debug: NaviDebugInfo | None = None
     navi_live: NaviLiveState | None = None
+    nav_drive_traffic: tuple[float, tuple[tuple[float, int], ...]] | None = None
     navi_dashboard: NaviDashboardState | None = None
     debug_ui_visible: bool = False
     center_clock_text: str | None = None
@@ -428,6 +459,8 @@ class ClusterUiState:
     planned_curvature_m_inv: float | None = None
     should_stop: bool = False
     model_confidence: str | None = None
+    left_lane_probability: float | None = None
+    right_lane_probability: float | None = None
     model_turn_speed_kph: float | None = None
     engaged_prob: float | None = None
     desire_state: tuple[float, ...] = ()
@@ -498,23 +531,57 @@ class ClusterUiState:
     external_compute_label: str = ''
     external_nav_active: bool = False
     vehicle_navi_available: bool = False
+    road_warning_fallback: tuple[int, int, int | None] | None = None  # OEM or legacy phone: SDI code, meters, kph
+    vehicle_navi_turn: VehicleNaviTurn | None = None
+    # Independent PV5 OEM display advisory. These values never feed control.
+    pv5_map_lane_count: int | None = None
+    pv5_estimated_lane: int | None = None
+    pv5_tbt_turn_label: str | None = None
+    pv5_tbt_distance_m: float | None = None
+    pv5_visual_edge_side: str | None = None
     steering_output: float | None = None
     steering_output_normalized: float | None = None
     steering_output_kind: Literal["angle", "torque"] | None = None
+    pv5_lane_center_status: str = "off"
+    pv5_lane_center_fraction: float = 0.0
+    pv5_hud_gear: Literal["P", "R"] | None = None
     fuel_gauge: float | None = None
     energy_gauge_label: Literal["fuel", "battery"] = "fuel"
     urea_gauge: float | None = None
     ev_mode_valid: bool = False
     ev_mode_active: bool = False
     cruise_override_kph: float | None = None
+    deceleration_banner: str | None = None
+    steering_warning: int = 0
+    driving_notices: tuple[str, ...] = ()
+    lead_brake_sample: LeadBrakeSample | None = None
+    driving_lane_change_direction: str | None = None
+    curve_approach_speed_kph: float | None = None
     cruise_override_label: str | None = None
     cruise_override_color_mode: int = 0
-    vehicle_navi_curve_speed_kph: float | None = None
-    vehicle_navi_curve_is_ramp: bool = False
-    vehicle_navi_junction_badge: str = ""
+    camera_target_kph: float | None = None
+    pv5_cruise_target_kph: float | None = None
+    posted_speed_limit_kph: int | None = None
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None
+    battery: BatteryPanelData | None = None
+    charging_history: ChargeHistory | None = None
+    hud_track_vehicles: tuple[DetectedVehicle, ...] | None = None
+    hud_model_leads: tuple[DetectedVehicle, ...] | None = None
+    is_real_pv5: bool = False
+    traffic_projection_active: bool = False
+    lead_braking: bool = False
+    lead_braking_distance_m: float | None = None
+    lead_braking_lateral_m: float | None = None
+    bsd_left: bool = False
+    bsd_right: bool = False
+    left_native_lane_kind: str = "unknown"
+    right_native_lane_kind: str = "unknown"
+    world_lane_markings: tuple[LaneMarking, ...] | None = None
+    world_lane_geometry_fresh: bool = True
+    # Present only while eligible. Each absent value means its source is unavailable.
+    pv5_stop_motion: tuple[int | None, int | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)

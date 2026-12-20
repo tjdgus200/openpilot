@@ -4,6 +4,8 @@ No installed services, vehicle CAN, TensorRT execution or device access.
 """
 import builtins
 import copy
+import hashlib
+from http.client import HTTPResponse
 import io
 import json
 from pathlib import Path
@@ -99,6 +101,261 @@ def test_keyless_upload_registration_activation_and_cached_reuse(installed, monk
   assert (installed.root / 'current/SOURCE_COMMIT').read_text() == 'b' * 40
   assert upload(installed).kinds == [usb.BEGIN]
   assert (installed.root / 'updater/release-signing-public.pem').read_bytes() == installed.official_key
+
+
+def test_legacy_protected_image_enrolls_before_usb_selection(env, monkeypatch):
+  monkeypatch.setattr(usb.os, 'sync', lambda: None)
+  factory_marker = env.root / 'boot-update-required'
+  factory_marker.unlink()
+  root = env.temporary / 'factory-app'
+  systemd = root / 'etc/systemd/system'
+  systemd.mkdir(parents=True)
+  (root / 'etc/carrot-jetlink-protected.json').write_text('{}')
+  (systemd / 'carrot-jetlink-update-apply.service').write_text(
+    'ExecStart=/opt/carrot-jetlink/venv/bin/python /opt/carrot-jetlink/updater/update_host.py activate\n')
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud'):
+    (systemd / (unit + '.service')).write_text('[Service]\nExecStart=/bin/true\n')
+  previous = (env.root / 'current').resolve()
+  key = env.root / 'updater/release-signing-public.pem'
+  key_bytes = key.read_bytes()
+  assert not usb.sha256_enabled(env.root)
+  assert not boot.enabled()
+  enroll.install_legacy_image(root, env.root)
+  assert boot.enabled() and usb.sha256_enabled(env.root)
+  assert key.read_bytes() == key_bytes
+  assert (env.root / 'current').resolve() == previous
+  assert not (root / 'opt/carrot-jetlink/boot-update-required').exists()
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud'):
+    dropin = (systemd / (unit + '.service.d/usb-bootstrap.conf')).read_text()
+    assert 'After=carrot-jetlink-update-apply.service' in dropin
+    assert 'wait_for_runtime()' in dropin
+  wire = Wire()
+  try:
+    wire.session.handle(NS(msg_type=p.Msg.HELLO_REQ, seq=1, payload=b'{}'))
+    hello = json.loads(wire.recv().payload)
+    assert hello[startup.CAPABILITY] is True
+    assert hello[usb.SHA256_CAPABILITY] and hello[usb.RESUME_CAPABILITY]
+    assert hello['loaded'] is None
+  finally:
+    wire.session.close()
+  env.value = prepare.prepare(env.package / 'host.tar.gz', env.package / 'model.onnx', 'test-usb',
+                              'https://example.invalid/host.tar.gz', 'https://example.invalid/model.onnx', env.temporary / 'public')
+  upload(env)
+  assert select_and_activate(env.value).done
+  assert (env.root / 'current/SOURCE_COMMIT').read_text() == 'b' * 40
+
+
+@pytest.mark.parametrize('reject_second', [False, True])
+def test_distinct_model_sources_switch_back_or_retain_prior_release(installed, monkeypatch, reject_second):
+  import hashlib
+  env = installed
+  upload(env)
+  assert select_and_activate(env.value).done
+  first_value, first_package = env.value, env.package
+  first_loaded = (env.root / 'cache/last-loaded.json').read_text()
+  second = env.temporary / 'second-model'
+  second.mkdir()
+  model = second / 'model.onnx'
+  model.write_bytes(b'second-distinct-model')
+  identity = {'sha256': hashlib.sha256(model.read_bytes()).hexdigest(), 'size': model.stat().st_size}
+  local = {'format': 1, 'delivery': 'local', 'profile': 'test-usb-second', 'model': identity}
+  archive(second / 'host.tar.gz', 'c' * 40, model.read_bytes(), local)
+  env.value = prepare.prepare(second / 'host.tar.gz', model, 'test-usb-second',
+      'https://example.invalid/second-host.tar.gz', 'https://example.invalid/second-model.onnx', second)
+  env.package = second
+  assert env.value['source_commit'] != first_value['source_commit']
+  assert env.value['model'] != first_value['model']
+  boot.BOOT_ID.write_text('boot-2')
+  assert not boot.runtime_ready()
+  upload(env)
+  probe = update.probe_release
+  if reject_second:
+    def reject(_):
+      (env.root / 'cache/last-loaded.json').write_text('rejected-second-model')
+      raise RuntimeError('Synthetic second-model inference failure')
+    monkeypatch.setattr(update, 'probe_release', reject)
+  gate = select_and_activate(env.value)
+  if reject_second:
+    assert not gate.done and gate.state == 'failed' and not boot.runtime_ready()
+    assert (env.root / 'current/SOURCE_COMMIT').read_text() == first_value['source_commit']
+    assert (env.root / 'cache/last-loaded.json').read_text() == first_loaded
+  else:
+    assert gate.done and boot.runtime_ready()
+    assert (env.root / 'current/SOURCE_COMMIT').read_text() == 'c' * 40
+  monkeypatch.setattr(update, 'probe_release', probe)
+  env.value, env.package = first_value, first_package
+  boot.BOOT_ID.write_text('boot-3')
+  assert upload(env).kinds == [usb.BEGIN]  # Reuse verified first-model assets.
+  assert select_and_activate(env.value).done
+  assert (env.root / 'current/SOURCE_COMMIT').read_text() == first_value['source_commit']
+  assert (env.root / 'updater/release-signing-public.pem').read_bytes() == env.official_key
+
+
+def test_prepare_both_assets_before_sending_any_file_bytes(installed, monkeypatch):
+  wire, prepared = Wire(), []
+  original = sender.asset
+  def prepare(item, cache, allowed, **kwargs):
+    assert usb.CHUNK not in wire.kinds, 'A network/hash wait must not split the USB files'
+    prepared.append(item['sha256'])
+    return original(item, cache, allowed, **kwargs)
+  monkeypatch.setattr(sender, 'asset', prepare)
+  try:
+    sender.upload(wire.client, installed.value, cache_assets(installed), lambda: True, lambda *a: None)
+    assert prepared == [installed.value[k]['sha256'] for k in usb.KINDS]
+    assert usb.registered(installed.root, installed.value)
+  finally:
+    wire.session.close()
+
+
+def test_cached_asset_hash_check_reports_progress_without_network(installed, monkeypatch):
+  cache = cache_assets(installed)
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **k: pytest.fail('cached asset used network'))
+  reports = []
+  item = installed.value['model']
+  assert sender.asset(item, cache, lambda: True, progress=lambda *args: reports.append(args)).is_file()
+  assert reports[0] == ('checking_files', 0)
+  assert reports[-1] == ('checking_files', item['size'])
+
+
+def test_download_reports_data_before_a_full_block(tmp_path, monkeypatch):
+  data = b'x' * 512
+  item = {'url': 'https://example.invalid/model', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+  reports = []
+  class Response(io.BytesIO):
+    url = item['url']
+
+    def read(self, _size):
+      pytest.fail('waiting for a full network block hides the first bytes')
+
+    def read1(self, size):
+      return super().read(min(size, 1 if self.tell() == 0 else size))
+
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **k: Response(data))
+  assert sender.asset(item, tmp_path, lambda: True, progress=lambda *a: reports.append(a)).read_bytes() == data
+  assert reports[:2] == [('connecting_download', 0), ('downloading', 1)]
+
+
+def test_http_timeouts_within_one_block_still_advance_resume(tmp_path, monkeypatch):
+  size, burst = 256 * 1024, 64 * 1024
+  data = b'x' * size
+  item = {'url': 'https://example.invalid/model', 'size': size, 'sha256': hashlib.sha256(data).hexdigest()}
+  offsets = []
+
+  class FragmentedSocket(io.RawIOBase):
+    def __init__(self, wire):
+      self.wire = io.BytesIO(wire)
+
+    def readable(self):
+      return True
+
+    def readinto(self, buffer):
+      received = self.wire.read(min(8192, len(buffer)))
+      if not received:
+        raise TimeoutError('Simulated socket inactivity')
+      buffer[:len(received)] = received
+      return len(received)
+
+  def fetch(request, **kw):
+    offset = 0 if isinstance(request, str) else int(request.get_header('Range').removeprefix('bytes=').rstrip('-'))
+    offsets.append(offset)
+    status = 206 if offset else 200
+    header = (f'HTTP/1.1 {status} OK\r\nContent-Length: {size - offset}\r\n'
+              f'Content-Range: bytes {offset}-{size - 1}/{size}\r\n\r\n').encode()
+    raw = io.BufferedReader(FragmentedSocket(header + data[offset:offset + burst]))
+    response = HTTPResponse(NS(makefile=lambda _: raw))
+    response.begin()
+    response.url = item['url']
+    return response
+
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', fetch)
+  for expected in (burst, 2 * burst, 3 * burst):
+    with pytest.raises(ConnectionError):
+      sender.asset(item, tmp_path, lambda: True)
+    assert (tmp_path / (item['sha256'] + '.part')).stat().st_size == expected
+  assert sender.asset(item, tmp_path, lambda: True).read_bytes() == data
+  assert offsets == [0, burst, 2 * burst, 3 * burst]
+
+
+@pytest.mark.parametrize('drop_usb', [False, True])
+def test_boot_retries_http_timeout_without_resetting_usb(installed, monkeypatch, drop_usb):
+  from contextlib import nullcontext
+  wire, states, connections = Wire(), [], []
+  connected = [True]
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: object()))
+  monkeypatch.setattr(startup, 'Permission', lambda *a, **kw: NS(allowed=lambda: True))
+  monkeypatch.setattr(startup, 'bulk_scheduling', nullcontext)
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: installed.value)
+  original = sender.upload
+  monkeypatch.setattr(sender, 'upload', lambda client, value, cache, allowed, progress, **kw:
+                      original(client, value, installed.temporary / 'retry-cache', allowed, progress, **kw))
+  def fetch(request, **kw):
+    url = request if isinstance(request, str) else request.full_url
+    connections.append(url)
+    if len(connections) == 1:
+      raise TimeoutError('No HTTP response')
+    name = next(name for kind, name in zip(usb.KINDS, usb.NAMES, strict=True) if installed.value[kind]['url'] == url)
+    response = io.BytesIO((installed.package / name).read_bytes())
+    response.url = url
+    return response
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', fetch)
+  def sleep(_):
+    assert not usb.registered(installed.root, installed.value)
+    if drop_usb:
+      connected[0] = False
+  peer = {'carrot_host': 'jetson', startup.CAPABILITY: True, usb.SHA256_CAPABILITY: True,
+          usb.RESUME_CAPABILITY: True}
+  try:
+    with pytest.raises(ConnectionError, match='disconnected' if drop_usb else 'reconnecting'):
+      startup.wait_for_boot_update(wire.client, peer, None, lambda: connected[0],
+                                  lambda *a, **kw: states.append(kw['host_update']['state']), sleep=sleep)
+    assert states[:3] == ['checking_usb', 'connecting_download', 'retrying_download']
+    assert wire.kinds.count(usb.BEGIN_RESUME) == (1 if drop_usb else 2)
+    assert len(connections) == (1 if drop_usb else 3)
+    assert usb.registered(installed.root, installed.value) is not drop_usb
+  finally:
+    wire.session.close()
+
+
+@pytest.mark.parametrize('recover', [True, False])
+@pytest.mark.parametrize('resumable', [True, False])
+def test_transfer_permission_gap_waits_without_rebuilding_usb(installed, monkeypatch, recover, resumable):
+  from contextlib import nullcontext
+  wire, permitted, connected, states = Wire(), [True], [True], []
+  interrupted = []
+  original_upload, original_exchange = sender.upload, sender.exchange
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: object()))
+  monkeypatch.setattr(startup, 'Permission', lambda *a, **kw: NS(allowed=lambda: permitted[0]))
+  monkeypatch.setattr(startup, 'bulk_scheduling', nullcontext)
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: installed.value)
+  monkeypatch.setattr(sender, 'upload', lambda client, value, cache, allowed, progress, **kw:
+                      original_upload(client, value, cache_assets(installed), allowed, progress, **kw))
+  def exchange(client, kind, *args, **kwargs):
+    reply = original_exchange(client, kind, *args, **kwargs)
+    if kind == usb.CHUNK and not interrupted:
+      permitted[0] = False
+      interrupted.append(list(wire.kinds))
+    return reply
+  monkeypatch.setattr(sender, 'exchange', exchange)
+  def resume(_):
+    assert wire.kinds == interrupted[0]  # No additional file write without permission.
+    assert not usb.registered(installed.root, installed.value)
+    assert wire.session.gate.selected is None
+    permitted[0], connected[0] = recover, recover
+  peer = {'carrot_host': 'jetson', startup.CAPABILITY: True, usb.SHA256_CAPABILITY: True, usb.RESUME_CAPABILITY: resumable,
+          'engine_state': 'none', 'loaded': None}
+  try:
+    with pytest.raises(ConnectionError, match='reconnecting' if recover else 'USB setup'):
+      startup.wait_for_boot_update(wire.client, peer, None, lambda: connected[0],
+                                  lambda *a, **kw: states.append(kw['host_update']['state']), sleep=resume)
+    assert 'waiting_park' in states
+    assert wire.kinds.count(usb.BEGIN_RESUME if resumable else usb.BEGIN) == (2 if recover else 1)
+    expected_chunks = 1 + int(recover) * (1 if resumable else 2)
+    assert wire.kinds.count(usb.CHUNK) == expected_chunks
+    assert (usb.FINISH in wire.kinds) is recover
+    assert usb.registered(installed.root, installed.value) is recover
+    assert (installed.root / 'current').resolve() == installed.previous
+  finally:
+    wire.session.close()
 
 
 def test_unsigned_usb_does_not_bypass_official_nas_signature(installed, monkeypatch):
@@ -200,7 +457,7 @@ def test_failed_transfer_or_probe_preserves_current(installed, monkeypatch, faul
       raise RuntimeError('synthetic probe failure')
     monkeypatch.setattr(update, 'probe_release', fail)
     gate = select_and_activate(value)
-    assert not gate.done and gate.state == 'failed'
+    assert not gate.done and gate.state == 'failed' and gate.telemetry()['failure_stage'] == 'installing'
     assert (installed.root / 'cache/last-loaded.json').read_text() == 'original-model'
   else:
     with pytest.raises(ValueError, match='checksum/length'):
@@ -268,7 +525,7 @@ def test_startup_checks_capability_and_offroad_before_usb_transfer(installed, mo
   with pytest.raises(ConnectionError, match='reconnecting'):
     startup.wait_for_boot_update(wire.client, peer, None, lambda: True,
                                 lambda *a, **k: reports.append(k['host_update']['state']), sleep=offroad)
-  assert reports[0] == 'waiting_offroad' and 'transferring' in reports
+  assert reports[0] == 'waiting_park' and 'transferring' in reports
   assert usb.registered(installed.root, installed.value)
   wire.session.close()
 
@@ -313,10 +570,11 @@ def test_matching_current_source_requires_read_only_registration_check(installed
   with pytest.raises(ConnectionError, match='reconnecting'):
     startup.wait_for_boot_update(wire.client, peer, None, lambda: True,
                                 lambda *a, **k: reports.append(k['host_update']['state']), sleep=offroad)
+  assert reports[0] == 'checking_usb'
   if registered:
-    assert wire.kinds == [usb.CHECK] and 'waiting_offroad' not in reports
+    assert wire.kinds == [usb.CHECK] and 'waiting_park' not in reports
   else:
-    assert wire.kinds[0] == usb.CHECK and 'waiting_offroad' in reports and usb.FINISH in wire.kinds
+    assert wire.kinds[0] == usb.CHECK and 'waiting_park' in reports and usb.FINISH in wire.kinds
   wire.session.close()
 
 
@@ -339,6 +597,68 @@ def test_download_failure_never_publishes_a_cache_entry(installed, monkeypatch, 
   with pytest.raises((ValueError, ConnectionError)):
     sender.asset(item, cache, allowed)
   assert not list(cache.iterdir())
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'short_body', 'permission'])
+def test_interrupted_download_resumes_only_missing_bytes(tmp_path, monkeypatch, failure):
+  data = b'12345678'
+  item = {'url': 'https://example.invalid/model', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+  partial = tmp_path / (item['sha256'] + '.part')
+  monkeypatch.setattr(sender, 'BLOCK', 4)
+
+  class InterruptedResponse(io.BytesIO):
+    url = item['url']
+
+    def read1(self, size):
+      if failure == 'timeout' and self.tell() == 4:
+        raise TimeoutError
+      return super().read(size)
+
+  initial_body = data if failure == 'permission' else data[:4]
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **k: InterruptedResponse(initial_body))
+  permitted_checks = iter([True, True, False])
+  allowed = (lambda: next(permitted_checks)) if failure == 'permission' else (lambda: True)
+  with pytest.raises((TimeoutError, ConnectionError)):
+    sender.asset(item, tmp_path, allowed)
+  assert partial.read_bytes() == data[:4]
+
+  def resume(request, **kwargs):
+    assert request.get_header('Range') == 'bytes=4-'
+    response = io.BytesIO(data[4:])
+    response.url = item['url']
+    response.status = 206
+    response.headers = {'Content-Range': 'bytes 4-7/8'}
+    return response
+
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', resume)
+  path = sender.asset(item, tmp_path, lambda: True)
+  assert path.read_bytes() == data
+  assert not partial.exists()
+
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **k: pytest.fail('HTTP cache miss'))
+  assert sender.asset(item, tmp_path, lambda: True) == path
+
+
+@pytest.mark.parametrize('reply', ['range_ignored', 'wrong_range', 'wrong_payload'])
+def test_resume_response_and_complete_asset_are_validated(tmp_path, monkeypatch, reply):
+  data = b'12345678'
+  item = {'url': 'https://example.invalid/model', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+  path = tmp_path / item['sha256']
+  partial = path.with_suffix('.part')
+  partial.write_bytes(data[:4])
+  response = io.BytesIO(data if reply == 'range_ignored' else b'bad!')
+  response.url = item['url']
+  response.status = 200 if reply == 'range_ignored' else 206
+  response.headers = {'Content-Range': 'bytes 3-6/8' if reply == 'wrong_range' else 'bytes 4-7/8'}
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', lambda *a, **k: response)
+
+  if reply == 'range_ignored':
+    assert sender.asset(item, tmp_path, lambda: True).read_bytes() == data
+  else:
+    with pytest.raises(ValueError, match='download (range|hash)'):
+      sender.asset(item, tmp_path, lambda: True)
+    assert not path.exists()
+  assert not partial.exists()
 
 
 @pytest.mark.parametrize('fault', ['sequence', 'kind', 'size', 'json'])
@@ -397,6 +717,128 @@ def test_disconnect_removes_partial_transfer_without_registering(installed):
   assert not (installed.root / 'updates/pending.json').exists()
 
 
+@pytest.mark.parametrize('drop', [usb.CHUNK, usb.FINISH])
+def test_negotiated_resume_uses_written_offsets_after_lost_ack(installed, monkeypatch, drop):
+  wire = Wire()
+  reply = wire.send_json
+  chunks = []
+  send = wire.send
+
+  def track(kind, seq, parts, **kwargs):
+    if kind == usb.CHUNK:
+      chunks.append(usb.HEADER.unpack_from(parts[0]))
+    send(kind, seq, parts, **kwargs)
+
+  def drop_ack(kind, seq, value):
+    # Simulate the link breaking while the Jetson writes an ACK, after
+    # accepting the request and before the sender sees the result.
+    if kind == usb.ACK and wire.kinds[-1] == drop:
+      raise TimeoutError('simulated ACK loss')
+    reply(kind, seq, value)
+
+  monkeypatch.setattr(wire, 'send', track)
+  monkeypatch.setattr(wire, 'send_json', drop_ack)
+  cache = cache_assets(installed)
+  with pytest.raises(TimeoutError, match='ACK loss'):
+    sender.upload(wire.client, installed.value, cache, lambda: True, lambda *a: None, resume=True)
+  if drop == usb.CHUNK:
+    assert chunks == [(0, 0)]
+    assert not usb.registered(installed.root, installed.value)
+  else:
+    assert usb.registered(installed.root, installed.value)
+  assert wire.session.gate.selected is None
+  assert (installed.root / 'current').resolve() == installed.previous
+
+  wire.session.close(reconnect=True)
+  wire.session.attach(wire)
+  monkeypatch.setattr(wire, 'send_json', reply)
+  monkeypatch.setattr(sender, 'asset', lambda item, *a, **k: cache / item['sha256']
+                      if item == installed.value['model'] else pytest.fail('already sent bundle was prepared again'))
+  states = []
+  sender.upload(wire.client, installed.value, cache, lambda: True,
+                lambda *s: states.append(s), resume=True)
+  assert chunks == [(0, 0), (1, 0)]
+  if drop == usb.CHUNK:
+    bundle, model = (installed.value[k]['size'] for k in usb.KINDS)
+    assert states[1] == ('transferring', bundle / (bundle + model))
+  else:
+    assert states == [('checking_usb', None)]
+  assert usb.registered(installed.root, installed.value)
+  assert (installed.root / 'current').resolve() == installed.previous
+  assert not (installed.root / 'updates/pending.json').exists()
+  wire.session.close()
+
+
+@pytest.mark.parametrize('resume,change_identity', [(False, False), (True, True)])
+def test_legacy_sender_and_different_package_do_not_reuse_partial(installed, resume, change_identity):
+  wire = Wire()
+  value = installed.value
+  begin = sender.exchange(wire.client, usb.BEGIN_RESUME, value, lambda: True)
+  assert begin == {'ok': True, 'complete': False, 'offsets': [0, 0]}
+  sender.exchange(wire.client, usb.CHUNK, usb.HEADER.pack(0, 0) + b'x', lambda: True, raw=True)
+  wire.session.close(reconnect=True)
+  wire.session.attach(wire)
+  if change_identity:
+    value = {**value, 'source_commit': 'c' * 40}
+  response = sender.exchange(wire.client, usb.BEGIN_RESUME if resume else usb.BEGIN, value, lambda: True)
+  assert response.get('offsets') == ([0, 0] if resume else None)
+  assert (wire.session.usb_receiver.directory / usb.NAMES[0]).stat().st_size == 0
+  wire.session.close()
+
+
+@pytest.mark.parametrize('offsets', [None, [], [0], [True, 0], [-1, 0], [0, 1 << 40]])
+def test_invalid_resume_offset_stops_before_cache_or_transfer(installed, monkeypatch, offsets):
+  calls = []
+  def reply(_, kind, *a, **kw):
+    calls.append(kind)
+    return {'complete': False, 'offsets': offsets}
+  monkeypatch.setattr(sender, 'exchange', reply)
+  monkeypatch.setattr(sender, 'asset', lambda *a, **k: pytest.fail('invalid offsets reached asset cache'))
+  with pytest.raises(ValueError, match='resume offsets'):
+    sender.upload(None, installed.value, None, lambda: True, lambda *a: None, resume=True)
+  assert calls == [usb.BEGIN_RESUME]
+
+
+def test_corrupted_resumed_prefix_never_registers_and_next_attempt_starts_clean(installed):
+  wire = Wire()
+  value, cache = installed.value, cache_assets(installed)
+  sender.exchange(wire.client, usb.BEGIN_RESUME, value, lambda: True)
+  sender.exchange(wire.client, usb.CHUNK, usb.HEADER.pack(0, 0) + b'?', lambda: True, raw=True)
+  wire.session.close(reconnect=True)
+  wire.session.attach(wire)
+  with pytest.raises(ValueError, match='rejected USB update'):
+    sender.upload(wire.client, value, cache, lambda: True, lambda *a: None, resume=True)
+  assert not usb.registered(installed.root, value)
+  assert wire.session.usb_receiver is None
+  response = sender.exchange(wire.client, usb.BEGIN_RESUME, value, lambda: True)
+  assert response['offsets'] == [0, 0]
+  wire.session.close()
+
+
+def test_resume_sends_only_the_missing_tail_of_model(installed, monkeypatch):
+  wire = Wire()
+  value, cache = installed.value, cache_assets(installed)
+  model = (installed.package / usb.NAMES[1]).read_bytes()
+  prefix = len(model) // 2
+  assert prefix > 0
+  sender.exchange(wire.client, usb.BEGIN_RESUME, value, lambda: True)
+  for index, data in enumerate(((installed.package / usb.NAMES[0]).read_bytes(), model[:prefix])):
+    sender.exchange(wire.client, usb.CHUNK, usb.HEADER.pack(index, 0) + data, lambda: True, raw=True)
+  wire.session.close(reconnect=True)
+  wire.session.attach(wire)
+  send = wire.send
+  sent = []
+  def capture(kind, seq, parts, **kw):
+    if kind == usb.CHUNK:
+      sent.append(parts[0])
+    send(kind, seq, parts, **kw)
+  monkeypatch.setattr(wire, 'send', capture)
+  sender.upload(wire.client, value, cache, lambda: True, lambda *a: None, resume=True)
+  assert sent == [usb.HEADER.pack(1, prefix) + model[prefix:]]
+  assert usb.registered(installed.root, value)
+  wire.session.close()
+
+
 def test_revoked_local_policy_prevents_completed_transfer_registration(installed):
   wire = Wire()
   sender.exchange(wire.client, usb.BEGIN, installed.value, lambda: True)
@@ -421,11 +863,14 @@ def test_onroad_transition_after_upload_does_not_request_activation(installed, m
     original(client, value, cache_assets(installed), allowed, progress)
     values.update(IsOffroad=False, IsOnroad=True)
   monkeypatch.setattr(sender, 'upload', transition)
-  wire = Wire()
+  wire, connected, reports = Wire(), [True], []
   peer = {'carrot_host': 'jetson', startup.CAPABILITY: True, usb.SHA256_CAPABILITY: True,
           'usb_source_commit': 'a' * 40}
-  with pytest.raises(ConnectionError, match='activation requires offroad'):
-    startup.wait_for_boot_update(wire.client, peer, None, lambda: True, lambda *a, **k: None)
+  with pytest.raises(ConnectionError, match='USB setup'):
+    startup.wait_for_boot_update(wire.client, peer, None, lambda: connected[0],
+                                lambda *a, **k: reports.append(k['host_update']['state']),
+                                sleep=lambda _: connected.__setitem__(0, False))
+  assert 'waiting_park' in reports
   assert usb.registered(installed.root, installed.value)
   assert wire.session.gate.selected is None
   assert not (installed.root / 'updates/pending.json').exists()

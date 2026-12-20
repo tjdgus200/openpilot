@@ -10,34 +10,41 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import car, log
 from openpilot.cereal.messaging import PubMaster, SubMaster
 from msgq.visionipc import VisionIpcClient, VisionStreamType, VisionBuf
-from opendbc.car.car_helpers import get_demo_car_params
+from opendbc.car.hyundai.lane_line_time import boot_time_ns
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld.egpu_events import log_event
+from openpilot.selfdrive.modeld.internal_daylight import InternalDaylight75, daylight75_crops
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
+from openpilot.common import pv5_parked_dashcam
 from openpilot.common.stopping_params import get_stopping_speed
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from openpilot.common.transformations.model import get_warp_matrix
+from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.lateral_mode import pv5_filter_delay, supports_pv5_smoothing
+from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_lane_change_sensors_valid, pv5_oem_bsd_valid
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
-from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
+from openpilot.selfdrive.carrot.xiaoge.jetson_lane import JetsonLaneObservation
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, WARP_INPUTS, POLICY_INPUTS
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.common.file_chunker import open_file_chunked
+from openpilot.selfdrive.carrot.cluster.cluster_config import (
+  CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SCREEN_MODE_YOLO, JETSON_YOLO_ENABLED_PARAM, normalize_cluster_screen_mode,
+)
 from openpilot.selfdrive.modeld.camera_sync import FrameMeta
 from openpilot.selfdrive.modeld.camera_gap import CameraGapTrace
 from openpilot.selfdrive.modeld.parallax import policy as parallax
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.navigation.map_client import MapInput
 from openpilot.selfdrive.modeld.signal_shadow import ShadowClient
-from openpilot.selfdrive.modeld.helpers import (get_tg_input_devices, load_oob, modeld_pkl_path,
-                                                refresh_usbgpu_device_cache, select_vision_streams, usbgpu_compiled_path,
-                                                usbgpu_pcie_not_ready, usbgpu_present, wait_for_usbgpu_present)
+from openpilot.selfdrive.modeld.helpers import (connect_vision_buffers, get_tg_input_devices, load_oob, lost_vision_buffers, modeld_pkl_path,
+                                                refresh_usbgpu_device_cache, usbgpu_compiled_path, usbgpu_pcie_not_ready,
+                                                usbgpu_present, wait_for_usbgpu_present, wait_for_vision_streams)
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld"
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -94,7 +101,8 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float,
+                          *, blendful=None) -> log.ModelDataV2.Action:
   plan = model_output['plan'][0]
   desired_accel, should_stop, _, desired_velocity_now = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
                                                    plan[:,Plan.ACCELERATION][:,0],
@@ -116,6 +124,8 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
     #should_stop = (v_ego < 0.3 and desired_accel < 0.1)
+  if blendful is not None:
+    desired_curvature += blendful(desired_curvature)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   desired_velocity_now = smooth_value(desired_velocity_now, prev_action.desiredVelocity, LONG_SMOOTH_SECONDS)
 
@@ -131,11 +141,14 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
 
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
+  check_output = False
 
-  def __init__(self, cam_w: int, cam_h: int, usbgpu: bool, pkl_path=None, *, enable_shadow=True):
+  def __init__(self, cam_w: int, cam_h: int, usbgpu: bool, pkl_path=None, *, enable_shadow=True, single_file=False):
     input_devices = get_tg_input_devices(PROCESS_NAME, usbgpu)
     self.WARP_DEV, self.QUEUE_DEV = input_devices['WARP_DEV'], input_devices['QUEUE_DEV']
-    jits = load_oob(open_file_chunked(pkl_path or modeld_pkl_path(usbgpu)))
+    pkl_path = pkl_path or modeld_pkl_path(usbgpu)
+    with (pkl_path.open('rb') if single_file else open_file_chunked(pkl_path)) as artifact:
+      jits = load_oob(artifact)
     metadata = jits['metadata']
     self.input_shapes = metadata['input_shapes']
     self.vision_input_names = [k for k in self.input_shapes if 'img' in k]
@@ -143,6 +156,7 @@ class ModelState:
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.usbgpu = usbgpu
+    self.internal_daylight = InternalDaylight75() if not usbgpu else None
 
     self.frame_skip = ModelConstants.MODEL_RUN_FREQ // ModelConstants.MODEL_CONTEXT_FREQ
     self.input_queues, self.npy = make_input_queues(self.input_shapes, self.frame_skip, device=self.QUEUE_DEV)
@@ -215,21 +229,45 @@ class ModelState:
     if prepare_only:
       return None
 
+    exponents = None
+    if self.internal_daylight is not None and self.internal_daylight.crops is not None:
+      exponents = self.internal_daylight.apply(warped)
+
     outs, = self.run_policy(
       **{k: self.input_queues[k] for k in POLICY_INPUTS if k in self.input_queues}, warped=warped
     )
     model_output = outs.numpy()[0]
     shadow_payload = self.signal_shadow.capture(model_output, self.npy) if self.signal_shadow is not None else None
-    if self.usbgpu and not np.all(np.isfinite(model_output)):
-      raise RuntimeError("eGPU model output is not finite")
+    if (self.usbgpu or self.check_output) and not np.all(np.isfinite(model_output)):
+      raise RuntimeError("eGPU model output is not finite" if self.usbgpu else "Vega 2 model output is not finite")
     outputs_dict = self.parser.parse_outputs(self.slice_outputs(model_output, self.output_slices))
     self.npy['prev_feat'][:] = model_output[self.output_slices['hidden_state']]
 
     if SEND_RAW_PRED:
       outputs_dict['raw_pred'] = model_output.copy()
+    if exponents is not None:
+      outputs_dict['_daylight75_exponents'] = exponents
     if shadow_payload is not None:
       outputs_dict['_signal_shadow'] = shadow_payload
     return outputs_dict
+
+
+class VegaModelState(ModelState):
+  check_output = True
+
+  def __init__(self, cam_w, cam_h, pkl_path):
+    from openpilot.selfdrive.modeld.pv5_internal_model import record_loaded
+    super().__init__(cam_w, cam_h, False, pkl_path, enable_shadow=False, single_file=True)
+    self.record_loaded = record_loaded
+
+  def run(self, bufs, transforms, inputs, prepare_only):
+    try:
+      return super().run(bufs, transforms, inputs, prepare_only)
+    except Exception:
+      # Let the manager restart the process with clean parser, action and model
+      # history. Missing model output still reaches the existing control gates.
+      self.record_loaded(False)
+      raise
 
 
 def main(demo=False):
@@ -257,6 +295,7 @@ def main(demo=False):
     params.put_bool("UsbGpuHardwareSeen", True)
   params.put_bool("UsbGpuCompiled", _compiled)
   params.put_bool("UsbGpuLoading", USBGPU)
+  params.put_bool("UsbGpuNavModel", False)
   params.put_bool("UsbGpuActive", False)
   if _present and (not _compiled or _startup_failed):
     queue_usbgpu_error_tmux(params, "USB present but eGPU model unavailable at startup")
@@ -264,28 +303,33 @@ def main(demo=False):
 
   config_realtime_process(7, 54)
 
-  # visionipc clients
-  while True:
-    available_streams = VisionIpcClient.available_streams("camerad", block=False)
-    vipc_client_main_stream, use_extra_client = select_vision_streams(
-      available_streams,
-      VisionStreamType.VISION_STREAM_ROAD,
-      VisionStreamType.VISION_STREAM_WIDE_ROAD,
-      use_wide_camera,
-    )
-    if vipc_client_main_stream is not None:
-      break
-    time.sleep(.1)
+  CP = None
+
+  def requires_dual():
+    nonlocal CP
+    if not use_wide_camera or demo or not pv5_parked_dashcam.supported(SIMULATION):
+      return False
+    waiting_for_identity = CP is None
+    if waiting_for_identity:
+      CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+    required = pv5_parked_dashcam.requires_dual_road_cameras(CP, use_wide_camera, SIMULATION)
+    if required and waiting_for_identity:
+      cloudlog.warning("PV5 wide camera enabled: waiting for both road camera streams and buffers")
+    return required
+
+  vipc_client_main_stream, use_extra_client = wait_for_vision_streams(
+    lambda: VisionIpcClient.available_streams("camerad", block=False),
+    VisionStreamType.VISION_STREAM_ROAD, VisionStreamType.VISION_STREAM_WIDE_ROAD, use_wide_camera, requires_dual,
+  )
 
   main_wide_camera = vipc_client_main_stream == VisionStreamType.VISION_STREAM_WIDE_ROAD
   vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
   cloudlog.warning(f"vision stream set up, use_wide_camera: {use_wide_camera}, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
 
-  while not vipc_client_main.connect(False):
-    time.sleep(0.1)
-  while use_extra_client and not vipc_client_extra.connect(False):
-    time.sleep(0.1)
+  connect_vision_buffers(vipc_client_main, requires_dual)
+  if use_extra_client:
+    connect_vision_buffers(vipc_client_extra, requires_dual)
 
   cloudlog.warning(f"connected main cam with buffer size: {vipc_client_main.buffer_len} ({vipc_client_main.width} x {vipc_client_main.height})")
   if use_extra_client:
@@ -338,6 +382,7 @@ def main(demo=False):
     if model is None:
       params.put_bool("UsbGpuStartupFailed", True)
     usbgpu_model_loaded = model is not None
+    params.put_bool("UsbGpuNavModel", 'nav_map' in getattr(model, 'views', {}))
     params.put_bool("UsbGpuActive", usbgpu_model_loaded)
 
   # Keep the internal-GPU model ready so a USB disconnect or runtime error does
@@ -346,10 +391,39 @@ def main(demo=False):
   # A standby model must not spawn a separate experimental ONNX observer that
   # receives no live samples. Keep standby inference/warmup and fallback intact;
   # optional comparison remains available when internal inference starts active.
-  from openpilot.selfdrive.modeld.internal_model import load as load_internal
-  small_model = load_internal(vipc_client_main.width, vipc_client_main.height, ModelState,
-                              enable_shadow=not usbgpu_model_loaded) if model is None or USBGPU else None
-  if usbgpu_model_loaded:
+  internal_warmed = False
+  from openpilot.common import big_model_catalog as catalog
+  small_model = None
+  if catalog.internal_id() == "cd210" and not demo and not SIMULATION and os.path.isfile('/AGNOS'):
+    from openpilot.selfdrive.modeld import pv5_internal_model as internal_model
+    if (candidate := internal_model.prepared_path()) is not None:
+      if CP is None:
+        CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+      if internal_model.supported_car(CP):
+        from openpilot.selfdrive.modeld.internal_model_warmup import warm_internal_model_from_camera
+        alternate = None
+        try:
+          selected = internal_model.starting()
+          model_class = VegaModelState
+          if selected == internal_model.CRUMBLY:
+            from openpilot.selfdrive.modeld.pv5_cheddar_model import CheddarModelState
+            model_class = CheddarModelState
+          alternate = model_class(vipc_client_main.width, vipc_client_main.height, candidate)
+          warm_internal_model_from_camera(alternate, vipc_client_main)
+          internal_model.record_loaded(True)
+          small_model = alternate
+          internal_warmed = True
+        except Exception:
+          if hasattr(alternate, 'close'):
+            alternate.close()
+          del alternate
+          internal_model.record_loaded(False)
+          cloudlog.exception('Internal alternative load failed; using the bundled internal model')
+  if small_model is None and (model is None or USBGPU):
+    from openpilot.selfdrive.modeld.internal_model import load as load_internal
+    small_model = load_internal(vipc_client_main.width, vipc_client_main.height, ModelState,
+                             enable_shadow=not usbgpu_model_loaded)
+  if usbgpu_model_loaded and not internal_warmed:
     from openpilot.selfdrive.modeld.internal_model_warmup import warm_internal_model_from_camera
     warm_internal_model_from_camera(small_model, vipc_client_main)
   cloudlog.warning("model startup internal model: %.3fs, loaded=%s", time.monotonic() - phase_start, small_model is not None)
@@ -412,9 +486,36 @@ def main(demo=False):
 
 
   if demo:
+    from opendbc.car.car_helpers import get_demo_car_params
+
     CP = get_demo_car_params()
-  else:
+  elif CP is None:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+  # A persisted Jetson-only PV5 model cannot authorize itself on another car.
+  if not USBGPU and hasattr(model, 'pv5_warp_cache_enabled'):
+    from openpilot.common.big_model_catalog import catalog, effective_id
+    if catalog()[effective_id()].get('pv5_only') and (demo or SIMULATION or CP.notCar or CP.brand != 'hyundai' or CP.carFingerprint != 'KIA_PV5'):
+      model = model.small
+  reset_parked_history = None
+  if not demo and not USBGPU and pv5_parked_dashcam.supported_for(CP, SIMULATION):
+    if hasattr(model, 'pv5_warp_cache_enabled'):
+      model.pv5_warp_cache_enabled = True
+    # Jetlink resets both histories. If its wrapper failed to load, reset the native model.
+    reset_parked_history = getattr(model, 'reset_parked_history', None) or model.reset
+  parked_pm = PubMaster(['parkedDashcamState']) if reset_parked_history is not None else None
+  radar_label_marker = None
+  wide_yolo_supported = (os.environ.get('PV5_RADAR_LABELS', '1') == '1' and use_extra_client
+                         and not (demo or SIMULATION or main_wide_camera or CP.notCar)
+                         and CP.carFingerprint == 'KIA_PV5' and hasattr(model, 'radar_label_marker'))
+  if wide_yolo_supported:
+    try:
+      from openpilot.common.pv5_radar_label_context import CaptureMarker
+      radar_label_marker = model.radar_label_marker = CaptureMarker()
+    except (ImportError, OSError):
+      pass
+  parked_paused = False
+  parked_resume_capture_ns = 0
+  parked_status_at = 0
   cloudlog.info("modeld got CarParams: %s", CP.brand)
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
@@ -424,16 +525,24 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   from opendbc.car.tesla.values import TeslaFlags
-  from opendbc.car.hyundai.values import HyundaiSafetyFlags
-  from openpilot.selfdrive.car.voice_indicator import native_indicator
-  DH = DesireHelper(fingerprint=CP.carFingerprint, native_voice_signal=native_indicator(CP) is not None,
-                    tesla_auto_signals=CP.brand == "tesla" and bool(CP.flags & TeslaFlags.AUTO_TURN_SIGNALS),
-                    boundary_indicator_supported=not CP.passive,
-                    # the same gate as carcontroller.blinker_control: the flag interface.py sets for a Kick-capable car
-                    kick_supported=CP.brand == 'hyundai' and not CP.passive and
-                                   any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in CP.safetyConfigs))
+  DH = DesireHelper(tesla_auto_signals=CP.brand == "tesla" and bool(CP.flags & TeslaFlags.AUTO_TURN_SIGNALS),
+                    boundary_indicator_supported=CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
-  nav_input = MapInput()
+  pv5_lane_source = CP.carFingerprint == 'KIA_PV5' and not CP.notCar
+  pv5_filter_supported = not (demo or SIMULATION) and supports_pv5_smoothing(CP)
+  # Latch once at modeld startup. Do not switch coordinate systems mid-maneuver.
+  pv5_lane_height = (pv5_lane_source and CP.brand == 'hyundai' and not (demo or SIMULATION)
+                     and params.get_bool('Pv5LaneHeightCorrection'))
+  lane_offload = (pv5_lane_source and use_extra_client
+                  and not (main_wide_camera or demo or SIMULATION) and hasattr(model, 'lane_review_request'))
+  lane_observer = JetsonLaneObservation() if lane_offload else None
+  xiaoge_enabled = False
+  lane_threshold = .25
+  nav_input = MapInput(pv5=pv5_lane_source and not (demo or SIMULATION), params=params)
+  traffic_dtype = np.float64
+  if hasattr(model, 'client'):
+    from openpilot.selfdrive.modeld.jetlink.inputs import traffic_convention_dtype
+    traffic_dtype = traffic_convention_dtype(CP, model, demo=demo, simulation=SIMULATION)
 
 
   frame = 0
@@ -443,10 +552,27 @@ def main(demo=False):
   camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
   lat_delay_dynamic = lat_smooth_seconds
   diagnostics = RuntimeDiagnostics('modeld', cloudlog.event)
-  camera_gap = CameraGapTrace(cloudlog.event)
+  recover_dual_camera = use_extra_client and requires_dual()
+  camera_gap = CameraGapTrace(cloudlog.event, recover_backlog=recover_dual_camera)
+  wide_fov_index = 0
+  wide_model_down = 0
+  stock_transform_extra = model_transform_extra
+  has_wide_camera = False
+  next_wide_fov_poll = 0.0
   while True:
-    loop_start, cpu_start = time.monotonic(), time.thread_time()
+    loop_start = time.monotonic()
+    if diagnostics.enabled:
+      cpu_start = time.thread_time()
     frame += 1
+    if frame % ModelConstants.MODEL_RUN_FREQ == 1:
+      crops = daylight75_crops(params, main_wide_camera, use_extra_client)
+      # Keep the internal fallback ready while an external model is active.
+      if hasattr(small_model, 'update_daylight75'):
+        small_model.update_daylight75(crops)
+      elif small_model is not None:
+        small_model.internal_daylight.set_crops(crops)
+      if model is not small_model and hasattr(model, 'update_daylight75'):
+        model.update_daylight75(crops)
     if frame % 100 == 0:
       custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
       lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
@@ -463,6 +589,11 @@ def main(demo=False):
 
     frames = camera_gap.receive(vipc_client_main, vipc_client_extra if use_extra_client else None)
     if frames is None:
+      if recover_dual_camera and lost_vision_buffers(vipc_client_main, vipc_client_extra):
+        # Model and Jetlink warps cache tensors by address/fd. Let manager
+        # replace this process so no backend can use an unmapped camera buffer.
+        cloudlog.warning("PV5 camera buffer generation changed; restarting modeld")
+        return
       cloudlog.debug("camera pair unavailable or out of sync")
       continue
     buf_main, meta_main, buf_extra, meta_extra = frames
@@ -476,7 +607,32 @@ def main(demo=False):
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
+    wide_fov_changed = False
+    if loop_start >= next_wide_fov_poll:
+      next_wide_fov_poll = loop_start + 0.25
+      if lane_observer is not None:
+        xiaoge_enabled = params.get_bool("ShareData")
+        lane_threshold = max(0, min(100, params.get("OnnxLaneThreshold", return_default=True))) / 100
+      if wide_yolo_supported:
+        try:
+          model.wide_yolo_enabled = params.get(JETSON_YOLO_ENABLED_PARAM, return_default=True) is not False
+        except UnknownKeyName:
+          model.wide_yolo_enabled = True  # An older native Params registry has no saved switch.
+        model.wide_yolo_preview = (model.wide_yolo_enabled and
+                                   normalize_cluster_screen_mode(params.get(CLUSTER_SCREEN_MODE_PARAM)) == CLUSTER_SCREEN_MODE_YOLO)
+      selection = params.get_int("Pv5WideModelFov")
+      selection = selection if 1 <= selection <= len(WIDE_MODEL_FOV_CHOICES) else 0
+      wide_fov_changed = selection != wide_fov_index
+      wide_fov_index = selection
+      # Keep typed and legacy raw Params compatible, without native get_int's
+      # std::stoi exception path for a missing/corrupt setting.
+      down = params.get("Pv5WideModelDown") if CP.carFingerprint == "KIA_PV5" and not CP.notCar else 0
+      down = parse_wide_model_down(down)
+      wide_fov_changed |= down != wide_model_down
+      wide_model_down = down
+
+    calibration_updated = sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']
+    if calibration_updated:
       device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)
 
       calib_done = sm["liveCalibration"].calStatus == log.LiveCalibrationData.Status.calibrated
@@ -488,10 +644,42 @@ def main(demo=False):
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
       model_transform_main = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if main_wide_camera else dc.fcam.intrinsics, False).astype(np.float32)
       has_wide_camera = use_extra_client or main_wide_camera
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True).astype(np.float32)
+      stock_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True)
       live_calib_seen = True
 
-    traffic_convention = np.zeros(2)
+    if calibration_updated or wide_fov_changed:
+      extra = stock_transform_extra
+      if has_wide_camera and wide_model_down:
+        extra = get_warp_matrix(wide_model_pitch(device_from_calib_euler, wide_model_down), dc.ecam.intrinsics, True)
+      model_transform_extra = extra.astype(np.float32)
+      if has_wide_camera and wide_fov_index:
+        model_transform_extra = wider_model_warp(extra, WIDE_MODEL_FOV_CHOICES[wide_fov_index - 1])
+      if radar_label_marker is not None and live_calib_seen:
+        radar_label_marker.calibrate(sm['liveCalibration'], sm.logMonoTime['liveCalibration'], dc.ecam.intrinsics,
+                                    model_transform_extra, calib_done and sm.valid['liveCalibration'])
+
+    if parked_pm is not None:
+      now_ns = time.monotonic_ns()
+      pause = pv5_parked_dashcam.recording_requested(sm, now_ns)
+      if pause != parked_paused or (pause and now_ns >= parked_status_at):
+        status = messaging.new_message('parkedDashcamState', valid=True)
+        status.parkedDashcamState.inferencePaused = pause
+        parked_pm.send('parkedDashcamState', status)
+        parked_status_at = now_ns + 100_000_000
+      if pause:
+        parked_paused = True
+        last_vipc_frame_id = meta_main.frame_id
+        continue
+      if parked_paused:
+        parked_resume_capture_ns = meta_main.timestamp_sof
+        reset_parked_history()
+        prev_action = log.ModelDataV2.Action()
+        publish_state = PublishState()
+        frame_dropped_filter.x = 0.
+        run_count = 0
+        parked_paused = False
+
+    traffic_convention = np.zeros(2, dtype=traffic_dtype)
     traffic_convention[int(is_rhd)] = 1
 
     vec_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
@@ -516,6 +704,9 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay_dynamic + frame_delay + action_delay
+    if pv5_filter_supported:
+      # Add the active controls filter once. Keep it out of the next frame's dynamic delay.
+      lat_action_t += pv5_filter_delay(sm, time.monotonic_ns())
     long_action_t = long_delay + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,
@@ -523,9 +714,15 @@ def main(demo=False):
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
-    inputs.update(nav_input.update(model, sm, v_ego))
+    inputs.update(nav_input.update(model, sm, v_ego, camera_frame=meta_main.frame_id))
 
     inference_started = time.monotonic()
+    if lane_observer is not None:
+      lane_client = getattr(model, 'client', None)
+      camera_valid = (not prepare_only and live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
+                      and sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated)
+      model.lane_review_request = lane_observer.request(
+        lane_client, meta_main.timestamp_sof, frame, camera_frame=meta_main.frame_id, enabled=xiaoge_enabled and camera_valid)
     if parallax_enabled:
       px_mode = params.get_int('CarrotCruiseMode')
       px_calibrated = use_extra_client and calib_done and not prepare_only
@@ -537,7 +734,8 @@ def main(demo=False):
           model.parallax_input = partial(px_sensors.prepare, sample, buf_extra, dc.ecam.intrinsics, device_from_calib_euler, audio)
     mt1 = time.perf_counter()
     camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
-    inference_cpu_start = time.thread_time()
+    if diagnostics.enabled:
+      inference_cpu_start = time.thread_time()
     try:
       model_output = model.run(bufs, transforms, inputs, prepare_only)
     except Exception as exc:
@@ -546,6 +744,7 @@ def main(demo=False):
       cloudlog.exception("eGPU model failed, falling back to internal GPU")
       queue_usbgpu_error_tmux(params, "runtime model execution failed")
       params.put_bool("UsbGpuActive", False)
+      params.put_bool("UsbGpuNavModel", False)
       params.put_bool("UsbGpuStartupFailed", True)
       params.put_bool("UsbGpuLoading", False)
       usbgpu_startup_pending = False
@@ -569,7 +768,8 @@ def main(demo=False):
       last_vipc_frame_id = meta_main.frame_id
       continue
     mt2 = time.perf_counter()
-    inference_cpu_ms = (time.thread_time() - inference_cpu_start) * 1000
+    if diagnostics.enabled:
+      inference_cpu_ms = (time.thread_time() - inference_cpu_start) * 1000
     model_execution_time = mt2 - mt1
     inference_backend, inference_usbgpu = type(model).__name__, model.usbgpu
 
@@ -599,7 +799,18 @@ def main(demo=False):
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen)
+                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
+                     pv5_lane_height=pv5_lane_height)
+
+      exponents = model_output.pop('_daylight75_exponents', None)
+      if exponents is not None:
+        # For a single source the displayed feed follows its primary model crop.
+        if main_wide_camera:
+          modelv2_send.modelV2.daylightWideRoadExponent = exponents[0]
+        else:
+          modelv2_send.modelV2.daylightRoadExponent = exponents[0]
+          if use_extra_client:
+            modelv2_send.modelV2.daylightWideRoadExponent = exponents[1]
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
@@ -609,36 +820,31 @@ def main(demo=False):
       indicator_valid = modelv2_send.valid and all(
         sm.valid[k] and sm.alive[k] and 0 <= indicator_now-sm.recv_time[k] < .35
         for k in ('carState', 'carControl'))
-      turn_hold_allowed, turn_pose = False, None
-      pose = sm['livePose']
-      indicator_yaw_rate = (pose.angularVelocityDevice.z if sm.valid['livePose'] and sm.alive['livePose'] and
-                            0 <= indicator_now-sm.recv_time['livePose'] < .2 and pose.inputsOK and pose.sensorsOK and
-                            0 <= time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) -
-                            sm.logMonoTime['livePose'] < 200_000_000 and
-                            pose.posenetOK and pose.angularVelocityDevice.valid else None)
-      if DH.tesla_auto_signals:
-        turn_hold_allowed, turn_pose = turn_signal_context(sm, sm['carState'], indicator_now,
-          time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)),
-          not sm['carControl'].latActive and params.get_bool("AlwaysLateral"))
-        turn_hold_allowed &= indicator_valid
+      pv5_lane_codes = (-1, -1) if pv5_lane_source else None
+      if lane_observer is not None:
+        if modelv2_send.valid and getattr(model, 'active', False) and model.client is lane_client:
+          decision_ns = boot_time_ns()
+          lane_observer.publish(modelv2_send.modelV2.meta, decision_ns, model_output.get('_pv5_color_review'), lane_threshold)
+          pv5_lane_codes = lane_observer.lane_codes(decision_ns, lane_threshold)
+        elif lane_observer.client is not None:
+          lane_observer.reset()
+      pv5_sensor_now = boot_time_ns() if pv5_lane_source and indicator_valid else 0
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
-                indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,
-                indicator_yaw_rate=indicator_yaw_rate,
-                assistant_valid=indicator_valid and sm.valid['radarState'] and sm.alive['radarState'] and
-                0 <= indicator_now-sm.recv_time['radarState'] < .35,
-                atc_valid=indicator_valid and all(sm.valid[k] and sm.alive[k] and
-                  0 <= indicator_now-sm.recv_time[k] < .35 for k in ('carrotMan', 'radarState')),
-                turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose)
+                indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature, pv5_lane_codes=pv5_lane_codes,
+                pv5_sensors_valid=pv5_sensor_now > 0 and pv5_lane_change_sensors_valid(sm, pv5_sensor_now),
+                pv5_bsd_valid=pv5_sensor_now > 0 and pv5_oem_bsd_valid(sm['carState'], pv5_sensor_now),
+                pv5_atc_valid=pv5_lane_source and sm.valid['carrotMan'] and sm.alive['carrotMan']
+                and 0 <= indicator_now - sm.recv_time['carrotMan'] < .35,
+                pv5_completion_now_ns=modelv2_send.logMonoTime if pv5_lane_source and indicator_valid else 0)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
-      modelv2_send.modelV2.meta.atcLaneChange = DH.atc_lane_change
+      modelv2_send.modelV2.meta.pv5AutoLaneChangeDoneMonoTime = DH.pv5_auto_lane_change_done_mono_time
+      modelv2_send.modelV2.meta.pv5AutoLaneChangeDoneDirection = DH.pv5_auto_lane_change_done_direction
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot
       modelv2_send.modelV2.meta.laneChangeBlinkerHold = DH.blinker_hold_direction
       modelv2_send.modelV2.meta.leverTurn = DH.lever_turn
       modelv2_send.modelV2.meta.autoTurnSignal = DH.auto_turn_signal
       modelv2_send.modelV2.meta.autoTurnSignalLaneChange = DH.auto_turn_signal_lane_change
-      modelv2_send.modelV2.meta.assistantLaneSignalId = DH.assistant_lane.signal_id
-      modelv2_send.modelV2.meta.assistantLaneSignalRoute = DH.assistant_lane.signal_route
       modelv2_send.modelV2.meta.autoTurnSignalDirection = DH.auto_signal_direction
       modelv2_send.modelV2.meta.autoTurnSignalRequestId = DH.auto_signal_request_id
       modelv2_send.modelV2.meta.manualLaneIndicator = DH.boundary_indicator.request_direction
@@ -654,8 +860,6 @@ def main(demo=False):
         preparation = None
       if DH.boundary_indicator_enabled and DH.boundary_indicator.episode:
         preparation = (DH.boundary_indicator.episode['direction'], 'manual')
-      if DH.manual_turn_indicator_enabled and DH.model_indicator.manual_turn.candidate:
-        preparation = DH.model_indicator.manual_turn.candidate
       modelv2_send.modelV2.meta.indicatorPrepareDirection = preparation[0] if preparation and not observation else 0
       modelv2_send.modelV2.meta.indicatorPrepareSource = preparation[1] if preparation and not observation else ''
       if boundary_observer is not None:
@@ -678,6 +882,7 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeProb = DH.lane_change_ll_prob
       # Retain the wire field for older log/replay readers; this limiter is retired.
       modelv2_send.modelV2.meta.modelTurnSpeed = 200.0
+      modelv2_send.modelV2.meta.laneChangeWaitReason = DH.lane_change_wait_reason
       modelv2_send.modelV2.meta.laneChangeAvailableLeft = DH.lane_change_available_left
       modelv2_send.modelV2.meta.laneChangeAvailableRight = DH.lane_change_available_right
       mt3 = time.perf_counter()
@@ -688,9 +893,14 @@ def main(demo=False):
       # pose represents current simulated motion, so timestamp it at publish.
       pose_timestamp_eof = time.monotonic_ns() if SIMULATION else meta_main.timestamp_eof
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, pose_timestamp_eof, live_calib_seen)
+      if parked_resume_capture_ns:
+        posenet_send.cameraOdometry.parkedDashcamResumeMonoTime = parked_resume_capture_ns
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
+      if (radar_label_marker is not None and model.wide_yolo_enabled
+          and getattr(model, 'radar_label_marker', None) is radar_label_marker and model.active and modelv2_send.valid):
+        radar_label_marker.publish(model.frame, (meta_extra.timestamp_sof + meta_extra.timestamp_eof) // 2)
       if usbgpu_startup_pending:
         # Clear only after all first-frame outputs are on the bus so selfdrived
         # cannot observe "ready" before modelV2 and its dependants can run.
@@ -712,6 +922,7 @@ def main(demo=False):
           model = recovered
           internal_needs_reset = True
           params.put_bool('UsbGpuStartupFailed', False)
+          params.put_bool('UsbGpuNavModel', 'nav_map' in getattr(model, 'views', {}))
           params.put_bool('UsbGpuActive', True)
           params.put_bool('UsbGpuLoading', True)
           usbgpu_startup_pending = True
@@ -722,21 +933,25 @@ def main(demo=False):
         if egpu_recovery.task is not None:
           egpu_recovery.task.cancel.set()
         egpu_recovery = None
-    camera_gap.record(meta_main.frame_id, vipc_dropped_frames, inference_backend,
-                      camera_wait=(camera_ready - loop_start) * 1000,
-                      before_inference=(inference_started - camera_ready) * 1000,
-                      inference=model_execution_time * 1000,
-                      postprocess=(time.perf_counter() - mt2) * 1000,
-                      loop=(time.monotonic() - loop_start) * 1000)
-    diagnostics.record(
-      context={'backend': inference_backend, 'usbgpu': inference_usbgpu, 'frame_id': meta_main.frame_id},
-      camera_wait_ms=(camera_ready - loop_start) * 1000,
-      camera_age_at_run_ms=camera_age_at_run_ms,
-      inference_ms=model_execution_time * 1000, inference_thread_cpu_ms=inference_cpu_ms,
-      postprocess_ms=(time.perf_counter() - mt2) * 1000,
-      loop_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
-      dropped_frames=vipc_dropped_frames, published=int(model_output is not None),
-    )
+    if camera_gap.detailed:
+      camera_gap.record(meta_main.frame_id, vipc_dropped_frames, inference_backend,
+                        camera_wait=(camera_ready - loop_start) * 1000,
+                        before_inference=(inference_started - camera_ready) * 1000,
+                        inference=model_execution_time * 1000,
+                        postprocess=(time.perf_counter() - mt2) * 1000,
+                        loop=(time.monotonic() - loop_start) * 1000)
+    else:
+      camera_gap.record(meta_main.frame_id, vipc_dropped_frames, inference_backend)
+    if diagnostics.enabled:
+      diagnostics.record(
+        context={'backend': inference_backend, 'usbgpu': inference_usbgpu, 'frame_id': meta_main.frame_id},
+        camera_wait_ms=(camera_ready - loop_start) * 1000,
+        camera_age_at_run_ms=camera_age_at_run_ms,
+        inference_ms=model_execution_time * 1000, inference_thread_cpu_ms=inference_cpu_ms,
+        postprocess_ms=(time.perf_counter() - mt2) * 1000,
+        loop_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
+        dropped_frames=vipc_dropped_frames, published=int(model_output is not None),
+      )
 
 
 if __name__ == "__main__":

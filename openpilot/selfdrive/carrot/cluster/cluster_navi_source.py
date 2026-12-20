@@ -305,6 +305,7 @@ class H264DecodeWorker:
         self._pending: deque[_H264DecodeRequest] = deque()
         self._results: dict[str, _H264DecodeResult] = {}
         self._waiting_for_keyframe: set[str] = set()
+        self._release_decoders: set[str] = set()
         self._thread: threading.Thread | None = None
         self._stopped = False
         self._dropped_requests = 0
@@ -339,6 +340,15 @@ class H264DecodeWorker:
             self._pending = deque(item for item in self._pending if item.key != key)
             self._results.pop(key, None)
             self._waiting_for_keyframe.discard(key)
+
+    def release(self, key: str) -> None:
+        with self._condition:
+            self._pending = deque(item for item in self._pending if item.key != key)
+            self._results.pop(key, None)
+            self._waiting_for_keyframe.discard(key)
+            if self._thread is not None:
+                self._release_decoders.add(key)
+                self._condition.notify()
 
     def reset(self) -> None:
         with self._condition:
@@ -378,7 +388,7 @@ class H264DecodeWorker:
         decoder_epochs: dict[str, int] = {}
         while True:
             with self._condition:
-                while not self._pending and not self._stopped:
+                while not self._pending and not self._release_decoders and not self._stopped:
                     self._condition.wait()
                 if self._stopped:
                     for decoder in decoders.values():
@@ -386,7 +396,20 @@ class H264DecodeWorker:
                         if close_decoder is not None:
                             close_decoder()
                     return
-                request = self._pending.popleft()
+                released = self._release_decoders or ()
+                if released:
+                    self._release_decoders = set()
+                request = self._pending.popleft() if self._pending else None
+
+            for key in released:
+                decoder = decoders.pop(key, None)
+                decoder_configs.pop(key, None)
+                decoder_epochs.pop(key, None)
+                close_decoder = getattr(decoder, "close", None)
+                if close_decoder is not None:
+                    close_decoder()
+            if request is None:
+                continue
 
             try:
                 decoder = decoders.get(request.key)
@@ -650,6 +673,15 @@ class NaviIpcMediaSource:
             self._store_media(frame)
             if frame.key == "render:map_main":
                 self._map_frame_at_s = now_s
+
+    def clear_map(self) -> None:
+        key = "render:map_main"
+        self._media_epoch += 1
+        self._h264_worker.release(key)
+        self._h264_requested_sequences.pop(key, None)
+        if self._media.pop(key, None) is not None:
+            self._media_snapshot_dirty = True
+        self._map_frame_at_s = 0.0
 
     def _clear_media(self) -> None:
         self._media.clear()

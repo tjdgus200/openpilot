@@ -4,7 +4,7 @@ import importlib.util
 
 from openpilot.cereal import car
 from openpilot.common.params import Params
-from openpilot.common.api import comma_connect_enabled
+from openpilot.selfdrive.navigation.pv5_basemap_install import should_run as install_pv5_basemap
 from openpilot.system.hardware import HARDWARE, PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
@@ -59,6 +59,10 @@ def qcomgps(started: bool, params: Params, CP: car.CarParams) -> bool:
 def always_run(started: bool, params: Params, CP: car.CarParams) -> bool:
   return True
 
+
+def never_run(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return False
+
 def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started
 
@@ -72,7 +76,7 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
 def enable_updated(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return not started and params.get_bool("SoftwareMenu")
+  return not started and params.get_bool("SoftwareMenu") and not params.get_bool("DisableUpdates")
 
 def or_(*fns):
   return lambda *args: any(fn(*args) for fn in fns)
@@ -98,7 +102,7 @@ def enable_xiaoge_data(started, params, CP: car.CarParams) -> bool:
 def enable_obd_ble(started, params, CP: car.CarParams) -> bool:
   # OBD is on while a dongle is picked on the Carrot Web Bluetooth page (ObdBleAddress); "unused"/Delete clears it.
   # Onroad only: offroad stops obdd, which releases the BLE dongle for the phone app.
-  return started and bool(params.get("ObdBleAddress"))
+  return CP.carFingerprint != "KIA_PV5" and started and bool(params.get("ObdBleAddress"))
 
 def cluster_hud_active(params: Params) -> bool:
   try:
@@ -120,7 +124,7 @@ def enable_cluster_hud(started, params, CP: car.CarParams) -> bool:
   return cluster_hud_active(params)
 
 procs = [
-  DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", enabled=comma_connect_enabled()),
+  DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid"),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], only_onroad),
@@ -131,6 +135,8 @@ procs = [
   # encoder process stays idle until CarrotVisionActive is set by a session.
   NativeProcess("carrot_vision_encoderd", "openpilot/system/loggerd", ["./encoderd", "--carrot-vision-road"], and_(iscar, enable_webrtc)),
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
+  # Manager explicitly admits this process using live Park evidence.
+  PythonProcess("pv5_park_view", "openpilot.system.parkview", never_run, enabled=TICI, sigkill=True, spawn=True),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
@@ -160,6 +166,7 @@ procs = [
   PythonProcess("qcomgpsd", "openpilot.system.qcomgpsd.qcomgpsd", qcomgps, enabled=TICI, spawn=True),
   PythonProcess("navd", "openpilot.selfdrive.navd.navd", only_onroad),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", only_onroad),
+  PythonProcess("pv5_basemap_install", "openpilot.selfdrive.navigation.pv5_basemap_install", install_pv5_basemap, enabled=TICI, spawn=True),
   PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", always_run),
   PythonProcess("paramsd", "openpilot.selfdrive.locationd.paramsd", only_onroad),
   PythonProcess("lagd", "openpilot.selfdrive.locationd.lagd", only_onroad),
@@ -194,7 +201,6 @@ procs = [
   PythonProcess("carrot_navi", "openpilot.selfdrive.carrot.carrot_navi", always_run, restart_if_crash=True),
 
   PythonProcess("carrot_server", "openpilot.selfdrive.carrot.carrot_server", always_run, enabled=not CARROT_WEB_EXTERNAL),
-  PythonProcess("carrot_bluetooth", "openpilot.selfdrive.carrot.bluetooth.daemon", always_run, enabled=TICI, restart_if_crash=True),
   PythonProcess("cweb_push", "openpilot.selfdrive.carrot.cweb_push", always_run, enabled=not PC),
   PythonProcess("carrot_cluster", "openpilot.selfdrive.carrot.cluster_autorun", enable_cluster_hud, restart_if_crash=True),
 

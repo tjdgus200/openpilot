@@ -291,6 +291,7 @@ class LongitudinalMpc:
     self.crash_cnt = 0.0
     self.predicted_danger_margin = 1e3
     self.solution_status = 0
+    self.last_solve_ok = False  # reset clears solution_status even on failure
     self.lead_accel_response_active = False
     self.lead_accel_response_level = 0
     # timers
@@ -687,6 +688,7 @@ class LongitudinalMpc:
     self.solver.constraints_set(0, "ubx", self.x0)
 
     self.solution_status = self.solver.solve()
+    self.last_solve_ok = self.solution_status == 0
     self.solve_time = float(self.solver.get_stats('time_tot')[0])
     self.time_qp_solution = float(self.solver.get_stats('time_qp')[0])
     self.time_linearization = float(self.solver.get_stats('time_lin')[0])

@@ -3,7 +3,9 @@ import capnp
 import numpy as np
 import math
 from openpilot.cereal import log
+from openpilot.common.model_frame_drops import ModelFrameDropWindow
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan, Meta
+from openpilot.selfdrive.modeld.pv5_lane_height import scale_lane_geometry
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -15,6 +17,7 @@ class PublishState:
     self.disengage_buffer = np.zeros(ModelConstants.CONFIDENCE_BUFFER_LEN*ModelConstants.DISENGAGE_WIDTH, dtype=np.float32)
     self.prev_brake_5ms2_probs = np.zeros(ModelConstants.FCW_5MS2_PROBS_WIDTH, dtype=np.float32)
     self.prev_brake_3ms2_probs = np.zeros(ModelConstants.FCW_3MS2_PROBS_WIDTH, dtype=np.float32)
+    self.frame_drops = ModelFrameDropWindow()
 
 def fill_xyzt(builder, t, x, y, z, x_std=None, y_std=None, z_std=None):
   builder.t = t
@@ -73,7 +76,7 @@ def fill_driving_model_data(msg: capnp._DynamicStructBuilder, modelv2_send: capn
 def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, np.ndarray], action: log.ModelDataV2.Action,
                    publish_state: PublishState, vipc_frame_id: int, vipc_frame_id_extra: int,
                    frame_id: int, frame_drop: float, timestamp_eof: int, model_execution_time: float,
-                   valid: bool) -> None:
+                   valid: bool, *, pv5_lane_height: bool = False) -> None:
   frame_age = frame_id - vipc_frame_id if frame_id > vipc_frame_id else 0
   frame_drop_perc = frame_drop * 100
   msg.valid = valid
@@ -85,6 +88,11 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   modelV2.frameDropPerc = frame_drop_perc
   modelV2.timestampEof = timestamp_eof
   modelV2.modelExecutionTime = model_execution_time
+  # Metadata only: use the existing camera ID/time, no new timer/IPC/inference.
+  drops = publish_state.frame_drops.update(vipc_frame_id, timestamp_eof)
+  modelV2.frameDropStats.valid = drops is not None
+  if drops is not None:
+    modelV2.frameDropStats.count, modelV2.frameDropStats.windowEndMonoTime = drops
 
   # plan
   fill_xyzt(modelV2.position, ModelConstants.T_IDXS, *net_output_data['plan'][0,:,Plan.POSITION].T, *net_output_data['plan_stds'][0,:,Plan.POSITION].T)
@@ -143,11 +151,18 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
       else:
           running = LINE_T_IDXS[i]
 
+  # Resample only camera-relative geometry on the original forward grid.
+  # Preserve raw tensors, plan, action, leads, confidence and calibration.
+  line_x = np.asarray(ModelConstants.X_IDXS)
+  lanes, edges = net_output_data['lane_lines'][0], net_output_data['road_edges'][0]
+  if pv5_lane_height and valid:
+    lanes, edges, modelV2.meta.pv5LaneHeightApplied = scale_lane_geometry(lanes, edges, line_x)
+
   # lane lines
   modelV2.init('laneLines', 4)
   for i in range(4):
     lane_line = modelV2.laneLines[i]
-    fill_xyzt(lane_line, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['lane_lines'][0,i,:,0], net_output_data['lane_lines'][0,i,:,1])
+    fill_xyzt(lane_line, LINE_T_IDXS, line_x, lanes[i, :, 0], lanes[i, :, 1])
   modelV2.laneLineStds = net_output_data['lane_lines_stds'][0,:,0,0].tolist()
   modelV2.laneLineProbs = net_output_data['lane_lines_prob'][0,1::2].tolist()
 
@@ -155,7 +170,7 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   modelV2.init('roadEdges', 2)
   for i in range(2):
     road_edge = modelV2.roadEdges[i]
-    fill_xyzt(road_edge, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['road_edges'][0,i,:,0], net_output_data['road_edges'][0,i,:,1])
+    fill_xyzt(road_edge, LINE_T_IDXS, line_x, edges[i, :, 0], edges[i, :, 1])
   modelV2.roadEdgeStds = net_output_data['road_edges_stds'][0,:,0,0].tolist()
 
   # leads

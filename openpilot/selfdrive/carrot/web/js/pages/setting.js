@@ -3022,6 +3022,10 @@ async function renderItems(group, options = {}) {
           refreshSettingHistory();
         }
       } catch (e) {
+        if (toggleInput) {
+          const committed = val.dataset.committedValue;
+          syncSettingControlState(el, committed === "true" || Number(committed) === 1 ? 1 : 0);
+        }
         showAppToast((UI_STRINGS[LANG].set_failed || "set failed: ") + e.message, { tone: "error" });
       }
     }
@@ -3605,6 +3609,35 @@ function syncSettingLiveRefresh() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopSettingLiveRefresh();
   else scheduleSettingLiveRefresh(0);
+});
+
+// The Rust choice is restart-latched, but its JetLink library and call status
+// can change while the settings page is open. Refresh the one-shot catalog
+// snapshot after a successful write so the description does not stay stale.
+let pv5RustStatusRefreshTimer = null;
+window.addEventListener("carrot:paramchange", (event) => {
+  if (event.detail?.name !== "Pv5RustFast") return;
+  if (pv5RustStatusRefreshTimer) window.clearTimeout(pv5RustStatusRefreshTimer);
+  pv5RustStatusRefreshTimer = window.setTimeout(async () => {
+    pv5RustStatusRefreshTimer = null;
+    try {
+      const snapshot = await carrotSettingsRuntime.store.load({ force: true });
+      settingEntryController.primeSnapshot(snapshot);
+      if (CURRENT_PAGE !== "setting" || !CURRENT_GROUP || !isCarrotSettingTabActive()) return;
+      const scrollTop = getSettingItemsScrollTop();
+      const container = getSettingItemRenderContainer(CURRENT_GROUP);
+      await renderItems(CURRENT_GROUP, {
+        container: container || undefined,
+        allowHidden: Boolean(container),
+        detailName: CURRENT_SETTING_DETAIL || "",
+        scrollMode: "restore",
+        scrollTop,
+        animateItems: false,
+      });
+    } catch (_) {
+      // Keep the saved value and current view; the normal settings reload can retry.
+    }
+  }, 200);
 });
 window.addEventListener("carrot:pagechange", () => scheduleSettingLiveRefresh(0));
 syncSettingLiveRefresh();

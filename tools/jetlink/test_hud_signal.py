@@ -1,4 +1,4 @@
-﻿"""Remote signal freshness, frame alignment, actual renderer and packet budgets."""
+"""Remote signal freshness, frame alignment, actual renderer and packet budgets."""
 import copy
 import json
 from types import SimpleNamespace as NS
@@ -38,6 +38,14 @@ def test_source_only_metadata_mode_expiry_and_allowlist(tmp_path, monkeypatch):
   assert h.signal_packet(10.1, path)['record'] is None
   monkeypatch.setattr(signals, 'display_requested', lambda: False)
   assert h.signal_packet(10.1, path) == dict(version=1, enabled=False, record=None)
+
+
+@pytest.mark.parametrize('error', [OSError('Params unavailable'), ImportError('Params not built'), RuntimeError('Params initialization')])
+def test_optional_enable_failure_keeps_existing_hud_available(monkeypatch, error):
+  def fail():
+    raise error
+  monkeypatch.setattr(signals, 'display_requested', fail)
+  assert h.signal_packet(10.1) == dict(version=1, enabled=False, record=None)
 
 
 @pytest.mark.parametrize('fault', ['missing', 'nan', 'future', 'old', 'session', 'frame', 'wide', 'size', 'many', 'bad_box'])
@@ -169,6 +177,71 @@ def test_maximum_metadata_is_bounded_and_no_additional_image():
   assert record is not None
   assert len(json.dumps(record, separators=(',', ':')).encode()) <= h.MAX_WIRE_BYTES
   assert set(record) == {'version', 'stream', 'size', 'timestamp', 'frame_id', 'session', 'tracks'}
+
+
+def test_signal_budget_preserves_pv5_battery_bsd_and_health_payloads():
+  base = dict(events={'carState': 'existing-bsd-event'}, cameras={},
+              battery_hud={'version': 1, 'fields': {'soc_percent': 68}},
+              jetson_release={'source': 'existing'}, params={'ClusterHudScreenMode': 'OA=='})
+  base['cameras']['road'] = {'jpeg': 'x' * (96 * 1024 - len(protocol.encode_snapshot(base)) - 35)}
+  before = protocol.encode_snapshot(copy.deepcopy(base))
+  candidate = copy.deepcopy(base)
+  candidate['signal_display'] = dict(version=1, enabled=True, record=observation())
+  assert protocol.encode_snapshot(candidate) == before
+
+
+@pytest.mark.parametrize('left,right', [(True, False), (False, True), (True, True)])
+def test_pv5_signal_render_keeps_power_badge_bsd_walls_and_alert_last(monkeypatch, left, right):
+  import hud_health as health
+  import cluster_renderer as renderer_module
+  remote, _, _, _ = link()
+  monkeypatch.setattr(signals, 'signal_display_status', remote.status)
+  monkeypatch.setattr(signals, 'display_requested', remote.requested)
+  r = object.__new__(health.HealthRenderer)
+  r.width, r.height, r.language = 1920, 480, 'en'
+  r._profile_start = lambda: 0
+  r._profile_add = lambda *args: None
+  r.screen_mode = 8
+  r._signal_display_reader = remote.reader()
+  r._brake_display_reader = NS(read=lambda frame: None)
+  r._bsd_warning, r._bsd_alpha = (left, right), (255, 255)
+  r._vehicle_data_current, r.host_telemetry_drawn = True, False
+  r.host_health = {'power_w': 14.7, 'temp_c': 59., 'severity': 'ok', 'thermal_severity': 'ok'}
+  draws, labels = [], []
+  r._draw_text = lambda text, *args, **kw: (labels.append(text), draws.append('badge-text'))
+  r._draw_text_with_stroke = lambda text, *args, **kw: (labels.append(text), draws.append('signal-text'))
+  r._telemetry_font = object()
+  r._measure_text = lambda text, size, *args: (len(text) * size * .5, size)
+  monkeypatch.setattr(health.rl, 'draw_text_ex',
+                      lambda font, text, *args: (labels.append(text), draws.append('badge-text')))
+  for name in ('rl_push_matrix', 'rl_pop_matrix', 'rl_scalef', 'rl_draw_render_batch_active',
+               'draw_rectangle_rounded', 'draw_rectangle_rounded_lines_ex'):
+    monkeypatch.setattr(health.rl, name, lambda *args: None)
+  monkeypatch.setattr(health.rl, 'draw_rectangle_lines_ex', lambda *args: draws.append('signal-box'))
+  gradients, walls, corners = [], [], []
+  monkeypatch.setattr(health.rl, 'draw_rectangle_gradient_h', lambda *args: gradients.append(args[:4]))
+  monkeypatch.setattr(health.rl, 'draw_rectangle', lambda *args: walls.append(args[:4]))
+  monkeypatch.setattr(health.rl, 'draw_triangle_fan', lambda *args: corners.append(args))
+  monkeypatch.setattr(health.time, 'monotonic', lambda: 100.1)
+  monkeypatch.setattr(renderer_module.ClusterUiRenderer, '_draw_alert_overlay', lambda *args: draws.append('vehicle-alert'))
+  projection = NS(dest=NS(x=0, y=0, width=1344, height=760), video_dest=NS(x=0, y=0, width=1344, height=760))
+  camera = NS(display_frame=(20, 100., 1344, 760, False), is_wide=False)
+  r._render_world = lambda *args: r._draw_signal_detections(projection, camera)
+  r._draw_hud = lambda *args: r._draw_egpu_status(NS())
+  # Execute the real base render order, including HealthRenderer's BSD overlay.
+  renderer_module.ClusterUiRenderer.render(r, NS(alert=NS(size=3, text1='TAKE OVER', text2='')), (False, False))
+  assert 'R' in labels and '14.7 W' in labels and '59.0°C' in labels
+  assert ' | ' in labels and r.host_telemetry_drawn
+  assert draws.index('signal-box') < draws.index('badge-text')
+  assert draws[-1] == 'vehicle-alert'
+  assert len(gradients) == 5 * (int(left) + int(right))
+  assert len(corners) == 4 * (int(left) + int(right))
+  for side, active in enumerate((left, right)):
+    if active:
+      assert (0 if side == 0 else 1280, 0, 640, 480) in gradients
+      assert (0 if side == 0 else 1896, 72, 24, 336) in walls
+      assert (72 if side == 0 else 1280, 0, 568, 24) in gradients
+      assert (72 if side == 0 else 1280, 456, 568, 24) in gradients
 
 
 def test_install_connects_already_imported_renderer_without_vehicle_writes(monkeypatch):

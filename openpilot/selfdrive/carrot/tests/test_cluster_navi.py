@@ -16,6 +16,7 @@ sys.path.insert(0, str(CLUSTER_DIR))
 
 from cluster_config import (
   AMBER,
+  CLUSTER_SCREEN_MODE_DEFAULT,
   DARK_CLUSTER_THEME,
   LIGHT_CLUSTER_THEME,
   RADAR_TO_CAMERA_M,
@@ -196,6 +197,22 @@ def test_parse_and_expire_live_navi_groups_independently():
   after_all_expiry, next_expiry = fresh_carrot_navi(after_live_expiry, now=160.1)
   assert after_all_expiry is None
   assert next_expiry == float("inf")
+
+
+@pytest.mark.parametrize("timestamp_ns", [0, 100_000_000_001])
+def test_live_traffic_rejects_unknown_or_future_capture_time(timestamp_ns):
+  payload = {
+    "schemaVersion": 1,
+    "connected": True,
+    "sessionId": "live",
+    "trafficSignal": {
+      "meta": {"present": True, "sequence": 1, "receivedMonoTimeNanos": timestamp_ns},
+      "visible": True,
+      "redValid": True,
+      "redOn": True,
+    },
+  }
+  assert parse_carrot_navi(_namespace(payload), now=100.0) is None
 
 
 def test_navi_speed_limit_overrides_legacy_navigation_default_but_not_vehicle_limit():
@@ -939,7 +956,7 @@ def test_default_and_road_camera_share_fixed_tpms_status(monkeypatch, camera_vie
   monkeypatch.setattr(
     ClusterUiRenderer,
     "_draw_compact_tpms_value",
-    lambda self, pressure, center_x, center_y: badges.append((pressure, center_x, center_y)),
+    lambda self, pressure, center_x, center_y, *, is_pv5: badges.append((pressure, center_x, center_y)),
   )
   monkeypatch.setattr("cluster_renderer.rl.draw_line_ex", lambda *args, **kwargs: None)
   tpms = TpmsInfo(fl=35.0, fr=34.0, rl=33.0, rr=32.0)
@@ -1010,7 +1027,7 @@ def test_tpms_status_draws_loaded_toy_car_texture_once(monkeypatch):
   monkeypatch.setattr(
     ClusterUiRenderer,
     "_draw_compact_tpms_value",
-    lambda self, pressure, center_x, center_y: badges.append((pressure, center_x, center_y)),
+    lambda self, pressure, center_x, center_y, *, is_pv5: badges.append((pressure, center_x, center_y)),
   )
 
   renderer._draw_tpms_status(SimpleNamespace(tpms=TpmsInfo(fl=35.0, fr=34.0, rl=33.0, rr=32.0)))
@@ -1076,91 +1093,80 @@ def test_compact_tpms_value_uses_theme_and_low_pressure_color(
   )]
 
 
-@pytest.mark.parametrize(
-  ("external_nav_active", "navi_dashboard"),
-  (
-    (True, None),
-    (False, SimpleNamespace(connected=True)),
-  ),
-)
-def test_nav_status_is_centered_below_wifi_and_keeps_clock(
-  external_nav_active,
-  navi_dashboard,
+@pytest.mark.parametrize(("is_real_pv5", "language", "external_label", "vehicle_label"), (
+  (True, "ko", "휴대폰 내비", "순정 내비"),
+  (True, "en", "Phone nav", "Built-in nav"),
+  (False, "ko", "NAVI", "vNAVI"),
+  (False, "en", "NAVI", "vNAVI"),
+))
+@pytest.mark.parametrize(("external_nav_active", "dashboard_connected", "vehicle_available", "source"), (
+  (True, False, False, "external"),
+  (False, True, False, "external"),
+  (True, True, True, "external"),
+  (False, False, True, "vehicle"),
+  (False, False, False, None),
+))
+def test_navigation_status_label_color_priority_and_clock(
+  is_real_pv5, language, external_label, vehicle_label, external_nav_active, dashboard_connected, vehicle_available, source,
 ):
   renderer = object.__new__(ClusterUiRenderer)
+  renderer.language = language
+  renderer.screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
   draws = []
   renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append((args, kwargs))
   state = SimpleNamespace(
     center_clock_text="12:34:56",
     external_nav_active=external_nav_active,
-    navi_dashboard=navi_dashboard,
+    navi_dashboard=SimpleNamespace(connected=True) if dashboard_connected else None,
+    vehicle_navi_available=vehicle_available,
+    is_real_pv5=is_real_pv5,
   )
 
   renderer._draw_center_clock(state)
 
   assert draws[0][0][0] == "12:34:56"
-  assert draws[1] == ((
-    "NAVI",
-    NAV_STATUS_CENTER_X,
-    NAV_STATUS_CENTER_Y,
-    NAV_STATUS_FONT_SIZE,
-    AMBER,
-    (10, 13, 16),
-    2,
-  ), {"anchor": "center", "cache": True})
+  expected = []
+  if source is not None:
+    label, color = (external_label, AMBER) if source == "external" else (vehicle_label, VEHICLE_NAVI)
+    if is_real_pv5:
+      x, y, font_size, anchor = 122.0, 103.0, 18.0, "right"
+    else:
+      x, y, font_size, anchor = NAV_STATUS_CENTER_X, NAV_STATUS_CENTER_Y, NAV_STATUS_FONT_SIZE, "center"
+    expected.append(((label, x, y, font_size, color, (10, 13, 16), 2), {"anchor": anchor, "cache": True}))
+  assert draws[1:] == expected
 
 
-def test_nav_status_hides_without_external_navigation():
+def test_paired_oem_turn_labels_actual_source_with_phone_connected():
   renderer = object.__new__(ClusterUiRenderer)
+  renderer.language = "ko"
+  renderer.screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
   draws = []
-  renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append((args, kwargs))
-
-  renderer._draw_center_clock(SimpleNamespace(
-    center_clock_text=None,
-    external_nav_active=False,
-    navi_dashboard=None,
-  ))
-
-  assert draws == []
+  renderer._draw_text_with_stroke = lambda text, *args, **kwargs: draws.append(text)
+  state = SimpleNamespace(center_clock_text="", external_nav_active=True, navi_dashboard=None,
+                          vehicle_navi_available=True, vehicle_navi_turn=object(), is_real_pv5=True)
+  renderer._draw_center_clock(state)
+  assert draws == ["순정 내비"]
 
 
-def test_external_nav_status_uses_orange_navi_and_takes_priority():
+@pytest.mark.parametrize("is_real_pv5", (False, True))
+@pytest.mark.parametrize("network_connected", (False, True))
+def test_real_pv5_omits_wifi_and_keeps_other_top_status(is_real_pv5, network_connected):
   renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
   draws = []
-  renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append((args, kwargs))
+  renderer._cruise_set_visible = lambda state: False
+  renderer._draw_network_status = lambda state, _: draws.append(("wifi", state.network_connected))
+  renderer._draw_egpu_status = lambda state: draws.append(("compute", state.egpu_active))
+  renderer._draw_lfa_status_icon = lambda state, _: draws.append(("lfa", state.lfa_active))
+  state = SimpleNamespace(
+    gear_text="D", debug_ui_visible=True, cruise_gap=None, lfa_active=True, egpu_active=True, external_compute_label="",
+    is_real_pv5=is_real_pv5, network_connected=network_connected,
+  )
 
-  renderer._draw_center_clock(SimpleNamespace(
-    center_clock_text=None,
-    external_nav_active=True,
-    vehicle_navi_available=True,
-    navi_dashboard=SimpleNamespace(connected=True),
-  ))
+  renderer._draw_drive_status(state)
 
-  assert draws == [( (
-    "NAVI",
-    NAV_STATUS_CENTER_X,
-    NAV_STATUS_CENTER_Y,
-    NAV_STATUS_FONT_SIZE,
-    AMBER,
-    (10, 13, 16),
-    2,
-  ), {"anchor": "center", "cache": True})]
-
-
-def test_vehicle_nav_status_uses_lavender_vnavi_without_external_navigation():
-  renderer = object.__new__(ClusterUiRenderer)
-  draws = []
-  renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append((args, kwargs))
-
-  renderer._draw_center_clock(SimpleNamespace(
-    center_clock_text=None,
-    external_nav_active=False,
-    vehicle_navi_available=True,
-    navi_dashboard=None,
-  ))
-
-  assert draws[0][0][0] == "vNAVI"
-  assert draws[0][0][4] == VEHICLE_NAVI
+  others = [("compute", True), ("lfa", True)]
+  assert draws == (others if is_real_pv5 else [("wifi", network_connected), *others])
 
 
 def test_navigation_status_moves_one_character_left_of_wifi():

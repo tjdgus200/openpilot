@@ -2,6 +2,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from openpilot.common.pv5_parked_dashcam import SCREEN_OFF_PARAM
+
 
 CARROT_PARAM_REFRESH_INTERVAL = 0.5
 PARAM_READ_RETRY_INTERVAL = 0.05
@@ -31,8 +33,12 @@ class TimedSnapshotCache(Generic[T]):
   def next_refresh_time(self) -> float:
     return self._next_refresh_time
 
-  def refresh(self, now: float) -> T:
-    if now < self._next_refresh_time:
+  @property
+  def has_pending_write(self) -> bool:
+    return self._pending_write is not _NO_PENDING_WRITE
+
+  def refresh(self, now: float, *, force: bool = False) -> T:
+    if not force and now < self._next_refresh_time:
       return self._value
 
     try:
@@ -45,18 +51,22 @@ class TimedSnapshotCache(Generic[T]):
       self._next_refresh_time = now + retry_delay
       return self._value
 
-    self._read_failures = 0
     if self._pending_write is not _NO_PENDING_WRITE:
       if value != self._pending_write and now < self._pending_write_deadline:
         # A nonblocking write has not reached the Params file yet. Keep the
         # local source of truth and check for acknowledgement on the next TTL.
+        self._read_failures = 0
         self._next_refresh_time = now + self._interval
         return self._value
-      self._pending_write = _NO_PENDING_WRITE
+    self.store_observed(value, now)
+    return value
 
+  def store_observed(self, value: T, now: float) -> None:
+    """Accept a storage snapshot when there is no outstanding local write."""
+    self._pending_write = _NO_PENDING_WRITE
+    self._read_failures = 0
     self._value = value
     self._next_refresh_time = now + self._interval
-    return value
 
   def store_pending(self, value: T, now: float) -> None:
     """Keep a nonblocking write authoritative until observed or its timeout."""
@@ -81,6 +91,7 @@ class RealtimeUiParamSnapshot:
   record_audio: bool = False
   is_metric: bool = False
   always_on_dm: bool = False
+  pv5_dashcam_screen_off: bool = False
 
 
 def read_border_params(params, params_memory) -> BorderParamSnapshot:
@@ -111,6 +122,7 @@ def read_realtime_ui_params(params) -> RealtimeUiParamSnapshot:
     record_audio=params.get_bool("RecordAudio"),
     is_metric=params.get_bool("IsMetric"),
     always_on_dm=params.get_bool("AlwaysOnDM"),
+    pv5_dashcam_screen_off=params.get_bool(SCREEN_OFF_PARAM),
   )
 
 

@@ -72,6 +72,8 @@ class ManagerProcess(ABC):
   enabled = True
   name = ""
   shutting_down = False
+  _stop_started = 0.0
+  _kill_sent = False
   restart_if_crash = False
 
   @abstractmethod
@@ -97,9 +99,18 @@ class ManagerProcess(ABC):
           sig = signal.SIGKILL if self.sigkill else signal.SIGINT
         self.signal(sig)
         self.shutting_down = True
+        self._stop_started = time.monotonic()
+        self._kill_sent = sig == signal.SIGKILL
 
-        if not block:
-          return None
+      if not block:
+        # Supervision must never wait for a child, including on later ticks or
+        # a rapid stop/start transition. Keep the original five-second grace,
+        # then request SIGKILL once and reap on a subsequent tick.
+        if retry and not self._kill_sent and time.monotonic() - self._stop_started >= 5:
+          cloudlog.info(f"killing {self.name} with SIGKILL")
+          self.signal(signal.SIGKILL)
+          self._kill_sent = True
+        return None
 
       join_process(self.proc, 5)
 
@@ -116,6 +127,8 @@ class ManagerProcess(ABC):
 
     if self.proc.exitcode is not None:
       self.shutting_down = False
+      self._stop_started = 0.0
+      self._kill_sent = False
       self.proc = None
 
     return ret
@@ -160,9 +173,9 @@ class NativeProcess(ManagerProcess):
     pass
 
   def start(self) -> None:
-    # In case we only tried a non blocking stop we need to stop it before restarting
+    # Reap the previous child before restarting, without stalling supervision.
     if self.shutting_down:
-      self.stop()
+      self.stop(block=False)
 
     if self.proc is not None:
       return
@@ -183,6 +196,7 @@ class PythonProcess(ManagerProcess):
     self.sigkill = sigkill
     self.launcher = launcher
     self.process_factory = get_context('spawn').Process if spawn else Process
+    self._spawn_next = False
     self.restart_if_crash = restart_if_crash
 
   def prepare(self) -> None:
@@ -193,10 +207,13 @@ class PythonProcess(ManagerProcess):
       except Exception as e:
         print(f"failed to import {self.module}: {e}")
 
+  def spawn_on_next_start(self) -> None:
+    self._spawn_next = True
+
   def start(self) -> None:
-    # In case we only tried a non blocking stop we need to stop it before restarting
+    # Reap the previous child before restarting, without stalling supervision.
     if self.shutting_down:
-      self.stop()
+      self.stop(block=False)
 
     if self.proc is not None:
       return
@@ -206,8 +223,10 @@ class PythonProcess(ManagerProcess):
     name = self.name if "modeld" not in self.name else "MainProcess"
 
     cloudlog.info(f"starting python {self.module}")
-    self.proc = self.process_factory(name=name, target=self.launcher, args=(self.module, self.name))
+    factory = get_context('spawn').Process if self._spawn_next else self.process_factory
+    self.proc = factory(name=name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    self._spawn_next = False
     self.shutting_down = False
 
 
@@ -258,7 +277,8 @@ class DaemonProcess(ManagerProcess):
 
 
 def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params=None, CP: car.CarParams=None,
-                   not_run: list[str] | None=None) -> list[ManagerProcess]:
+                     not_run: list[str] | None=None, retain_running: tuple[str, ...]=(),
+                     extra_running: tuple[str, ...]=(), only_if_running: tuple[str, ...]=()) -> list[ManagerProcess]:
   flush_crash_reports()
   if not_run is None:
     not_run = []
@@ -266,9 +286,25 @@ def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params=None
   running = []
   for p in procs:
     if p.proc is not None and p.proc.exitcode is not None:
+      # Use the existing clean-interpreter restart exactly for the failed PV5
+      # worker owner. Never fork its replacement from a multithreaded manager
+      # with inherited library locks. All normal admission checks still apply.
+      if (p.name == 'modeld' and isinstance(p, PythonProcess) and p.proc.exitcode and not p.shutting_down
+          and started and p.enabled and p.name not in not_run and p.name not in only_if_running
+          and getattr(CP, 'brand', '') == 'hyundai' and getattr(CP, 'carFingerprint', '') == 'KIA_PV5'
+          and not getattr(CP, 'notCar', True)):
+        try:
+          from openpilot.selfdrive.modeld.pv5_internal_model import failed_crumbly_process
+          if failed_crumbly_process(p.proc.pid):
+            p.spawn_on_next_start()
+        except Exception:
+          cloudlog.error('Unable to check Crumbly restart marker')
       p.stop(block=False)
 
-    if p.enabled and p.name not in not_run and p.should_run(started, params, CP):
+    retain = p.name in retain_running and p.proc is not None and not p.shutting_down
+    force_run = p.name in extra_running
+    existing_only = p.name not in only_if_running or (p.proc is not None and not p.shutting_down)
+    if p.enabled and p.name not in not_run and existing_only and (retain or force_run or p.should_run(started, params, CP)):
       if p.restart_if_crash and p.proc is not None and not p.proc.is_alive():
         cloudlog.error(f'Restarting {p.name} (exitcode {p.proc.exitcode})')
         p.restart()

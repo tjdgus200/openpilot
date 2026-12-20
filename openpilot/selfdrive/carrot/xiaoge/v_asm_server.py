@@ -17,7 +17,9 @@ from PIL import Image
 if __package__ in (None, ""):
   sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
+from opendbc.car.hyundai.lane_line_time import boot_time_ns
 import openpilot.cereal.messaging as messaging
+from openpilot.selfdrive.carrot.xiaoge.jetson_lane import MAX_AGE_NS, xiaoge_lane_sample
 from openpilot.selfdrive.carrot.xiaoge.lane_inference import DEFAULT_LANE_MODEL_PATH, LaneInference, prepare_lane_image
 from openpilot.selfdrive.carrot.xiaoge.nv12 import nv12_y_plane, pack_nv12
 from openpilot.selfdrive.carrot.xiaoge.v_asm_inference import DEFAULT_MODEL_PATH, VASMInference
@@ -140,7 +142,11 @@ def read_param_int(params, name: str, default: int) -> int:
 
 
 class VASMService:
-  def __init__(self, model_path: Path, params=None):
+  jetson_lane = False
+
+  def __init__(self, model_path: Path, params=None, *, jetson_lane=False):
+    self.jetson_lane = jetson_lane
+    self.jetson_lane_stamp = 0
     self.lock = threading.Lock()
     self.snapshot_condition = threading.Condition(self.lock)
     self.snapshot_requests = {"wide": 0, "road": 0}
@@ -193,7 +199,8 @@ class VASMService:
 
     # Lane inference engine setup
     self.lane_inference = LaneInference(DEFAULT_LANE_MODEL_PATH)
-    self.lane_inference.load()
+    if not self.jetson_lane:
+      self.lane_inference.load()
     self.lane_threshold = 0.25
     self.lane_interval_seconds = 0.40
     self.lane_camera_error = "waiting for road camera"
@@ -361,8 +368,10 @@ class VASMService:
           "updatedMonoTimeNanos": side_timestamp,
         }
       lane_timestamp = self.lane_result["updatedMonoTimeNanos"]
-      lane_fresh = bool(road_camera_available and self.lane_inference.valid and self.lane_result["valid"] and
-                        lane_timestamp > 0 and 0 <= now_nanos - lane_timestamp <= XIAOGE_LANE_TIMEOUT_NS)
+      lane_timeout = MAX_AGE_NS if self.jetson_lane else XIAOGE_LANE_TIMEOUT_NS
+      lane_loaded = self.jetson_lane_stamp > 0 if self.jetson_lane else self.lane_inference.valid
+      lane_fresh = bool((self.jetson_lane or road_camera_available) and lane_loaded and self.lane_result["valid"] and
+                        lane_timestamp > 0 and 0 <= now_nanos - lane_timestamp <= lane_timeout)
       gate = self.vasm_gate if self.bsd_enabled else {
         "active": False,
         "side": "",
@@ -404,10 +413,10 @@ class VASMService:
         "lastInferenceAgeSeconds": time.monotonic() - self.last_inference_at if self.last_inference_at else None,
         "lane": {
           "enabled": True,
-          "loaded": self.lane_inference.valid,
-          "error": self.lane_inference.error,
+          "loaded": lane_loaded,
+          "error": ("waiting for Jetson lane inference" if self.jetson_lane and not lane_loaded else self.lane_inference.error),
           "threshold": self.lane_threshold,
-          "intervalSeconds": self.lane_interval_seconds,
+          "intervalSeconds": .25 if self.jetson_lane else self.lane_interval_seconds,
           "cameraAvailable": road_camera_available,
           "cameraError": self.lane_camera_error,
           "lastFrameAgeSeconds": road_camera_age,
@@ -435,8 +444,41 @@ class VASMService:
         return None
       return self.last_road_jpeg if stream_type == "road" else self.last_jpeg
 
-  def _update_vasm_gate(self) -> tuple[str, ...]:
+  def _update_jetson_lane(self):
+    # The wide-camera thread owns this subscription for both lane and BSD data.
     self.sm.update(0)
+    meta = self.sm["modelV2"].meta
+    sample = None
+    if self.sm.alive["modelV2"] and self.sm.valid["modelV2"]:
+      boot_ns = boot_time_ns()
+      stamp = meta.pv5LaneColorMonoTime
+      if stamp == self.jetson_lane_stamp and (stamp == 0 or 0 <= boot_ns - stamp <= MAX_AGE_NS):
+        return
+      sample = xiaoge_lane_sample(meta, boot_ns, time.monotonic_ns())
+    stamp = meta.pv5LaneColorMonoTime if sample is not None else 0
+    with self.lock:
+      if stamp == self.jetson_lane_stamp:
+        return
+      self.jetson_lane_stamp = stamp
+      if sample is None:
+        self.lane_result = dict(self.lane_result, leftLine=-1, rightLine=-1, jetsonCodes=[-1, -1], valid=False,
+                                leftConf=0., rightConf=0., candidatesCount=0, updatedMonoTimeNanos=0)
+      else:
+        self.lane_result = sample
+        self.last_lane_inference_ms = meta.pv5LaneInferMs
+        self.last_lane_inference_at = sample["updatedMonoTimeNanos"] * 1e-9
+        self.lane_inference_count += 1
+        self._lane_fps_window_count += 1
+        now = time.monotonic()
+        if now - self._lane_fps_window_start >= 1:
+          self.lane_inference_fps = round(self._lane_fps_window_count / (now - self._lane_fps_window_start), 1)
+          self._lane_fps_window_count = 0
+          self._lane_fps_window_start = now
+    self.publish_vision_result()
+
+  def _update_vasm_gate(self) -> tuple[str, ...]:
+    if not self.jetson_lane:
+      self.sm.update(0)
     services = ["carState", "modelV2"]
     if not (self.sm.all_alive(services) and self.sm.all_valid(services)):
       widths = {"left": 0.0, "right": 0.0}
@@ -475,6 +517,7 @@ class VASMService:
       "type": "xiaogeVision",
       "version": 1,
       "lane": {
+        **({"jetsonCodes": lane.get("jetsonCodes", [-1, -1])} if self.jetson_lane else {}),
         "leftLine": lane["leftLine"],
         "rightLine": lane["rightLine"],
         "valid": status["lane"]["resultFresh"],
@@ -535,6 +578,8 @@ class VASMService:
           continue
         now = time.monotonic()
         self._refresh_settings_from_params()
+        if self.jetson_lane:
+          self._update_jetson_lane()
         publish_clear = False
         with self.lock:
           bsd_enabled = self.bsd_enabled
@@ -652,7 +697,6 @@ class VASMService:
           continue
         now = time.monotonic()
         self._refresh_settings_from_params()
-        frame = nv12_y_plane(buffer.data, buffer.width, buffer.height, buffer.stride)
         with self.lock:
           self.last_road_frame_at = now
           self.lane_camera_error = ""
@@ -668,6 +712,7 @@ class VASMService:
           lane_threshold = self.lane_threshold
         t0 = time.monotonic()
         cpu0 = time.thread_time()
+        frame = nv12_y_plane(buffer.data, buffer.width, buffer.height, buffer.stride)
         res = self.lane_inference.infer(
           frame, buffer.width, buffer.height, conf_thresh=lane_threshold
         )
@@ -792,7 +837,7 @@ def main() -> None:
     service.running = False
 
 
-def create_server(host: str = HOST, port: int = PORT, model_path: Path = DEFAULT_MODEL_PATH) -> tuple[VASMService, ThreadingHTTPServer]:
+def create_server(host: str = HOST, port: int = PORT, model_path: Path = DEFAULT_MODEL_PATH, *, jetson_lane=False) -> tuple[VASMService, ThreadingHTTPServer]:
   # Camera wakeups can leave receivers on camerad's isolated CPU, where realtime
   # driving tasks take precedence. Set affinity before OpenCV creates workers so
   # both inference and camera threads stay on the background cores.
@@ -800,7 +845,7 @@ def create_server(host: str = HOST, port: int = PORT, model_path: Path = DEFAULT
     from openpilot.common.realtime import set_core_affinity
     set_core_affinity([0, 1, 2, 3])
   cv2.setNumThreads(2)
-  service = VASMService(model_path)
+  service = VASMService(model_path, jetson_lane=jetson_lane)
   Handler.service = service
   server = ThreadingHTTPServer((host, port), Handler)
   threading.Thread(target=service.run_camera, daemon=True).start()

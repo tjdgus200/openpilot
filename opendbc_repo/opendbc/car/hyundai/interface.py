@@ -1,5 +1,6 @@
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.lane_line_time import publish_pv5_display_marking
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_CAR, \
                                                    CANFD_UNSUPPORTED_LONGITUDINAL_CAR, \
                                                    UNSUPPORTED_LONGITUDINAL_CAR, HyundaiSafetyFlags, HyundaiExtFlags, \
@@ -28,7 +29,38 @@ SteerControlType = structs.CarParams.SteerControlType
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
-  RadarInterface = RadarInterface
+  @staticmethod
+  def RadarInterface(CP):
+    if CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar:
+      from opendbc.car.hyundai.pv5_radar_interface import RadarInterface as Pv5Radar
+      return Pv5Radar(CP)
+    return RadarInterface(CP)
+
+  def __init__(self, CP):
+    if CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar:
+      from opendbc.car.hyundai.pv5_carcontroller import CarController as Pv5Controller
+      from opendbc.car.hyundai.pv5_carstate import CarState as Pv5State
+      self.CarController, self.CarState = Pv5Controller, Pv5State
+    super().__init__(CP)
+
+  def update(self, can_packets) -> structs.CarState:
+    ret = super().update(can_packets)
+    if self.CP.carFingerprint != CAR.KIA_PV5 or self.CP.notCar:
+      return ret
+    if (oem_navi := self.CS.pv5_oem_navi) is not None:
+      oem_navi.update(can_packets, self.can_parsers[Bus.pt], ret)
+    if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CS.pv5_gear_valid:
+      # Unknown is not itself a common wrongGear event. Preserve all existing
+      # CAN checks and use their NO_ENTRY/IMMEDIATE_DISABLE path as well.
+      ret.canValid = False
+    if self.CP.carFingerprint == CAR.KIA_PV5 and not self.CP.notCar:
+      publish_pv5_display_marking(ret, self.can_parsers[Bus.cam], self.CS.adrv_0x161)
+    if (lane_departure := self.CS.pv5_lane_departure) is not None:
+      lane_departure.publish(self.can_parsers[Bus.cam], ret)
+    if (wheel_slip := self.CS.pv5_wheel_slip) is not None:
+      ret.pv5WheelSlipActive = wheel_slip.update(self.can_parsers[Bus.pt], ret)
+      ret.pv5WheelSlipEpisode = wheel_slip.episode
+    return ret
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -152,7 +184,7 @@ class CarInterface(CarInterfaceBase):
       from opendbc.car.hyundai.stalks import stalk_address, ALT_STALK
       # Select by the observed protocol and harness, never the model name.
       # Runtime CRC/counter/driver checks still precede each new Kick request.
-      kick = kick_compatible(fingerprint, CAN.ECAN, ret.flags & HyundaiFlags.CAMERA_SCC) and params.get_bool("CanfdBlinkerKick")
+      kick = candidate != CAR.KIA_PV5 and kick_compatible(fingerprint, CAN.ECAN, ret.flags & HyundaiFlags.CAMERA_SCC) and params.get_bool("CanfdBlinkerKick")
       if ret.flags & HyundaiFlags.CAMERA_SCC and fingerprint[CAN.CAM].get(0x1EA) == 32:
         ret.extFlags |= HyundaiExtFlags.CANFD_INDICATOR_HOLD.value
       # Retired selection blocks external fallback until a supported Kick is explicitly selected.
@@ -268,6 +300,9 @@ class CarInterface(CarInterfaceBase):
 
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.LONG.value
+      if (candidate == CAR.KIA_PV5 and not ret.notCar and ret.flags & HyundaiFlags.CANFD and
+          ret.flags & HyundaiFlags.CANFD_CAMERA_SCC):
+        ret.safetyConfigs[-1].safetyModel = structs.CarParams.SafetyModel.hyundaiCanfdPv5
     if ret.flags & HyundaiFlags.HYBRID:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.HYBRID_GAS.value
     elif ret.flags & HyundaiFlags.EV:

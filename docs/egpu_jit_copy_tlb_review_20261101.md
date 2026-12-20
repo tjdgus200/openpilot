@@ -1,3 +1,5 @@
+> Upstream history from ajouatom/openpilot, pinned at 4a555c75b81c4ba80bfbf2260007a6baa645fcac. Owner approvals, private-drive evidence, CI counts and releases below belong to that upstream history, not PV5 authorization or validation. PV5 integration differences and deferred package delivery are recorded in pv5_wip_sync_20261102.md.
+
 # eGPU captured copies and Flip Flop TLB load failure, 2026-11-01
 
 ## Upstream review and selected integration

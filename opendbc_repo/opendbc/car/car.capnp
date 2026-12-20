@@ -292,75 +292,103 @@ struct CarState {
   tbtRearInputsAvailable @110 :Bool; # fresh CANFD OEM BSD input for the TBT physical-indicator trigger only (BSD-only since 2026-10-30)
   tbtRightRearBlocked @111 :Bool = true; # OEM right BSD warning or invalid/stale BSD; no corner-distance veto; manual admission unchanged
   laneLineInfoMonoTime @112 :UInt64; # exact OEM lane type/colour CAN observation; zero means unknown, manual indicator only
-  teslaTrafficControl @113 :TeslaTrafficControl;
-  stockSccFault @114 :Bool; # Casper SCC12 controller fault (older logs used raw FCA11 here)
-  cruiseCancelState @115 :Bool; # Carrot cruise CANCEL latch, cleared by SET/RES or +/-.
-  # joongyu01: was @113..@117 before carrot-wip took @113 (2026-11-08), @114 (2026-11-09) and @115 (2026-11-10); logs from older merges decode these shifted
-  naviTunnel @116 :Bool; # 0x4A3 TunnelExist in a tunnel the stock navigation announced as no-lane-change (0x162 SIGNS 16; TunnelLaneChangeHold)
-  naviRoundabout @117 :Bool; # stock cluster 0x162 SIGNS=24 rose in the last 20 s and below 60 km/h (RoundaboutLaneChangeHold): no Kick or auto lane change
-  paddleStopActive @118 :Bool; # joongyu01: card still owns a paddle stop (slowing or handed to a light); the + paddle clears it
-  naviMotorway @119 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
-  vehicleNaviCurveDistance @120 :Float32; # distance to controlling stock-navi 0x094/0x4BA/0x4B7/0x098/0x4B0 curvature spot, m
-  vehicleNaviCurveSpeed @121 :Float32; # 100% reference speed from radius-decoded curvature, kph
-  vehicleNaviCurveCurvature @122 :Float32; # decoded signed curvature (+left / -right), 1/m
-  vehicleNaviCurveRouteActive @123 :Bool; # 0x099/0x4B9/0x4B5 CalculatedRoute == 1
-  vehicleNaviCurveRouteState @124 :UInt8; # 0 MPP, 1 calculated route, 2 recalculating, 3 invalid
-  vehicleNaviCurveTargetSpeed @125 :Float32; # factor-adjusted apex target speed, kph
-  vehicleNaviCurveIsRamp @126 :Bool; # true when controlling spot comes from 0x098/0x4B0 branch ramp profile
-  vehicleNaviCurveRoadAllowed @127 :Bool; # true when fresh 0x364/0x4A3 LinkClass is 1 (freeway) or 2 (IC/JC ramp)
-  vehicleNaviJunctionType @128 :UInt8; # 0 none, 1 diverge/exit fork, 2 merge/on-ramp
-  vehicleNaviJunctionSide @129 :UInt8; # 0 unknown, 1 left, 2 right
-  vehicleNaviJunctionDistance @130 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
-  vehicleNaviJunctionLane @131 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
-  vehicleNaviFrwInfo @132 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
-  vehicleNaviTurnInfo @133 :Int8; # stock guidance: -1 inactive, 1..8 Carrot xTurnInfo, 9 straight, 10 roundabout guidance
-  vehicleNaviTurnDistance @134 :Float32; # dead-reckoned stock turn distance, m; ADASIS may hold through -35m
-  vehicleNaviTurnNextDistance @135 :Float32; # distance to 2nd upcoming stock-navi 0x2A3 turn point, m
-  vehicleNaviTurnDisplayType @136 :UInt8; # raw 0x2A3 TBT_DISPLAY_TYPE byte 8 (0 when inactive)
-  vehicleNaviControlledAccessRoad @137 :Bool;
-  vehicleNaviCurrentLane @138 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
-  vehicleNaviLaneCount @139 :UInt8; # estimated number of lanes; 0 unknown
-  vehicleNaviExitPoints @140 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
-  vehicleNaviTurnSource @141 :UInt8; # 0 unavailable/older producer, 1 explicit TBT, 2 ADASIS receiver (including inactive)
-  stockSccNoLeadRecovery @142 :Bool; # legacy Casper no-target recovery, retained for older logs
-  stockSccNoLeadInterruption @143 :Bool; # legacy Casper no-target interruption
-  stockFcaFault @144 :Bool; # original FCA11 status / failure, before TX processing
-  stockFcaFaultConfirmed @145 :Bool; # persistent FCA failure or explicit AEB failure
-  stockSccLeadUnavailable @146 :Bool; # sustained or repeated loss of SCC11 data
-  stockSccLeadFrozen @147 :Bool; # fresh SCC11 frames with implausibly frozen object data
-  stockSccLeadInvalid @148 :Bool; # raw SCC11 interruption; blocks recovery only, never trips a fault alone
-  parallaxAutoState @149 :UInt8; # 0 other modes, 1 section request, 2 off, 6 ready. Does not engage cruise.
+  # Read-only original camera SCC evidence for the OFF-cruise display warning.
+  # Never consumed by the actuator controller or engagement state machine.
+  pv5CollisionWarning @113 :CollisionWarning;
+  pv5LaneMarking @114 :Pv5LaneMarking; # OEM display fields. Historical control fields are retained for older logs.
+  # Raw PV5 OEM BSD for the manual indicator tone.
+  pv5OemBlindspotValid @115 :Bool;
+  pv5OemBlindspotLeft @116 :Bool;
+  pv5OemBlindspotRight @117 :Bool;
+  pv5OemBlindspotMonoTime @118 :UInt64; # accepted CAN event time, zero if invalid
+  pv5WheelSlipActive @119 :Bool; # advisory only, held until continuously clear
+  pv5WheelSlipEpisode @120 :UInt32; # advisory sequence, zero before first episode
 
-  struct VehicleNaviExitPoint {
-    source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
-    side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0
-    distance @2 :Float32; # meters from the car (negative once passed)
-    length @3 :Float32; # taper length, m (0 for stubs)
-  }
+  pv5OemLaneGeometry @121 :Pv5OemLaneGeometry; # advisory only, camera CAN 0x1B5
+  pv5HudBsdLeftUntil @122 :UInt64; # display-only early assertion expiry in the CarState source clock
+  pv5HudBsdRightUntil @123 :UInt64; # zero means no early assertion
+  pv5OemLaneDepartureLeft @124 :Bool; # display/audio advisory from original camera CAN
+  pv5OemLaneDepartureRight @125 :Bool;
+  pv5OemCruiseMonoTime @126 :UInt64; # accepted non-openpilot SCC_CONTROL timestamp, zero if unknown
+  pv5ChargeInputMonoTime @127 :UInt64; # display-only fresh stationary pack input evidence, zero if unavailable
 
-  struct TeslaTrafficControl {
-    available @0 :Bool;
-    valid @1 :Bool;
-    sampleMonoTime @2 :UInt64;
-    stopLineDistance @3 :Float32; # APP_trafficControl metres; legacy DAS_road is not supported
-    light @4 :Light;
-    status @5 :Text;
+  # Native PV5 route preview. No turn, stale data and older producers default to invalid.
+  vehicleNaviTurnInfo @128 :Int8 = -1; # Carrot turn code, 9 straight guidance, -1 unavailable
+  vehicleNaviTurnDistance @129 :Float32; # raw OEM countdown to next maneuver, m
+  vehicleNaviTurnNextDistance @130 :Float32; # countdown to second maneuver, m, zero if unknown
+  vehicleNaviTurnDisplayType @131 :UInt8; # OEM icon byte from the accepted 0x2A3
+  vehicleNaviTurnMonoTime @132 :UInt64; # accepted CAN event timestamp, zero if unavailable
+  vehicleNaviTurnValid @133 :Bool;
 
-    enum Light {
-      unknown @0;
-      red @1;
-      green @2;
-      yellow @3;
+  pv5VehicleVoltageMv @134 :UInt16; # display-only bus 0 12 V system measurement, zero if unavailable
+  pv5VehicleVoltageMonoTime @135 :UInt64; # source CAN frame time (ns), zero if unavailable
+
+  # Display-only PV5 OEM navigation fields. Never consumed by vehicle controls.
+  pv5VehicleMapLaneCountCode @136 :UInt8; # raw 0x363 MAP_LANE_COUNT; only 1..7 are displayable
+  pv5VehicleMapLaneCountValid @137 :Bool;
+  pv5VehicleMapLaneCountMonoTime @138 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5VehicleTbtTurnInfo @139 :Int8 = -1; # accepted 0x2A3 turn code; -1 unavailable
+  pv5VehicleTbtDistanceM @140 :Float32; # accepted 0x2A3 distance in meters
+  pv5VehicleTbtIcon @141 :UInt8; # accepted 0x2A3 icon byte
+  pv5VehicleTbtValid @142 :Bool;
+  pv5VehicleTbtMonoTime @143 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5CameraLineCountCandidate @144 :UInt8; # display-only bus 1 0x230 candidate (0..6), valid only with timestamp
+  pv5CameraLineCountMonoTime @145 :UInt64; # source CAN CLOCK_BOOTTIME ns, zero if unavailable
+  pv5SideObjectMask @146 :UInt8; # low-speed observation only, left 1 right 2, no clearance semantics
+  pv5SideObjectMonoTime @147 :UInt64; # corresponding source CAN CLOCK_BOOTTIME ns or zero
+  pv5LeadDepartureActive @148 :Bool; # advisory level only, unknown unless timestamp is fresh
+  pv5LeadDepartureMonoTime @149 :UInt64; # original camera CAN, CLOCK_BOOTTIME ns
+
+  struct Pv5OemLaneGeometry {
+    monoTime @0 :UInt64; # accepted CAN timestamp, CLOCK_BOOTTIME
+    left @1 :LaneCurve;
+    right @2 :LaneCurve;
+
+    struct LaneCurve {
+      quality @0 :UInt8;
+      position @1 :Float32;
+      heading @2 :Float32;
+      curvature @3 :Float32;
+      curvatureDerivative @4 :Float32;
     }
   }
+
+  struct Pv5LaneMarking {
+    monoTime @0 :UInt64; # accepted original CAN observation, zero if absent
+    leftType @1 :Int8 = -1;
+    rightType @2 :Int8 = -1;
+    # Display-only source timestamp in the publishing carState event's clock.
+    displayMonoTime @3 :UInt64;
+    # -1 unknown, ones digit marking type, tens digit explicit OEM paint color.
+    leftDisplayCode @4 :Int8 = -1;
+    rightDisplayCode @5 :Int8 = -1;
+    cameraMonoTime @6 :UInt64; # validated original camera 0x161 in CLOCK_BOOTTIME
+    leftCameraCode @7 :Int8 = -1;
+    rightCameraCode @8 :Int8 = -1;
+  }
+
+  struct CollisionWarning {
+    version @0 :UInt8;
+    sourceValid @1 :Bool;
+    sourceMonoTime @2 :UInt64;
+    raw @3 :Float32;
+    distance @4 :Float32;
+    relativeSpeed @5 :Float32;
+    targetValid @6 :Bool;
+    inactiveClear @7 :Bool; # fresh healthy original SCC explicitly inactive; not a missing/invalid input
+  }
+
   struct VehicleGps {
     available @0 :Bool;
     valid @1 :Bool; # receive/continuity checks, not a decoded satellite fix flag
     latitude @2 :Float64;
     longitude @3 :Float64;
     sampleMonoTime @4 :UInt64;
-    headingDeg @5 :Float32; # course derived from consecutive positions
+    headingDeg @5 :Float32; # derived for 0x374, supplied directly by PV5 0x206
     headingValid @6 :Bool;
+    pv5Can206 @7 :Bool; # sampleMonoTime is original CAN CLOCK_BOOTTIME ns
+    speed @8 :Float32; # m/s, only available on pv5Can206
+    ageHint @9 :UInt8; # candidate outage indicator, not a satellite fix or accuracy
   }
 
   # Optional original vehicle receive signal. Separate from torque/override.
@@ -453,6 +481,62 @@ struct CarState {
   canMonoTimesDEPRECATED @12: List(UInt64);
   canRcvTimeoutDEPRECATED @49 :Bool;
   eventsDEPRECATED @13 :List(OnroadEventDEPRECATED);
+  teslaTrafficControl @150 :TeslaTrafficControl;
+  stockSccFault @151 :Bool; # Casper SCC12 controller fault (older logs used raw FCA11 here)
+  cruiseCancelState @152 :Bool; # Carrot cruise CANCEL latch, cleared by SET/RES or +/-.
+  naviTunnel @153 :Bool; # 0x4A3 TunnelExist in a tunnel the stock navigation announced as no-lane-change (0x162 SIGNS 16; TunnelLaneChangeHold)
+  naviRoundabout @154 :Bool; # stock cluster 0x162 SIGNS=24 rose in the last 20 s and below 60 km/h (RoundaboutLaneChangeHold): no Kick or auto lane change
+  paddleStopActive @155 :Bool; # joongyu01: card still owns a paddle stop (slowing or handed to a light); the + paddle clears it
+  naviMotorway @156 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
+  vehicleNaviCurveDistance @157 :Float32; # distance to controlling stock-navi 0x094/0x4BA/0x4B7/0x098/0x4B0 curvature spot, m
+  vehicleNaviCurveSpeed @158 :Float32; # 100% reference speed from radius-decoded curvature, kph
+  vehicleNaviCurveCurvature @159 :Float32; # decoded signed curvature (+left / -right), 1/m
+  vehicleNaviCurveRouteActive @160 :Bool; # 0x099/0x4B9/0x4B5 CalculatedRoute == 1
+  vehicleNaviCurveRouteState @161 :UInt8; # 0 MPP, 1 calculated route, 2 recalculating, 3 invalid
+  vehicleNaviCurveTargetSpeed @162 :Float32; # factor-adjusted apex target speed, kph
+  vehicleNaviCurveIsRamp @163 :Bool; # true when controlling spot comes from 0x098/0x4B0 branch ramp profile
+  vehicleNaviCurveRoadAllowed @164 :Bool; # true when fresh 0x364/0x4A3 LinkClass is 1 (freeway) or 2 (IC/JC ramp)
+  vehicleNaviJunctionType @165 :UInt8; # 0 none, 1 diverge/exit fork, 2 merge/on-ramp
+  vehicleNaviJunctionSide @166 :UInt8; # 0 unknown, 1 left, 2 right
+  vehicleNaviJunctionDistance @167 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
+  vehicleNaviJunctionLane @168 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
+  vehicleNaviFrwInfo @169 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
+  vehicleNaviControlledAccessRoad @170 :Bool;
+  vehicleNaviCurrentLane @171 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
+  vehicleNaviLaneCount @172 :UInt8; # estimated number of lanes; 0 unknown
+  vehicleNaviExitPoints @173 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
+  vehicleNaviTurnSource @174 :UInt8; # 0 unavailable/older producer, 1 explicit TBT, 2 ADASIS receiver (including inactive)
+  stockSccNoLeadRecovery @175 :Bool; # legacy Casper no-target recovery, retained for older logs
+  stockSccNoLeadInterruption @176 :Bool; # legacy Casper no-target interruption
+  stockFcaFault @177 :Bool; # original FCA11 status / failure, before TX processing
+  stockFcaFaultConfirmed @178 :Bool; # persistent FCA failure or explicit AEB failure
+  stockSccLeadUnavailable @179 :Bool; # sustained or repeated loss of SCC11 data
+  stockSccLeadFrozen @180 :Bool; # fresh SCC11 frames with implausibly frozen object data
+  stockSccLeadInvalid @181 :Bool; # raw SCC11 interruption; blocks recovery only, never trips a fault alone
+  parallaxAutoState @182 :UInt8; # 0 other modes, 1 section request, 2 off, 6 ready. Does not engage cruise.
+
+  struct VehicleNaviExitPoint {
+    source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
+    side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0
+    distance @2 :Float32; # meters from the car (negative once passed)
+    length @3 :Float32; # taper length, m (0 for stubs)
+  }
+
+  struct TeslaTrafficControl {
+    available @0 :Bool;
+    valid @1 :Bool;
+    sampleMonoTime @2 :UInt64;
+    stopLineDistance @3 :Float32; # APP_trafficControl metres; legacy DAS_road is not supported
+    light @4 :Light;
+    status @5 :Text;
+
+    enum Light {
+      unknown @0;
+      red @1;
+      green @2;
+      yellow @3;
+    }
+  }
 }
 
 # ******* radar state @ 20hz *******
@@ -463,6 +547,7 @@ struct RadarData @0x888ad6581cf0aacb {
   radarTrackFlipped @4 :Bool; # frontRadar yRel/yvRel already inverted by RadarTrackFlip
   displayPoints @5 :List(RadarPoint); # 제어 points와 분리한 전체 표시용 객체
   hasDisplayData @6 :Bool; # 표시 스트림 지원 표지: 빈 목록·시작·오류에도 유지
+  pv5FrontScanMonoTime @7 :UInt64; # source CAN boot ns of a complete measured PV5 front scan, zero when unavailable
 
   struct Error {
     canError @0 :Bool;
@@ -493,6 +578,12 @@ struct RadarData @0x888ad6581cf0aacb {
     jLead @9 :Float32; # m/s^3
     radarSource @10 :RadarSource;
     trackState @11 :UInt8; # radar-native object state; 0 when unavailable
+    pv5InMyLane @12 :UInt8 = 255; # raw PV5 Group 2 IN_MYLANE (0..3); 255 when unavailable
+    pv5InMyLaneMonoTime @13 :UInt64; # matching CAN frame monotonic time (ns); 0 when unavailable
+    pv5Substate @14 :UInt8 = 255; # raw Group 2 byte 6 high nibble; 255 when unavailable
+    pv5MissCount @15 :UInt8 = 255; # raw Group 2 byte 6 low nibble; 255 when unavailable
+    pv5RelatedSlot @16 :UInt8 = 255; # raw Group 2 byte 16 >> 2; 1..32 when usable
+    pv5RelatedTrackId @17 :UInt64; # slot+31 for slots 1..32; 0 when unavailable
 
     enum RadarSource {
       frontRadar @0;
@@ -528,14 +619,22 @@ struct CarControl {
   # Blinker controls
   leftBlinker @15: Bool;
   rightBlinker @16: Bool;
-  assistantLaneSignalId @18 :Text; # Correlates an eligible voice request with the native indicator output.
 
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
   currentCurvature @17 :Float32;  # From vehicle model
+  pv5LateralState @18 :Pv5LateralState; # comma display only, unknown on legacy messages
+  pv5LateralFilterCs @19 :UInt8; # active PV5 mode 3 filter time in centiseconds, 0 if inactive or unknown
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
+
+  enum Pv5LateralState {
+    unknown @0;
+    off @1;
+    paused @2;
+    active @3;
+  }
 
   struct Actuators {
     # lateral commands, mutually exclusive
@@ -556,7 +655,19 @@ struct CarControl {
     jerk @9: Float32;  # m/s^3
     aTarget @10: Float32;  # m/s^2
     stopObjectActive @11 :Bool; # synthetic signal-stop object included in the generated SCC packet
-    parallaxActive @12 :Bool; # this command already used the Carrot Cruise policy
+    pv5SccDecelEnabled @12 :Bool; # default-OFF PV5 experiment; CarOutput telemetry only
+    pv5SccDecelActive @13 :Bool;
+    pv5SccDecelSourceMonoTime @14 :UInt64; # original camera SCC RX timestamp, never a TX echo
+    pv5CutInAssistEnabled @15 :Bool; # retired; stays false
+    pv5CutInAssistStage @16 :UInt8; # retired; old-log compatibility, stays zero
+    pv5CutInAssistSourceMonoTime @17 :UInt64; # retired; stays zero
+    pv5SccWarningVersion @18 :UInt8; # display-only qualified original SCC metadata
+    pv5SccWarningMonoTime @19 :UInt64;
+    pv5SccWarningRaw @20 :Float32;
+    pv5SccWarningBaseAccel @21 :Float32;
+    pv5SccWarningDistance @22 :Float32;
+    pv5SccWarningRelSpeed @23 :Float32;
+    pv5SccWarningTargetValid @24 :Bool;
 
     enum LongControlState @0xe40f3a917d908282{
       off @0;
@@ -564,12 +675,14 @@ struct CarControl {
       stopping @2;
       starting @3;
     }
+    parallaxActive @25 :Bool; # this command already used the Carrot Cruise policy
   }
 
   struct CruiseControl {
     cancel @0: Bool;
     resume @1: Bool;
     override @4: Bool;
+    pv5StockCancelOnly @5: Bool; # explicit producer provenance; absent/old senders remain false
     speedOverrideDEPRECATED @2: Float32;
     accelOverrideDEPRECATED @3: Float32;
   }
@@ -600,12 +713,13 @@ struct CarControl {
 
     driverMonitoringAlert @22: UInt8;  # 0=none, 1=initial, 2=audible, 3=terminal; fresh enabled DM only
     physicalBlinkerHold @23: UInt8;  # 0=legacy, 1=release, 2=left hold, 3=right hold; fresh USB-CAN lease
-    signalStopObject @24 :Bool; # request only; final SCC interlocks own application
-    # joongyu01: @24..@27 until carrot-wip took @24 (2026-11-09)
-    trafficState @25: Int16;  # longitudinalPlan.trafficState: 0=off, 1=red, 2=green
-    latHudState @26: UInt8;  # 0=lat off, 1=laneless, 2=lane mode, 3=angle error > 3 deg for 0.3 s, 4=saturated
-    desiredDistance @27: Float32;  # longitudinalPlan.desiredDistance (m): the gap openpilot keeps, cluster target ring
-    alertType @28: Text;  # selfdriveState.alertType ("eventName/eventType"): cluster text popups
+    signalStopObject @24 :Bool; # request only; final PV5 SCC interlocks own application
+    pv5CcncTrafficState @25 :UInt8; # display only: 0 unknown, 1 planned stop, 2 corroborated green, 3 corroborated red stop
+    pv5CcncPlanMonoTime @26 :UInt64; # originating longitudinal plan time, zero if invalid
+    pv5CcncTargetDistance @27 :Float32; # planner gap in meters, zero if unavailable
+    pv5CcncLaneHighlight @28 :UInt8; # OEM display state, zero keeps the existing lane highlight
+    pv5CcncLaneMonoTime @29 :UInt64; # originating lateral plan time, zero if invalid
+    pv5CollisionChimeMonoTime @30 :UInt64; # selected collision sound edge for the cluster, zero when absent
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;
@@ -668,6 +782,10 @@ struct CarControl {
       radarStationaryLead @36;
       systemReady @37;
     }
+    trafficState @31: Int16;  # longitudinalPlan.trafficState: 0=off, 1=red, 2=green
+    latHudState @32: UInt8;  # 0=lat off, 1=laneless, 2=lane mode, 3=angle error > 3 deg for 0.3 s, 4=saturated
+    desiredDistance @33: Float32;  # longitudinalPlan.desiredDistance (m): the gap openpilot keeps, cluster target ring
+    alertType @34: Text;  # selfdriveState.alertType ("eventName/eventType"): cluster text popups
   }
 
   gasDEPRECATED @1 :Float32;
@@ -677,6 +795,7 @@ struct CarControl {
   rollDEPRECATED @8 :Float32;
   pitchDEPRECATED @9 :Float32;
   actuatorsOutputDEPRECATED @10 :Actuators;
+  assistantLaneSignalId @20 :Text; # Correlates an eligible voice request with the native indicator output.
 }
 
 struct CarOutput {
@@ -871,6 +990,7 @@ struct CarParams {
     fcaGiorgio @32;
     rivian @33;
     volkswagenMeb @34;
+    hyundaiCanfdPv5 @35;  # Requires matching safety firmware.
   }
 
   enum SteerControlType {

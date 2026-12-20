@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterator
 
 from openpilot.common.repo_update import child_lock_kwargs
 
@@ -137,98 +136,102 @@ def prepare_git_pull(repo_dir: str) -> tuple[int, str, str]:
     return 1, output + "\n" + str(exc), ""
 
 
-def _git(repo_dir: str, *args: str, stdin: str | None = None) -> str:
+def _branch_git(repo_dir: str, *args: str, allowed: tuple[int, ...] = (0,), timeout: int = 30) -> subprocess.CompletedProcess:
   try:
-    proc = subprocess.run(
-      ["git", *args], cwd=repo_dir, input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-      **child_lock_kwargs(),
+    result = subprocess.run(
+      ["git", *args], cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
+      timeout=timeout, **child_lock_kwargs(),
     )
   except (OSError, subprocess.TimeoutExpired) as exc:
     raise GitConfigError(str(exc)) from exc
-  if proc.returncode:
-    raise GitConfigError((proc.stdout + proc.stderr).strip() or f"git {args[0]} failed ({proc.returncode})")
-  return proc.stdout.strip()
+  if result.returncode not in allowed:
+    raise GitConfigError((result.stderr or result.stdout).strip() or f"git {args[0]} failed ({result.returncode})")
+  return result
 
 
 def _is_shallow(repo_dir: str) -> bool:
-  return _git(repo_dir, "rev-parse", "--is-shallow-repository") == "true"
+  return _branch_git(repo_dir, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
 
 
-def _remote_heads(repo_dir: str, remote: str, *patterns: str) -> dict[str, str]:
-  heads = {}
-  for line in _git(repo_dir, "ls-remote", "--heads", remote, *patterns).splitlines():
-    sha, ref = line.split("\t", 1)
-    heads[ref.removeprefix("refs/heads/")] = sha
-  return heads
-
-
-def fetch_all_commands(repo_dir: str, command: list[str]) -> Iterator[list[str]]:
-  """Yield the git command(s) replacing `command`, a fetch of every branch of `--all` or the named remotes.
-
-  Full clone: `command` unchanged. Shallow clone: nothing foreign is downloaded.
-  Only the upstreams of all local branches are fetched, without depth so each
-  stays connected to its branch (`merge --ff-only` keeps working, also after
-  switching away and back); with --prune, `git remote prune` then drops stale
-  remote-tracking refs without a download. Listing uses shallow_remote_refs and
-  a checkout fetches its one branch with fetch_branch_commands. A generator so
-  callers run the git queries off the event loop and stop at the first failure.
-  Raises GitConfigError when Git cannot be queried.
-  """
-  # Why: 12-08 a depth-1 device timed out (180 s) even with foreign heads at --depth=1: their tips were 210 MB.
+def shallow_branch_refs(repo_dir: str) -> tuple[str, str, list[str]] | None:
+  """Read advertised branch names without fetching or modifying a shallow checkout."""
   if not _is_shallow(repo_dir):
-    yield command
-    return
-  flags = [arg for arg in command[2:] if arg.startswith("-") and arg != "--all"]
-  remotes = _git(repo_dir, "remote").split() if "--all" in command else [arg for arg in command[2:] if not arg.startswith("-")]
-  # All local branches, not only HEAD's: review 12-08 reproduced a branch left by a checkout whose upstream came at
-  # depth 1 meanwhile, so switching back failed `merge --ff-only` (unrelated histories).
-  tracked: dict[str, list[str]] = {remote: [] for remote in remotes}
-  for line in _git(repo_dir, "for-each-ref", "--format=%(upstream:remotename)\t%(upstream:remoteref)", "refs/heads").splitlines():
-    remote, _, ref = line.partition("\t")
-    name = ref.removeprefix("refs/heads/")
-    if ref.startswith("refs/heads/") and remote in tracked and name not in tracked[remote]:
-      tracked[remote].append(name)
-  for remote, names in tracked.items():
-    heads = _remote_heads(repo_dir, remote) if names else {}
-    names = [name for name in names if name in heads]  # a deleted upstream is skipped (prune drops its ref)
-    if names:
-      yield ["git", "fetch", *flags, remote, *(f"+refs/heads/{name}:refs/remotes/{remote}/{name}" for name in names)]
-    if "--prune" in flags:
-      yield ["git", "remote", "prune", remote]
+    return None
+
+  local = _branch_git(repo_dir, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").stdout
+  remotes = _branch_git(repo_dir, "remote").stdout.split()
+  remote_refs = []
+  for remote in remotes:
+    heads = _branch_git(repo_dir, "ls-remote", "--heads", "--", remote).stdout
+    for line in heads.splitlines():
+      _, sep, ref = line.partition("\t")
+      if sep and ref.startswith("refs/heads/"):
+        remote_refs.append(f"{remote}/{ref.removeprefix('refs/heads/')}")
+  return local, "\n".join(remote_refs), remotes
 
 
-def shallow_remote_refs(repo_dir: str) -> tuple[int, str] | None:
-  """Shallow clone: (rc, output) listing every head of every remote from ls-remote, formatted like
-  `for-each-ref --format=%(refname:short) refs/remotes` ("origin/<name>"), so the branch list downloads nothing.
-  None on a full clone (its refs/remotes are complete after fetch-all)."""
-  try:
-    if not _is_shallow(repo_dir):
-      return None
-    return 0, "\n".join(f"{remote}/{name}" for remote in _git(repo_dir, "remote").split() for name in _remote_heads(repo_dir, remote))
-  except GitConfigError as exc:
-    return 1, str(exc)
+def _map_branch_ref(pattern: str, ref: str) -> str | None:
+  prefix, star, suffix = pattern.partition("*")
+  if not star:
+    return "" if ref == pattern else None
+  if len(ref) >= len(prefix) + len(suffix) and ref.startswith(prefix) and ref.endswith(suffix):
+    return ref[len(prefix):len(ref) - len(suffix)]
+  return None
 
 
-def fetch_branch_commands(repo_dir: str, remote: str, name: str, *, refresh: bool = False) -> Iterator[list[str]]:
-  """Shallow clone: yield the fetch `git switch -c <name> --track <remote>/<name>` needs, since fetch_all_commands
-  no longer brings foreign branches. Nothing on a full clone, when a local <name> exists (switch uses it; refresh=True,
-  for the repo reset that forces <remote>/<name>, fetches anyway), when
-  <remote>/<name> is already current or when the remote lacks the branch. Raises GitConfigError when Git cannot be queried.
+def switch_shallow_branch(repo_dir: str, *, kind: str, branch: str, name: str, remote: str) -> tuple[str, str] | None:
+  """Switch a picker selection using only its branch, returning (branch, Git output).
+
+  None retains the existing checkout path for full clones and legacy clients.
   """
-  if not _is_shallow(repo_dir):
-    return
-  local = f"refs/heads/{name}"
+  if kind not in ("local", "remote") or not _is_shallow(repo_dir):
+    return None
+
+  name = (name or branch) if kind == "local" else name
+  source = f"refs/heads/{name}"
+  if not name or name.startswith("-"):
+    raise GitConfigError("Invalid branch name")
+  _branch_git(repo_dir, "check-ref-format", source)
+  if kind == "remote" and remote not in _branch_git(repo_dir, "remote").stdout.split():
+    raise GitConfigError(f"Unknown remote: {remote}")
+
+  # Selecting an existing local branch preserves its configured upstream.
+  local = _branch_git(repo_dir, "show-ref", "--verify", "--quiet", source, allowed=(0, 1))
+  if kind == "local" or local.returncode == 0:
+    result = _branch_git(repo_dir, "switch", "--no-guess", name, timeout=120)
+    return name, (result.stdout + result.stderr).strip()
+
   tracking = f"refs/remotes/{remote}/{name}"
-  refs = dict(line.split(" ", 1) for line in _git(repo_dir, "for-each-ref", "--format=%(refname) %(objectname)", local, tracking).splitlines())
-  if local in refs and not refresh:
-    return
-  sha = _remote_heads(repo_dir, remote, local).get(name)
-  if not sha or refs.get(tracking) == sha:
-    return
-  # A depth-1 fetch marks its tip shallow even when the commit is already complete here, cutting that history.
-  present = not _git(repo_dir, "cat-file", "--batch-check", stdin=f"{sha}\n").endswith(" missing")
-  # shortcut: a depth-1 tip that a tracked branch later fast-forwards onto stays shallow and blocks --ff-only until a repo reset; upgrade if seen.
-  yield ["git", "fetch", *([] if present else ["--depth=1"]), remote, f"+{local}:{tracking}"]
+  key = f"remote.{remote}.fetch"
+  specs = _branch_git(repo_dir, "config", "--get-all", key, allowed=(0, 1)).stdout.splitlines()
+  mapped = False
+  for spec in specs:
+    if spec.startswith("^"):
+      if _map_branch_ref(spec[1:], source) is not None:
+        raise GitConfigError(f"{source} is excluded by the fetch configuration for {remote}")
+      continue
+    pattern, _, destination = spec.removeprefix("+").partition(":")
+    wildcard = _map_branch_ref(pattern, source)
+    if wildcard is not None and destination:
+      if destination.replace("*", wildcard) != tracking:
+        raise GitConfigError(f"{source} uses a custom tracking ref for {remote}")
+      mapped = True
+
+  # An explicit refspec and empty refmap cannot pick up unrelated configured refs.
+  # Keep the selected branch's ancestry so existing shallow boundaries stay intact.
+  refspec = f"+{source}:{tracking}"
+  fetched = _branch_git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", remote, refspec, timeout=180)
+  # A normal depth-1 single-branch clone needs this mapping for Git to resolve the
+  # new upstream. Keep the original mapping and extend it only for this selection.
+  if not mapped:
+    _branch_git(repo_dir, "config", "--local", "--add", key, refspec)
+  try:
+    switched = _branch_git(repo_dir, "switch", "-c", name, "--track", tracking, timeout=120)
+  except GitConfigError:
+    if not mapped:
+      _branch_git(repo_dir, "config", "--local", "--fixed-value", "--unset-all", key, refspec)
+    raise
+  return name, (fetched.stdout + fetched.stderr + switched.stdout + switched.stderr).strip()
 
 
 def main() -> int:

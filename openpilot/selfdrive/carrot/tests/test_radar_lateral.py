@@ -1,4 +1,5 @@
 from copy import deepcopy
+import pickle
 
 import pytest
 
@@ -57,6 +58,41 @@ def test_replay_uses_recorded_orientation_or_explicit_override_once(tmp_path, re
     assert point.y_rel == pytest.approx(2.7 if flipped else -2.7)
     assert point.yv_rel == pytest.approx(-.6 if flipped else .6)
     assert point.d_rel == 20. and point.v_rel == -3.
+
+
+@pytest.mark.parametrize("case", ["matching", "legacy", "cached", "different_model", "invalid", "radar_error"])
+def test_replay_exports_recorded_pv5_cutin_candidates_for_valid_matching_model(tmp_path, monkeypatch, case):
+  from openpilot.selfdrive.carrot.radar.tools import radar_web_export
+
+  tracks = tracks_message()
+  model_ns = 2_020_000_000
+  model = log.Event.new_message(logMonoTime=model_ns)
+  model.init("modelV2").timestampEof = 2_000_000_000
+  event = log.Event.new_message(logMonoTime=model_ns + 10_000_000, valid=case != "invalid")
+  radar_state = event.init("radarState")
+  radar_state.mdMonoTime = model_ns - 1 if case == "different_model" else model_ns
+  radar_state.radarErrors.canError = case == "radar_error"
+  radar_state.leadOne = dict(status=True, radar=True, radarTrackId=36, dRel=20.)
+  candidate = dict(radarTrackId=52, sourceMonoTime=1_993_000_001, dRel=20., yRel=-2.5, vRel=-3.,
+                   matchesLeadOne=False, matchesLeadTwo=True, matchesSccTarget=True, matchesExistingCutIn=False)
+  if case not in ("legacy", "cached"):
+    radar_state.pv5CutInCandidates = [candidate]
+
+  path = tmp_path / "rlog"
+  path.write_bytes(b"".join(message.to_bytes() for message in (tracks, model, event)))
+  frames = load_frames(path)
+  if case == "cached":
+    # Older dataclass pickles have no instance value for the new field.
+    object.__delattr__(frames[0], "recorded_pv5_cutin_candidates")
+    frames = pickle.loads(pickle.dumps(frames))
+  frame, = frames
+  assert frame.recorded_one.status is (case != "different_model")
+  expected = [candidate] if case == "matching" else []
+  assert list(frame.recorded_pv5_cutin_candidates) == expected
+
+  monkeypatch.setattr(radar_web_export, "source_version", lambda: "fixture")
+  exported, = radar_web_export.export_frames(frames)["frames"]
+  assert exported["recorded_pv5_cutin_candidates"] == expected
 
 
 def test_group3_matching_receives_native_geometry_before_orientation(tmp_path, monkeypatch):

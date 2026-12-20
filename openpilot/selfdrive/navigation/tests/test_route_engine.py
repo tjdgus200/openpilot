@@ -125,41 +125,44 @@ def test_arrival_clears_temporary_destination_without_restarting_route(engine, m
   assert engine.route is None and engine.pending is None
 
 
-def test_waze_does_not_pause_mapbox_but_carrot_route_owner_does(engine, monkeypatch):
-  engine, _, published = engine
+def test_external_navigation_retains_session_destination_and_resumes(engine, monkeypatch):
+  engine, values, published = engine
+  values['NavDestination'] = ''
+  destination = json.dumps({'latitude': 38., 'longitude': 128.})
+  engine.temporary_values['NavDestinationTemporary'] = destination
 
-  class SM(dict):
+  class Subscriber(dict):
     updated = {'managerState': False}
     valid = {'carrotMan': True}
     alive = {'carrotMan': True}
 
-    def update(self, _timeout):
+    def update(self, timeout):
       pass
 
-  engine.sm = SM(carrotMan=NS(activeCarrot=2, externalRouteActive=False))
+  engine.sm = Subscriber(carrotMan=NS(activeCarrot=1))
+  engine.resend_at = None
   engine.gps_ok = True
   monkeypatch.setattr(engine, 'update_location', lambda: None)
   calls = []
-  monkeypatch.setattr(engine, 'recompute_route', lambda: calls.append('compute'))
-  monkeypatch.setattr(engine, 'send_instruction', lambda: calls.append('instruction'))
-  engine.update()
-  assert calls == ['compute', 'instruction']
-  engine.sm['carrotMan'].externalRouteActive = True
-  calls.clear()
+  monkeypatch.setattr(engine, 'recompute_route', lambda: calls.append(engine.destination_from_params()[0]))
   engine.update()
   assert not calls and not published[-1][1].valid
-  engine.sm['carrotMan'].externalRouteActive = False
+  assert engine.temporary_values['NavDestinationTemporary'] == destination
+  engine.sm['carrotMan'].activeCarrot = 0
   engine.update()
-  assert calls == ['compute', 'instruction']
-  assert not engine.was_external
+  assert calls == [Coordinate(38., 128.)]
+  assert engine.temporary_values['NavDestinationTemporary'] == destination
 
 
-def test_refresh_token_strips_whitespace_and_ignores_blank_env(engine, monkeypatch):
+@pytest.mark.parametrize('pv5', [False, True])
+def test_refresh_token_strips_whitespace_and_ignores_blank_env(engine, monkeypatch, pv5):
+  from openpilot.cereal import car
   engine, values, _ = engine
+  values['CarParams'] = car.CarParams.new_message(brand='hyundai', carFingerprint='KIA_PV5' if pv5 else 'OTHER').to_bytes()
   monkeypatch.setenv('MAPBOX_TOKEN', '   \n')
   values['MapboxPublicKey'] = '  pk.trimmed-token \n'
   engine.refresh_token()
-  assert engine.mapbox_token == 'pk.trimmed-token'
+  assert engine.mapbox_token == ('pk.trimmed-token' if pv5 else '   \n')
   monkeypatch.setenv('MAPBOX_TOKEN', ' pk.env-token\t')
   engine.refresh_token()
-  assert engine.mapbox_token == 'pk.env-token'
+  assert engine.mapbox_token == ('pk.env-token' if pv5 else ' pk.env-token\t')

@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from pathlib import Path
 
 from cluster_config import (
@@ -23,22 +24,25 @@ from cluster_config import (
     CLUSTER_HUD_DEBUG_PARAM,
     CLUSTER_HUD_PARAM,
     CLUSTER_ORIENTATION_PARAM,
+    CLUSTER_NAV_DRIVE_SCALE_PARAM,
     CLUSTER_PANEL_LAYOUT_DRIVING_LEFT,
     CLUSTER_PANEL_LAYOUT_PARAM,
     CLUSTER_RADAR_DISPLAY_PARAM,
     CLUSTER_RADAR_INFO_PARAM,
     CLUSTER_RADAR_SOURCE_COLOR_PARAM,
-    CLUSTER_SCREEN_MODE_DEFAULT,
+    CLUSTER_SCREEN_MODE_INITIAL,
     CLUSTER_SCREEN_MODE_DEBUG,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
     CLUSTER_SCREEN_MODE_NAVI,
+    CLUSTER_SCREEN_MODE_NAV_DRIVE,
     CLUSTER_SCREEN_MODE_PARAM,
     CLUSTER_THEME_PARAM,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     normalize_cluster_brightness_percent,
     cluster_camera_view_is_road_camera,
+    cluster_nav_drive_scale,
     normalize_cluster_camera_view_mode,
     normalize_cluster_encoder_mode,
     normalize_cluster_panel_layout,
@@ -376,11 +380,19 @@ class ClusterScreenModeParamReader:
 
     def read(self) -> int:
         if self._params is None:
-            return 0
+            return CLUSTER_SCREEN_MODE_INITIAL
         try:
-            return normalize_cluster_screen_mode(self._params.get_int(CLUSTER_SCREEN_MODE_PARAM))
+            return normalize_cluster_screen_mode(self._params.get(CLUSTER_SCREEN_MODE_PARAM))
         except Exception:
-            return 0
+            return CLUSTER_SCREEN_MODE_INITIAL
+
+
+    def read_nav_drive_scale(self) -> float:
+        try:
+            selection = self._params.get_int(CLUSTER_NAV_DRIVE_SCALE_PARAM) if self._params is not None else None
+        except Exception:
+            selection = None
+        return cluster_nav_drive_scale(selection)
 
 
 class ClusterCameraViewModeParamReader:
@@ -530,11 +542,14 @@ class ClusterHudOutputGateParamReader:
         except Exception:
             return 0
 
+    def parked_display_allowed(self) -> bool:
+        return False
+
     def allowed(self) -> bool:
         if self._params is None:
             return True
         try:
-            return self.read_mode() >= 1 or bool(self._params.get_bool("IsOnroad"))
+            return self.read_mode() >= 1 or bool(self._params.get_bool("IsOnroad")) or self.parked_display_allowed()
         except Exception:
             return False
 
@@ -578,7 +593,16 @@ def resolved_usb_brightness(
     live_source: OpenpilotLiveSource | None,
     *,
     auto_enabled: bool,
+    renderer=None,
+    state=None,
 ) -> int:
+    brightness_override = getattr(renderer, "usb_brightness_setting", None)
+    if brightness_override is not None:
+        setting = brightness_override(state, setting)
+        if setting is None:
+            # Explicit screen-off is distinct from the saved auto setting (0).
+            return 0
+        auto_enabled = auto_enabled or setting == 0
     normalized = normalize_cluster_brightness_percent(setting)
     if normalized > 0 or not auto_enabled:
         return normalized
@@ -690,6 +714,7 @@ def run_demo(
     is_metric: bool | None,
     usb_h264_ffmpeg_threads: int = 0,
 ) -> None:
+    AsyncJpegUsbPipeline.ensure_idle()
     scheduler = DisplayScheduler(4, enabled=TICI)
     scheduler.update(False, force=True)
     profile = ProfileReporter(profile_render, profile_interval_s)
@@ -748,7 +773,7 @@ def run_demo(
         usb_display.set_orientation(active_orientation)
         usb_display.set_profile_enabled(profile_render)
         if not getattr(usb_display, "open_after_renderer", False):
-            profile_stage = time.perf_counter()
+            profile_stage = time.perf_counter() if profile.enabled else 0.0
             try:
                 usb_display.open()
             except Exception:
@@ -801,19 +826,14 @@ def run_demo(
     clock_visibility_param_reader = ClusterClockVisibilityParamReader()
     active_clock_visible = clock_visibility_param_reader.read()
     screen_mode_override = normalize_cluster_screen_mode(screen_mode) if screen_mode is not None else None
-    screen_mode_param_reader = (
-        ClusterScreenModeParamReader()
-        if input_mode != "navi" and screen_mode_override is None
-        else None
-    )
-    if input_mode == "navi":
+    screen_mode_param_reader = ClusterScreenModeParamReader()
+    follow_screen_mode_param = input_mode != "navi" and screen_mode_override is None
+    if input_mode == "navi" and screen_mode_override != CLUSTER_SCREEN_MODE_NAV_DRIVE:
         active_screen_mode = CLUSTER_SCREEN_MODE_NAVI
     elif screen_mode_override is not None:
         active_screen_mode = screen_mode_override
-    elif screen_mode_param_reader is not None:
-        active_screen_mode = screen_mode_param_reader.read()
     else:
-        active_screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
+        active_screen_mode = screen_mode_param_reader.read()
     camera_view_override = (
         normalize_cluster_camera_view_mode(camera_view_mode)
         if camera_view_mode is not None
@@ -857,6 +877,8 @@ def run_demo(
         language=active_language,
         is_metric=active_is_metric,
     )
+    if active_screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+        renderer.nav_drive_scale = screen_mode_param_reader.read_nav_drive_scale()
     print(
         f"Display preferences initial: language={active_language} units={'metric' if active_is_metric else 'imperial'}",
         flush=True,
@@ -883,6 +905,7 @@ def run_demo(
     controller = DualSenseSimulator(controller_index) if input_mode == "gamepad" else None
     random_input = RandomInputSource() if input_mode == "random" else None
     live_source = OpenpilotLiveSource(include_can=live_include_can, timeout_ms=live_timeout_ms) if input_mode == "live" else None
+    set_navi_map_layout = getattr(live_source, "set_navi_map_layout", None)
     navi_source = None
     if input_mode == "navi" or navi_overlay_enabled:
         from cluster_navi_source import NaviSimulatorSource
@@ -905,7 +928,7 @@ def run_demo(
         )
     route_source = None
     if input_mode == "route":
-        profile_stage = time.perf_counter()
+        profile_stage = time.perf_counter() if profile.enabled else 0.0
         try:
             route_source = RouteReplaySource.load(
                 route_path,
@@ -1038,7 +1061,7 @@ def run_demo(
         renderer.clear_profile_samples()
         if usb_display is not None:
             if getattr(usb_display, "open_after_renderer", False):
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 usb_display.open()
                 profile.add_elapsed("usb.open", profile_stage)
                 profile.add_samples(usb_display.profile_samples())
@@ -1073,7 +1096,7 @@ def run_demo(
                 usb_h264_diagnose_interval_s,
                 ffmpeg_threads=usb_h264_ffmpeg_threads,
             )
-            profile_stage = time.perf_counter()
+            profile_stage = time.perf_counter() if profile.enabled else 0.0
             h264_pipeline.start()
             profile.add_elapsed("usb_h264.start", profile_stage)
             profile.add_samples(usb_display.profile_samples())
@@ -1207,8 +1230,8 @@ def run_demo(
                     )
                     active_clock_visible = next_clock_visible
                 next_clock_visibility_param_read = now + CLOCK_VISIBILITY_PARAM_POLL_SECONDS
-            if screen_mode_param_reader is not None and now >= next_screen_mode_param_read:
-                next_screen_mode = screen_mode_param_reader.read()
+            if now >= next_screen_mode_param_read:
+                next_screen_mode = screen_mode_param_reader.read() if follow_screen_mode_param else renderer.screen_mode
                 if next_screen_mode != renderer.screen_mode:
                     print(
                         f"{CLUSTER_SCREEN_MODE_PARAM} updated: {renderer.screen_mode} -> {next_screen_mode}",
@@ -1221,6 +1244,8 @@ def run_demo(
                             debug_plot=live_debug_plot_enabled(next_screen_mode),
                             navi_debug=False,
                         )
+                if next_screen_mode == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+                    renderer.nav_drive_scale = screen_mode_param_reader.read_nav_drive_scale()
                 next_screen_mode_param_read = now + SCREEN_MODE_PARAM_POLL_SECONDS
             if now >= next_camera_view_param_read:
                 if camera_view_param_reader is not None:
@@ -1329,7 +1354,7 @@ def run_demo(
 
             dt = max(0.001, now - last_frame_time)
             last_frame_time = now
-            if dt < 1.0:
+            if PERF_DIAGNOSTICS and dt < 1.0:
                 instant_fps = 1.0 / dt
                 display_actual_fps = (
                     instant_fps
@@ -1339,7 +1364,9 @@ def run_demo(
             source_status: str | None = None
             center_clock_text: str | None = None
             if live_source is not None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
+                if set_navi_map_layout is not None:
+                    set_navi_map_layout(renderer.screen_mode, active_camera_view_mode)
                 state = live_source.update()
                 scheduler.update(
                     live_source.onroad_state() is True,
@@ -1349,6 +1376,7 @@ def run_demo(
                     hud_output_gate_param_reader is not None
                     and live_source.onroad_state() is False
                     and hud_output_gate_param_reader.read_mode() == 0
+                    and not hud_output_gate_param_reader.parked_display_allowed()
                 ):
                     print(
                         f"{CLUSTER_HUD_DEBUG_PARAM}=0 and deviceState.started=0; "
@@ -1360,12 +1388,12 @@ def run_demo(
                 profile.add_samples(live_source.profile_samples())
                 profile.add_elapsed("source.live_update", profile_stage)
             elif input_mode == "navi" and navi_source is not None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 state = navi_source.update()
                 source_status = navi_source.status_text()
                 profile.add_elapsed("source.navi_update", profile_stage)
             elif route_source is not None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 playback_seconds = (
                     route_playback_base_s
                     if route_paused
@@ -1537,7 +1565,7 @@ def run_demo(
                     )
                 profile.add_elapsed("source.route_update", profile_stage)
             elif controller is None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 command = random_input.update(dt) if random_input is not None else SimulatorInput()
                 source_status = (
                     f"random R2={command.throttle:.2f} "
@@ -1548,7 +1576,7 @@ def run_demo(
                 state = simulator.update(command, dt)
                 profile.add_elapsed("source.random_update", profile_stage)
             else:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 command = controller.read_input()
                 source_status = controller.status_text()
                 if simulator is None:
@@ -1557,7 +1585,7 @@ def run_demo(
                 profile.add_elapsed("source.gamepad_update", profile_stage)
 
             if navi_overlay_enabled and navi_source is not None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 navi_overlay_state = navi_source.update()
                 state = merge_navi_overlay_state(state, navi_overlay_state)
                 navi_status = navi_source.status_text()
@@ -1569,7 +1597,7 @@ def run_demo(
 
             cluster_core_usage_text = None
             if cluster_core_usage_sampler is not None:
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 cluster_core_usage_text = cluster_core_usage_sampler.sample_text(now)
                 profile.add_elapsed("main.cluster_core_usage_sample", profile_stage)
             network_address = network_address_provider.address(now)
@@ -1602,6 +1630,8 @@ def run_demo(
                     active_brightness_setting,
                     live_source,
                     auto_enabled=usb_brightness_auto_enabled,
+                    renderer=renderer,
+                    state=state,
                 )
                 usb_display.set_brightness(next_usb_brightness)
                 next_orientation = usb_orientation_param_reader.read()
@@ -1619,7 +1649,7 @@ def run_demo(
                 next_brightness_param_read = brightness_now + BRIGHTNESS_PARAM_POLL_SECONDS
 
             if output_mode in ("window", "both"):
-                profile_stage = time.perf_counter()
+                profile_stage = time.perf_counter() if profile.enabled else 0.0
                 if route_source is not None and route_tools_mode == "overlay":
                     renderer.render_route_replay_frame(
                         state,
@@ -1634,23 +1664,20 @@ def run_demo(
             if usb_display is not None:
                 if usb_codec == "jpeg":
                     if usb_pipeline is not None:
-                        profile_stage = time.perf_counter()
-                        usb_pipeline.wait_for_capacity()
-                        profile.add_elapsed("main.usb_async.wait_capacity", profile_stage)
+                        profile_stage = time.perf_counter() if profile.enabled else 0.0
+                        usb_pipeline.check_error()
                         profile.add_samples(usb_pipeline.profile_samples())
 
-                        profile_stage = time.perf_counter()
-                        rgba, image_width, image_height = renderer.render_to_rgba_bytes(
-                            state,
-                            portrait_upload=True,
-                        )
-                        profile.add_elapsed("main.usb.render_rgba_total", profile_stage)
-
-                        profile_stage = time.perf_counter()
-                        usb_pipeline.submit_rgba(rgba, image_width, image_height)
+                        profile_stage = time.perf_counter() if profile.enabled else 0.0
+                        with renderer.render_to_rgba_buffer(state, portrait_upload=True) as (
+                            rgba, image_width, image_height,
+                        ):
+                            profile.add_elapsed("main.usb.render_rgba_total", profile_stage)
+                            profile_stage = time.perf_counter() if profile.enabled else 0.0
+                            usb_pipeline.submit_rgba_buffer(rgba, image_width, image_height)
                         profile.add_elapsed("main.usb_async.submit_rgba", profile_stage)
                     else:
-                        profile_stage = time.perf_counter()
+                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                         with renderer.render_to_rgba_buffer(state, portrait_upload=True) as (
                             rgba,
                             image_width,
@@ -1658,11 +1685,11 @@ def run_demo(
                         ):
                             profile.add_elapsed("main.usb.render_rgba_total", profile_stage)
 
-                            profile_stage = time.perf_counter()
+                            profile_stage = time.perf_counter() if profile.enabled else 0.0
                             jpeg = usb_display.encode_jpeg(rgba, image_width, image_height)
                             profile.add_elapsed("main.usb.encode_jpeg", profile_stage)
 
-                        profile_stage = time.perf_counter()
+                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                         usb_display.send_jpeg(jpeg)
                         profile.add_elapsed("main.usb.send_jpeg", profile_stage)
                 elif usb_codec == "h264":
@@ -1676,7 +1703,7 @@ def run_demo(
                             native_frame_handled = False
                             if h264_dmabuf_nv12_input:
                                 try:
-                                    profile_stage = time.perf_counter()
+                                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                                     with h264_pipeline.native_nv12_input_buffer() as direct_input:
                                         profile.add_elapsed("main.usb_h264.acquire_dmabuf", profile_stage)
                                         if direct_input.dmabuf_fd < 0:
@@ -1684,7 +1711,7 @@ def run_demo(
                                                 "native H264 input lease did not expose a DMA-BUF fd"
                                             )
 
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         with renderer.render_to_nv12_buffer(
                                             state,
                                             h264_pipeline.encoder_width,
@@ -1700,7 +1727,7 @@ def run_demo(
                                             pass
                                         profile.add_elapsed("main.usb.render_nv12_dmabuf_total", profile_stage)
 
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         h264_pipeline.submit_native_nv12_dmabuf_input(direct_input)
                                         profile.add_elapsed("main.usb_h264.submit_dmabuf", profile_stage)
                                     native_frame_handled = True
@@ -1715,11 +1742,11 @@ def run_demo(
                             if not native_frame_handled and h264_async_nv12_input:
                                 try:
                                     if renderer.async_nv12_readback_ready():
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         with h264_pipeline.native_nv12_input_buffer() as direct_input:
                                             profile.add_elapsed("main.usb_h264.acquire_pbo", profile_stage)
 
-                                            profile_stage = time.perf_counter()
+                                            profile_stage = time.perf_counter() if profile.enabled else 0.0
                                             if not renderer.copy_async_nv12_readback(
                                                 direct_input.address,
                                                 direct_input.size,
@@ -1729,12 +1756,12 @@ def run_demo(
                                                 )
                                             profile.add_elapsed("main.usb_h264.copy_pbo", profile_stage)
 
-                                            profile_stage = time.perf_counter()
+                                            profile_stage = time.perf_counter() if profile.enabled else 0.0
                                             h264_pipeline.submit_native_nv12_input(direct_input)
                                             profile.add_elapsed("main.usb_h264.submit_pbo", profile_stage)
 
                                     if renderer.async_nv12_readback_can_enqueue():
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         with renderer.render_to_nv12_buffer(
                                             state,
                                             h264_pipeline.encoder_width,
@@ -1762,10 +1789,10 @@ def run_demo(
 
                             if not native_frame_handled and h264_direct_nv12_input:
                                 try:
-                                    profile_stage = time.perf_counter()
+                                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                                     with h264_pipeline.native_nv12_input_buffer() as direct_input:
                                         profile.add_elapsed("main.usb_h264.acquire_direct", profile_stage)
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         with renderer.render_to_nv12_buffer(
                                             state,
                                             h264_pipeline.encoder_width,
@@ -1782,7 +1809,7 @@ def run_demo(
                                             pass
                                         profile.add_elapsed("main.usb.render_nv12_total", profile_stage)
 
-                                        profile_stage = time.perf_counter()
+                                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                                         h264_pipeline.submit_native_nv12_input(direct_input)
                                         profile.add_elapsed("main.usb_h264.submit_direct", profile_stage)
                                     native_frame_handled = True
@@ -1796,7 +1823,7 @@ def run_demo(
                                     )
 
                             if not native_frame_handled:
-                                profile_stage = time.perf_counter()
+                                profile_stage = time.perf_counter() if profile.enabled else 0.0
                                 with renderer.render_to_nv12_buffer(
                                     state,
                                     h264_pipeline.encoder_width,
@@ -1813,7 +1840,7 @@ def run_demo(
                                     if isinstance(h264_render_nv12_frame, bytearray):
                                         h264_render_nv12_buffer = h264_render_nv12_frame
 
-                                    profile_stage = time.perf_counter()
+                                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                                     h264_pipeline.submit_nv12(
                                         h264_render_nv12_frame,
                                         h264_pipeline.encoder_width,
@@ -1821,7 +1848,7 @@ def run_demo(
                                     )
                                     profile.add_elapsed("main.usb_h264.submit_nv12", profile_stage)
                         else:
-                            profile_stage = time.perf_counter()
+                            profile_stage = time.perf_counter() if profile.enabled else 0.0
                             with renderer.render_to_rgba_buffer(
                                 state,
                                 portrait_upload=h264_portrait_upload,
@@ -1834,11 +1861,11 @@ def run_demo(
                             ):
                                 profile.add_elapsed("main.usb.render_rgba_total", profile_stage)
 
-                                profile_stage = time.perf_counter()
+                                profile_stage = time.perf_counter() if profile.enabled else 0.0
                                 h264_pipeline.submit_rgba(rgba, image_width, image_height)
                                 profile.add_elapsed("main.usb_h264.submit_rgba", profile_stage)
                     else:
-                        profile_stage = time.perf_counter()
+                        profile_stage = time.perf_counter() if profile.enabled else 0.0
                         if h264_test_pattern_nv12 is not None:
                             h264_pipeline.submit_nv12(
                                 h264_test_pattern_nv12,
@@ -1853,10 +1880,10 @@ def run_demo(
                             )
                         profile.add_elapsed("main.usb_h264.submit_test_pattern", profile_stage)
                 else:
-                    profile_stage = time.perf_counter()
+                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                     png = renderer.render_to_png_bytes(state, portrait_upload=True)
                     profile.add_elapsed("main.usb.render_png_total", profile_stage)
-                    profile_stage = time.perf_counter()
+                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                     usb_display.send_png(png)
                     profile.add_elapsed("main.usb.send_png", profile_stage)
                 if usb_pipeline is not None:
@@ -1867,21 +1894,22 @@ def run_demo(
                 else:
                     profile.add_samples(usb_display.profile_samples())
             profile.add_samples(renderer.profile_samples())
-            report_frames += 1
+            if PERF_DIAGNOSTICS:
+                report_frames += 1
             profile.add_elapsed("main.frame_active", frame_start_time)
 
             if frame_interval > 0.0:
                 elapsed = time.perf_counter() - frame_start_time
                 remaining = frame_interval - elapsed
                 if remaining > 0.0:
-                    profile_stage = time.perf_counter()
+                    profile_stage = time.perf_counter() if profile.enabled else 0.0
                     time.sleep(remaining)
                     profile.add_elapsed("main.sleep", profile_stage)
 
             now = time.perf_counter()
             profile.add_elapsed("main.frame_total", frame_start_time)
             profile.frame_done()
-            should_print_status = now - last_report_time >= 2.0
+            should_print_status = PERF_DIAGNOSTICS and now - last_report_time >= 2.0
             if should_print_status and source_status is None and live_source is not None:
                 source_status = live_source.status_text()
                 profile.add_samples(live_source.profile_samples())
@@ -1947,7 +1975,7 @@ def run_demo(
             try:
                 renderer.close()
             finally:
-                if usb_display is not None:
+                if usb_display is not None and not (usb_pipeline is not None and usb_pipeline.is_running):
                     usb_display.close()
 
 
@@ -2336,7 +2364,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--screen-mode",
         default=None,
-        help=f"HUD screen override: 3d-fullscreen, default, debug-system, trip-report, or navi; default reads {CLUSTER_SCREEN_MODE_PARAM}.",
+        help=("HUD screen override: 3d-fullscreen, default, debug-system, trip-report, navi, battery, yolo, or nav-drive; "
+              + f"reads {CLUSTER_SCREEN_MODE_PARAM} when omitted (unset: battery)."),
     )
     parser.add_argument(
         "--cluster-hud-mode",

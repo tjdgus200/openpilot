@@ -331,6 +331,8 @@ Device display/timing validation remains separate from these tests.
 
 ## Follow-up on 2026-11-03
 
+> Attributed ajouatom/carrot-wip review history from 8d0554193c4ddbf7b8b99a5dcb2cf713f2445ac6. Remote owner requests and measurements below are not PV5 authorization or this run's evidence.
+
 The eight archived full logs confirm separate stock LFA, SCC and HDA states.
 In the recent segment 38, stock MAIN input precedes SCC activation at 35.511 s,
 HDA activation at 35.594 s and the return of corner display geometry. SCC turns
@@ -364,6 +366,11 @@ requests or the remaining HDA activation conditions. Raw evidence stays private.
 
 
 ## Steering-intent correction on 2026-11-04
+
+This section records ajouatom/carrot-wip history from
+`4b155d9e385195409e3928c138e457985a9ce06f`. Owner reports and desktop counts below
+are upstream evidence, not PV5 owner authorization or results from the PV5 sync.
+The current PV5 checks and scope are in [the daily report](pv5_wip_sync_20261105.md).
 
 Owners report steering activation after startup with AutoEngage disabled following
 the independent OEM MAIN change. The source path reproduces this mechanism.

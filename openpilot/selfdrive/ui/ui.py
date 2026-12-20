@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 import gc
+import time
+
+import pyray as rl
 
 from openpilot.system.hardware import HARDWARE, TICI
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.ui.carrot_ui_sched import ensure_ui_sched_other
-from openpilot.system.ui.lib.application import gui_app
-from openpilot.selfdrive.ui.layouts.main import MainLayout
-from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.ui.lib.application import RECORD, FontWeight, gui_app
+from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.impact_dashcam import ImpactDashcamPrompt
+from openpilot.selfdrive.ui.critical_alert import draw_critical_alert, uses_pv5_critical_alert
+from openpilot.selfdrive.ui.onroad.park_registration_display import ParkRegistrationDisplay
 
 BIG_UI = gui_app.big_ui()
 
@@ -28,18 +31,41 @@ def main():
   ensure_ui_sched_other()
   scheduler.update(False, force=True)
 
-  gui_app.init_window("UI")
-  if BIG_UI:
-    MainLayout()
+  cp = ui_state.CP
+  if c3 and cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
+    # The boot spinner explicitly loads this atlas in its separate process.
+    gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD))
   else:
-    MiciMainLayout()
+    gui_app.init_window("UI")
+  # Import only the selected display tree. The unselected UI implementation
+  # pulls in a large widget/resource graph during every process startup.
+  if BIG_UI:
+    from openpilot.selfdrive.ui.layouts.main import MainLayout
+    layout = MainLayout()
+  else:
+    from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
+    layout = MiciMainLayout()
   impact_prompt = ImpactDashcamPrompt()
+  park_registration_display = ParkRegistrationDisplay()
 
   for rendered in gui_app.render():
-    ui_state.update()
+    was_parked = ui_state.park_telemetry_only or ui_state.park_offroad
+    ui_state.update(update_device=False)
+    if was_parked or ui_state.park_telemetry_only or ui_state.park_offroad:
+      layout.discard_record_command(ui_state.sm)
     scheduler.update(ui_state.started)
-    if rendered:
+    critical_drawn = rendered and draw_critical_alert(ui_state)
+    pv5_critical_visible = None
+    if uses_pv5_critical_alert(ui_state):
+      # The regular onroad timeout alert can outlast the fullscreen timeout layer.
+      pv5_critical_visible = (ui_state.started and rendered
+                              and (critical_drawn or ui_state.critical_alert_rendered_frame == gui_app.frame))
+    device.update(pv5_critical_alert_visible=pv5_critical_visible)
+    if rendered and not critical_drawn:
       impact_prompt.render()
+    if rendered and c3:
+      park_registration_display.render(ui_state, layout, gui_app, time.monotonic(),
+                                       critical=critical_drawn, impact=bool(impact_prompt.notice), cli_recording=RECORD)
 
 
 if __name__ == "__main__":

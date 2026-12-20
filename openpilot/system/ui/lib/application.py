@@ -324,6 +324,8 @@ class GuiApplication:
     self._ffmpeg_stop_event: threading.Event | None = None
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
+    self._frame_target_fps: int | None = None
+    self._active_target_fps = _DEFAULT_FPS
     self._last_fps_log_time: float = time.monotonic()
     self._frame = 0
     self._window_close_requested = False
@@ -347,6 +349,8 @@ class GuiApplication:
     self._render_profile_start_time = None
 
     self._record_enabled = False
+    self._recording_inhibited = False
+    self._parked_recording_close: threading.Thread | None = None
     self._record_dir = Path("/data/media/0/videos")
     self._record_max_sec = 60
     self._record_t0 = 0.0
@@ -355,11 +359,14 @@ class GuiApplication:
 
   def _new_record_path(self) -> Path:
     self._record_dir.mkdir(parents=True, exist_ok=True)
-    name = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".mp4"
-    return self._record_dir / name
+    now = datetime.datetime.now()
+    path = self._record_dir / now.strftime("%Y%m%d-%H%M%S.mp4")
+    if path.exists():
+      path = self._record_dir / now.strftime("%Y%m%d-%H%M%S-%f.mp4")
+    return path
   
   def start_recording(self):
-    if self._record_enabled:
+    if self._record_enabled or not self.screen_recording_available():
       return
 
     self._ensure_render_texture_for_recording()
@@ -388,6 +395,40 @@ class GuiApplication:
 
   def is_recording(self) -> bool:
     return self._record_enabled
+
+  def screen_recording_available(self) -> bool:
+    closing = self._parked_recording_close
+    return not self._recording_inhibited and (closing is None or not closing.is_alive())
+
+  def set_recording_inhibited(self, inhibited: bool):
+    if inhibited == self._recording_inhibited:
+      return
+    self._recording_inhibited = inhibited
+    if not inhibited:
+      return
+    self._record_enabled = False
+    if self._ffmpeg_proc is not None:
+      recorder = self._detach_ffmpeg()
+      self._parked_recording_close = threading.Thread(target=self._finish_parked_recording, args=recorder, daemon=True)
+      self._parked_recording_close.start()
+
+  @staticmethod
+  def _finish_parked_recording(th, frames, stop, proc):
+    # Give pre-standby frames and the MP4 trailer time to drain off the UI thread.
+    stop.set()
+    try:
+      frames.put_nowait(None)
+    except queue.Full:
+      pass
+    th.join(timeout=2)
+    if th.is_alive():
+      proc.kill()
+      th.join(timeout=1)
+    try:
+      proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+      proc.kill()
+      proc.wait()
 
   def _ensure_render_texture_for_recording(self):
     if self._render_texture is None:
@@ -445,41 +486,9 @@ class GuiApplication:
     self._ffmpeg_proc = subprocess.Popen(ffmpeg_args, stdin=subprocess.PIPE)
     self._ffmpeg_queue = queue.Queue(maxsize=8) # 60 -> 8, 메모리 사용량 줄이기 위해 버퍼 크기 감소
     self._ffmpeg_stop_event = threading.Event()
-    self._ffmpeg_thread = threading.Thread(target=self._ffmpeg_writer_thread, daemon=True)
+    self._ffmpeg_thread = threading.Thread(target=self._ffmpeg_writer_thread,
+                                          args=(self._ffmpeg_proc, self._ffmpeg_queue, self._ffmpeg_stop_event), daemon=True)
     self._ffmpeg_thread.start()
-
-  def close_ffmpeg(self):
-    if self._ffmpeg_thread is not None:
-      self._ffmpeg_stop_event.set()
-      try:
-        self._ffmpeg_queue.put(None, timeout=1.0)
-      except Exception:
-        pass
-      self._ffmpeg_thread.join(timeout=30)
-
-    if self._ffmpeg_proc is not None:
-      try:
-        if self._ffmpeg_proc.stdin:
-          try:
-            self._ffmpeg_proc.stdin.flush()
-          except Exception:
-            pass
-          self._ffmpeg_proc.stdin.close()
-        try:
-          self._ffmpeg_proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-          self._ffmpeg_proc.terminate()
-          self._ffmpeg_proc.wait()
-      except Exception:
-        try:
-          self._ffmpeg_proc.kill()
-        except Exception:
-          pass
-
-    self._ffmpeg_proc = None
-    self._ffmpeg_queue = None
-    self._ffmpeg_thread = None
-    self._ffmpeg_stop_event = None  
 
   @property
   def frame(self):
@@ -498,6 +507,22 @@ class GuiApplication:
   @property
   def target_fps(self):
     return self._target_fps
+
+  def request_render_fps(self, fps: int) -> int:
+    """Raise pacing for the current frame without slowing UI polling."""
+    if RECORD or self._record_enabled:
+      # The recorder sends a fixed-rate stream based on the window's default.
+      return self._target_fps
+    self._frame_target_fps = max(self._frame_target_fps or self._target_fps, fps)
+    return self._frame_target_fps
+
+  def _apply_frame_target_fps(self):
+    fps = self._target_fps if RECORD or self._record_enabled else (self._frame_target_fps or self._target_fps)
+    self._frame_target_fps = None
+    if fps != self._active_target_fps:
+      self._active_target_fps = fps
+      if not OFFSCREEN:
+        rl.set_target_fps(fps)
 
   def request_close(self):
     self._window_close_requested = True
@@ -556,13 +581,14 @@ class GuiApplication:
         self._ffmpeg_proc = subprocess.Popen(ffmpeg_args, stdin=subprocess.PIPE)
         self._ffmpeg_queue = queue.Queue(maxsize=60)  # Buffer up to 60 frames
         self._ffmpeg_stop_event = threading.Event()
-        self._ffmpeg_thread = threading.Thread(target=self._ffmpeg_writer_thread, daemon=True)
+        self._ffmpeg_thread = threading.Thread(target=self._ffmpeg_writer_thread,
+                                              args=(self._ffmpeg_proc, self._ffmpeg_queue, self._ffmpeg_stop_event), daemon=True)
         self._ffmpeg_thread.start()
 
       # OFFSCREEN disables FPS limiting for fast offline rendering (e.g. clips)
       rl.set_target_fps(0 if OFFSCREEN else fps)
 
-      self._target_fps = fps
+      self._target_fps = self._active_target_fps = fps
       self._load_fonts(font_weights)
       self._patch_text_functions()
       self._patch_scissor_mode()
@@ -602,20 +628,28 @@ class GuiApplication:
     print(f"{green}UI window ready in {elapsed_ms:.1f} ms{reset}")
     sys.exit(0)
 
-  def _ffmpeg_writer_thread(self):
+  @staticmethod
+  def _ffmpeg_writer_thread(proc, frames, stop):
     """Background thread that writes frames to ffmpeg."""
     while True:
+      if stop.is_set() and frames.empty():
+        break
       try:
-        data = self._ffmpeg_queue.get(timeout=1.0)
+        data = frames.get(timeout=1.0)
         if data is None:  # Sentinel to stop
           break
-        self._ffmpeg_proc.stdin.write(data)
+        proc.stdin.write(data)
       except queue.Empty:
-        if self._ffmpeg_stop_event.is_set():
+        if stop.is_set():
           break
         continue
       except Exception:
         break
+    if stop.is_set():
+      try:
+        proc.stdin.close()
+      except OSError:
+        pass
 
   def push_widget(self, widget: object):
     if widget in self._nav_stack:
@@ -767,7 +801,7 @@ class GuiApplication:
     rl.unload_image(image)
     return texture
 
-  def close_ffmpeg(self):
+  def _detach_ffmpeg(self):
     th = self._ffmpeg_thread
     q = self._ffmpeg_queue
     ev = self._ffmpeg_stop_event
@@ -778,7 +812,10 @@ class GuiApplication:
     self._ffmpeg_queue = None
     self._ffmpeg_stop_event = None
     self._ffmpeg_proc = None
+    return th, q, ev, proc
 
+  def close_ffmpeg(self):
+    th, q, ev, proc = self._detach_ffmpeg()
     # thread stop
     try:
       if th is not None and ev is not None:
@@ -865,6 +902,9 @@ class GuiApplication:
 
     self.stop_recording()
     self.close_ffmpeg()
+    # On application exit, give a detached encoder its remaining cleanup time.
+    if self._parked_recording_close is not None:
+      self._parked_recording_close.join(timeout=4)
     rl.close_window()
 
   @property
@@ -955,13 +995,14 @@ class GuiApplication:
         if self._grid_size > 0:
           self._draw_grid()
 
+        self._apply_frame_target_fps()
         rl.end_drawing()
 
-        if (RECORD or self._record_enabled) and render_texture is not None:
+        if (RECORD or self._record_enabled) and self._ffmpeg_queue is not None and render_texture is not None:
           self._record_frame_idx += 1
           # A saturated encoder queue cannot use another frame. Skip the costly
           # synchronous GPU readback and copy rather than discarding it afterward.
-          if self._record_frame_idx % self._record_every_n == 0 and self._ffmpeg_queue is not None and not self._ffmpeg_queue.full():
+          if self._record_frame_idx % self._record_every_n == 0 and not self._ffmpeg_queue.full():
             image = rl.load_image_from_texture(render_texture.texture)
             data_size = image.width * image.height * 4
             data = bytes(rl.ffi.buffer(image.data, data_size))
@@ -1134,10 +1175,10 @@ class GuiApplication:
     fps = rl.get_fps()
 
     # Log FPS drop below threshold at regular intervals
-    if fps < self._target_fps * FPS_DROP_THRESHOLD:
+    if fps < self._active_target_fps * FPS_DROP_THRESHOLD:
       current_time = time.monotonic()
       if current_time - self._last_fps_log_time >= FPS_LOG_INTERVAL:
-        cloudlog.warning(f"FPS dropped below {self._target_fps}: {fps}")
+        cloudlog.warning(f"FPS dropped below {self._active_target_fps}: {fps}")
         self._last_fps_log_time = current_time
 
     # Strict mode: terminate UI if FPS drops too much

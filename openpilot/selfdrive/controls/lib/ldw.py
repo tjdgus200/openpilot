@@ -1,6 +1,7 @@
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.common.constants import CV
+from openpilot.common.pv5_lane_mount import body_offset
 
 
 CAMERA_OFFSET = 0.04
@@ -28,8 +29,9 @@ class LaneDepartureWarning:
       r_lane_change_prob = desire_prediction[log.Desire.laneChangeRight]
 
       lane_lines = modelV2.laneLines
-      l_lane_close = left_lane_visible and (lane_lines[1].y[0] > -(1.08 + CAMERA_OFFSET))
-      r_lane_close = right_lane_visible and (lane_lines[2].y[0] < (1.08 - CAMERA_OFFSET))
+      offset = body_offset(modelV2, CAMERA_OFFSET)
+      l_lane_close = left_lane_visible and (lane_lines[1].y[0] > -(1.08 + offset))
+      r_lane_close = right_lane_visible and (lane_lines[2].y[0] < (1.08 - offset))
 
       self.left = bool(l_lane_change_prob > LANE_DEPARTURE_THRESHOLD and l_lane_close)
       self.right = bool(r_lane_change_prob > LANE_DEPARTURE_THRESHOLD and r_lane_close)

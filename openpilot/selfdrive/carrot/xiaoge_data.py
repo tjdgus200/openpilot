@@ -113,7 +113,9 @@ class XiaogeDataBroadcaster:
   def start_vision_server(self) -> None:
     from openpilot.selfdrive.carrot.xiaoge.v_asm_server import create_server
 
-    self.vision_service, self.vision_server = create_server()
+    # Manager starts Xiaoge after this session's CarParams is published.
+    cp = messaging.log_from_bytes(self.params.get("CarParams", block=True), car.CarParams)
+    self.vision_service, self.vision_server = create_server(jetson_lane=cp.carFingerprint == "KIA_PV5" and not cp.notCar)
     print("Xiaoge vision server listening on port 8082")
     self.vision_server.serve_forever()
 

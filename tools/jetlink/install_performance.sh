@@ -10,5 +10,5 @@ from power_setup import configure
 configure(Path('/'), Path(sys.argv[1]))
 PY
 systemctl daemon-reload
-# Activate with the normal full reboot so no running GPU workload changes mode.
+# Apply at the next normal full boot, before display or inference opens the GPU.
 systemctl enable carrot-jetlink-performance

@@ -118,6 +118,17 @@ class Events:
           # Static alerts are shared objects in EVENTS. Translate a copy so the
           # canonical English text remains available when the language changes.
           alert = copy.copy(alert)
+          # The PV5 sound pack maps warningSoft to the standard critical.wav.
+          # Select the tone on the published alert so web audio follows it too.
+          if alert.audible_alert == AudibleAlert.stopStop and alert.alert_status == AlertStatus.critical and callback_args:
+            cp = callback_args[0]
+            if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+              alert.audible_alert = AudibleAlert.warningSoft
+          if e == EventName.laneChangeBlocked and callback_args:
+            cp = callback_args[0]
+            if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+              # soundd plays the separate, volume-adjustable OEM BSD chime.
+              alert.audible_alert = AudibleAlert.none
           alert.alert_text_1 = tr(alert.alert_text_1)
           alert.alert_text_2 = tr(alert.alert_text_2)
 
@@ -148,7 +159,7 @@ class Alert:
                alert_text_2: str,
                alert_status: log.SelfdriveState.AlertStatus,
                alert_size: log.SelfdriveState.AlertSize,
-               priority: Priority,
+               priority: Priority | float,
                visual_alert: car.CarControl.HUDControl.VisualAlert,
                audible_alert: car.CarControl.HUDControl.AudibleAlert,
                duration: float,
@@ -294,6 +305,14 @@ def calibration_incomplete_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     tr("Drive Above {speed}").format(speed=get_display_speed(MIN_SPEED_FILTER, metric)),
     AlertStatus.normal, AlertSize.mid,
     Priority.LOWEST, VisualAlert.none, AudibleAlert.none, .2)
+
+
+def radar_cutin_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if CP.carFingerprint == 'KIA_PV5' and not CP.notCar:
+    return Alert(tr_noop("Vehicle cut-in detected"), "",
+                 AlertStatus.normal, AlertSize.small,
+                 Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.5)
+  return EngagementAlert(AudibleAlert.radarCutin)
 
 
 def audio_feedback_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -453,7 +472,7 @@ def car_parser_result(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMast
   return Alert(
     "CAN Error: Check Connections!!",
     results,
-    AlertStatus.normal, AlertSize.mid if results else AlertSize.small,  # small alerts never draw text2
+    AlertStatus.normal, AlertSize.small,
     Priority.LOW, VisualAlert.none, AudibleAlert.none, 1., creation_delay=1.)
 
 
@@ -513,6 +532,10 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
                                        priority=Priority.LOWEST),
   },
 
+  EventName.pv5SteeringZeroChecking: {
+    ET.PERMANENT: NormalPermanentAlert("Checking steering zero"),
+  },
+
   EventName.invalidLkasSetting: {
     ET.PERMANENT: invalid_lkas_setting_alert,
     ET.NO_ENTRY: NoEntryAlert("Invalid LKAS setting"),
@@ -559,6 +582,59 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Risk of Collision",
       AlertStatus.critical, AlertSize.full,
       Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.stopStop, 2.),
+  },
+
+  # Warning-only supplement for cruise OFF; no HUD/CAN FCW request or state transition.
+  EventName.pv5CollisionRisk: {
+    ET.PERMANENT: Alert(
+      tr_noop("Collision risk"),
+      tr_noop("Brake if needed"),
+      AlertStatus.critical, AlertSize.full,
+      Priority.HIGH, VisualAlert.none, AudibleAlert.prompt, 0.01),
+  },
+
+  EventName.pv5CollisionRiskSilent: {
+    ET.PERMANENT: Alert(
+      tr_noop("Collision risk"),
+      tr_noop("Brake if needed"),
+      AlertStatus.critical, AlertSize.full,
+      Priority.HIGH, VisualAlert.none, AudibleAlert.none, 0.01),
+  },
+
+  EventName.pv5SccDecel: {
+    ET.WARNING: Alert(
+      tr_noop("SCC BRAKING!"),
+      tr_noop("Stock deceleration request"),
+      AlertStatus.critical, AlertSize.full,
+      Priority.HIGH, VisualAlert.fcw, AudibleAlert.prompt, 0.01),
+  },
+
+  EventName.pv5SccDecelSilent: {
+    ET.WARNING: Alert(
+      tr_noop("SCC BRAKING!"), tr_noop("Stock deceleration request"),
+      AlertStatus.critical, AlertSize.full,
+      Priority.HIGH, VisualAlert.fcw, AudibleAlert.none, 0.01),
+  },
+
+  EventName.pv5SccDecelInfo: {
+    ET.WARNING: Alert(
+      tr_noop("Stock deceleration assistance"), "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.01),
+  },
+
+  EventName.pv5OemLaneDeparture: {
+    ET.PERMANENT: Alert(
+      "", "",
+      AlertStatus.userPrompt, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, DT_CTRL),
+  },
+
+  EventName.pv5OemLaneDepartureBsd: {
+    ET.PERMANENT: Alert(
+      "", "",
+      AlertStatus.critical, AlertSize.full,
+      (Priority.LOW + Priority.MID) / 2, VisualAlert.none, AudibleAlert.warningSoft, DT_CTRL),
   },
 
   EventName.ldw: {
@@ -943,17 +1019,6 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.SOFT_DISABLE: soft_disable_alert("Communication Issue Between Processes"),
     ET.NO_ENTRY: comm_issue_alert,
   },
-  EventName.teslaTrafficStopWarning: {
-    ET.WARNING: Alert(
-      "BRAKE! Tesla CAN Red Light",
-      "Stopping Distance May Be Insufficient",
-      AlertStatus.critical, AlertSize.full, Priority.HIGH,
-      VisualAlert.fcw, AudibleAlert.warningSoft, 2.),
-  },
-  EventName.teslaTrafficStopTakeover: {
-    ET.SOFT_DISABLE: soft_disable_alert("Tesla CAN Traffic Signal Lost or Inconsistent"),
-    ET.NO_ENTRY: NoEntryAlert("Tesla CAN Traffic Signal Lost or Inconsistent"),
-  },
   EventName.commIssueAvgFreq: {
     ET.SOFT_DISABLE: soft_disable_alert("Low Communication Rate Between Processes"),
     ET.NO_ENTRY: NoEntryAlert("Low Communication Rate Between Processes"),
@@ -1179,13 +1244,25 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
      ET.WARNING: EngagementAlert(AudibleAlert.prompt),
   },
   EventName.radarCutin: {
-     ET.WARNING: EngagementAlert(AudibleAlert.radarCutin),
+     ET.WARNING: radar_cutin_alert,
   },
   EventName.radarStationaryLead: {
     ET.WARNING: Alert(
       "전방 물체 주의", "전방을 확인하고 감속을 준비하세요",
       AlertStatus.normal, AlertSize.mid,
       Priority.HIGH, VisualAlert.none, AudibleAlert.prompt, 2.),
+  },
+  EventName.pv5LaneGeometryMismatch: {
+    ET.PERMANENT: Alert(
+      "순정·모델 차선 불일치", "정차 후 카메라 장착 위치를 확인하세요",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 4.0),
+  },
+  EventName.pv5LeadDeparted: {
+    ET.PERMANENT: Alert(
+      "앞차가 출발했습니다", "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.2),
   },
   EventName.audioRefuse: {
      ET.WARNING: EngagementAlert(AudibleAlert.refuse),

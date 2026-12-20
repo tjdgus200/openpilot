@@ -45,6 +45,25 @@ root 소유 `updater/usb-sha256-policy.json`을 DATA에 기록합니다. 직전 
 `updater/before-usb-experiments/`에 보관합니다. USB 데이터로 이 정책을 켤 수는 없습니다.
 기존 이미지에 이미 부팅 업데이트와 보호 저장소가 설정돼 있어야 합니다.
 
+### 부팅 업데이트가 빠진 구형 보호 이미지
+
+콤마의 **Jetson USB 업데이트 수신기 설치 필요**는 연결한 젯슨으로 현재 선택한 USB 패키지를
+설치할 수 없다는 뜻입니다. 기존 모델을 실제로 불러올 수 있는 호스트는 그대로 사용할 수 있습니다.
+
+기존 보호 이미지의 APP와 CARROT_DATA를 오프라인에서 각각 읽기·쓰기로 마운트한 뒤,
+신뢰하는 소스의 Linux 작업 복사본에서 아래 명령을 실행합니다. 디스크 이미지 파일의 파티션에도
+같은 절차를 적용할 수 있습니다.
+
+```bash
+sudo python3 tools/jetlink/install_usb_receiver.py --sha256 \
+  --legacy-image-root /mnt/jetson-app --runtime /mnt/jetson-data/runtime
+```
+
+이 절차는 DATA의 업데이트 코드·수신 정책과 APP의 서비스 시작 가드만 바꿉니다.
+기존 모델, 현재 릴리스와 서명 공개키를 보존합니다. 다음 부팅에서는 보호 DATA가 마운트된 경우
+기존 추론·HUD 서비스가 부팅 게이트 뒤에서 대기합니다. 콤마와 연결하고 기존 정차 승인 조건이
+충족되면 선택된 모델을 기존 USB 패키지 검증·설치 경로로 전달합니다.
+
 ## 제작자 배포 절차
 
 소스를 먼저 커밋하고 기존 `build_host_bundle.py`로 번들을 만듭니다. 이후 다음 도구로
@@ -91,3 +110,44 @@ PYTHONPATH=.:tools/jetlink:third_party/jetlink python -m pytest --noconftest -o 
   tools/jetlink/test_local_experiment.py tools/jetlink/test_boot_update.py \
   tools/jetlink/test_offline_boot_patch.py tools/jetlink/test_nav_rl.py
 ```
+
+## PV5 공통 호스트 배포 (2026-12-18)
+
+8종의 USB v2 선택 정보에는 모델별로 고유한 profile, source_commit,
+완성된 host.tar.gz의 크기와 SHA-256, ONNX의 크기와 SHA-256을 유지한다.
+공통 릴리스에서만 bundle.url은 완성 파일을 복원하는 인덱스를 가리킨다.
+URL 파일명으로 인덱스 길이와 SHA-256을 검증한다. 기존 단일 파일 핀과
+공식 서명 배포, 선택형 차선 색상 소스는 기존 절차를 유지한다.
+
+- PC에서 검토를 마친 완성본을 모델별 <모델명>/input.tar.gz로 준비한다.
+  모델별 소스 이력, 런타임, ONNX 계약과 공통 HUD 수정 범위를 확인한다.
+  python3 tools/jetlink/build_common_host.py <입력폴더> <새출력폴더> 를 한 번 실행한다.
+  인덱스와 common.bin 및 모델별 .bin만 게시한다. 호스트별 검증용 host.tar.gz는
+  입력 옆에 생성되며 ONNX는 기존 배포처를 유지한다.
+- 각 아카이브에서 이름, 종류, 모드, 링크 대상과 내용이 모두 같은 항목을
+  공통화한다. 한 tar 스트림에서 공통 레코드 다음에 압축 사전을 비우고
+  모델별 레코드와 종단부를 생성한다. 두 부분을 이어야 압축을 풀 수 있다.
+  완성 파일마다 기존 추출기, 모델 명세 대조와 HUD 검사를 수행한다.
+- 콤마는 공통 인덱스와 두 부분을 해시 기반으로 캐시한다. host_parts가
+  완성 해시까지 확인하고 blocks가 USB 절대 오프셋으로 전송을 재개한다.
+  모델을 바꿀 때 같은 common.bin은 다시 받지 않는다. 수신기에 등록되지 않은
+  조합은 호스트와 모델을 기존 USB 규약대로 전송한다. 기존 Jetson 저장 공간과
+  USB 전송량은 이 변경으로 줄지 않는다. 등록된 조합은 기존 확인 절차를 따른다.
+- PC 복원은 저장소 루트에서 아래처럼 실행한다. 신뢰하는 브랜치의 핀만 쓴다.
+  실패하거나 중단된 출력 파일은 설치하지 않는다.
+
+```python
+from pathlib import Path
+from openpilot.common.big_model_catalog import usb_release
+from tools.jetlink.usb_release_client import host_parts, blocks
+
+item = usb_release('n16')['bundle']
+parts = host_parts(item, Path('download-cache'), lambda: True)
+with Path('host.tar.gz').open('xb') as output:
+  for block in blocks(parts, 0):
+    output.write(block)
+```
+
+인덱스나 조합 검증에 실패하면 새 USB 등록을 완료하지 않는다. 활성화는
+기존 정차·권한·호환성·실행 검사에 따른다. 롤백은 이전 브랜치의 수신기 호환
+핀 세트를 함께 복원한다. 실제 장치의 USB와 TensorRT 실행은 별도 확인이 필요하다.

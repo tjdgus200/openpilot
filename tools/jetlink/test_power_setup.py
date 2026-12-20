@@ -72,20 +72,6 @@ def test_invalid_config_is_rejected(text):
     power.profiles(text)
 
 
-def test_reported_non_super_device_tree_requires_firmware(board):
-  root, calls, _ = board
-  (root / 'proc/device-tree/compatible').write_text(
-    'nvidia,p3768-0000+p3767-0005\0nvidia,p3767-0005\0nvidia,tegra234\0')
-  (root / 'etc/nvpmodel.conf').write_text('< POWER_MODEL ID=0 NAME=15W >\n< POWER_MODEL ID=1 NAME=7W >')
-  result = power.apply(root)
-  assert result['state'] == 'super_firmware_required'
-  assert calls == [('/usr/sbin/nvpmodel', '-q')]
-  health = {'performance': {'power_setup': result}}
-  power_health(health)
-  assert health['power_error']
-  assert 'boot firmware' in health['reason']
-
-
 @pytest.mark.parametrize('stdout,returncode,state', [
   ('NVPM WARN: Reboot required for changing to this power mode: 7', 0, 'reboot_required'),
   ('NVPM ERROR: failed', 0, 'mode_apply_failed'),
@@ -127,18 +113,14 @@ def test_reboot_prompt_is_always_declined(monkeypatch):
   assert calls[0][1]['timeout'] == 8
 
 
-def test_runtime_entry_applies_power_before_observer(monkeypatch):
+def test_runtime_entry_applies_power_without_starting_an_observer(monkeypatch):
   import install_updates
   calls = []
-  monkeypatch.setattr(sys, 'argv', ['install_updates.py', '--performance-runtime'])
+  monkeypatch.setattr(sys, 'argv', ['install_updates.py', '--power-runtime'])
   monkeypatch.setattr(power, 'run_once', lambda: calls.append('power'))
   monkeypatch.setattr(install_updates.subprocess, 'run', lambda args, **kwargs: calls.append(args))
-  # Avoid writing the real /run unit while exercising the CLI branch.
-  monkeypatch.setattr(Path, 'write_text', lambda *a, **k: None)
-  monkeypatch.setattr(Path, 'replace', lambda *a, **k: None)
   runpy.run_path(install_updates.__file__, run_name='__main__')
-  assert calls == ['power', ['systemctl', 'daemon-reload'],
-                   ['systemctl', 'restart', 'carrot-jetlink-performance-observer.service']]
+  assert calls == ['power']
 
 
 @pytest.mark.parametrize('failure,state', [('query', 'mode_verify_failed'), ('clocks', 'clock_apply_failed')])
@@ -193,9 +175,8 @@ def test_wrong_board_is_read_only(board):
 
 @pytest.mark.parametrize('state', ['super_profile_missing', 'reboot_required', 'firmware_clock_limit', 'mode_apply_failed'])
 def test_power_reason_reaches_existing_health_display(state):
-  value = {'severity': 'ok', 'reason': '', 'thermal_severity': 'ok',
-           'performance': {'power_setup': {'state': state}}}
-  power_health(value)
+  value = {'severity': 'ok', 'reason': '', 'thermal_severity': 'ok'}
+  power_health(value, {'state': state})
   assert value['power_error'] and value['severity'] == 'error'
   assert 'MAXN_SUPER' in value['reason']
   assert value['thermal_severity'] == 'ok'
@@ -213,3 +194,87 @@ def test_image_ordering_and_installed_helper(tmp_path):
     assert 'After=carrot-jetlink-performance.service' in (units / f'{name}.service.d/power.conf').read_text()
   power.configure(tmp_path, Path(__file__).parent)
   assert (units / 'multi-user.target.wants/carrot-jetlink-performance.service').is_symlink()
+
+
+@pytest.mark.parametrize('raw', [b'[]', b'null', b'{broken', b'x' * 8193, b'{"version":2}',
+                                 b'{"version":1}', b'{"version":1,"state":[]}',
+                                 b'{"version":1,"state":"invented"}'])
+def test_corrupt_or_oversize_status_is_not_success(tmp_path, raw):
+  status = tmp_path / 'status.json'
+  status.write_bytes(raw)
+  assert power.read_status(status) == {}
+
+
+def test_missing_result_is_visible_and_ready_does_not_hide_thermal_fault():
+  value = {'severity': 'ok', 'reason': '', 'thermal_severity': 'ok'}
+  power_health(value, {})
+  assert value['power_error'] and 'unavailable' in value['reason']
+  hot = {'severity': 'error', 'reason': 'thermal fault', 'thermal_severity': 'error'}
+  power_health(hot, {'state': 'ready', 'profiles': ['not sent on the wire']})
+  assert hot['reason'] == 'thermal fault' and hot['severity'] == 'error'
+  assert hot['power_setup'] == {'state': 'ready'}
+
+
+def test_runtime_power_attempt_precedes_existing_bootstrap_migration(tmp_path, monkeypatch):
+  import install_updates
+  source = tmp_path / 'current/tools/jetlink'
+  source.mkdir(parents=True)
+  (source / 'power_setup.py').touch()
+  (source / 'boot_update.py').touch()
+  calls = []
+  monkeypatch.setattr(install_updates.subprocess, 'run', lambda args, **kw: calls.append((args, kw)))
+  install_updates.migrate_running_release(tmp_path)
+  assert [args[-1] for args, _ in calls] == ['--power-runtime', '--bootstrap-only']
+  assert calls[0][0][:3] == ['sudo', '-n', sys.executable]
+  assert calls[0][1]['timeout'] == 45
+
+
+def test_failed_sudo_does_not_disable_existing_bootstrap(tmp_path, monkeypatch, capsys):
+  import install_updates
+  source = tmp_path / 'current/tools/jetlink'
+  source.mkdir(parents=True)
+  (source / 'power_setup.py').touch()
+  (source / 'boot_update.py').touch()
+  calls = []
+  def command(args, **kw):
+    calls.append(args[-1])
+    if args[-1] == '--power-runtime':
+      raise power.subprocess.TimeoutExpired(args, 45)
+  monkeypatch.setattr(install_updates.subprocess, 'run', command)
+  install_updates.migrate_running_release(tmp_path)
+  assert calls == ['--power-runtime', '--bootstrap-only']
+  assert 'Automatic Super setup unavailable' in capsys.readouterr().out
+
+
+def test_installed_updater_finishes_power_before_candidate_gpu_process(tmp_path, monkeypatch):
+  import update_host
+  calls = []
+  monkeypatch.setattr(Path, 'is_file', lambda p: p.name in ('nv_tegra_release', 'power_setup.py'))
+  monkeypatch.setattr(power, 'run_once', lambda: calls.append('power'))
+  def popen(args, **kw):
+    calls.append('probe')
+    assert args[:4] == ['runuser', '-u', 'jetlink', '--']
+    assert kw['start_new_session']
+    return NS(wait=lambda **kw: 0)
+  monkeypatch.setattr(update_host.subprocess, 'Popen', popen)
+  update_host.probe_release(tmp_path)
+  assert calls == ['power', 'probe']
+
+
+def test_park_permission_lost_during_power_never_launches_gpu_probe(tmp_path, monkeypatch):
+  import update_host
+  monkeypatch.setattr(Path, 'is_file', lambda p: p.name in ('nv_tegra_release', 'power_setup.py'))
+  monkeypatch.setattr(power, 'run_once', lambda: None)
+  monkeypatch.setattr(update_host.subprocess, 'Popen', lambda *a, **kw: pytest.fail('GPU probe after lost permission'))
+  with pytest.raises(update_host.ActivationDeferred, match='Park permission expired'):
+    update_host.probe_release(tmp_path, allowed=lambda: False)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Linux image symlinks need Linux')
+def test_image_installer_copies_helper_and_orders_update_apply(tmp_path):
+  import install_updates
+  install_updates.configure(tmp_path, Path(__file__).parent)
+  assert (tmp_path / 'opt/carrot-jetlink/updater/power_setup.py').read_bytes() == Path(power.__file__).read_bytes()
+  unit = tmp_path / 'etc/systemd/system/carrot-jetlink-update-apply.service.d/power.conf'
+  assert 'After=carrot-jetlink-performance.service' in unit.read_text()
+  assert (tmp_path / 'opt/carrot-jetlink/boot-update-required').read_text() == 'next-boot\n'

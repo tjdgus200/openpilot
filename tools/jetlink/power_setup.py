@@ -11,6 +11,9 @@ import subprocess
 import time
 
 STATUS = Path('/run/carrot-jetlink-power.json')
+STATES = ('ready', 'unsupported_board', 'super_profile_missing', 'reboot_required',
+          'mode_apply_failed', 'mode_verify_failed', 'clock_apply_failed',
+          'firmware_clock_limit', 'setup_failed')
 
 
 def profiles(text):
@@ -64,11 +67,6 @@ def apply(root=Path('/')):
     candidates = [p for p in value['profiles'] if p['name'] == 'MAXN_SUPER']
     value['before'] = selected()
     if len(candidates) != 1:
-      if re.search(r'p3767-000[345](?:\s|$)', value['compatible']):
-        # nvpower.sh deliberately relinks Super profiles to the regular profile
-        # when the running device tree identifies a non-Super firmware variant.
-        value['firmware_action'] = 'Install matching NVIDIA Orin Nano Super boot firmware'
-        return {**value, 'state': 'super_firmware_required'}
       return {**value, 'state': 'super_profile_missing'}
     target, = candidates
     value['target'] = target
@@ -97,8 +95,14 @@ def apply(root=Path('/')):
 
 def read_status(path=STATUS):
   try:
-    value = json.loads(path.read_text())
-    return value if isinstance(value, dict) and value.get('version') == 1 else {}
+    # A startup result is small and immutable for this boot. Bound damaged files.
+    with path.open('rb') as stream:
+      raw = stream.read(8193)
+    if len(raw) > 8192:
+      return {}
+    value = json.loads(raw)
+    return value if (isinstance(value, dict) and type(value.get('version')) is int
+                     and value['version'] == 1 and value.get('state') in STATES) else {}
   except (OSError, ValueError):
     return {}
 

@@ -8,7 +8,7 @@ import pytest
 
 from test_nav_rl import SPEC
 from test_output_projection import pair
-from jetlink import input_cast
+from jetlink import input_cast, pv5_fast
 from jetlink.queues import make_queues
 from jetlink.packed_codec import _layout
 from jetlink.server.session import EngineHost
@@ -23,6 +23,8 @@ def native():
 
 @pytest.mark.parametrize('policy', ['default', 'off', 'other_model', 'other_contract', 'no_compiler'])
 def test_warm_policy_is_pinned_and_has_fallback(monkeypatch, policy):
+  # Exercise the no-Rust/no-compiler fallback even in a Rust-enabled suite.
+  monkeypatch.setattr(pv5_fast, '_image', None)
   monkeypatch.delenv('CARROT_TRT_DIRECT_MAP', raising=False)
   monkeypatch.delenv('CARROT_TRT_NATIVE_IMAGE', raising=False)
   spec = SPEC
@@ -53,8 +55,15 @@ def test_warm_policy_is_pinned_and_has_fallback(monkeypatch, policy):
 
 @pytest.mark.parametrize('dtype', [np.float16, np.float32])
 @pytest.mark.parametrize('device_state', [False, True])
-def test_combined_session_inputs_recurrence_and_failure_recovery(dtype, device_state):
+def test_combined_session_inputs_recurrence_and_failure_recovery(dtype, device_state, monkeypatch):
   converter = native()
+  calls = []
+  def observed(src, dst):
+    calls.append(True)
+    return converter(src, dst)
+  monkeypatch.setattr(pv5_fast, '_image', None)
+  monkeypatch.setattr(pv5_fast, 'image', lambda *args: False)
+  monkeypatch.setattr(input_cast, 'native_u8_to_f16', lambda: observed)
   baseline, candidate = pair(), pair()
   states = []
   snapshots = [[], []]
@@ -71,7 +80,7 @@ def test_combined_session_inputs_recurrence_and_failure_recovery(dtype, device_s
     state = State() if device_state else None
     states.append(state)
     loaded.queues = make_queues(SPEC, inputs, state, direct_map=bool(index), native_image=bool(index))
-    if index: assert loaded.queues.input_cast is converter
+    if index: assert loaded.queues.input_cast is not None
     def run(inputs=inputs, index=index):
       snapshots[index].append({n: sha256(memoryview(v).cast('B')).digest() for n, v in inputs.items()})
       # Input-dependent CPU reference; does not stand in for a TensorRT trial.
@@ -102,6 +111,7 @@ def test_combined_session_inputs_recurrence_and_failure_recovery(dtype, device_s
     assert all(not np.any(v) for v in loaded.queues.state.values())
     client.infer(image, np.zeros_like(bad), 34)
   assert snapshots[0] == snapshots[1]
+  assert len(calls) == 33
   if device_state:
     assert states[0].resets == states[1].resets
     assert states[0].validations == states[1].validations == 33

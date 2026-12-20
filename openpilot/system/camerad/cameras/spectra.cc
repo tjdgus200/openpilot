@@ -248,7 +248,7 @@ SpectraCamera::SpectraCamera(SpectraMaster *master, const CameraConfig &config)
 
 SpectraCamera::~SpectraCamera() {
   frame_wait.reset();
-  if (open) {
+  if (open || (m->park_stream && sensor_dev_handle >= 0)) {
     camera_close();
   }
 }
@@ -1082,7 +1082,18 @@ bool SpectraCamera::openSensor() {
   LOGD("acquire sensor dev");
 
   LOG("-- Configuring sensor");
-  sensors_i2c(sensor->init_reg_array.data(), sensor->init_reg_array.size(), CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
+  if (m->park_stream && !enabled && sensor->image_sensor == cereal::FrameData::ImageSensor::AR0231) {
+    // Unselected front ports still need GPIO setup. The stock AR0231 init
+    // table also raises STREAM in RESET_REGISTER; keep that bit in standby.
+    auto standby_regs = sensor->init_reg_array;
+    for (auto &reg : standby_regs) {
+      if (reg.reg_addr == 0x301A) reg.reg_data &= ~0x4u;
+    }
+    sensors_i2c(standby_regs.data(), standby_regs.size(), CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
+  } else {
+    const auto &regs = sensor->init_reg_array;
+    sensors_i2c(regs.data(), regs.size(), CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
+  }
   return true;
 }
 
@@ -1591,8 +1602,7 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   camera_sync_data[camera_id] = SyncData{timestamp, raw_id + 1, staggered};
 
   // Ensure all cameras are up
-  int enabled_camera_count = std::count_if(std::begin(ALL_CAMERA_CONFIGS), std::end(ALL_CAMERA_CONFIGS),
-                                           [](const auto &config) { return config.enabled; });
+  const int enabled_camera_count = m->sync_camera_count;
   bool all_cams_up = camera_sync_data.size() == enabled_camera_count;
 
   // Check that camera timestamps are properly aligned:

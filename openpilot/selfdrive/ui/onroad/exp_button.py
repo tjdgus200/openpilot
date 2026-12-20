@@ -6,12 +6,23 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
 
 
+def draw_pv5_wheel(x: float, y: float, radius: float, color: rl.Color):
+  width = radius * .11
+  center = rl.Vector2(x, y)
+  rl.draw_ring(center, radius - width, radius, 0, 360, 24, color)
+  rl.draw_circle_v(center, radius * .23, color)
+  for dx, dy in ((-.86, -.16), (.86, -.16), (0, .87)):
+    rl.draw_line_ex(center, rl.Vector2(x + dx * radius, y + dy * radius), width, color)
+
+
 class ExpButton(Widget):
   def __init__(self, button_size: int, icon_size: int):
     super().__init__()
     self._params = Params()
     self._experimental_mode: bool = False
     self._engageable: bool = False
+    self.pv5_wheel_color: rl.Color | None = None
+    self.pv5_pressed = False
 
     # State hold mechanism
     self._hold_duration = 2.0  # seconds
@@ -22,10 +33,11 @@ class ExpButton(Widget):
     self._black_bg: rl.Color = rl.Color(0, 0, 0, 166)
     self._txt_wheel: rl.Texture = gui_app.texture('img_chffr_wheel.png', icon_size, icon_size)
     self._txt_exp: rl.Texture = gui_app.texture('icons/experimental.png', icon_size, icon_size)
+    self._button_size = button_size
     self._rect = rl.Rectangle(0, 0, button_size, button_size)
 
   def set_rect(self, rect: rl.Rectangle) -> None:
-    self._rect.x, self._rect.y = rect.x, rect.y
+    self._rect.x, self._rect.y, self._rect.width, self._rect.height = rect.x, rect.y, rect.width, rect.height
 
   def _update_state(self) -> None:
     selfdrive_state = ui_state.sm["selfdriveState"]
@@ -34,6 +46,9 @@ class ExpButton(Widget):
 
   def _handle_mouse_release(self, _):
     super()._handle_mouse_release(_)
+    self.activate()
+
+  def activate(self):
     if self._is_toggle_allowed():
       new_mode = not self._experimental_mode
       self._params.put_bool("ExperimentalMode", new_mode)
@@ -46,11 +61,18 @@ class ExpButton(Widget):
     center_x = int(self._rect.x + self._rect.width // 2)
     center_y = int(self._rect.y + self._rect.height // 2)
 
-    self._white_color.a = 180 if self.is_pressed or not self._engageable else 255
+    self._white_color.a = 180 if self.is_pressed or self.pv5_pressed or not self._engageable else 255
 
-    texture = self._txt_exp if self._held_or_actual_mode() else self._txt_wheel
+    experimental = self._held_or_actual_mode()
+    if not experimental and self.pv5_wheel_color is not None:
+      draw_pv5_wheel(center_x, center_y, self._rect.width * .39, self.pv5_wheel_color)
+      return
+
+    texture = self._txt_exp if experimental else self._txt_wheel
     rl.draw_circle(center_x, center_y, self._rect.width / 2, self._black_bg)
-    rl.draw_texture_ex(texture, rl.Vector2(center_x - texture.width / 2, center_y - texture.height / 2), 0.0, 1.0, self._white_color)
+    scale = self._rect.width / self._button_size
+    rl.draw_texture_ex(texture, rl.Vector2(center_x - texture.width * scale / 2, center_y - texture.height * scale / 2),
+                       0.0, scale, self._white_color)
 
   def _held_or_actual_mode(self):
     now = time.monotonic()

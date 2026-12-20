@@ -2618,7 +2618,8 @@ window.HomeDrive = (() => {
       beginGeometryFrame(videoWidth, videoHeight);
       if (model && projectionReady) {
         if (showLaneInfo >= 1) {
-          roadOverlayGeometryRenderer.drawLaneLines(model, overlayState, hudState, transform.calibTransform);
+          const oemLdwMask = window.CarrotVisionReplay?.oemLdwMask?.() || 0;
+          roadOverlayGeometryRenderer.drawLaneLines(model, overlayState, hudState, transform.calibTransform, oemLdwMask);
         }
         if (showLaneInfo > 1) {
           roadOverlayGeometryRenderer.drawRoadEdges(model, overlayState, transform.calibTransform);

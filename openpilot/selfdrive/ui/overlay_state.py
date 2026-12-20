@@ -18,7 +18,7 @@ class OverlayState:
     self.urgent = (ss.alertSize.raw != 0 or ss.alertHudVisual.raw != 0 or cs.leftBlindspot or cs.rightBlindspot or
                    sm['modelV2'].meta.laneChangeState.raw != 0 or bool(gui_app.mouse_events))
     self.key = (
-      ui.started_frame, ui.status, camera, camera.is_connected(), stream, mode,
+      ui.started_frame, ui.status, camera, camera is not None and camera.is_connected(), stream, mode,
       ss.enabled, ss.experimentalMode, cs.vCruiseCluster, cs.gearShifter.raw,
       cs.brakePressed, cs.gasPressed, cs.brakeHoldActive, cs.softHoldActive, cs.carrotCruise,
       lp.xState, lp.trafficState, lp.allowThrottle, cm.trafficState,

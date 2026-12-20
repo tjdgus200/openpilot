@@ -74,7 +74,7 @@ def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ra
   response_time = RESPONSE_TIME + (max(0.0, a_ego) + APPROACH_DECEL) / (2.0 * APPROACH_JERK)
   response_distance = v_ego * response_time
   floor_ms = max(5.0, lower_limit_kph) * ratio / 3.6
-  lateral_budget = TARGET_LAT_ACCEL / min(3.0, max(0.5, sensitivity))
+  lateral_budget = TARGET_LAT_ACCEL / min(3.0, max(0.5, float(sensitivity)))
   best = CurveSpeed()
   found_valid = False
   for i in range(len(distance)):

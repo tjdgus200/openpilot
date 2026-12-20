@@ -1,3 +1,4 @@
+from openpilot.selfdrive.ui.widgets.pv5_dashboard import render_dashboard
 import time
 import numpy as np
 import pyray as rl
@@ -21,6 +22,7 @@ from openpilot.system.ui.widgets import Widget
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
+from openpilot.selfdrive.ui.onroad.stopped_fov_preview import StoppedFovPreview
 from enum import IntEnum
 
 from openpilot.selfdrive.ui.mici.onroad.traffic_light import TrafficLight
@@ -140,7 +142,8 @@ class BookmarkIcon(Widget):
 
 class AugmentedRoadView(CameraView):
   def __init__(self, bookmark_callback=None, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_ROAD):
-    super().__init__("camerad", stream_type)
+    super().__init__("camerad", stream_type, model_daylight=True)
+    self._fov_preview = StoppedFovPreview()
     self._bookmark_callback = bookmark_callback
     self._set_placeholder_color(rl.BLACK)
 
@@ -230,16 +233,23 @@ class AugmentedRoadView(CameraView):
   def _render(self, _):
     # plotMode 갱신(가끔 파일 읽기)은 drawTime 창 밖에서 — total을 오염시키지 않는다
     self._refresh_plot_mode(time.monotonic())
-    start_draw = time.monotonic()
+    start_draw = time.monotonic() if self._render_diagnostics.enabled else 0.0
     timing = self._render_diagnostics
     timing.start()
     # 구간별 계측(계측 전용) — 렌더 호출 순서는 그대로, 각 구간 전후 monotonic만 잰다.
     # alert/extras처럼 흩어진 구간은 누적(+=). scissor begin/end는 raylib 배치 flush
     # 지점이라 특정 구간에 귀속시키지 않는다 — total과 구간 합의 차이(미귀속)로 남는다.
     cam_ms = model_ms = ds_ms = hud_ms = alert_ms = extras_ms = 0.0
-    if not self._suppress_camera_for_cluster:
-      self._switch_stream_if_needed(ui_state.sm)
-      self._update_calibration()
+    preview_was_active = self._fov_preview.active
+    self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
+    if self._fov_preview.active:
+      self.switch_stream(WIDE_CAM if self._fov_preview.wide else ROAD_CAM)
+    else:
+      if preview_was_active and self._switching:
+        self.switch_stream(self.stream_type)
+      if not self._suppress_camera_for_cluster:
+        self._switch_stream_if_needed(ui_state.sm)
+        self._update_calibration()
 
     # Create inner content area with border padding
     self._content_rect = rl.Rectangle(
@@ -259,66 +269,66 @@ class AugmentedRoadView(CameraView):
     )
 
     road_view_mode = self._road_view_mode()
-    _t = time.monotonic()
-    if self._suppress_camera_for_cluster or road_view_mode in (2, 3):
+    _t = time.monotonic() if timing.enabled else 0.0
+    if not self._fov_preview.active and (self._suppress_camera_for_cluster or road_view_mode in (2, 3)):
       rl.draw_rectangle_rec(self._content_rect, rl.BLACK)
     else:
       # Render the base camera view
       super()._render(self._content_rect)
-    cam_ms = (time.monotonic() - _t) * 1000.0
+    cam_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     self._overlay_state.update(ui_state, self.client, self.stream_type, (self._suppress_camera_for_cluster, road_view_mode))
 
-    if not self._suppress_camera_for_cluster and road_view_mode in (0, 2):
+    if not self._fov_preview.active and not self._suppress_camera_for_cluster and road_view_mode in (0, 2):
       # Draw all UI overlays
-      _t = time.monotonic()
+      _t = time.monotonic() if timing.enabled else 0.0
       timing.call('model', self._model_renderer.render, self._content_rect)
-      model_ms = (time.monotonic() - _t) * 1000.0
+      model_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     if not self._suppress_camera_for_cluster:
       # Fade out bottom of overlays for looks
-      _t = time.monotonic()
+      _t = time.monotonic() if timing.enabled else 0.0
       rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
-      extras_ms += (time.monotonic() - _t) * 1000.0
+      extras_ms += (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
-    _t = time.monotonic()
+    _t = time.monotonic() if timing.enabled else 0.0
     alert_to_render, not_animating_out = self._alert_renderer.will_render()
-    alert_ms += (time.monotonic() - _t) * 1000.0
+    alert_ms += (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
+    self._hud_renderer.set_driving_feedback_mode(
+      large=self._suppress_camera_for_cluster and not self._fov_preview.active, warning=alert_to_render is not None,
+    )
     self._hud_renderer.set_wheel_critical_icon(alert_to_render is not None and not not_animating_out and
                                                alert_to_render.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired)
     # TODO: have alert renderer draw offroad mici label below
-    _t = time.monotonic()
+    _t = time.monotonic() if timing.enabled else 0.0
+    render_dashboard(self._content_rect, onroad=True, alert=alert_to_render is not None)
     self._hud_renderer.render(self._content_rect)
     self._vision_renderer.render(self._content_rect)
-    hud_ms = (time.monotonic() - _t) * 1000.0
+    hud_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
     if ui_state.started:
-      _t = time.monotonic()
+      _t = time.monotonic() if timing.enabled else 0.0
       self._alert_renderer.render(self._content_rect)
-      alert_ms += (time.monotonic() - _t) * 1000.0
+      alert_ms += (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # Draw fake rounded border
-    _t = time.monotonic()
+    _t = time.monotonic() if timing.enabled else 0.0
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
-    extras_ms += (time.monotonic() - _t) * 1000.0
+    extras_ms += (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # End clipping region
     rl.end_scissor_mode()
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
-    _t = time.monotonic()
-    self._driver_state_renderer.draw_onroad(self.rect, alert_to_render is not None)
-    ds_ms = (time.monotonic() - _t) * 1000.0
-    _t = time.monotonic()
-    # Driving screen scrolled in (hand-over after boot, or back from home): name the side numbers once. More than half
-    # in view, not "exactly settled": the scroller can rest a few px off 0, which left the labels out (owner 12-12 video).
-    shown = ui_state.started and abs(self.rect.x) < self.rect.width / 2
-    if shown and not self._side_shown:
-      self._hud_renderer.show_side_labels()
-    self._side_shown = shown
-    self._hud_renderer.draw_obd_tires_side(self.rect)  # side column, under the traffic light / confidence ball
+    _t = time.monotonic() if timing.enabled else 0.0
+    dm_position = None
+    if self._hud_renderer.large_feedback_visible():
+      dm_position = (self._content_rect.x + self._content_rect.width - 204, self._content_rect.y + 36)
+    self._driver_state_renderer.draw_onroad(self.rect, alert_to_render is not None, position=dm_position)
+    ds_ms = (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
+    _t = time.monotonic() if timing.enabled else 0.0
     self._traffic_light.render(self.rect)
     if not self._traffic_light.is_visible():
       self._confidence_ball.render(self.rect)
@@ -334,12 +344,12 @@ class AugmentedRoadView(CameraView):
       x = int(self._content_rect.x + 16)
       y = int(self._content_rect.y + self._content_rect.height - 16)
       rl.draw_circle(x, y, 6, rl.Color(255, 0, 0, 220))
-    extras_ms += (time.monotonic() - _t) * 1000.0
+    extras_ms += (time.monotonic() - _t) * 1000.0 if timing.enabled else 0.0
 
     # publish uiDebug
     msg = messaging.new_message('uiDebug', valid=True)
     ud = msg.uiDebug
-    ud.drawTimeMillis = (time.monotonic() - start_draw) * 1000
+    ud.drawTimeMillis = (time.monotonic() - start_draw) * 1000 if timing.enabled else 0.0
     ud.cameraTimeMillis = cam_ms
     ud.modelTimeMillis = model_ms
     ud.driverStateTimeMillis = ds_ms
@@ -349,9 +359,10 @@ class AugmentedRoadView(CameraView):
     ud.plotMode = self._plot_mode
     ud.recording = gui_app.is_recording()
     self._pm.send('uiDebug', msg)
-    timing.values['native_draw'] = float(native_draw.active())
-    timing.values['native_geometry'] = float(native_geometry.active())
-    timing.values['native_text'] = float(native_text.active())
+    if timing.enabled:
+      timing.values['native_draw'] = float(native_draw.active())
+      timing.values['native_geometry'] = float(native_geometry.active())
+      timing.values['native_text'] = float(native_text.active())
     timing.finish()
 
   def close(self):
@@ -416,7 +427,14 @@ class AugmentedRoadView(CameraView):
       wide_from_device = rot_from_euler(calib.wideFromDeviceEuler)
       self.view_from_wide_calib = view_frame_from_device_frame @ wide_from_device @ device_from_calib
 
+  def _draw_frame_overlay(self, dst_rect: rl.Rectangle) -> None:
+    target = WIDE_CAM if self._fov_preview.wide else ROAD_CAM
+    if self._fov_preview.active and self.stream_type == target and not self._switching:
+      self._fov_preview.draw(self.frame, dst_rect)
+
   def _calc_frame_matrix(self, rect: rl.Rectangle) -> np.ndarray:
+    if self._fov_preview.active:
+      return super()._calc_frame_matrix(rect)
     # Get camera configuration
     # TODO: cache with vEgo?
     calib_time = ui_state.sm.recv_frame['liveCalibration']

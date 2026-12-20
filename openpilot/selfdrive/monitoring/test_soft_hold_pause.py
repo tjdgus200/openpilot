@@ -117,7 +117,6 @@ def test_dispatcher_freezes_assessment_and_resumes_next_frame(monkeypatch, exper
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **k: None)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **k: [])
   monkeypatch.setattr(dm2d, 'DriverMonitoring2', lambda **k: dm)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: NS(read=lambda **k: None))
   monkeypatch.setattr(dm2d, 'CameraAvailability', lambda: NS(update=lambda *a: camera))
   monkeypatch.setattr(dm2d, 'camera_sample_usable', lambda *a, **k: camera)
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **k: Rate())

@@ -6,31 +6,27 @@ from pathlib import Path
 import pickle
 import time
 
+from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
+
 import numpy as np
 
 from openpilot.selfdrive.modeld.precompiled_artifact import compile_warp, load_warp, prepare_jit
 
 
-# Captured transfer API reviewed for the exact d39227, ec91b74 and 9ae5c0b runtime pairs.
+# Upstream 880b40e1's captured transfer API is verified against d39227 only.
 COMPILED_COPY_RUNTIME = 'cb9bf2cfa14746485f75b1dd89d8b7ab65011c10c8fc6c4aea4d41b45a47dc51'
 
 
 def use_compiled_copies(manifest):
   runtime = manifest.get('runtime')
-  from openpilot.selfdrive.modeld.egpu_usb_wait import LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA
-  return isinstance(runtime, dict) and runtime.get('sha256') in (COMPILED_COPY_RUNTIME, LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA)
+  return isinstance(runtime, dict) and runtime.get('sha256') == COMPILED_COPY_RUNTIME
 
 
 def compile_copy(tensor):
   # Same construction as upstream #39187. Imports use the worker's pinned runtime.
   from tinygrad.engine.jit import CapturedJit
-  if hasattr(type(tensor), 'export') and hasattr(type(tensor), 'compile'):
-    # Upstream #39484 captures the exported storage alongside the transfer.
-    fn, externs = type(tensor).export(tensor)
-    jit = CapturedJit(tensor, type(tensor).compile(fn), externs, [], [], {})
-  else:
-    from tinygrad.engine.realize import compile_linear
-    jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
+  from tinygrad.engine.realize import compile_linear
+  jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
   return lambda: jit([], {})
 
 
@@ -194,12 +190,14 @@ class GenericModelRuntime:
 
   def save_recovery_state(self):
     from tinygrad import Device
-    started, cpu_started = time.monotonic(), time.thread_time()
+    if PERF_DIAGNOSTICS:
+      started, cpu_started = time.monotonic(), time.thread_time()
     self._save_recovery_state(*(self.queues[name] for name in self.recovery_state))
     Device[self.device].synchronize()
-    self.last_timings = getattr(self, 'last_timings', {})
-    self.last_timings.update(state_checkpoint_ms=(time.monotonic() - started) * 1000,
-                             state_checkpoint_cpu_ms=(time.thread_time() - cpu_started) * 1000)
+    if PERF_DIAGNOSTICS:
+      self.last_timings = getattr(self, 'last_timings', {})
+      self.last_timings.update(state_checkpoint_ms=(time.monotonic() - started) * 1000,
+                               state_checkpoint_cpu_ms=(time.thread_time() - cpu_started) * 1000)
 
   def reset_state(self):
     from tinygrad import Device, Tensor
@@ -223,31 +221,41 @@ class GenericModelRuntime:
 
   def run(self):
     progress = getattr(self, 'progress', lambda stage: None)
-    started, cpu_started = time.monotonic(), time.thread_time()
+    if PERF_DIAGNOSTICS:
+      started, cpu_started = time.monotonic(), time.thread_time()
     progress('input_upload')
     self.copy_inputs()
-    uploaded, cpu_uploaded = time.monotonic(), time.thread_time()
+    if PERF_DIAGNOSTICS:
+      uploaded, cpu_uploaded = time.monotonic(), time.thread_time()
     progress('warp')
     self.queues['new_img'] = self.run_warp(input_frame=self.frames, M_inv=self.transforms)
-    warped, cpu_warped = time.monotonic(), time.thread_time()
+    self.daylight_exponents = None
+    daylight = getattr(self, 'internal_daylight', None)
+    if daylight is not None and daylight.crops is not None:
+      self.daylight_exponents = daylight.apply(self.queues['new_img'])
+    if PERF_DIAGNOSTICS:
+      warped, cpu_warped = time.monotonic(), time.thread_time()
     progress('model_call')
     self.run_model(output_buffers=self.outputs, **self.queues)
-    dispatched, cpu_dispatched = time.monotonic(), time.thread_time()
+    if PERF_DIAGNOSTICS:
+      dispatched, cpu_dispatched = time.monotonic(), time.thread_time()
     progress('output_read')
     result = self.copy_outputs().numpy().reshape(-1)
-    finished, cpu_finished = time.monotonic(), time.thread_time()
+    if PERF_DIAGNOSTICS:
+      finished, cpu_finished = time.monotonic(), time.thread_time()
     # Call boundaries only: GPU work may finish in a later call. Do not insert
     # synchronizations that change pipelining or label these as kernel timings.
     # In particular, generic output download is inside adapter.run(), whereas
     # the worker's result_sync_ms only measures validation/shared-output copy.
-    self.last_timings = {
-      'input_upload_ms': (uploaded - started) * 1000,
-      'input_upload_cpu_ms': (cpu_uploaded - cpu_started) * 1000,
-      'warp_call_ms': (warped - uploaded) * 1000,
-      'warp_call_cpu_ms': (cpu_warped - cpu_uploaded) * 1000,
-      'model_call_ms': (dispatched - warped) * 1000,
-      'model_call_cpu_ms': (cpu_dispatched - cpu_warped) * 1000,
-      'output_read_ms': (finished - dispatched) * 1000,
-      'output_read_cpu_ms': (cpu_finished - cpu_dispatched) * 1000,
-    }
+    if PERF_DIAGNOSTICS:
+      self.last_timings = {
+        'input_upload_ms': (uploaded - started) * 1000,
+        'input_upload_cpu_ms': (cpu_uploaded - cpu_started) * 1000,
+        'warp_call_ms': (warped - uploaded) * 1000,
+        'warp_call_cpu_ms': (cpu_warped - cpu_uploaded) * 1000,
+        'model_call_ms': (dispatched - warped) * 1000,
+        'model_call_cpu_ms': (cpu_dispatched - cpu_warped) * 1000,
+        'output_read_ms': (finished - dispatched) * 1000,
+        'output_read_cpu_ms': (cpu_finished - cpu_dispatched) * 1000,
+      }
     return result

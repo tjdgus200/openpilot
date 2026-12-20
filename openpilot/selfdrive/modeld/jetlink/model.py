@@ -11,8 +11,14 @@ from openpilot.selfdrive.modeld.jetlink.link import ClientConnection, SPEC, FAUL
 from openpilot.selfdrive.modeld.jetlink.prepare import WarpPreparation
 from openpilot.selfdrive.modeld.jetlink.contracts import model_name, parse_outputs
 from openpilot.selfdrive.modeld.jetlink.inputs import fill_inputs
+from jetlink import pv5_fast
 from openpilot.selfdrive.modeld.model_join import may_join
 from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
+
+try:
+  from openpilot.selfdrive.modeld.daylight_luma import apply_daylight75_with_exponents
+except ImportError:
+  apply_daylight75_with_exponents = None
 
 MODEL_STATUS = Path('/dev/shm/carrot-jetlink-model.json')
 
@@ -21,27 +27,6 @@ def make_warp_inputs():
   from tinygrad import Tensor
   transforms = {k: np.eye(3, dtype=np.float32) for k in ('tfm', 'big_tfm')}
   return transforms, {k: Tensor(v, device='NPY').realize() for k, v in transforms.items()}
-
-
-def warm_parent_qcom(width, height, inputs):
-  # An isolated policy initializes QCOM only in its child. Prime modeld's own
-  # device, camera cache-flush helper and JIT dispatch before publishing frames.
-  # Use the existing local camera graph, without running a policy or touching
-  # live camera buffers. Jetlink still prepares and verifies its own warp later.
-  from tinygrad import Device, Tensor
-  from tinygrad.runtime.ops_qcom import dcache_flush
-  from openpilot.common.file_chunker import open_file_chunked
-  from openpilot.selfdrive.modeld.helpers import load_oob, modeld_pkl_path
-  from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-
-  if Device['QCOM'].device != 'QCOM':
-    raise RuntimeError('Jetlink camera adapter requires the native QCOM device')
-  dcache_flush()
-  with open_file_chunked(modeld_pkl_path(False)) as stream:
-    warp = load_oob(stream)[width, height]
-  size = get_nv12_info(width, height)[3]
-  frames = {name: Tensor(np.zeros(size, np.uint8), device='QCOM').realize() for name in ('frame', 'big_frame')}
-  warp(**inputs, **frames).numpy()
 
 
 class Warp:
@@ -57,6 +42,7 @@ class Warp:
     self.transforms, self.inputs = input_buffers if input_buffers is not None else make_warp_inputs()
     self.blobs = {}
     self.timings = (0., 0., 0.)
+    self.coherent_output = False
     if prepared is not None:
       inputs_ready = time.monotonic()
       from openpilot.selfdrive.modeld.helpers import load_oob
@@ -64,6 +50,17 @@ class Warp:
       if value['identity'] != (width, height, self.size, SPEC.sha256):
         raise ValueError('prepared Jetlink warp contract mismatch')
       self.run_warp = value['warp']
+      from openpilot.selfdrive.modeld.jetlink import coherent
+      if value.get('coherent_output') is True and coherent.enabled():
+        try:
+          coherent.install(self.run_warp, SPEC.warped_shape)
+          self.coherent_output = True
+        except Exception:
+          from openpilot.common.swaglog import cloudlog
+          cloudlog.exception('Jetlink coherent restore unavailable; retaining original allocation')
+          # A failed install may already have retired its candidate allocation.
+          # Reload an untouched unlinked capture, never reuse a partial install.
+          self.run_warp = load_oob(io.BytesIO(prepared))['warp']
       self.init_timings = (inputs_ready - started, time.monotonic() - inputs_ready, time.thread_time() - cpu_started)
       return
     from tinygrad import Tensor, TinyJit
@@ -78,12 +75,16 @@ class Warp:
     from openpilot.selfdrive.modeld.jetlink.warp import validated_warp
     self.run_warp = validated_warp(self.run_warp, NV12Frame(width, height, *get_nv12_info(width, height)),
                                    self.transforms, self.inputs, SPEC.frame_skip, HARDWARE.get_device_type())
+    from openpilot.selfdrive.modeld.jetlink.coherent import candidate
+    self.run_warp, self.coherent_output = candidate(self.run_warp, NV12Frame(width, height, *get_nv12_info(width, height)),
+                                                  self.transforms, self.inputs)
 
   def save_prepared(self, path, width, height):
     from tinygrad import Tensor
     from openpilot.selfdrive.modeld.helpers import dump_oob
     with path.open('wb') as output:
-      dump_oob({'identity': (width, height, self.size, SPEC.sha256), 'warp': self.run_warp}, output)
+      dump_oob({'identity': (width, height, self.size, SPEC.sha256), 'warp': self.run_warp,
+                'coherent_output': self.coherent_output}, output)
     # Verify serialization before handing the executable to modeld. The existing
     # 27-probe exact GPU validation has already selected the implementation.
     restored = Warp(width, height, path.read_bytes())
@@ -158,6 +159,12 @@ class JoiningModel:
   prewarm_allowed = False
   prewarming = False
   prewarm_attempted = False
+  pv5_warp_cache_enabled = False
+  daylight75 = (False, False)
+  wide_yolo_enabled = True
+  wide_yolo_preview = False
+  lane_review_request = None
+
   def __init__(self, small, width, height):
     from openpilot.selfdrive.modeld.parse_model_outputs import Parser
     from openpilot.system.hardware import HARDWARE
@@ -169,8 +176,6 @@ class JoiningModel:
     self.warp_size = (width, height)
     # Keep small NPY-only inputs ready, independent of the local model's buffers.
     self.warp_inputs = make_warp_inputs()
-    if getattr(small, 'isolated_runtime', False):
-      warm_parent_qcom(width, height, self.warp_inputs[1])
     self.preparation = None
     self.parser = Parser()
     self.client = None
@@ -185,6 +190,7 @@ class JoiningModel:
       SPEC.packed_shapes.items(), np.split(self.packed, np.cumsum(SPEC.packed_sizes[:-1])), strict=True)}
     self.prev_desire = np.zeros(8, np.float32)
     self.frame = 0
+    self.radar_label_marker = None
     self.join_allowed = False
     self.next_join = 0.
     self.next_status = 0.
@@ -193,6 +199,8 @@ class JoiningModel:
     self.error = ''
     self.small_runs = 0
     self.last_slow_log = 0.
+    from openpilot.common.jetlink_maintenance import Owner
+    self.maintenance = Owner()
 
   def update(self, sm, metadata):
     self.source_sof = metadata.timestamp_sof if self.phase_enabled else 0
@@ -206,15 +214,24 @@ class JoiningModel:
     if now >= self.next_status:
       self.ready = state().get('state') == 'ready'
       record = {'active': self.active, 'ready': self.ready, 'model': model_name(self.spec), 'sha256': self.spec.sha256,
-                'nav_model': 'nav_map' in self.spec.input_shapes,
+                'nav_model': 'nav_map' in self.spec.input_shapes, 'rust': pv5_fast.activity(),
                 'error': self.error, 'updated': now, 'warp_preparing': self.preparation is not None,
                 'execution': {'cpu_overlap': os.getenv('JETLINK_CPU_OVERLAP', '1') != '0',
+                              'coherent_warp': bool(getattr(self.warp, 'coherent_output', False)),
                               'shared_input': getattr(self.client, 'shared', None) is not None,
+                              'daylight75_available': apply_daylight75_with_exponents is not None,
+                              'daylight75_requested_crops': self.daylight75,
                               'compact_reply': self.spec.sha256 == PARALLAX_SHA or bool(getattr(self.client, 'project_output', False))}}
       tmp = MODEL_STATUS.with_suffix('.tmp')
       tmp.write_text(json.dumps(record))
       os.replace(tmp, MODEL_STATUS)
       self.next_status = now + 1
+
+  def update_daylight75(self, crops):
+    if crops != self.daylight75 and any(crops) and apply_daylight75_with_exponents is None:
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.warning('Jetlink daylight Y75 unavailable: native module missing')
+    self.daylight75 = crops
 
   def set_nav_metadata(self, value):
     self.nav_metadata = value
@@ -231,8 +248,23 @@ class JoiningModel:
       if name.endswith('_q'):
         tensor._buffer().copyin(memoryview(bytearray(tensor.numel() * tensor.dtype.itemsize)))
 
+  def reset_parked_history(self):
+    self._reset_small()
+    self.reset = True
+    self.packed.fill(0)
+    self.prev_desire.fill(0)
+
   def run(self, bufs, transforms, inputs, prepare_only):
     from openpilot.common.swaglog import cloudlog
+    maintenance = getattr(self, 'maintenance', None)
+    held = maintenance is not None and maintenance.held(external=self.client is not None or self.active)
+    if held:
+      if self.connection is not None:
+        self.connection.close()
+        self.connection = None
+      if self.preparation is not None:
+        self.preparation.close()
+        self.preparation = None
     # The low-priority isolated worker needs the camera dimensions, not a USB
     # session. Never install its result or create a client before normal admission.
     if (self.warp is None and self.preparation is None and not self.ready and self.prewarm_allowed
@@ -255,11 +287,11 @@ class JoiningModel:
     if self.preparation is not None and not self.ready and not self.prewarming:
       self.preparation.close()
       self.preparation = None
-    if self.warp is None and self.small_runs >= 3 and self.ready and self.join_allowed and time.monotonic() >= self.next_join:
+    if not held and self.warp is None and self.small_runs >= 3 and self.ready and self.join_allowed and time.monotonic() >= self.next_join:
       try:
         if self.preparation is None:
           cloudlog.warning('Jetlink warp preparation starting after %d internal outputs', self.small_runs)
-          self.preparation = WarpPreparation(*self.warp_size, use_cache=self.warp_cache_enabled,
+          self.preparation = WarpPreparation(*self.warp_size, use_cache=self.warp_cache_enabled or self.pv5_warp_cache_enabled,
                                             refresh_cache=self.refresh_warp_cache)
         if self.preparation.future.done():
           prepared, seconds = self.preparation.future.result()
@@ -283,7 +315,7 @@ class JoiningModel:
     if self.connection is not None and not (self.ready and self.join_allowed):
       self.connection.close()
       self.connection = None
-    if (self.warp is not None and self.client is None and self.small_runs >= 3 and
+    if (not held and self.warp is not None and self.client is None and self.small_runs >= 3 and
         self.ready and self.join_allowed and time.monotonic() >= self.next_join):
       try:
         if self.connection is None:
@@ -319,10 +351,30 @@ class JoiningModel:
           prepare = None
         images = self.warp(bufs, transforms, prepare=prepare,
                            output_buffer=self.client.image_buffer())
+        # Warp has fenced the current pair and copied it into the outbound
+        # buffer. Modify these crops before either transport publishes them.
+        exponents = None
+        if apply_daylight75_with_exponents is not None and any(self.daylight75):
+          exponents = apply_daylight75_with_exponents(images, *self.daylight75)
         warped = time.monotonic()
         map_options = {'nav_metadata': getattr(self, 'nav_metadata', None)} if getattr(self.client, 'deferred_nav', False) else {}
+        marker = getattr(self, 'radar_label_marker', None)
+        yolo_available = self.wide_yolo_enabled and getattr(self.client, 'wide_labels_available', False)
+        label_frame = yolo_available and marker is not None and marker.geometry is not None
+        preview_frame = (yolo_available and self.wide_yolo_preview
+                         and getattr(self.client, 'wide_yolo_preview_available', False))
+        if label_frame or preview_frame:
+          map_options['wide_labels'] = True
+        if preview_frame:
+          map_options['wide_yolo_preview'] = True
+        lane_request = self.lane_review_request
+        if lane_request and (getattr(self.client, 'lane_color_available', False)
+                             or (lane_request[0] in (1, 2) and getattr(self.client, 'lane_review_available', False))):
+          map_options['lane_review'] = lane_request
         result = self.client.infer(images, self.packed, self.frame, self.reset, source_sof=self.source_sof, **map_options)
         replied = time.monotonic()
+        if label_frame:
+          marker.identify(self.frame, images)
         self.reset = False
         if 'prev_feat' in self.views:
           self.views['prev_feat'][:] = result[self.spec.output_slices['hidden_state']]
@@ -333,14 +385,23 @@ class JoiningModel:
           self.next_status = 0
         # As in the generic eGPU runtime, run the full recurrent graph for each
         # received pair. Camera gaps still propagate unchanged into pose validity.
-        parsed = parse_outputs(self.parser, self.spec, result)
+        if getattr(self.client, 'project_output', False):
+          parsed = parse_outputs(self.parser, self.spec, result, kr_projected=True)
+        else:
+          parsed = parse_outputs(self.parser, self.spec, result)
+        if lane_request and getattr(self.client, 'last_lane_review', None) is not None:
+          parsed['_pv5_lane_review'] = self.client.last_lane_review
+        if lane_request and getattr(self.client, 'last_color_review', None) is not None:
+          parsed['_pv5_color_review'] = self.client.last_color_review
+        if exponents is not None:
+          parsed['_daylight75_exponents'] = exponents
         if os.getenv('SEND_RAW_PRED'):
           parsed['raw_pred'] = result.copy()
         finished = time.monotonic()
         if finished - started > .05 and finished - self.last_slow_log >= 1:
           self.last_slow_log = finished
           cloudlog.warning('Jetlink slow frame %d: warp %.2f (prepare/submit/read %.2f/%.2f/%.2f), '
-                           'roundtrip %.2f, parse %.2f ms; server gpu/queue/total %.2f/%.2f/%.2f ms',
+                           + 'roundtrip %.2f, parse %.2f ms; server gpu/queue/total %.2f/%.2f/%.2f ms',
                            self.frame, (warped-started)*1000, *(v*1000 for v in self.warp.timings),
                            (replied-warped)*1000, (finished-replied)*1000, *(v/1000 for v in self.client.timings))
         return parsed
@@ -362,4 +423,6 @@ class JoiningModel:
       # Loading the PKL alone leaves its first execution cold (~0.8 s on C4).
       # Execute the native fallback before allowing an external-model join.
       self.small_runs += 1
+      if held:
+        maintenance.completed()
     return result

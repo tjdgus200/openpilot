@@ -1,7 +1,9 @@
 """Keep USB provisioning alive while a Jetson checks/updates its boot release."""
 from pathlib import Path
 import time
-from openpilot.common.jetson_model import selected_release
+from openpilot.selfdrive.modeld.jetlink.update_permission import Permission, bulk_scheduling, wait_for_permission
+from openpilot.common.jetlink_update_failure import FAILURE_STAGES, failure_fields, host_failure
+from openpilot.common.jetson_model import is_jetson, selected_release
 
 CAPABILITY = 'carrot_boot_update_v1'
 MESSAGE = 0x4003
@@ -9,7 +11,25 @@ RELEASE = Path(__file__).with_name('host_release.json')
 
 
 class RuntimeHandoff(ConnectionError):
-  """The boot gate deliberately handed its transport to the selected runtime."""
+  """Reconnect after a boot-gate completion or an accepted retirement request."""
+
+  def __init__(self, message, *, stage='runtime-handoff'):
+    super().__init__(message)
+    self.stage = stage
+
+
+class BootReceiverRequired(ValueError):
+  """The selected USB package cannot be installed by the attached host."""
+
+
+def legacy_usb_receiver_required(peer):
+  if not is_jetson(peer) or any(peer.get(key) is True for key in (
+      CAPABILITY, 'carrot_park_update_v1', 'carrot_boot_update_installed')):
+    return False
+  try:
+    return selected_release(RELEASE, required=True).get('delivery') == 'usb'
+  except (OSError, ValueError, KeyError, TypeError):
+    return False
 
 
 class ConnectionStartup:
@@ -64,43 +84,144 @@ def same_signed_release(peer):
     return False
 
 
+def _local_failure(error, stage, package):
+  import errno
+  from urllib.error import HTTPError
+  from jetlink.transport.base import LinkError, LinkTimeout
+  reason = getattr(error, 'failure_reason', None)
+  if reason == 'cache':
+    stage = 'checking_files' if stage == 'checking_usb' else stage
+  elif isinstance(error, HTTPError) or reason in ('download_hash', 'download_http'):
+    stage, reason = 'downloading', reason or 'download_http'
+  elif isinstance(error, (TimeoutError, LinkTimeout)):
+    reason = 'usb_timeout' if stage in ('checking_usb', 'transferring', 'verifying', 'installing') else 'interrupted'
+  elif isinstance(error, (ConnectionError, LinkError)):
+    reason = 'usb_link'
+  elif isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
+    reason = 'storage'
+  fields = failure_fields({'failure_stage': stage, 'failure_reason': reason, 'failure_package': package})
+  return {'state': 'failed', **fields}
+
+
 def wait_for_boot_update(client, peer, wifi, connected, publish, sleep=time.sleep):
   if peer.get('carrot_host') != 'jetson' or peer.get(CAPABILITY) is not True:
     return
+  stage = 'checking_usb'
+  package = None
+
+  def report(value, *, uploading=None):
+    nonlocal stage, package
+    package = uploading
+    state = value.get('state')
+    if state == 'connecting_download':
+      state = 'downloading'
+    stage = state if isinstance(state, str) and state in FAILURE_STAGES else None
+    if publish is not None:
+      publish('updating', peer=peer, host_update=value)
+
+  try:
+    _run_boot_update(client, peer, wifi, connected, report, sleep)
+  except RuntimeHandoff:
+    raise
+  except Exception as exc:
+    if stage in FAILURE_STAGES:
+      report(_local_failure(exc, stage, package))
+    raise
+
+
+def _run_boot_update(client, peer, wifi, connected, report, sleep):
   manifest = selected_release(RELEASE, required=True)
+  from openpilot.common.jetlink_maintenance import CAPABILITY as INTERNAL_CAPABILITY, lease
+  internal_gate = (peer.get(INTERNAL_CAPABILITY) is True and peer.get('engine_state') == 'none'
+                   and 'loaded' in peer and peer['loaded'] is None)
+  parked_gate = peer.get('carrot_park_update_gate_v1') is True
+  if parked_gate or internal_gate:
+    from openpilot.common.params import Params
+    from openpilot.selfdrive.modeld.jetlink.park_update import GatePermission
+    permission = GatePermission(Params(), allow_internal=internal_gate)
+    def waiting():
+      # Explicit revocation also reaches a candidate probe already in progress.
+      client.t.send_json(MESSAGE, client._next_seq(), {'pause': True})
+      report({'state': 'waiting_park', 'fraction': None})
+      if wifi is not None:
+        wifi.send(client)
+      client.state()
   if manifest.get('delivery') == 'local' and peer.get('carrot_local_release_v1') is not True:
     raise ValueError('Install the PC-prepared package for this Jetson model on Jetson first')
   usb_change = False
   if manifest.get('delivery') == 'usb':
-    from tools.jetlink.usb_release import SHA256_CAPABILITY, CHECK_CAPABILITY  # noqa: TID251 -- shared standalone updater
-    from tools.jetlink.usb_release_client import available, upload  # noqa: TID251
+    from tools.jetlink.usb_release import SHA256_CAPABILITY, CHECK_CAPABILITY, RESUME_CAPABILITY  # noqa: TID251
+    from tools.jetlink.usb_release_client import DownloadUnavailable, PermissionLost, available, upload  # noqa: TID251
     if peer.get(SHA256_CAPABILITY) is not True:
-      raise ValueError('Install and locally enable the SHA-256 USB receiver on Jetson once')
+      raise BootReceiverRequired('Install and locally enable the SHA-256 USB receiver on Jetson once')
     usb_change = peer.get('usb_source_commit') != manifest['source_commit']
     if not usb_change:
       # A server installed through NAS can have the same commit but no USB
       # catalog. Query without writes; legacy SHA receivers check offroad.
-      usb_change = peer.get(CHECK_CAPABILITY) is not True or not available(client, manifest, connected)
+      usb_change = peer.get(CHECK_CAPABILITY) is not True
+      if not usb_change:
+        report({'state': 'checking_usb', 'fraction': None, 'integrity': 'sha256'})
+        usb_change = not available(client, manifest, connected)
     if usb_change:
       from openpilot.common.params import Params
-      params = Params()
+      if not parked_gate:
+        permission = Permission(Params(), allow_parked=(peer.get('engine_state') == 'none'
+                                                       and 'loaded' in peer and peer['loaded'] is None),
+                                allow_internal=internal_gate)
       def allowed():
-        return connected() and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad')
-      while connected() and not allowed():
-        publish('updating', peer=peer, host_update={'state': 'waiting_offroad', 'fraction': None, 'integrity': 'sha256'})
+        return connected() and permission.allowed()
+      def waiting():
+        if parked_gate:
+          client.t.send_json(MESSAGE, client._next_seq(), {'pause': True})
+        report({'state': 'waiting_park', 'fraction': None, 'integrity': 'sha256',
+                'reason': getattr(permission, 'reason', 'vehicle_data_unavailable')})
         if wifi is not None:
           wifi.send(client)
         client.state()
-        sleep(.5)
-      upload(client, manifest, Path('/data/jetson-usb-cache'), allowed,
-             lambda state, fraction: publish('updating', peer=peer,
-                                            host_update={'state': state, 'fraction': fraction, 'integrity': 'sha256'}))
+      with bulk_scheduling():
+        from tools.jetlink.pv5_color_source import register as register_lane_source  # noqa: TID251
+        options = {'resume': True} if peer.get(RESUME_CAPABILITY) is True else {}
+        cache = Path('/data/jetson-usb-cache')
+        main_registered = False
+        def progress(state, fraction):
+          report({'state': state, 'fraction': fraction, 'integrity': 'sha256'},
+                 uploading='lane' if main_registered else 'main')
+        while True:
+          wait_for_permission(permission, connected, waiting, sleep)
+          try:
+            if not main_registered:
+              upload(client, manifest, cache, allowed, progress, **options)
+              main_registered = True
+            register_lane_source(client, manifest, cache, allowed, progress, **options)
+            # Registration has returned. Do not attribute a later loss of the
+            # selection reply to the last file or the optional observer.
+            report({'state': 'verifying', 'fraction': None, 'integrity': 'sha256'})
+            break
+          except PermissionLost:
+            # Permission loss is not a reason to tear down/re-enumerate USB.
+            # Renew permission before any new BEGIN or file-byte request.
+            if not connected():
+              raise ConnectionError('Jetson disconnected during USB transfer') from None
+          except DownloadUnavailable:
+            # The HTTPS fetch runs on comma. A server timeout by itself does
+            # not require a new Jetson handshake or discarding staged bytes.
+            for _ in range(5):
+              if not connected():
+                raise ConnectionError('Jetson disconnected during download wait') from None
+              report({'state': 'retrying_download', 'fraction': None, 'integrity': 'sha256'})
+              if wifi is not None:
+                wifi.send(client)
+              client.state()
+              sleep(1.)
   while connected():
-    if usb_change and not allowed():
-      raise ConnectionError('USB activation requires offroad and USB connection')
+    if usb_change or parked_gate or internal_gate:
+      wait_for_permission(permission, connected, waiting, sleep)
     # The release selection is independent of NetworkManager profile reads.
     # Network provisioning stays on its private channel and out of status/logs.
-    client.t.send_json(MESSAGE, client._next_seq(), manifest)
+    selection = manifest
+    if internal_gate and lease().allowed():
+      selection = {'manifest': manifest, 'internal': lease().proof}
+    client.t.send_json(MESSAGE, client._next_seq(), selection)
     if wifi is not None:
       wifi.send(client)
     value = client.state().get('carrot_update')
@@ -108,10 +229,10 @@ def wait_for_boot_update(client, peer, wifi, connected, publish, sleep=time.slee
       # The gate may hand USB to the runtime before our final STATE_REQ.
       # Greet the new server instead of sending boot selections indefinitely.
       break
-    publish('updating', peer=peer, host_update=value)
+    report(host_failure(value) if value.get('state') == 'failed' else value)
     if value.get('state') == 'ready':
       break
-    sleep(.5)
+    sleep(.2 if parked_gate or internal_gate else .5)
   # The gate has no model. A fresh connection must greet the real server.
   if not connected():
     raise ConnectionError('Jetson disconnected during boot release check')

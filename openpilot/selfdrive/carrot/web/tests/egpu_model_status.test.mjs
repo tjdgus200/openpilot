@@ -5,41 +5,53 @@ import vm from "node:vm";
 
 import { CarrotEgpuModel } from "../src/features/tools/egpu_model.js";
 
-for (const language of ["ko", "en"]) {
-  test(`blocked GPU shows cause, next-boot recovery and gated action (${language})`, (t) => {
-    const savedDocument = globalThis.document;
-    const savedTranslator = globalThis.getUIText;
-    t.after(() => { globalThis.document = savedDocument; globalThis.getUIText = savedTranslator; });
-    let strings;
-    vm.runInNewContext(readFileSync(new URL(`../js/translations/${language}.js`, import.meta.url), "utf8"), {
-      window: { CarrotTranslations: { register(_language, translation) { strings = translation.strings; } } },
-    });
-    const elements = new Map();
-    globalThis.document = { getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {} } });
-      return elements.get(id);
-    } };
-    globalThis.getUIText = (key, fallback) => strings[key] || fallback;
-    const status = { available: true, state: "error", error_code: "rejected", rejection: {
-      blocked: true, can_request: false, reason: "device_restart_required", phase: "boot_validation", error: "RuntimeError: Device hang detected",
-    } };
-    CarrotEgpuModel.render(status);
-    assert.ok(elements.get("egpuModelDetail").textContent.includes(strings.egpu_model_blocked_device));
-    assert.match(elements.get("egpuModelDetail").textContent, /boot_validation: RuntimeError: Device hang detected/);
-    assert.equal(elements.get("btnEgpuRetryVerification").hidden, false);
-    assert.equal(elements.get("btnEgpuRetryVerification").disabled, true);
-    assert.equal(elements.get("egpuModelDiagnostics").hidden, false);
-    status.rejection.can_request = true;
-    CarrotEgpuModel.render(status);
-    assert.equal(elements.get("btnEgpuRetryVerification").disabled, false);
-    status.rejection.retry_pending = true;
-    CarrotEgpuModel.render(status);
-    assert.equal(elements.get("btnEgpuRetryVerification").disabled, true);
-    assert.equal(elements.get("egpuModelRecovery").textContent, strings.egpu_model_retry_pending);
-    CarrotEgpuModel.render({ ...status, active: true, state: "compiled", error_code: null });
-    assert.equal(elements.get("btnEgpuRetryVerification").hidden, true);
-  });
+// Execute the production host card without a browser.
+function element() {
+  return {
+    dataset: {}, style: {}, children: [], classList: { toggle() {}, remove() {} },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...children) { this.children = children; },
+    addEventListener() {},
+  };
 }
+
+test("Jetson update phases use the update status instead of a host temperature or link error", (t) => {
+  const saved = globalThis.document;
+  t.after(() => { globalThis.document = saved; });
+  const elements = new Map();
+  globalThis.document = {createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  }};
+  for (const [severity, reason] of [
+    ["warning", "Jetson 업데이트 USB 전송 중 60%"],
+    ["error", "Jetson 업데이트 USB 전송 실패 · 재시도 대기"],
+  ]) {
+    CarrotEgpuModel.render({available: false, jetlink: {label: "jetSON", severity, update: true, reason}});
+    assert.equal(elements.get("egpuModelState").textContent, reason);
+    assert.equal(elements.get("jetlinkHealth").hidden, true);
+  }
+});
+
+test("older host performance reports cannot restore retired tables or write saved preferences", (t) => {
+  const saved = globalThis.document;
+  const savedSetter = globalThis.setParam;
+  t.after(() => { globalThis.document = saved; globalThis.setParam = savedSetter; });
+  const elements = new Map();
+  globalThis.document = {createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  }};
+  globalThis.setParam = () => assert.fail("displaying host health must not change FPS or fusion");
+  const host = {label: "jetSON", severity: "ok", addresses: ["192.0.2.1"], temp_c: 53.8};
+  for (const property of ["hud_quality", "input_fusion"]) {
+    Object.defineProperty(host, property, {get() { assert.fail("retired measurements must not be read"); }});
+  }
+  CarrotEgpuModel.render({available: false, jetlink: host});
+  assert.match(elements.get("jetlinkHealth").textContent, /53.8 °C/);
+  assert.equal(elements.has("jetlinkHudQuality"), false);
+  assert.equal(elements.has("jetlinkInputFusion"), false);
+});
 
 for (const language of ["ko", "en"]) {
   test(`USB handoff reasons render localized text and retain diagnostic codes (${language})`, (t) => {
@@ -55,8 +67,8 @@ for (const language of ["ko", "en"]) {
       window: { CarrotTranslations: { register(_language, translation) { strings = translation.strings; } } },
     });
     const elements = new Map();
-    globalThis.document = { getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { remove() {} } });
+    globalThis.document = { createElement: element, getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
       return elements.get(id);
     } };
     globalThis.getUIText = (key, fallback) => strings[key] || fallback;
@@ -83,8 +95,8 @@ test("delivery failures explain automatic recovery and installed files do not im
   const saved = globalThis.document;
   t.after(() => { globalThis.document = saved; });
   const elements = new Map();
-  globalThis.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {} } });
+  globalThis.document = { createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   } };
   CarrotEgpuModel.render({ available: true, state: "waiting_for_network", error_code: "dns",
@@ -149,8 +161,8 @@ test("Korean timeout guidance names the actual reboot menu without exposing work
     window: { CarrotTranslations: { register(_language, translation) { strings = translation.strings; } } },
   });
   const elements = new Map();
-  globalThis.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {} } });
+  globalThis.document = { createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   } };
   globalThis.getUIText = (key, fallback) => strings[key] || fallback;
@@ -173,8 +185,9 @@ test("model update card shows download progress before compilation is available"
     else delete globalThis.document;
   });
   globalThis.document = {
+    createElement: element,
     getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {} } });
+      if (!elements.has(id)) elements.set(id, element());
       return elements.get(id);
     },
   };
@@ -203,8 +216,8 @@ test("Jetson-only card shows IP and temperature, clears stale values and cannot 
   const saved = globalThis.document;
   t.after(() => { globalThis.document = saved; });
   const elements = new Map();
-  globalThis.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {}, remove() {} } });
+  globalThis.document = { createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   } };
   const jetlink = { label: "jetSON", severity: "ok", addresses: ["192.168.0.199"], temp_c: 64.5 };
@@ -226,8 +239,8 @@ test("host reasons use Korean translations while preserving unknown diagnostics"
     else globalThis.getUIText = savedTranslator;
   });
   const elements = new Map();
-  globalThis.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {}, remove() {} } });
+  globalThis.document = { createElement: element, getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   } };
   globalThis.getUIText = (key, fallback) => ({

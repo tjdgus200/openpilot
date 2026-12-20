@@ -20,6 +20,19 @@ function disable_automatic_git_maintenance {
 
 disable_automatic_git_maintenance
 
+function protect_jetlink_usb_input {
+  # This installation always uses the separate vehicle/OBD-C power input.
+  # Apply before build/manager at every boot, even with Jetson already attached.
+  # Only USB_ICL changes: no USB detach, PD/data-role swap or VBUS disable.
+  if timeout 5s sudo -n python3 "$DIR/tools/jetlink/usb_power.py"; then
+    echo "Jetlink auxiliary USB input blocked; independent main power required."
+  else
+    # The daemon independently verifies the cut and blocks only Jetlink on error.
+    # A missing PMIC interface must not prevent the native driving stack starting.
+    echo "Jetlink USB input protection unavailable; Jetlink will verify before connecting."
+  fi
+}
+
 function cleanup_stale_git_lfs_hooks {
   # Some deployed checkouts still contain hooks installed by git-lfs even
   # though the executable is no longer part of the device image. Those hooks
@@ -214,6 +227,14 @@ function agnos_init {
         while true; do sleep 1; done
       fi
       show_agnos_update_failure "The updated slot is ready, but the reboot command failed."
+      return 1
+    fi
+
+    # The updater UI imports serial via TiciLPA before the runtime bootstrap.
+    # Only use the bundled pure-Python dependency for an identified PV5.
+    if python3 "$DIR/openpilot/system/manager/pv5_build_recovery.py" && \
+       ! run_startup_command ensure_python_package serial pyserial 1; then
+      show_startup_failure "AGNOS updater dependency pyserial is unavailable"
       return 1
     fi
 
@@ -498,119 +519,17 @@ function heal_scons_cache {
 # remove them. Request creation must not require a working build environment.
 REBUILD_REQUEST="/data/rebuild_all.request"
 REBUILD_LOG="/data/rebuild_all.last.log"
-# Present from the Params build until the main build finishes. Left behind by a power cut mid-build,
-# whose empty or truncated outputs (e.g. a .so) SCons still treats as up to date.
-BUILD_MARKER="/data/carrot_build.inprogress"
-# Inputs of the last build that finished. A boot whose inputs match only re-checks
-# existing outputs, so it does not arm the marker and a power cut during it costs nothing.
-BUILD_OK_STAMP="/data/carrot_build.ok"
-# C4: the marker of an interrupted build, kept while recovering; its mtime dates the interruption.
-INTERRUPTED_MARKER="/data/carrot_build.interrupted"
-BUILD_INPUT_STAMP=""
-
-# Commit tree, tracked working-tree changes and AGNOS version. Untracked build outputs are excluded.
-function build_input_stamp {
-  (
-    set -o pipefail
-    cd "$DIR" || exit 1
-    tree="$(git rev-parse 'HEAD^{tree}')" && [ -n "$tree" ] || exit 1
-    changes="$(git diff HEAD --binary | sha256sum | cut -c1-64)" || exit 1
-    printf '%s %s %s\n' "$tree" "$changes" "$(cat /VERSION 2>/dev/null)"
-  ) 2>/dev/null
-}
-
-function arm_build_marker {
-  # sync -f so it is on disk before SCons writes outputs.
-  : > "$BUILD_MARKER" && sync -f "$BUILD_MARKER" || echo "Cannot write $BUILD_MARKER; power-loss rebuild disabled"
-}
-
-# Called after a finished build: flush its outputs, record its inputs, then drop the marker.
-function finish_build_marker {
-  local stamp
-  if ! sync; then
-    echo "Cannot flush build outputs; retaining power-loss recovery marker"
-    return 1
-  fi
-  if stamp="$(build_input_stamp)" && [ -n "$stamp" ] && [ "$stamp" = "$BUILD_INPUT_STAMP" ] &&
-     printf '%s\n' "$stamp" > "$BUILD_OK_STAMP.tmp" && sync -f "$BUILD_OK_STAMP.tmp" &&
-     mv -f "$BUILD_OK_STAMP.tmp" "$BUILD_OK_STAMP"; then
-    :
-  else
-    rm -f "$BUILD_OK_STAMP" "$BUILD_OK_STAMP.tmp"
-  fi
-  rm -f "$BUILD_MARKER"
-  sync -f "$(dirname "$BUILD_MARKER")" 2>/dev/null || true
-}
-
-# C4: SCons renames a cache copy into place without fsync, so only entries written
-# after the interrupted build began (and leftover temporary copies) can be partial.
-# Drop those and keep the rest of the cache for the rebuild.
-function prune_interrupted_cache {
-  [ -e "$SCONS_CACHE" ] || [ -L "$SCONS_CACHE" ] || return 0
-  [ -d "$SCONS_CACHE" ] && [ ! -L "$SCONS_CACHE" ] && [ -f "$INTERRUPTED_MARKER" ] || return 1
-  # A clock reset makes the cutoff untrustworthy. Use the full-cache fallback.
-  [ "$(stat -c %Y "$INTERRUPTED_MARKER")" -le "$(date +%s)" ] || return 1
-  find "$SCONS_CACHE" -mindepth 1 ! -type d \( -cnewer "$INTERRUPTED_MARKER" -o -name '*.tmp*' \) -delete || return 1
-  [ -z "$(find "$SCONS_CACHE" -mindepth 1 ! -type d \( -cnewer "$INTERRUPTED_MARKER" -o -name '*.tmp*' \) -print -quit)" ]
-}
-
-function remove_interrupted_build_state {
-  prune_interrupted_cache || return 1
-  rm -rf "$DIR/.sconsign.dblite" "$DIR/prebuilt" || return 1
-  [ ! -e "$DIR/.sconsign.dblite" ] && [ ! -e "$DIR/prebuilt" ] && [ ! -L "$DIR/prebuilt" ]
-}
-
-# Rebuild after a power cut from the trusted part of the cache. Any failure falls
-# back to the full Rebuild All below.
-function recover_interrupted_build {
-  echo "Previous build did not finish (power loss?); rebuilding from the trusted SCons cache"
-  {
-    date
-    # SConstruct cleans its cache directory with the outputs; point that clean at
-    # an empty stand-in so the trusted cache survives.
-    rm -rf "$SCONS_CACHE.clean"
-    if ! (cd "$DIR" && SCONS_CACHE_DIR="$SCONS_CACHE.clean" timeout 600 scons -c); then
-      echo "scons -c failed; requesting full state/cache reset"
-      return 1
-    fi
-    rm -rf "$SCONS_CACHE.clean"
-    if ! with_cache_guard remove_interrupted_build_state; then
-      echo "interrupted-build recovery failed; requesting Rebuild All"
-      return 1
-    fi
-    echo "interrupted-build recovery done: outputs and build state cleared, older cache kept"
-  } > "$REBUILD_LOG" 2>&1
-  BUILD_STATE_RESET=1
-  FORCE_REBUILD=1
-  rm -f "$INTERRUPTED_MARKER"
-}
+PV5_BUILD_MARKER="/data/carrot_pv5_build.inprogress"
+PV5_BUILD_RECOVERY=0
 
 function consume_rebuild_request {
-  local stamp
-  if [ -f "$BUILD_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
-    # Keep the old marker's mtime to tell which cache entries the interruption may have touched.
-    # Recovery can itself lose power before pruning. Preserve the FIRST cutoff;
-    # replacing it would reclassify the original partial cache entries as old.
-    if [ ! -f "$INTERRUPTED_MARKER" ]; then
-      mv -f "$BUILD_MARKER" "$INTERRUPTED_MARKER" || return 1
+  if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
+    if [ -f "$PV5_BUILD_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
+      echo "Previous PV5 build did not finish; requesting Rebuild All"
+      echo "interrupted PV5 build" > "$REBUILD_REQUEST" || return 1
     fi
+    : > "$PV5_BUILD_MARKER" && sync -f "$PV5_BUILD_MARKER" || echo "Cannot arm PV5 build recovery marker"
   fi
-  if [ -f "$INTERRUPTED_MARKER" ] || [ -f "$REBUILD_REQUEST" ]; then
-    rm -f "$BUILD_OK_STAMP"
-  fi
-  # Armed right before the Params build, unless the inputs match the last finished build.
-  stamp="$(build_input_stamp)"
-  BUILD_INPUT_STAMP="$stamp"
-  if [ -n "$stamp" ] && [ -f "$BUILD_OK_STAMP" ] && [ "$stamp" = "$(cat "$BUILD_OK_STAMP" 2>/dev/null)" ]; then
-    echo "Build inputs match the last finished build; power-loss marker not armed"
-  else
-    arm_build_marker
-  fi
-  if [ -f "$INTERRUPTED_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
-    recover_interrupted_build && return 0
-    echo "interrupted build" > "$REBUILD_REQUEST" || return 1
-  fi
-  rm -f "$INTERRUPTED_MARKER"
   [ -f "$REBUILD_REQUEST" ] || return 0
   # Keep the request if cleanup fails or is interrupted. This function never
   # reboots; successful cleanup consumes it before compilation starts.
@@ -637,10 +556,10 @@ function consume_rebuild_request {
 function start_manager {
   # A warm start or a long build can leave the launcher on an isolated CPU.
   # Set the manager's initial mask before Python creates threads or forks:
-  # ordinary services inherit CPUs 0-4, leaving CPU 5 out of the default mask.
-  # Dedicated services can override the mask. Builds can still use all eight CPUs.
+  # ordinary services share CPUs 0-5; camera/model/control keep their explicit
+  # affinity overrides. The compiler can still use all eight CPUs separately.
   if [ -f /AGNOS ]; then
-    taskset -c 0-4 ./manager.py
+    taskset -c 0-5 ./manager.py
   else
     ./manager.py
   fi
@@ -667,17 +586,41 @@ function show_startup_failure {
   done
 }
 
+function acquire_boot_repo_lock {
+  local wait_secs=300
+  local result
+  while true; do
+    if flock -E 75 -w "$wait_secs" 9; then
+      return 0
+    else
+      result=$?
+    fi
+    [ "$result" -eq 75 ] || return "$result"
+    if [ "$wait_secs" = "300" ]; then
+      echo "Another repository operation is still running. Recovery is available while startup waits."
+      (
+        exec 9>&-
+        unset CARROT_BOOT_LOCK_FD
+        start_carrot_recovery
+      )
+      wait_secs=30
+    fi
+  done
+}
+
 function launch {
+  # Apply before a repository lock/update can delay normal initialization.
+  if [ -f /AGNOS ]; then
+    protect_jetlink_usb_input
+  fi
   # Protect the checkout throughout bootstrap, SCons and manager initialization.
   # The manager releases this inherited flock after init; background web/recovery
   # servers must not inherit it. Never delete the lock file itself.
   export CARROT_REPO_LOCK_PATH="${CARROT_REPO_LOCK_PATH:-/tmp/carrot_repo_update.lock}"
   exec 9>"$CARROT_REPO_LOCK_PATH"
-  if ! flock -w 300 9; then
-    echo "Another repository operation is still running; launch deferred."
-    exec 9>&-
-    start_carrot_recovery
-    while true; do sleep 1; done
+  if ! acquire_boot_repo_lock; then
+    show_startup_failure "Unable to acquire the startup repository lock"
+    return 1
   fi
   export CARROT_BOOT_LOCK_FD=9
   # The launcher owns startup failure display, including Python import errors.
@@ -738,13 +681,28 @@ function launch {
     start_carrot_recovery
   )
 
+  # PV5_CONDITIONAL_REMOTE_RUNTIME_RESTORE_V2
+  if [ -f /TICI ] && [ -f /data/pv5-remote-access/conditional_modes.json ] && [ -f /data/pv5-remote-access/conditional_remote.py ]; then
+    (
+      exec 9>&-
+      unset CARROT_BOOT_LOCK_FD
+      sudo -n env PYTHONPATH="$PYTHONPATH" PYTHONDONTWRITEBYTECODE=1 \
+        nice -n 19 python3 "$DIR/tools/pv5_remote/restore_supervisor.py" >/dev/null 2>&1
+    ) </dev/null >/dev/null 2>&1 &
+  fi
+
+  # PV5_PARK_REMOTE_RUNTIME_RESTORE_V1
+  if [ -f /TICI ] && [ -f /data/pv5-remote-access/park/conditional_modes.json ] && [ -f /data/pv5-remote-access/park/conditional_remote.py ]; then
+    (
+      exec 9>&-
+      unset CARROT_BOOT_LOCK_FD
+      sudo -n env PYTHONPATH="$PYTHONPATH" PYTHONDONTWRITEBYTECODE=1 \
+        nice -n 19 python3 "$DIR/tools/pv5_remote/restore_supervisor.py" --park-sidecar >/dev/null 2>&1
+    ) </dev/null >/dev/null 2>&1 &
+  fi
+
   # hardware specific init
   if [ -f /AGNOS ]; then
-    # The updater UI imports TiciLPA through HARDWARE before the full runtime
-    # bootstrap. Its pure-Python serial dependency also works on the old OS.
-    if ! run_startup_command ensure_python_package serial pyserial 1; then
-      show_startup_failure "AGNOS startup dependency pyserial is unavailable"
-    fi
     if ! agnos_init; then
       flock -u 9
       while true; do sleep 1; done
@@ -770,6 +728,10 @@ function launch {
     show_startup_failure "SCons cache is unusable and could not be removed: /data/scons_cache"
     return 1
   fi
+  # Maintenance uses the last identified PV5. Unknown/other cars keep their original startup behavior.
+  if python3 "$DIR/openpilot/system/manager/pv5_build_recovery.py"; then
+    PV5_BUILD_RECOVERY=1
+  fi
   if ! consume_rebuild_request; then
     show_startup_failure "Rebuild All cleanup failed; see /data/rebuild_all.last.log"
     return 1
@@ -792,10 +754,11 @@ function launch {
   )
 
 
+
   FORCE_REBUILD=0
   # A reset before the Params build must still force the full build below.
   [ "$BUILD_STATE_RESET" = "1" ] && FORCE_REBUILD=1
-  # Freeze both model choices before preparing either backend.
+  # Accept the pending external model once per real boot, before either backend.
   flock /tmp/big_model_selection.lock python3 -m openpilot.common.big_model_catalog || exit 1
   prepare_big_model_if_needed
   invalidate_modeld_build_if_needed
@@ -809,10 +772,6 @@ function launch {
   # start manager
   cd openpilot/system/manager
   if [ "$FORCE_REBUILD" = "1" ] || [ ! -f $DIR/prebuilt ]; then
-    # C4: missing binaries or a reset can force a real build even with unchanged inputs.
-    if [ "$FORCE_REBUILD" = "1" ] && [ ! -f "$BUILD_MARKER" ]; then
-      arm_build_marker
-    fi
     if ! run_startup_command ./build.py; then
       echo "openpilot build failed, not starting manager."
       show_startup_failure "openpilot build failed"
@@ -825,13 +784,20 @@ function launch {
       fi
     fi
   fi
-  finish_build_marker
   # Never start driving services if a rebuild left the Params registry stale.
   if ! run_startup_command python3 "$DIR/openpilot/system/manager/params_check.py"; then
     echo "Native Params still do not match this checkout; not starting manager."
     show_startup_failure "Native Params do not match this checkout"
   fi
-  python3 -m openpilot.selfdrive.modeld.internal_model || show_startup_failure "Internal model selection failed"
+  if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
+    rm -f "$PV5_BUILD_MARKER"
+  fi
+  if [ -f /AGNOS ]; then
+    # Native alternatives are prepared before driving processes start. The
+    # optional build never withholds the bundled model or manager startup.
+    python3 -m openpilot.selfdrive.modeld.internal_model || show_startup_failure "Internal model selection failed"
+    python3 -m openpilot.selfdrive.modeld.pv5_internal_model || echo "Optional PV5 native model unavailable"
+  fi
   start_big_model_update
   if ! run_startup_command start_manager; then
     show_startup_failure "Manager failed to start"

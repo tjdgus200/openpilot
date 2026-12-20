@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "scope": "PC contracts; never physical-device or driving approval",
+  "groups": {
+    "identity_and_delivery": {
+      "preserve": "Keep all model choices, N16 default, boot-frozen selection, exact per-model package/hash/size and rollback checks.",
+      "tests": [
+        "tools/jetlink/test_model_library.py",
+        "tools/jetlink/test_pv5_kr_v8_outputs.py",
+        "openpilot/selfdrive/navigation/tests/test_pv5_n16_noo.py",
+        "openpilot/selfdrive/navigation/tests/test_route_position.py",
+        "tools/jetlink/test_signed_nav_bundle.py",
+        "tools/jetlink/test_park_update.py",
+        "tools/jetlink/test_internal_update.py",
+        "tools/jetlink/test_adb_handoff.py",
+        "tools/jetlink/test_status.py",
+        "tools/jetlink/test_park_update_linux.py",
+        "tools/jetlink/test_offline_boot_patch.py",
+        "tools/jetlink/test_pv5_update_permission.py",
+        "tools/jetlink/test_hotplug_resources.py",
+        "tools/jetlink/test_warp_startup.py",
+        "tools/jetlink/test_pv5_model_checklist.py"
+      ]
+    },
+    "fov_center_hud_integration": {
+      "preserve": "Stock/65/70/75/80 live wide-only FOV; unchanged narrow input; PV5-only independent default-OFF road/wide exposure assist with bounded bias, stock fallback, lens isolation and no extra inference; No PV5 lane-edge steering or modeld injection, even with a stored legacy ON value. Keep lateral admission, driver priority and all downstream limits; HUD message freshness on every model; Common Carrot coherent vision transition for every vehicle using the existing DPath path, identical live/replay policy, original radar-mode boundaries and upstream-equivalent outputs; no PV5 gate for this explicitly authorized exception. Preserve PV5-only independent default-OFF whole-box metering options, saved base precedence, constant box size, geometry-only positioning, smooth return, original EOF freshness, no lane-pixel weights, extra inference or model-FOV movement. Preserve PV5-only synthetic signal-stop request/publish/final-SCC/feedback wire tags, 0.2s input freshness, finite <=0.7m/s wheel/raw speeds, existing stop interlocks, actual-lead priority, TX-only data and non-PV5/no-request CAN parity. New development-branch SCC identity continuity and fresh-stationary shielding are PV5-only opt-ins at live and complete-metadata replay constructors; common 0.20s vision handover stays enabled for all existing DPath cars. Reset refinement history on stream resets/clock discontinuity. Verify immediate braking-lead/re-ID/cut-out/new-queue/moving-cut-in selection and disclose the three-frame stopped-side-entry confirmation cost. Original Blendful remains an offline reference only; do not restore runtime modeld injection. Retain historical HUD wire decoding only.",
+      "tests": [
+        "tools/jetlink/test_pv5_model_integration.py",
+        "openpilot/common/tests/test_wide_model_down.py",
+        "openpilot/selfdrive/ui/tests/test_stopped_fov_preview.py",
+        "openpilot/common/tests/test_exposure_overlay.py",
+        "openpilot/system/camerad/test/test_model_fov_meter.py",
+        "openpilot/system/camerad/test/test_lane_exposure.py",
+        "openpilot/selfdrive/modeld/tests/test_orientation_rate_std.py",
+        "openpilot/selfdrive/carrot/tests/test_pv5_vision_transition.py",
+        "openpilot/selfdrive/carrot/tests/test_cutout_mpc_integration.py",
+        "openpilot/selfdrive/controls/tests/test_controlsd_publish.py",
+        "openpilot/selfdrive/carrot/tests/test_pv5_radar_stationary_shield.py",
+        "openpilot/selfdrive/carrot/tests/test_pv5_radar_scc_continuity.py",
+        "openpilot/selfdrive/carrot/tests/test_pv5_radar_refinement_scope.py",
+        "openpilot/selfdrive/controls/tests/test_pv5_lane_boundary.py",
+        "openpilot/selfdrive/modeld/tests/test_blendful.py",
+        "openpilot/selfdrive/modeld/tests/test_pv5_blendful.py",
+        "openpilot/selfdrive/modeld/tests/test_action_curvature.py"
+      ]
+    },
+    "hud_and_alerts": {
+      "preserve": "Lane probabilities, steering, correction/wait reason, camera target/distance and curve speeds, C3X/Jetson notices throughout each fresh active condition with no timed expiry, a one-second minimum settled hold and upward exit after the condition clears, immediate driver-attention glyph and alert priority, BSD pulse and existing Q92/FPS choices. PV5 native CCNC same-side BSD plus turn request: steady red background5 and 200ms-on/200ms-off red lane-highlight5 with side BCA indication, independent of model lane visibility. Preserve native higher-priority alerts and stock warning fields, existing cadence/counters/checksum; Jetson gradient/bracket behavior unchanged. Physical PV5 palette acceptance is not proven by packet tests.",
+      "tests": [
+        "tools/jetlink/test_hud.py",
+        "tools/jetlink/test_hud_health.py",
+        "tools/jetlink/test_hud_bsd.py",
+        "tools/jetlink/test_pv5_side_object.py",
+        "tools/jetlink/test_hud_rate.py",
+        "tools/jetlink/test_hud_fps_transition.py",
+        "tools/jetlink/test_hud_hotplug.py",
+        "tools/jetlink/test_hud_stability.py",
+        "tools/jetlink/test_hud_display_cache.py",
+        "tools/jetlink/test_pv5_steering_audio.py",
+        "openpilot/selfdrive/ui/tests/test_pv5_driving_feedback.py"
+      ]
+    },
+    "battery_and_ble": {
+      "preserve": "Receive-only PV5 CAN supplies 108 cell voltages and 15 module temperatures. Preserve heatmaps, trip SOC, parked charging views, source timestamps and per-field expiry when external accessories are absent.",
+      "tests": [
+        "tools/jetlink/test_hud_battery.py",
+        "tools/jetlink/test_battery_heatmap.py",
+        "tools/jetlink/test_battery_retention.py",
+        "tools/jetlink/test_stationary_battery.py",
+        "tools/jetlink/test_hud_can_cells.py",
+        "tools/jetlink/test_charge_session.py"
+      ]
+    },
+    "resources_and_state": {
+      "preserve": "Full diagnostics OFF, 1Hz HUD resource/inference readouts, model-priority HUD, finite/reset checks and exact N16 optimization gates. PV5-angle0.30s press confirmation counts repeated overrides only, never delays yielding. Boot repair remains identified-PV5-only with retained marker, original locks and one bounded retry. PV5 simple recovery defaults OFF; confirmation100..500ms/default200 and base ramp1000..3000ms/default1500 are latched per episode. Persistent concordant requested/limited angle errors may slew extra recovery to at most1.5x base and a1s full-range rate. Driver/pre-yield, force, reversal/disagreement, geometry/fault/time/mode changes clear extra evidence. OFF return stays1.5s; original angle/rate/physics/authority limits and other-car/default-OFF CAN outputs remain. No extra model, profiler or Params polling; full authority skips error work. Synthetic EPS/vehicle simulation is not road-safety validation. Filter both concordant angle-error trends; bound look-ahead and retain magnitude qualification, base rate, resets and all maxima. Incident reporting is opt-in/default OFF, PV5-only and analysis-only; fresh actual zero CAN speed permits transmission in every gear, with no cruise gate. Bounded32-row/64KiB/24h queue, authenticated8KiB batches, cancellable low-priority upload and backoff must not enter model/control loops. No automatic vehicle remote session, install or code push.",
+      "tests": [
+        "tools/jetlink/test_optimization_defaults.py",
+        "tools/jetlink/test_device_state.py",
+        "tools/jetlink/test_input_overlap.py",
+        "tools/jetlink/test_parsed_output_guard.py",
+        "tools/jetlink/test_hud_runtime_stats.py",
+        "tools/jetlink/test_model_frame_drops.py",
+        "tools/jetlink/test_performance_diagnostics.py",
+        "tools/jetlink/test_hud_inference_priority.py",
+        "tools/jetlink/test_daemon_timing.py",
+        "tools/jetlink/test_hud_media.py",
+        "tools/jetlink/test_pv5_drive_report.py",
+        "opendbc_repo/opendbc/car/hyundai/tests/test_steering_recovery.py",
+        "opendbc_repo/opendbc/car/hyundai/tests/test_pv5_adaptive_recovery.py",
+        "opendbc_repo/opendbc/car/hyundai/tests/test_pv5_trend_recovery.py",
+        "openpilot/common/tests/test_pv5_build_recovery.py",
+        "tools/pv5_incidents/test_incidents.py"
+      ]
+    },
+    "power_and_boot": {
+      "preserve": "Jetson USB input-power block, black boot diagnostics, regular W/temperature text and permission-gated Park update/previous-release recovery. Select the installed supported Orin Nano MAXN_SUPER profile once per boot, verify mode/clocks, decline reboot prompts and expose failures without a new observer; order power before candidate GPU validation and new-image Xorg/HUD/inference.",
+      "tests": [
+        "tools/jetlink/test_power_setup.py",
+        "tools/jetlink/test_host_health.py",
+        "tools/jetlink/test_refresh_sd_image.py",
+        "tools/jetlink/test_usb_power.py",
+        "tools/jetlink/test_boot_display.py",
+        "tools/jetlink/test_boot_update.py"
+      ]
+    }
+  },
+  "release_checks": [
+    "For exposure changes: run native scene/warp/stride/context/method/fallback tests, compile the actual camerad translation unit, and compare baseline/OFF/ON sampler cost offline. Never report PC microbenchmarks as physical C3X/Orin inference or perception validation.",
+    "Verify the complete official ONNX hash/size, actual metadata/dtypes/slices and full graph; compare patched CPU outputs on changed inputs, recurrence and reset.",
+    "Validate the exact published archive alone: both model spec filenames and source commit, server imports, native HUD font initialization and first real render; re-download/hash all public assets.",
+    "Run the full control-loop tests: test_pv5_lane_center.py, test_lateral_startup_control.py and test_lateral_readiness.py in the native PC test environment.",
+    "Run PV5 steering recovery/controller and angle-limit tests, including OFF full-CAN replay equivalence, live switching, driver priority, stale/fault inputs and non-PV5 exclusion.",
+    "Run test_pv5_recovery_simulation.py offline with all48 synthetic speed/direction/EPS/delay/curve cases. Compare fixed versus adaptive authority and lateral metrics; disclose unchanged/worse outcomes and remaining large errors. Confirm both real CAN paths, held-driver priority, angle output parity and adaptive qualification/slew/reset/rate ceilings. Do not equate the uncalibrated plant or absence of relative regression with lane-keeping success.",
+    "Check PV5 recovery timing native/web defaults200ms/1500ms, all permitted steps, corrupt/default values, first-low-effort episode latching, mid-confirmation/ramp edits, re-entry, fixed1.5s OFF return and enabled-PV5-only50-frame settings reads. Trial ranges and PC packets do not prove vehicle safety; no adaptive lane-departure recovery is enabled.",
+    "Run test_stop_object.py and test_stopping.py in the prepared PC CAN/Params boundary environment; include complete publish-to-SCC execution, actual packet field/CRC/accel checks, non-PV5/no-request parity, release, finite raw/wheel-speed boundaries, missing templates and wire tags. Never run heavy validation on the vehicle.",
+    "Run PV5 override-filter/controller, CCNC packet and paired pre-port radar/steering output comparisons. Check actual 2.5Hz CAN guide timing, side/end/stale inputs, unchanged other-car frames and model/camera/Jetson source hashes. Do not equate synthetic replay with road safety or hardware inference latency.",
+    "Before declaring hardware validation: verify physical Orin TensorRT build/output precision, saved FOV routing, sustained inference/HUD timing, USB/BLE reconnection and EPS/CAN behavior under a controlled procedure.",
+    "For popup animation changes: compare current/baseline native comma3X and Jetson GIFs at identical timestamps; verify one-second morph, bounded2.5-second repeat, direction, resets/clock faults, alert preemption and package pixels. Measure PC hot/cold helper cost and bounded lazy cache; no added inference, timer, worker, IPC, logging or FPS. Do not call PC cost results zero physical inference interference.",
+    "For static camera icon updates: verify the128x96 asset in both actual native renderers and every paired archive, one cached texture draw, no camera motion tables, unchanged time-separated icon pixels, resource startup/cleanup and alert precedence; preserve other notice repeat. No vehicle/model runtime profiling is added.",
+    "For notice readability/critical display: verify static atlas rows and no motion work for each static notice on both native renderers and all5 exact archives; preserve arrow direction and curve/bump repeat. Check PV5 C3X attention panel clear of speed display with other-car layout unchanged. Critical HUD must cover all corners/panels with opaque red and title/reason/exclamation for all sizes, non-DM causes, missing/long copy, light/dark/layout/scaling; immediate priority and fresh-clear recovery. Preserve audio/model/control/FOV/BLE and texture startup/cleanup; no runtime profiling or hardware safety claim.",
+    "For enlarged popup icons: render current/baseline comma3X and Jetson at identical timestamps; compare1.8x native image/dot dimensions, same texture bytes/count/lifetime, clear text/gauges/borders at full and narrow viewports, compact unchanged and all exact5 archive renders. Preserve animation timing/period, urgency/critical fullscreen and input/control/communication; no FPS/timer/profile/inference added. PC graphics checks do not establish physical inference timing."
+  ]
+}

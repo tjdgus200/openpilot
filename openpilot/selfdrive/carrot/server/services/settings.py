@@ -1,10 +1,16 @@
 import json
 import os
 from copy import deepcopy
+import threading
 from typing import Any, Dict, List, Tuple
 
 from ..config import DEFAULT_SETTINGS_PATH
 from openpilot.selfdrive.carrot.cruise_gap import supported_gap_levels
+
+
+_CAR_PARAMS_LOCK = threading.Lock()
+_CAR_PARAMS_BYTES: bytes | None = None
+_CAR_PARAMS_IDENTITY: tuple[str, str, bool, bool] | None = None
 
 
 # mtime-based cache for carrot_settings.json
@@ -27,23 +33,58 @@ def _param_text(value) -> str:
   return str(value or "").strip()
 
 
-def current_vehicle_settings_context(params=None) -> tuple[str, bool]:
-  """Read the fingerprinted brand and active Ray pedal capability together."""
+def _current_car_params_identity(params=None) -> tuple[str, str, bool, bool] | None:
+  """Decode the current persistent CarParams identity once per byte value."""
+  global _CAR_PARAMS_BYTES, _CAR_PARAMS_IDENTITY
   if params is None:
     from .params import HAS_PARAMS, Params
     if not HAS_PARAMS or Params is None:
-      return "", False
+      return None
+    params = Params()
+  try:
+    encoded = params.get("CarParamsPersistent")
+    if not isinstance(encoded, bytes) or not encoded:
+      return None
+    with _CAR_PARAMS_LOCK:
+      if encoded == _CAR_PARAMS_BYTES:
+        return _CAR_PARAMS_IDENTITY
+      from openpilot.cereal import car, messaging
+      cp = messaging.log_from_bytes(encoded, car.CarParams)
+      identity = (_param_text(cp.brand).lower(), _param_text(cp.carFingerprint).split(".")[-1],
+                  bool(cp.notCar), bool(cp.passive))
+      _CAR_PARAMS_BYTES, _CAR_PARAMS_IDENTITY = encoded, identity
+      return identity
+  except Exception:
+    return None
+
+
+def current_is_pv5_on_c3(params=None) -> bool:
+  """Return true only for a real PV5 on C3 hardware; unknown is false."""
+  identity = _current_car_params_identity(params)
+  if identity is None:
+    return False
+  brand, fingerprint, not_car, passive = identity
+  if brand != "hyundai" or fingerprint != "KIA_PV5" or not_car or passive:
+    return False
+  try:
+    from openpilot.system.hardware import HARDWARE
+    return HARDWARE.get_device_type() in ("tici", "tizi")
+  except Exception:
+    return False
+
+
+def current_vehicle_brand(params=None) -> str:
+  """Return the opendbc brand for the currently fingerprinted vehicle."""
+  if params is None:
+    from .params import HAS_PARAMS, Params
+    if not HAS_PARAMS or Params is None:
+      return ""
     params = Params()
 
   try:
-    cp_bytes = params.get("CarParamsPersistent")
-    if cp_bytes:
-      from openpilot.cereal import car
-      from opendbc.car.hyundai.values import is_ray_pedal_control
-      with car.CarParams.from_bytes(cp_bytes) as cp:
-        brand = _param_text(cp.brand).lower()
-        if brand:
-          return brand, is_ray_pedal_control(cp)
+    identity = _current_car_params_identity(params)
+    if identity and identity[0]:
+      return identity[0]
   except Exception:
     pass
 
@@ -54,12 +95,8 @@ def current_vehicle_settings_context(params=None) -> tuple[str, bool]:
   except Exception:
     car_name = ""
   if car_name.startswith(("HYUNDAI", "KIA", "GENESIS")):
-    return "hyundai", False
-  return "", False
-
-
-def current_vehicle_brand(params=None) -> str:
-  return current_vehicle_settings_context(params)[0]
+    return "hyundai"
+  return ""
 
 
 def read_settings_file(path: str) -> Dict[str, Any]:
@@ -180,8 +217,6 @@ def filter_settings_catalog_for_brand(
   groups_list: List[Dict[str, Any]],
   categories: List[Dict[str, Any]] | None,
   brand: str,
-  *,
-  ray_pedal_control: bool = False,
 ) -> tuple[Dict[str, list], List[Dict[str, Any]], List[Dict[str, Any]] | None, set[str]]:
   """Return a catalog view with brand-restricted settings removed.
 
@@ -199,8 +234,6 @@ def filter_settings_catalog_for_brand(
       for hidden_brand in item.get("hidden_brands", [])
     }
   }
-  if normalized_brand == "hyundai" and ray_pedal_control:
-    hidden_names.difference_update(("LongTuningKpV", "LongTuningKiV", "LongTuningKf"))
   if not hidden_names:
     return dict(groups), list(groups_list), categories, set()
 
@@ -268,20 +301,46 @@ def current_max_gap_levels(params=None) -> int:
 
 
 def with_vehicle_gap_limits(cache_parts: tuple, maximum: int) -> tuple:
-  data, groups, by_name, groups_list = cache_parts
-  setting = by_name.get("CruiseGapLevels")
+  setting = cache_parts[2].get("CruiseGapLevels")
   if setting is None:
     return cache_parts
   maximum = supported_gap_levels(maximum)
   setting = {**setting, "max": maximum, "default": maximum,
              "options": {locale: options[:maximum - 1] for locale, options in setting["options"].items()}}
+  return _replace_catalog_item(cache_parts, setting)
+
+
+def with_vehicle_longitudinal_mode(cache_parts: tuple, identity) -> tuple:
+  """Keep mode 5 out of other vehicles' menus and write validation."""
+  setting = cache_parts[2].get("LongitudinalControlMode")
+  if setting is None or setting.get("max") != 5 or identity == ("hyundai", "KIA_PV5", False, False):
+    return cache_parts
+  return _replace_catalog_item(cache_parts, {
+    **setting, "max": 4, "options": {locale: labels[:4] for locale, labels in setting["options"].items()},
+  })
+
+
+def with_vehicle_lateral_mode(cache_parts: tuple, identity) -> tuple:
+  """Only offer the extra native filter on an identified, active PV5."""
+  setting = cache_parts[2].get("LateralControlMode")
+  if setting is None or setting.get("max") != 3 or identity == ("hyundai", "KIA_PV5", False, False):
+    return cache_parts
+  return _replace_catalog_item(cache_parts, {
+    **setting, "max": 2, "options": {locale: labels[:2] for locale, labels in setting["options"].items()},
+  })
+
+
+def _replace_catalog_item(cache_parts: tuple, setting: dict) -> tuple:
   # Keep the process cache neutral when vehicle identification changes.
+  data, groups, by_name, groups_list = cache_parts
+  name = setting["name"]
+
   def adapted(items):
-    return [setting if item.get("name") == "CruiseGapLevels" else item for item in items]
+    return [setting if item.get("name") == name else item for item in items]
   return (
     {**data, "params": adapted(data["params"])},
     {group: adapted(items) for group, items in groups.items()},
-    {**by_name, "CruiseGapLevels": setting},
+    {**by_name, name: setting},
     groups_list,
   )
 
@@ -301,9 +360,11 @@ def get_settings_cached() -> Tuple[Dict[str, Any], Dict[str, list], Dict[str, Di
       "groups_list": groups_list,
       "categories": build_menu_categories(data, by_name),
     })
-  return with_vehicle_gap_limits((
+  parts = with_vehicle_gap_limits((
     settings_cache["data"],
     settings_cache["groups"],
     settings_cache["by_name"],
     settings_cache["groups_list"],
   ), current_max_gap_levels())
+  identity = _current_car_params_identity()
+  return with_vehicle_lateral_mode(with_vehicle_longitudinal_mode(parts, identity), identity)

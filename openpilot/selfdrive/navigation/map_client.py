@@ -1,42 +1,132 @@
 """Nonblocking model map input. Unsupported driving models do no map work."""
+import logging
+import re
 import time
+from typing import NamedTuple
 
 import numpy as np
 
-from openpilot.selfdrive.navigation.helpers import NavigationInputTracker, VALHALLA_COMMAND_COUNT
-from openpilot.selfdrive.navigation.odin import encode_nav_instruction
+from openpilot.common.big_model_catalog import model_spec
+from openpilot.selfdrive.navigation.helpers import navigation_input
+from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, vehicle_route_status
+
+
+N16_NOO_PARAM = 'Pv5N16Noo'
+N16_NOO_POLL_INTERVAL = .25
+KR_V8_ID = 'n16-kr-v8'
+N16_MAP_FRAMES = 4  # 20 Hz camera, 5 Hz map selection
+N16_MAP_PERIOD_NS = 200_000_000
+
+
+class _MapSlot(NamedTuple):
+  pixels: np.ndarray
+  route: int
+  source_ns: int
+  selected_ns: int
+  frame: int
+  link: object
 
 
 class MapInput:
-  def __init__(self, *, nav_command_enabled: bool | None = None):
+  def __init__(self, *, pv5: bool = False, params=None):
+    self.n16_onnx_sha = self.n16_egpu_checkpoint = None
+    self.params = params
+    self.pv5 = bool(pv5)
+    self.n16_noo_enabled = True
+    self.next_noo_poll = 0.
+    if pv5:
+      try:
+        n16 = model_spec('n16')
+        sha256, checkpoint = n16['sha256'], n16['checkpoint']
+        if re.fullmatch('[0-9a-f]{64}', sha256) is None or not isinstance(checkpoint, str) or not checkpoint.strip():
+          raise ValueError('invalid N16 model identity')
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).warning('Using legacy navigation inputs: N16 catalog unavailable (%s)', type(exc).__name__)
+      else:
+        self.n16_onnx_sha = sha256
+        self.n16_egpu_checkpoint = checkpoint + '/12800'
     self.client = None
     self.retry_at = 0.
     self.image = None
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
-    self.instruction_route = None
-    self.nav_tracker = NavigationInputTracker()
-    # Preserve carrot-wip's existing command input. NavModelCommand belongs
-    # to another branch and is not a registered parameter here.
-    self._commands_enabled = True if nav_command_enabled is None else nav_command_enabled
+    self._n16_slot = None
+    self.kr_v8_sha256 = None
+    self.kr_v8_selected = False
+    self.kr_v8_invalid_logged = False
+    if pv5:
+      try:
+        from openpilot.common.big_model_catalog import effective_id
+        self.kr_v8_selected = effective_id() == KR_V8_ID
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).error('Unable to resolve boot model identity (%s)', type(exc).__name__)
+    if self.kr_v8_selected:
+      try:
+        sha = model_spec(KR_V8_ID)['sha256']
+        if not isinstance(sha, str) or re.fullmatch('[0-9a-f]{64}', sha) is None:
+          raise ValueError('invalid KR v8 model identity')
+        self.kr_v8_sha256 = sha
+      except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
 
-  def _poll_commands_enabled(self, now: float) -> bool:
-    return self._commands_enabled
+  def _select_n16_map(self, previous, link, frame, now_ns):
+    # The latest received image stays in self.image. Only the selected map
+    # enters the model. Never move its render timestamp forward on reuse.
+    if previous is not None and previous.link is link and previous.route == self.route_time:
+      elapsed = now_ns - previous.selected_ns
+      frames = (frame - previous.frame) & 0xffffffff
+      if (0 <= now_ns - previous.source_ns < 500_000_000 and 0 <= elapsed and
+          (previous.pixels is self.image or
+           (previous.source_ns < self.image_time_ns and frames < N16_MAP_FRAMES and elapsed < N16_MAP_PERIOD_NS))):
+        # If no new image was ready at the boundary, take the next arrival
+        # immediately instead of starting another four-frame wait.
+        return previous
+    return _MapSlot(self.image, self.route_time, self.image_time_ns, now_ns, frame, link)
 
-  def update(self, model, sm, speed):
-    # Jetlink can join or fall back inside run(), after this frame's inputs
-    # are collected. Keep the external linear and internal log vectors separate.
-    internal = getattr(model, 'small', model)
-    k_nav = getattr(internal, 'k_navigation', False)
-    if not k_nav and 'nav_map' not in getattr(model, 'views', {}):
+  def update(self, model, sm, speed, *, camera_frame=None):
+    previous, self._n16_slot = self._n16_slot, None
+    if 'nav_map' not in getattr(model, 'views', {}):
       self.image = None
-      self.nav_tracker.reset()
       return {}
     note_map = getattr(model, "set_nav_metadata", None)
     if note_map is not None:
       note_map(None)
     now = time.monotonic()
+    # Jetlink negotiates an ONNX hash. The eGPU artifact identifies its checkpoint and step.
+    pv5_n16 = self.n16_onnx_sha is not None and (
+      getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
+      or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
+    kr_v8_model = bool(self.kr_v8_sha256) and getattr(getattr(model, 'spec', None), 'sha256', None) == self.kr_v8_sha256
+    if self.kr_v8_selected and (not kr_v8_model or not self.pv5):
+      if not self.kr_v8_invalid_logged:
+        logging.getLogger(__name__).error('KR v8 navigation input identity mismatch; refusing navigation inputs')
+        self.kr_v8_invalid_logged = True
+      self.image = None
+      return {}
+    kr_v8 = self.pv5 and self.kr_v8_selected and kr_v8_model
+    link = getattr(model, 'client', None)
+    # Only the pinned JetLink N16 supports exact in-band seeds. An eGPU
+    # checkpoint match or legacy one-frame staging must not enable pacing.
+    n16_exact = (self.pv5 and self.n16_onnx_sha is not None and getattr(link, 'n16_exact_map', False)
+                 and getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha)
+    cadence = (kr_v8 or n16_exact) and camera_frame is not None and getattr(link, 'deferred_nav', False)
+    if kr_v8:
+      self.kr_v8_invalid_logged = False
+    if pv5_n16 or kr_v8:
+      if self.params is not None and now >= self.next_noo_poll:
+        self.next_noo_poll = now + N16_NOO_POLL_INTERVAL
+        try:
+          self.n16_noo_enabled = self.params.get(N16_NOO_PARAM, return_default=True) is not False
+        except Exception:
+          # Older native Params registries keep the startup default. A failed
+          # poll leaves the last known setting in effect.
+          pass
+      if not self.n16_noo_enabled:
+        # Both runners zero missing inputs. Clearing the source cache and the
+        # metadata also prevents reusing a deferred Jetson map while disabled.
+        self.image = None
+        return {}
     if self.client is None:
       from msgq.visionipc import VisionIpcClient, VisionStreamType
       self.client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
@@ -52,38 +142,48 @@ class MapInput:
           self.image_time_ns = int(self.client.timestamp_eof)
           self.image_time = self.image_time_ns * 1e-9
           self.route_time = self.client.timestamp_sof
+          if cadence and not self.image.any():  # mapsd also signals unavailable tiles with a blank image
+            self.image = None
+    elif cadence:
+      self.image = None
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
-      route = sm['navRoute'].carrotRouteId if sm.valid['navRoute'] else None
-      if route != self.instruction_route:
-        self.nav_tracker.reset()
-        self.instruction_route = route
-      nav_map_valid = (
-        self.image is not None and 0 <= now - self.image_time < .5
-        and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']
-      )
-      if self._poll_commands_enabled(now):
-        if k_nav:
-          ni = sm['navInstructionCarrot']
-          result['k_navigation'] = encode_nav_instruction(
-            ni.maneuverType, ni.maneuverModifier, float(ni.maneuverDistance),
-            distance_mode='log1p', include_destination=True,
-          )
-        result['navigation'] = self.nav_tracker.update(
-          sm['navInstructionCarrot'].allManeuvers,
-          max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
-          now,
-          speed,
-          nav_map_valid=nav_map_valid,
-        )
+      instruction = sm['navInstructionCarrot']
+      try:
+        route = sm['navRoute']
+      except KeyError:
+        route = None
+      vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
+      # Compare like clocks after recv. Two floating-point conversions of
+      # the same timestamp can otherwise make a new image appear future-dated.
+      if cadence:
+        now_ns = time.monotonic_ns()
+        in_time = 0 <= now_ns - self.image_time_ns < 500_000_000
       else:
-        self.nav_tracker.reset()
-        result['navigation'] = np.zeros(VALHALLA_COMMAND_COUNT + 1, dtype=np.float32)
-      if nav_map_valid:
-        result['nav_map'] = self.image
+        in_time = 0 <= now - self.image_time < .5
+      fresh_image = (self.image is not None and in_time
+                     and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
+      instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
+      if vehicle_claimed:
+        paired = (pv5_n16 or kr_v8) and vehicle_paired and sm.valid['navRoute']
+        instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now)) if paired else 0
+        if not instruction_deadline:
+          if cadence:
+            self.image = None
+          return result
+      result['navigation'] = (np.zeros(47, dtype=np.float32) if kr_v8 else
+                              navigation_input(instruction.allManeuvers,
+                                               max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
+                                               filter_n16_maneuvers=(pv5_n16 or kr_v8)))
+      if fresh_image:
+        pixels, stamp = self.image, self.image_time_ns
+        if cadence:
+          self._n16_slot = self._select_n16_map(None if getattr(model, 'reset', False) else previous,
+                                             link, int(camera_frame), now_ns)
+          pixels, stamp = self._n16_slot.pixels, self._n16_slot.source_ns
+        result['nav_map'] = pixels
         if note_map is not None:
-          note_map((int(self.route_time), self.image_time_ns,
-                    min(self.image_time_ns + 500_000_000, int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9))))
-    else:
-      self.nav_tracker.reset()
+          note_map((int(self.route_time), stamp, min(stamp + 500_000_000, instruction_deadline)))
+    if cadence and self._n16_slot is None:
+      self.image = None
     return result

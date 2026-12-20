@@ -1,8 +1,9 @@
 # Manual indicator: recent intent and adjacent-lane evidence — 2026-10-31
 
-The adjacent-lane admission below is superseded by the owner's November 1
-[directional exclusions](manual_indicator_directional_gates_20261101.md).
-The recent-intent and ownership behavior remains in effect.
+> Upstream investigation/implementation history imported from ajouatom/openpilot.
+> References to its owner approvals, private captures, installations and test results
+> are upstream reports, not PV5 owner authorization or tests performed by this sync.
+> PV5 package selection and preservation follow [the PV5 sync record](pv5_wip_sync_20261101.md).
 
 The owner requests preserving manual steering intent after torque release and
 blocking indications across a centre line, road edge or unconfirmed adjacent lane.

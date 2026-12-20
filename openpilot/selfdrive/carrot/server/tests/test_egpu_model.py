@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,60 +199,6 @@ def test_diagnostic_download_preserves_original_failure_after_reboot(feature, tm
   (folder / 'installed.json').write_text(json.dumps({'pickle': {'sha256': 'c' * 64}}))
   assert asyncio.run(feature.api_diagnostics(None)).status == 404
 
-
-@pytest.mark.parametrize('flag', [None, 'IsOnroad', 'IsEngaged', 'UsbGpuActive', 'UsbGpuLoading', 'no_offroad'])
-def test_retry_api_schedules_only_offroad_without_deleting_evidence_or_rebooting(feature, monkeypatch, tmp_path, flag):
-  from openpilot.selfdrive.modeld import egpu_rejection
-  from openpilot.selfdrive.modeld.egpu_usb_wait import LIGHT_SPEED_RUNTIME_SHA
-  monkeypatch.setattr(egpu_rejection, 'boot_identity', lambda: 'boot-now')
-  folder = tmp_path / 'precompiled' / ('a' * 64)
-  folder.mkdir(parents=True)
-  (folder / 'installed.json').write_text(json.dumps({'pickle': {'sha256': 'a' * 64}, 'runtime': {'sha256': LIGHT_SPEED_RUNTIME_SHA}}))
-  (folder / 'rejected').write_text('a' * 64)
-  failure = {'pickle_sha256': 'a' * 64, 'rejected': True, 'boot_id': 'old', 'phase': 'boot_validation',
-             'error': 'RuntimeError: AMD failed with -7\nRuntimeError: Device hang detected'}
-  (folder / 'last_failure.json').write_text(json.dumps(failure))
-  original = {p.name: p.read_bytes() for p in folder.iterdir()}
-  flags = {'UsbGpuHardwareSeen', 'IsOffroad'}
-  if flag == 'no_offroad':
-    flags.remove('IsOffroad')
-  elif flag:
-    flags.add(flag)
-  writes = []
-  params = SimpleNamespace(get_bool=lambda key: key in flags, put_bool=lambda *args: writes.append(args))
-  monkeypatch.setattr(feature, 'HAS_PARAMS', True)
-  monkeypatch.setattr(feature, 'Params', lambda: params)
-  class Request:
-    async def json(self): return {'sha256': 'a' * 64}
-  status = feature.build_status_payload(params)
-  assert status['rejection']['reason'] == 'device_restart_required'
-  assert status['rejection']['can_request'] == (flag is None)
-  response = asyncio.run(feature.api_retry_verification(Request()))
-  assert response.status == (200 if flag is None else 409)
-  assert not writes
-  assert all((folder / name).read_bytes() == data for name, data in original.items())
-  assert (folder / egpu_rejection.REQUEST).exists() == (flag is None)
-  if flag is None:
-    assert feature.build_status_payload(params)['rejection']['retry_pending']
-
-
-@pytest.mark.parametrize('body', [{'sha256': 'b' * 64}, {'sha256': '../../test'}, {}, [], {'sha256': 'a' * 64, 'force': True}])
-def test_retry_api_rejects_stale_model_and_unexpected_payload(feature, monkeypatch, body):
-  monkeypatch.setattr(feature, 'HAS_PARAMS', True)
-  monkeypatch.setattr(feature, 'Params', lambda: None)
-  class Request:
-    async def json(self): return body
-  assert asyncio.run(feature.api_retry_verification(Request())).status == 409
-
-
-def test_rejection_cannot_be_attributed_to_another_downloading_model(feature, tmp_path):
-  folder = tmp_path / 'precompiled' / ('a' * 64)
-  folder.mkdir(parents=True)
-  (folder / 'rejected').write_text('a' * 64)
-  write_big_model_status(tmp_path, 'downloading', sha256='b' * 64)
-  result = payload(feature)
-  assert result['state'] == 'downloading' and not result['rejection']['blocked']
-
 def test_library_only_allows_curated_selection_even_offroad(feature, monkeypatch, tmp_path):
   from openpilot.common import big_model_catalog as C
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
@@ -295,6 +242,30 @@ def test_library_maintenance_runs_off_request_thread_and_stops(feature, monkeypa
   asyncio.run(run())
 
 
+@pytest.mark.parametrize('choice', ['polaris-vega-2', 'crumbly-cheddar'])
+def test_internal_selection_only_changes_the_next_pv5_boot(feature, monkeypatch, tmp_path, choice):
+  from openpilot.selfdrive.modeld import pv5_internal_model as internal_model
+
+  monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path / 'external'))
+  monkeypatch.setattr(internal_model, 'ROOT', tmp_path / 'internal')
+  monkeypatch.setattr(internal_model, 'BOOT_PATH', tmp_path / 'boot.json')
+  monkeypatch.setattr(internal_model, 'available', lambda: False)
+
+  class Request:
+    async def json(self):
+      return {'action': 'select_internal', 'model': choice}
+
+  assert asyncio.run(feature.api_library(Request())).status == 409
+  monkeypatch.setattr(internal_model, 'available', lambda: True)
+  response = asyncio.run(feature.api_library(Request()))
+  assert response.status == 200
+  library = json.loads(response.body)['library']
+  assert library['effective'] == library['selected'] == 'n16'
+  assert library['internal_model']['effective'] == internal_model.CD210
+  assert library['internal_model']['selected'] == choice
+  assert library['internal_model']['reboot_required']
+
+
 def test_library_retired_entry_cannot_be_selected(feature, monkeypatch, tmp_path):
   from openpilot.common import big_model_catalog as C
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
@@ -305,3 +276,89 @@ def test_library_retired_entry_cannot_be_selected(feature, monkeypatch, tmp_path
     async def json(self): return {'action': 'select', 'model': 'md-v3'}
   assert asyncio.run(feature.api_library(Request())).status == 409
   assert not (tmp_path / 'selection.json').exists()
+
+
+def test_api_status_keeps_library_when_optional_diagnostics_fail(feature, monkeypatch):
+  from openpilot.selfdrive.modeld import model_library
+  library = {'models': [{'id': 'n16'}], 'selected': 'n16'}
+  monkeypatch.setattr(feature, 'build_status_payload', lambda: (_ for _ in ()).throw(OSError()))
+  monkeypatch.setattr(feature, 'jetlink_diagnostics', lambda: (_ for _ in ()).throw(RuntimeError()))
+  monkeypatch.setattr(model_library, 'status', lambda: library)
+
+  response = asyncio.run(feature.api_status(None))
+  body = json.loads(response.text)
+  assert response.status == 200
+  assert body['library'] == library
+  assert 'library_error' not in body
+  assert body['egpu_error'] == 'egpu_status_unavailable'
+  assert body['jetlink'] is None
+  assert body['jetlink_error'] == 'jetlink_diagnostics_unavailable'
+
+
+def test_api_status_reports_fixed_library_error_but_retains_egpu_status(feature, monkeypatch):
+  from openpilot.selfdrive.modeld import model_library
+  base = {'ok': True, 'available': True, 'state': 'compiled'}
+  monkeypatch.setattr(feature, 'build_status_payload', lambda: base)
+  monkeypatch.setattr(model_library, 'status', lambda: (_ for _ in ()).throw(OSError('private path')))
+
+  response = asyncio.run(feature.api_status(None))
+  body = json.loads(response.text)
+  assert response.status == 200
+  assert body['available'] is True and body['state'] == 'compiled'
+  assert body['library'] is None
+  assert body['library_error'] == 'model_library_unavailable'
+  assert 'private path' not in response.text
+
+
+
+
+@pytest.mark.parametrize('fault', ['timestamp', 'models', 'cache', 'internal', 'queue', 'active'])
+def test_model_picker_survives_optional_inventory_errors(feature, monkeypatch, tmp_path, fault):
+  from openpilot.common import big_model_catalog as C
+  from openpilot.selfdrive.modeld import pv5_internal_model as internal_model, model_library
+
+  monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
+  monkeypatch.setattr(feature, 'HAS_PARAMS', False)
+  monkeypatch.setattr(feature, 'jetlink_diagnostics', lambda: None)
+  monkeypatch.setattr(model_library, '_SIZES', {})
+  monkeypatch.setattr(internal_model, 'available', lambda: False)
+  host = {'boot': C.boot_id(), 'updated': time.monotonic(), 'models': {}}
+
+  def fail(*args):
+    raise OSError('private cache path')
+
+  if fault == 'timestamp':
+    host['updated'] = None
+  elif fault == 'models':
+    host['models'] = []
+  elif fault == 'queue':
+    C.atomic_json(tmp_path / 'jetson-delete.json', {'models': None})
+  elif fault == 'active':
+    C.atomic_json(tmp_path / 'state.json', {'active': 'invalid'})
+  elif fault == 'cache':
+    monkeypatch.setattr(model_library, 'unique_bytes', fail)
+  else:
+    monkeypatch.setattr(internal_model, 'status', fail)
+  C.atomic_json(tmp_path / 'jetson-library.json', host)
+  body = json.loads(asyncio.run(feature.api_status(None)).text)
+  library = body['library']
+  assert {row['id'] for row in library['models']} == set(C.available())
+  assert library['selected'] == library['effective'] == C.DEFAULT
+  if fault in ('timestamp', 'models'):
+    assert not library['jetson_inventory_fresh']
+  if fault == 'active':
+    assert all(row['protected'] for row in library['models'])
+  if fault == 'cache':
+    assert not model_library._SIZES and all(row['egpu_bytes'] is None for row in library['models'])
+  if fault == 'internal':
+    assert 'internal_model' not in library and library['internal_error'] == 'internal_status_unavailable'
+  assert not (tmp_path / 'selection.json').exists()
+
+
+def test_model_library_does_not_report_an_unscanned_cache_as_empty(monkeypatch):
+  from openpilot.selfdrive.modeld import model_library
+  monkeypatch.setattr(model_library, 'time', SimpleNamespace(monotonic=lambda: 5.0))
+  monkeypatch.setattr(model_library, '_SIZES', {})
+  monkeypatch.setattr(model_library, 'paths', lambda key: [key])
+  monkeypatch.setattr(model_library, 'unique_bytes', lambda paths: 77)
+  assert model_library.cached_bytes('n16') == 77

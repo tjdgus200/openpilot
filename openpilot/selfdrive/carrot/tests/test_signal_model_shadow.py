@@ -157,6 +157,9 @@ def test_diagnostic_failure_cannot_escape(sm):
   sm.observer.emit = unavailable
   sm.run(15)
   assert sm.observer.failed
+  assert sm.observer.grace.since is None
+  assert sm.observer.grace_frames == 0
+  assert sm.observer.grace.start is None
   assert not sm.carrot.prepare_control_active
 
 
@@ -181,7 +184,11 @@ def test_short_offset_only_extends_the_active_bend_comparison(sm):
   sm.carrot._prepare_runtime.yaw_deg_s = 2.
   sm.run(15)
   mismatch(sm)
-  sm.run(5)
+  sm.run()
+  for _ in range(20):
+    sm.observer.record(sm, sm.carrot, -1., False)
+  assert sm.observer.grace_frames == 1
+  sm.run(4)
   assert [e['reason'] for e in sm.events[-2:]] == ['speed_mismatch']*2
   assert len(sm.grace_events) == 1
   mismatch(sm, 0.)
@@ -227,3 +234,15 @@ def test_mismatch_never_delays_other_exits(sm, reason):
   sm.run(step=.2 if reason == 'model_gap' else .05)
   assert sm.grace_events[-1]['reason'] == reason
   assert sm.observer.grace.since is None
+
+
+@pytest.mark.parametrize("invalid", [None, "passive", "notCar", "brand", "carFingerprint", "openpilotLongitudinalControl", "flags"])
+def test_pv5_shadow_scope(invalid):
+  from opendbc.car.hyundai.values import HyundaiFlags
+
+  cp = NS(brand="hyundai", carFingerprint="KIA_PV5", flags=HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC,
+          passive=False, notCar=False, openpilotLongitudinalControl=True)
+  if invalid:
+    setattr(cp, invalid, dict(passive=True, notCar=True, brand="other", carFingerprint="other",
+                              openpilotLongitudinalControl=False, flags=HyundaiFlags.CANFD)[invalid])
+  assert (shadow.for_diagnostics(cp, None) is not None) == (invalid is None)

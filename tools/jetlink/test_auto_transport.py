@@ -26,9 +26,15 @@ JETSON = {'protocol': 2, 'backend': 'trt', 'device': 'orin', 'carrot_host': 'jet
 
 def test_real_bootstrap_hello_is_accepted_before_wifi_and_signed_update(monkeypatch):
   import boot_update
+  from openpilot.common.jetson_model import matching_release
   from openpilot.selfdrive.modeld.jetlink import startup
+  # This case exercises the official signed NAS path, independently of a
+  # branch's locally selected SHA-256 USB package. Missing USB enrollment is
+  # rejected separately by test_usb_sha256; do not weaken that runtime gate.
+  official = matching_release(startup.RELEASE, required=True)
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: official)
   sent = []
-  bootstrap = boot_update.BootstrapSession(SimpleNamespace(send_json=lambda *args: sent.append(args)), None)
+  bootstrap = boot_update.BootstrapSession(SimpleNamespace(send_json=lambda *args: sent.append(args)), boot_update.Gate())
   bootstrap.handle(SimpleNamespace(msg_type=P.Msg.HELLO_REQ, seq=1))
   peer = sent[0][2]
   assert 'backend' not in peer and 'device' not in peer
@@ -250,12 +256,26 @@ def test_native_owner_cleanup_is_verified_not_silently_retried(tmp_path, monkeyp
   (tmp_path / 'UDC').write_text(bound)
   owner = daemon.CarrotTransport.__new__(daemon.CarrotTransport)
   owner.gadget, owner.bound_udc = str(tmp_path), remembered_udc
+  owner._closing = True
   owner._reader = SimpleNamespace(is_alive=lambda: reader_alive)
   monkeypatch.setattr(FfsTransport, 'close', lambda self: None)
   if unsafe:
     with pytest.raises(LinkError, match='refusing to rebind'):
       owner.close()
   else:
+    owner.close()
+
+
+def test_second_close_cannot_forget_a_reader_that_missed_its_join(tmp_path, monkeypatch):
+  (tmp_path / 'UDC').write_text('')
+  owner = daemon.CarrotTransport.__new__(daemon.CarrotTransport)
+  owner.gadget, owner._closing = str(tmp_path), True
+  owner._reader = SimpleNamespace(is_alive=lambda: True)
+  # The real base close moves this reference out before its bounded join.
+  monkeypatch.setattr(FfsTransport, 'close', lambda self: setattr(self, '_reader', None))
+  with pytest.raises(LinkError, match='refusing to rebind'):
+    owner.close()
+  with pytest.raises(LinkError, match='refusing to rebind'):
     owner.close()
 
 

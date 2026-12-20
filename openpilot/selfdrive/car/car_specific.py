@@ -1,4 +1,5 @@
 from collections import deque
+from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL
 from openpilot.cereal import car, log
 import openpilot.cereal.messaging as messaging
 from opendbc.car import DT_CTRL, structs
@@ -8,7 +9,6 @@ from opendbc.car.hyundai.interface import ENABLE_BUTTONS as HYUNDAI_ENABLE_BUTTO
 from opendbc.car.hyundai.carstate import PREV_BUTTON_SAMPLES as HYUNDAI_PREV_BUTTON_SAMPLES
 
 from openpilot.selfdrive.selfdrived.events import Events, ET
-from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL
 
 from openpilot.common.params import Params
 
@@ -19,6 +19,8 @@ NetworkLocation = structs.CarParams.NetworkLocation
 TESLA_STANDSTILL_STEER_FAULT_DEBOUNCE_FRAMES = int(2.0 / DT_CTRL)
 PARK_SHUTDOWN_HOLD_FRAMES = int(1.0 / DT_CTRL)  # cancel held this long in P shuts the device down
 TESLA_STANDSTILL_STEER_FAULT_SPEED = 0.5
+PARK_SHUTDOWN_HOLD_NS = 1_000_000_000
+PARK_SHUTDOWN_MAX_SAMPLE_GAP_NS = int(2.5 * DT_CTRL * 1e9)
 
 
 # TODO: the goal is to abstract this file into the CarState struct and make events generic
@@ -49,6 +51,8 @@ class CarSpecificEvents:
 
     self.do_shutdown = False
     self.park_cancel_frames = -1  # >= 0 while a qualifying cancel press is held in P
+    self.park_cancel_start_ns = None
+    self.park_cancel_last_ns = None
     self.params = Params()
     self.frame = 0
     self.mute_door = False
@@ -62,6 +66,47 @@ class CarSpecificEvents:
     if self.frame % 100 == 0:
       self.mute_seatbelt = self.params.get_bool("MuteSeatbelt")
       self.mute_door = self.params.get_bool("MuteDoor")
+
+  def reset_park_cancel(self):
+    self.park_cancel_start_ns = None
+    self.park_cancel_last_ns = None
+
+  def observe_park_cancel(self, CS: car.CarState, *, fresh: bool, stamp_ns: int, now_ns: int):
+    """Track a fresh, continuous PV5 Park cancel press for shutdown admission."""
+    if (self.CP.brand != 'hyundai' or self.CP.carFingerprint != 'KIA_PV5' or self.CP.notCar):
+      return
+
+    # update_events runs every controls tick, even when update() is skipped for
+    # invalid CAN. Never accumulate using a repeated/stale carState timestamp.
+    if not fresh or CS.gearShifter != GearShifter.park or stamp_ns <= 0 or now_ns < stamp_ns:
+      self.reset_park_cancel()
+      return
+
+    if self.park_cancel_last_ns is not None and stamp_ns <= self.park_cancel_last_ns:
+      if now_ns - self.park_cancel_last_ns > PARK_SHUTDOWN_MAX_SAMPLE_GAP_NS:
+        self.reset_park_cancel()
+      return
+
+    contiguous = (self.park_cancel_last_ns is None or
+                  stamp_ns - self.park_cancel_last_ns <= PARK_SHUTDOWN_MAX_SAMPLE_GAP_NS)
+    if not contiguous:
+      self.park_cancel_start_ns = None
+
+    # Match Hyundai's existing stock-cancel gate in create_common_events.
+    cancel_allowed = not self.CP.pcmCruise
+    if not cancel_allowed:
+      self.park_cancel_start_ns = None
+    else:
+      for button in CS.buttonEvents:
+        if button.type == ButtonType.cancel:
+          self.park_cancel_start_ns = stamp_ns if button.pressed else None
+
+    if self.park_cancel_start_ns is not None and stamp_ns - self.park_cancel_start_ns >= PARK_SHUTDOWN_HOLD_NS:
+      if not self.do_shutdown:
+        self.do_shutdown = True
+        self.params.put_bool("DoShutdown", True)
+
+    self.park_cancel_last_ns = stamp_ns
 
   def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl):
     self.frame += 1
@@ -179,13 +224,14 @@ class CarSpecificEvents:
     else:
       events = self.create_common_events(CS, CS_prev)
 
-    # Tesla 3-finger infotainment press: toggle AlwaysLateral.
+    # Tesla 3-finger infotainment press: toggle ExperimentalMode
     if self.CP.brand == 'tesla':
-      for button in CS.buttonEvents:
-        if button.type == ButtonType.lkas:
-          if button.pressed and not self.tesla_lkas_button_prev:
-            self.params.put_bool("AlwaysLateral", not self.params.get_bool("AlwaysLateral"))
-          self.tesla_lkas_button_prev = button.pressed
+      lkas_pressed = any(b.type == ButtonType.lkas and b.pressed for b in CS.buttonEvents)
+      # Only allow toggling once the user has acknowledged the experimental mode warning (matches UI gate)
+      if lkas_pressed and not self.tesla_lkas_button_prev and self.params.get_bool("ExperimentalModeConfirmed"):
+        new_val = not self.params.get_bool("ExperimentalMode")
+        self.params.put_bool("ExperimentalMode", new_val)
+      self.tesla_lkas_button_prev = lkas_pressed
 
     if CC.enabled:
       if self.vCruise_prev == 0 and CS.vCruise > 0:
@@ -248,6 +294,7 @@ class CarSpecificEvents:
       events.add(EventName.belowSteerSpeed)
     if CS.buttonEnable:
       events.add(EventName.buttonEnable)
+
     if self.CP.pcmCruise and CS.activateCruise == BLUETOOTH_CANCEL and CS_prev.activateCruise != BLUETOOTH_CANCEL:
       events.add(EventName.buttonCancel)
 
@@ -257,7 +304,8 @@ class CarSpecificEvents:
       # TODO: only check the cancel button with openpilot longitudinal on all brands to match panda safety
       if b.type == ButtonType.cancel and (allow_button_cancel or not self.CP.pcmCruise):
         events.add(EventName.buttonCancel)
-        self.park_cancel_frames = 0 if b.pressed else -1
+        if not (self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar):
+          self.park_cancel_frames = 0 if b.pressed else -1
 
     # owner 12-13: in P, shut down only after the cancel button is held for 1 s (a brush used to shut the device down)
     if self.park_cancel_frames >= 0 and CS.gearShifter == GearShifter.park:

@@ -23,6 +23,7 @@ LIVE_TTL_S = 6.0
 STATUS_TTL_S = 10.0
 ROUTE_TTL_S = 30.0
 TRAFFIC_TTL_S = 60.0
+HUD_TRAFFIC_OBSERVATION_TTL_S = 2.0
 MAX_ROUTE_POINTS = 256
 MAX_ROAD_LIMIT_KPH = 200
 ROAD_LIMIT_STEP_KPH = 10
@@ -92,11 +93,13 @@ def _ints(value: Any, limit: int = 16) -> tuple[int, ...]:
             return ()
 
 
-def _meta(item: Any, now: float) -> NaviItemMeta | None:
+def _meta(item: Any, now: float, *, require_timestamp: bool = False) -> NaviItemMeta | None:
     meta = _get(item, "meta")
     if meta is None or not bool(_get(meta, "present", False)):
         return None
     received_mono_s = _int(meta, "receivedMonoTimeNanos") / 1_000_000_000.0
+    if require_timestamp and not 0.0 < received_mono_s <= now:
+        return None
     if received_mono_s <= 0.0 or received_mono_s > now + 60.0:
         received_mono_s = now
     return NaviItemMeta(
@@ -241,7 +244,7 @@ def parse_carrot_navi(
             )
 
     traffic_item = _get(data, "trafficSignal")
-    traffic_meta = _meta(traffic_item, now)
+    traffic_meta = _meta(traffic_item, now, require_timestamp=True)
     traffic = None
     if traffic_meta is not None and bool(_get(traffic_item, "visible", False)):
         previous_traffic = previous.traffic_light if previous is not None else None
@@ -347,6 +350,14 @@ def parse_carrot_navi(
         status=status,
     )
     return fresh_carrot_navi(state, now)[0]
+
+
+def fresh_hud_traffic_light(navi: NaviLiveState | None, now: float) -> NaviTrafficLightInfo | None:
+    traffic = navi.traffic_light if navi is not None else None
+    if traffic is None or traffic.meta is None:
+        return None
+    age = now - traffic.meta.received_mono_s
+    return traffic if 0.0 <= age < HUD_TRAFFIC_OBSERVATION_TTL_S else None
 
 
 def fresh_carrot_navi(state: NaviLiveState | None, now: float | None = None) -> tuple[NaviLiveState | None, float]:

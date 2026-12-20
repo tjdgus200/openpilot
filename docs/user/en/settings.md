@@ -626,3 +626,165 @@ After confirmed turn entry, the TBT indicator ends its hold as the wheel returns
 The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The former ON setting migrates to 250m at restart.
 
 See [stock navigation routes and ATC](lane-change.md#stock-navigation-routes-and-atc) for common CAN-FD reception and ATC scope.
+
+## PV5 stock deceleration assist (experimental)
+
+The separate staged cut-in experiment was removed after reports of frequent
+unwanted activation and alerts. Its old saved ON value has no live consumer in
+the version that removes it. Stock deceleration assistance below remains separate.
+
+**Settings → PV5 → Driving Assist → Stock Deceleration Assist (Experimental)**
+exposes `Pv5SccDecelAssist`, default off. Changes require an offroad comma restart.
+It applies only to PV5 CAN-FD camera SCC with openpilot longitudinal PID control;
+other vehicles and existing stationary/soft-hold behavior retain their paths.
+
+Qualified original camera SCC raw requests at or below −2m/s² select the stronger
+deceleration, preserving a stronger comma request. Entry does not wait for vision
+confirmation or negative value. CRC, counter, mode, fault and 100ms freshness
+checks qualify the input. After entry, a positive raw with a negative value does
+not immediately restore acceleration. Both fresh requests must remain nonnegative
+for 200ms before handover. Trial deceleration jerk 5 and release ceiling 1m/s³ retain
+existing acceleration limits. Raw and value may differ; these numbers do not
+guarantee actual vehicle jerk or braking response.
+
+Normal assistance uses a small silent status. Urgent evidence uses a full red
+warning and one short sound: near closing targets, short time to collision,
+coherent stationary-target braking estimates, severe SCC requests or substantial
+additional deceleration. Ten meters is not the only criterion. Missing warning
+metadata preserves an urgent warning. Continued risk does not repeat its sound;
+increased urgency or a new risk after a clear interval may alert again. Target
+estimates do not identify the actual cause of SCC braking. Existing FCW/AEB,
+control-fault and driver warnings remain separate.
+Pedals or longitudinal disengagement disable the moving ACC mode; normal stops
+and soft hold use their existing path. Invalid input clears stock priority and
+returns to ordinary comma control. Models, FOV, steering limits and driver authority
+remain unchanged.
+
+This is not collision avoidance or an AEB replacement. PC replay does not validate
+ECU raw/value selection, installed Panda, pedal blending or vehicle safety.
+**Do not enable before hardware and braking-response validation.**
+
+
+## PV5 steering recovery mode
+
+Choose one mode under **Settings → PV5 → Driving Assist → Steering Recovery Mode**.
+
+- **0 Carrot Default** uses the existing Carrot recovery and is the default.
+- **1 Simple Recovery** gradually restores steering authority after driver effort drops.
+- **2 Adaptive Recovery** rejoins the model target from near the current steering wheel angle after intervention.
+
+If both former recovery toggles were enabled, the saved settings migrate to mode 2. **Same-Direction Steering Guidance** has a separate toggle and defaults off. Vehicle effects and safety of modes 1 and 2 and the guidance feature are unvalidated.
+
+**Simple recovery timing**
+
+The two controls in the mode details apply only to **1 Simple Recovery**.
+
+| Setting | Trial adjustment range | Default |
+| --- | --- | --- |
+| Low-effort confirmation `Pv5SteerReleaseMs` | 100–500ms, 50ms steps | 200ms (0.20s) |
+| Full-range authority recovery `Pv5SteerRecoveryMs` | 1000–3000ms, 100ms steps | 1500ms (1.50s) |
+
+These are not vehicle-validated safe ranges. Shorter confirmation admits briefer drops
+in driver effort; shorter recovery increases authority faster. Longer settings can
+delay lane-following recovery. Use 0.20s/1.50s as the comparison baseline. Missing,
+corrupt, out-of-range and off-grid values use the respective default. Recovery sets
+a full-range increase rate, not a period without steering. Switching off keeps its
+fixed 1.5s bounded return. Actual recovery time depends on initial authority and effort.
+Requested and limited-command errors relative to measured steering must agree for
+0.1s. Speed-normalized error then smoothly increases the rate, at most 1.5 times
+the selected base rate and no faster than one second across the full authority
+range. Thus 1.5s can approach 1s and 3s can approach 2s. Falling error reduces the
+extra rate. Filtered trends of both errors also advance extra recovery when both
+grow and reduce it when both shrink. Disagreeing trends use magnitude alone.
+Trend shaping requires an already above-threshold error and never lowers the base rate.
+Disagreement, reversal, invalid inputs and driver/pre-override intervention
+clear acceleration evidence. Extra recovery is allowed only at low driver effort.
+No extra neural model, profiler or settings poll is added; full authority skips
+the extra error calculation. Model uncertainty
+and repeated-override history do not set its recovery rate; existing model freshness
+and validity admission remain. Existing driver and pre-override yielding are retained.
+The existing 50-frame settings poll applies in any gear or cruise state. An ongoing
+confirmation/recovery keeps both timings from its first low-effort sample; changes apply
+to the next confirmation. Driver/pre-override intervention, effort rising during
+confirmation, invalid inputs and option transitions re-arm confirmation. Live ON/OFF
+transitions start from the preceding output without an abrupt authority increase. Deactivation clears
+authority and state. Other vehicles and torque steering ignore this option. Steering
+angle/rate, lateral acceleration/jerk, authority limits, Panda safety and model inputs
+are unchanged. This changes authority recovery only, without lane-departure prediction
+or target-angle correction. Physical vehicle response and benefit are unvalidated.
+
+
+## PV5 camera and exposure
+
+Open **Settings → PV5 → Camera & Exposure** in Carrot Web. Model input/exposure settings
+and area previews are grouped separately. `Pv5ModelFovExposure` is experimental and defaults
+to Off. Choose **Off / Narrow + wide / Narrow only / Wide only**. Each selected C3/C3X camera
+meters a 64×36 grid in its calibrated model input and retains the existing exposure/gain controller.
+Unselected cameras keep stock automatic exposure. Previously enabled settings retain Narrow + wide.
+Missing/stale information, unsupported
+configurations, excessive clipping and invalid brightness fall back to stock metering.
+`STOCK` labels stock metering; `FOV` labels the model-region metering actually used.
+Night perception benefits and physical-device latency are unverified.
+
+**Narrow road/contrast exposure assist** (`Pv5RoadExposureAssist`) and **Wide road/contrast
+exposure assist** (`Pv5WideExposureAssist`) are separate, default-OFF experiments in the
+same model input/exposure group. Each combines road-weighted model-region metering with
+bounded regional shadow/highlight feedback, reusing existing samples. ON overrides the
+selected lens to assisted FOV metering; OFF returns that lens to the selection above.
+The other lens is unchanged. These options apply only to the supported PV5 C3/C3X setup,
+retain the qualification/fallback rules below and add no model inference. Exposure can
+change model predictions; neither better recognition nor unchanged device timing is proven.
+The bounded correction is smoothed rather than probing with a sudden exposure change.
+To retry an assist lockout, turn that lens's assist OFF for one second, then ON again.
+See the [implementation and PC validation record](../../pv5_exposure_assist_20261109.md).
+
+**Narrow/Wide Lane-Centered Metering Box** (`Pv5RoadLaneExposure`, `Pv5WideLaneExposure`)
+are independent default-OFF options. Existing lane geometry estimates the lane center
+15–35m ahead, and the **entire metering rectangle translates horizontally** toward it.
+Its width, height and vertical position remain fixed, as do model FOV/crop/tensor size.
+Dark pixels and lane-line luminance do not locate the box. There are no lane-interior-only
+extra sample weights.
+
+| Settings for this lens | Base region to translate | OFF or lost lane geometry |
+|---|---|---|
+| Road/contrast assist ON | Existing assisted FOV box | Original position of the saved assist |
+| Assist OFF, FOV selected | Existing uniform FOV box | Original position of saved FOV metering |
+| Neither selected | Original stock AE box | Original stock AE region |
+
+Lower saved options are never overwritten. Weak/stale geometry or lane-changing returns
+the box smoothly to its original position. Valid geometry must qualify for0.5 seconds
+before moving again. Explicit OFF clears motion. Common geometry/calibration faults
+immediately select stock; existing two-second qualification and repeated-fault latch remain.
+There is no fixed travel cap: the complete box stops at the image edge, even when the
+geometric lane center lies beyond the image. Sampling stays within the image. The existing
+slew limit of64 model-pixel equivalents/s remains; larger travel also takes longer to return. The whole translated box is compared to its original
+position, with a +/-0.125-stop metering delta and +/-0.375 total auxiliary bound plus
+smoothing. A dark road does not trigger a sudden brightness increase; clipped regions
+suppress additional brightening. These do not guarantee physical shutter/gain bounds or
+perception improvement. Stock-base mode also applies only a bounded difference relative
+to original metering. Sample reads and small CPU work are added; no extra inference runs.
+Preview is independent and the purple metering outline shows the actual translated box.
+See the [implementation and validation record](../../pv5_lane_exposure_20261109.md).
+
+Initial entry and recovery require two continuous seconds of valid metering. Invalid input
+immediately selects stock metering. Three actual fallbacks within a rolling 30 seconds keep
+that camera on stock metering. To retry, exclude that camera for one second then select it again, or reboot.
+The other camera's active, warmup and failure-latch state is retained.
+The existing exposure/gain response and source expiry limits remain unchanged. Changing the
+yaw trim still requires a reboot.
+
+`Pv5CameraFovPreview` alternates the two cameras every two seconds at any speed when ON.
+OFF retains the stopped-only preview. Cyan outlines show model input; purple shows metering.
+A dashed purple outline distinguishes coincident regions. Safety alerts retain priority.
+The line below exposure information shows the current camera's recovery progress or stock-metering
+reason, including expired calibration, clipped geometry and repeated-failure lockout. It appears
+only in the existing preview, updates at most twice per second and clears stale or previous-lens
+reasons. No extra switch is needed. Existing vehicle/speed/calibration gates still close the preview
+and hide this line when preview admission fails.
+`Pv5WideModelDown` is under **PV5 → Camera & Exposure → Model Input & Exposure → Wide Model View Down**.
+The wide preview's cyan label always shows the decoded angle, including `DOWN 0.0°`. Typed integer and legacy byte/string settings use the same decoding in the preview and model input; invalid values restore 0°.
+Default0; range0..100 in0.1° units (10=1° down, 100=10° down). It changes the actual virtual wide input, cyan footprint and enabled wide FOV metering.
+Narrow input, stored calibration and tensor sizes stay unchanged. The shared comma/Jetson/eGPU preprocessing updates in about0.25s.
+Perception and vehicle commands may differ; physical safety/improvement are unvalidated. Set0 to restore the previous input.
+The yellow `Pv5FovPreviewPitch` comparison remains display-only and changes neither model input
+nor exposure geometry. Metering camera selection and preview are independent. See the [design record](../../pv5_fov_exposure_20261108.md).

@@ -1,6 +1,12 @@
 // Reuse the production-hook harness, with format and relay fault injection.
 #include "hyundai_canfd_alt_buttons.c"
 
+EXPORT int cluster_pv5_init(int param) {
+  int ret = set_safety_hooks(SAFETY_HYUNDAI_CANFD_PV5, param);
+  relay_malfunction = false;
+  return ret;
+}
+
 EXPORT int cluster_test_packet(int address, int bus, int length, uint8_t *data, uint32_t now,
                                bool tx, bool extended, bool relay_fault) {
   timer.CNT = now;

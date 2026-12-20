@@ -9,6 +9,7 @@ from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import RadarStateOverride
+from openpilot.selfdrive.controls.lib.longitudinal_mode import read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import StoppingLeadFilter
 
 
@@ -16,7 +17,7 @@ class EndOfInputs(Exception):
   pass
 
 
-def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopping=False, gas_pressed=False):
+def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopping=False, gas_pressed=False, departure=False):
   model_times = list(range(0, 1000, 50))
   radar_times = list(range(20, 1000, radar_period_ms))
   events = iter(sorted(set(model_times + radar_times)))
@@ -51,6 +52,8 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
           self.seen[service] = True
           self.recv_time[service] = self.now
           self.logMonoTime[service] = 10_000_000_000 + offset_ms * 1_000_000
+      if departure and offset_ms >= 400:
+        radar_state.leadOne.dRel = 5.7
 
     def __getitem__(self, service):
       return {
@@ -67,17 +70,21 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
 
   sm = SubMaster()
   sub_master_factory = mocker.Mock(return_value=sm)
-  cp = SimpleNamespace(brand=brand, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True)
+  cp = SimpleNamespace(brand=brand, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True,
+                       notCar=False, passive=False, carFingerprint='KIA_PV5' if brand == 'hyundai' else '')
   params = mocker.Mock()
   params.get_int.return_value = configured_mode
+  params.get.return_value = configured_mode if departure else 1  # Otherwise test standard Carrot.
   fast_radar = mocker.Mock()
   fast_radar.lead_one_ready.return_value = True
   fast_radar.build.return_value = SimpleNamespace(
     radar_state=radar_state, lead_mask=1, lead_one_track_id=35, lead_one_reason='active',
   )
-  planner = mocker.Mock()
+  planner = mocker.Mock(lead_fusion=None, departed_track=-1)
   calls = []
   planner.publish.side_effect = lambda *args, **kwargs: calls.append((sm.now, kwargs))
+  departure_tracks = []
+  planner.update.side_effect = lambda *args: departure_tracks.append(planner.departed_track)
   namespace = {
     'time': SimpleNamespace(monotonic=lambda: sm.now, thread_time=lambda: sm.now),
     'car': car,
@@ -91,6 +98,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
     'FastRadarOverlay': mocker.Mock(return_value=fast_radar),
     'RadarStateOverride': RadarStateOverride,
     'StoppingLeadFilter': StoppingLeadFilter,
+    'read_longitudinal_mode': read_longitudinal_mode,
     'LaneDepartureWarning': mocker.Mock(),
     'CarrotPlanner': lambda: SimpleNamespace(mode='acc'),
     'effective_radar_track_mode': effective_radar_track_mode,
@@ -111,6 +119,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
   with pytest.raises(EndOfInputs):
     namespace['main']()
   assert planner.update.call_count == len(calls)
+  planner.recorded_departure_tracks = departure_tracks
   return calls, sub_master_factory.call_args.kwargs['poll'], fast_radar, planner
 
 
@@ -162,3 +171,10 @@ def test_stopping_conditions_final_planner_input_on_model_and_fast_radar_clocks(
 def test_driver_gas_override_bypasses_stopping_input_filter(mocker):
   _, _, _, planner = run_planner_events(mocker, 'hyundai', 1, 50, stopping=True, gas_pressed=True)
   assert all(call.args[0]['radarState'].leadOne.vLead == pytest.approx(0.217) for call in planner.update.call_args_list)
+
+
+@pytest.mark.parametrize('configured_mode', (1, 4, 5))
+def test_queue_departure_track_follows_live_stopping_filter(mocker, configured_mode):
+  calls, _, _, planner = run_planner_events(mocker, 'hyundai', configured_mode, 50, stopping=True, departure=True)
+  for (timestamp, _), track in zip(calls, planner.recorded_departure_tracks, strict=True):
+    assert track == (35 if configured_mode in (4, 5) and timestamp >= 10.52 else -1)

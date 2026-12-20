@@ -48,17 +48,36 @@ def matching_release(path, required=False):
 
 
 def selected_release(path, required=False):
+  if Path('/TICI').is_file():
+    from openpilot.common.big_model_catalog import DIRECTORY, effective_id, parallax_profile, selected
+    if effective_id() == 'springbock' and not Path(path).with_name('local_host_release.json').exists():
+      # Explicit stock selection only. Do not repurpose a pinned PV5 host or its identity.
+      profile = parallax_profile()
+      if profile is not None:
+        read_spec()  # reject an inconsistent graph before advertising the release
+        return profile
+      return matching_release(DIRECTORY / selected()['jetson_release'], required)
   if Path('/TICI').is_file() and not any(Path(path).with_name(name).exists() for name in
       ('usb_host_sha256_release.json', 'local_host_release.json')):
     from openpilot.common.big_model_catalog import DIRECTORY, selected, parallax_profile
     profile = parallax_profile()
     if profile is not None:
       return profile
-    path = DIRECTORY / selected()['jetson_release']
+    entry = selected()
+    if entry.get('requires_pv5_usb'):
+      raise ValueError('Selected model requires its matching PV5 USB package')
+    path = DIRECTORY / entry['jetson_release']
   usb = Path(path).with_name('usb_host_sha256_release.json')
   if usb.is_file():
     from tools.jetlink.usb_release import validate, identity  # noqa: TID251 -- shared standalone updater
-    value, spec = validate(json.loads(usb.read_text())), read_spec()
+    value = None
+    if Path('/TICI').is_file():
+      from openpilot.common.big_model_catalog import USB_PIN, effective_id, usb_release
+      if usb.resolve() == USB_PIN.resolve():
+        value = usb_release(effective_id())
+        if value is None:
+          raise ValueError('Selected model requires its matching PV5 USB package')
+    value, spec = value or validate(json.loads(usb.read_text())), read_spec()
     if identity(value['model']) != {'sha256': spec['sha256'], 'size': spec['nbytes']}:
       raise ValueError('USB Jetson selection does not match this branch model')
     if Path(path).with_name('local_host_release.json').exists():

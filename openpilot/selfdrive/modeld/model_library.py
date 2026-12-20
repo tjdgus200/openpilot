@@ -23,12 +23,17 @@ def delivery_lock():
 def protected_ids():
   protected = {C.effective_id(), C.preferences()['selected']}
   active = C.read_json(C.storage() / 'state.json').get('active') or {}
-  protected.update(key for key, entry in C.catalog().items() if entry['egpu']['sha256'] == active.get('sha256'))
+  if not isinstance(active, dict):
+    # An unreadable active identity must never authorize cache cleanup.
+    return set(C.catalog())
+  protected.update(key for key, entry in C.catalog().items() if 'egpu' in entry and entry['egpu']['sha256'] == active.get('sha256'))
   return protected
 
 
 def paths(key):
-  item = C.catalog()[key]['egpu']
+  item = C.catalog()[key].get('egpu')
+  if item is None:
+    return []
   stem, ext = os.path.splitext(item['filename'])
   model = C.storage() / f"{stem}-{item['sha256'][:16]}{ext}"
   return [model, model.with_suffix(model.suffix + '.part'), C.storage() / 'precompiled' / item['sha256']]
@@ -97,9 +102,13 @@ _SIZES = {}
 
 def cached_bytes(key):
   now = time.monotonic()
-  stamp, size = _SIZES.get(key, (0, 0))
-  if now - stamp > 30:
-    size = unique_bytes(paths(key))
+  stamp, size = _SIZES.get(key, (None, 0))
+  if stamp is None or now - stamp > 30:
+    try:
+      size = unique_bytes(paths(key))
+    except OSError:
+      # Inventory is supplementary; retry a failed scan on the next request.
+      return None
     _SIZES[key] = (now, size)
   return size
 
@@ -108,21 +117,47 @@ def cached_bytes(key):
 def status():
   prefs, protected = C.preferences(), protected_ids()
   host = C.read_json(C.storage() / 'jetson-library.json')
-  host_fresh = host.get('boot') == C.boot_id() and 0 <= time.monotonic() - host.get('updated', 0) < 30
+  updated = host.get('updated')
+  host_models = host.get('models')
+  host_fresh = (
+    host.get('boot') == C.boot_id()
+    and isinstance(updated, (int, float)) and not isinstance(updated, bool)
+    and 0 <= time.monotonic() - updated < 30
+    and isinstance(host_models, dict)
+  )
   queue = C.read_json(C.storage() / 'jetson-delete.json').get('models', [])
+  if not isinstance(queue, list):
+    queue = []
   rows = []
   for key, entry in C.available().items():
     sha = C.model_spec(key)['sha256']
     rows.append({'id': key, 'name': entry['name'], 'noo': C.noo(key),
                  'protected': key in protected, 'egpu_bytes': cached_bytes(key),
-                 'download_bytes': entry['egpu']['size'], 'jetson_sha256': sha,
-                 'jetson_bytes': host.get('models', {}).get(sha) if host_fresh else None,
+                 'download_bytes': entry['egpu']['size'] if 'egpu' in entry else C.model_spec(key)['nbytes'], 'jetson_sha256': sha,
+                 'jetson_bytes': host_models.get(sha) if host_fresh else None,
                  'delete_pending': key in queue})
   internal, pending = C.internal_id(), C.internal_id(pending=True)
   boot = C.read_json(C.storage() / 'boot-selection.json')
-  return {'models': rows, 'effective': C.effective_id(), 'selected': prefs['selected'],
+  result = {'models': rows, 'effective': C.effective_id(), 'selected': prefs['selected'],
           'reboot_required': C.effective_id() != prefs['selected'], 'internal': C.INTERNAL[internal],
           'internal_models': C.INTERNAL, 'internal_noo': ['k-model'], 'internal_effective': internal, 'internal_selected': pending,
           'internal_failed': boot.get('boot') == C.boot_id() and boot.get('internal_failed') is True,
           'effective_name': C.catalog()[C.effective_id()]['name'], 'effective_noo': C.noo(C.effective_id()),
           'jetson_inventory_fresh': host_fresh}
+  try:
+    from openpilot.selfdrive.modeld.pv5_internal_model import status as internal_status
+    internal = internal_status()
+  except (ImportError, OSError, ValueError, TypeError):
+    result['internal_error'] = 'internal_status_unavailable'
+    internal = None
+  if internal is not None:
+    result['internal_model'] = internal
+    choices = {m['id']: m['name'] for m in internal['models']}
+    result['internal_models'] = {**C.INTERNAL, **choices}
+    if result['internal_selected'] == 'cd210':
+      result['internal_selected'] = internal['selected']
+    if result['internal_effective'] == 'cd210':
+      result['internal_effective'] = internal['effective']
+      result['internal'] = choices.get(internal['effective'], 'CD210')
+      result['internal_failed'] |= internal['state'] == 'fallback'
+  return result

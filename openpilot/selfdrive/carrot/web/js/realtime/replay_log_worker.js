@@ -1,6 +1,6 @@
 "use strict";
 
-self.importScripts("/js/vendor/fzstd.js?v=0.1.1", "/js/realtime/raw_capnp.js?v=2607-07");
+self.importScripts("/js/vendor/fzstd.js?v=0.1.1", "/js/realtime/raw_capnp.js?v=2612-01");
 
 const rawCapnp = self.CarrotRawCapnp;
 const replayHudServices = new Set(rawCapnp?.HUD_SERVICES || []);
@@ -11,6 +11,8 @@ const compactServices = new Set([
   // AR anchor inputs use the same decoded display subset as live compact state.
   "liveTracks", "cameraOdometry", "livePose", "carrotNavi",
 ]);
+const replayLogServices = new Set([...compactServices, "carParams", "driverMonitoringState", "qRoadEncodeIdx"]);
+const replayLogServicesWithLdw = new Set([...replayLogServices, "can"]);
 // These services are already emitted at the display/camera cadence. Keep each
 // recorded sample instead of forcing it through epoch-aligned 50 ms buckets:
 // logger jitter around a bucket edge otherwise merges one frame and leaves the
@@ -43,6 +45,7 @@ const serviceIntervalsNs = {
 };
 const BATCH_WINDOW_MS = 12;
 const MAX_DURATION_MS = 3 * 60 * 1000;
+const PV5_LDW_MAX_AGE_MS = 150;
 const EVENT_INDEX_VERSION = 2;
 const NAV_APPROACH_THRESHOLDS_M = Object.freeze([300, 200, 100, 50, 20]);
 const NAVI_PREROLL_MAX_AGE_NS = 1_500_000_000;
@@ -587,6 +590,25 @@ function appendBytes(left, right) {
   return joined;
 }
 
+function buildPv5LdwIntervals(samples, cameraStartNs, videoEndMs) {
+  const intervals = [];
+  for (const [clockNs, mask] of samples) {
+    const timeMs = (clockNs - cameraStartNs) / 1_000_000;
+    if (timeMs < -PV5_LDW_MAX_AGE_MS) continue;
+    if (timeMs > videoEndMs) break;
+    const previous = intervals.at(-1);
+    const startMs = Math.max(0, timeMs);
+    const expiryMs = timeMs + PV5_LDW_MAX_AGE_MS;
+    if (previous && previous[2] === mask && startMs <= previous[1]) {
+      previous[1] = expiryMs;
+    } else {
+      if (previous && startMs < previous[1]) previous[1] = startMs;
+      if (mask && expiryMs > startMs) intervals.push([startMs, expiryMs, mask]);
+    }
+  }
+  return intervals.filter(([startMs, endMs]) => endMs > startMs);
+}
+
 class ReplayLogBuilder {
   constructor(expectedSegment) {
     this.expectedSegment = Number(expectedSegment) || 0;
@@ -600,6 +622,10 @@ class ReplayLogBuilder {
     this.partialReason = "";
     this.truncatedTailBytes = 0;
     this.eventIndexer = new ReplayEventIndexer();
+    this.pv5Identity = null;
+    this.pv5LdwSamples = [];
+    this.pv5LdwClockReversed = false;
+    this.pv5LdwCounter = null;
   }
 
   markPartial(reason, tailBytes = 0) {
@@ -631,12 +657,39 @@ class ReplayLogBuilder {
     try {
       // Raw radar tracks are intentionally deferred to the sensor worker so
       // the first replay load does not decode and clone thousands of points.
-      event = rawCapnp.decodeReplayEvent(message, "", "liveTracks");
+      const services = this.pv5Identity === false || this.pv5LdwClockReversed ? replayLogServices : replayLogServicesWithLdw;
+      event = rawCapnp.decodeReplayEvent(message, "", "liveTracks", services);
     } catch {
       this.decodeErrorCount += 1;
       return;
     }
     if (!event?.service || !Number.isFinite(event.logMonoTime) || event.logMonoTime <= 0) return;
+    if (event.service === "carParams") {
+      // CarParams is periodic; a valid identity elsewhere in the same segment
+      // also covers earlier samples, provided every identity agrees.
+      const cp = event.decoded;
+      this.pv5Identity = this.pv5Identity !== false && event.valid && cp?.brand === "hyundai"
+        && cp?.carFingerprint === "KIA_PV5" && cp?.notCar === false;
+      if (!this.pv5Identity) this.pv5LdwSamples = [];
+      return;
+    }
+    if (event.service === "can") {
+      const previous = this.pv5LdwSamples.at(-1);
+      if (previous && previous[0] > event.logMonoTime) {
+        this.pv5LdwSamples = [];
+        this.pv5LdwClockReversed = true;
+      } else {
+        const { counter, mask } = event.decoded;
+        // Replayed duplicates must not keep a warning fresh indefinitely.
+        if (counter !== null) {
+          if (counter === this.pv5LdwCounter) return;
+          this.pv5LdwCounter = counter;
+        }
+        if (previous && previous[0] === event.logMonoTime) previous[1] = mask;
+        else this.pv5LdwSamples.push([event.logMonoTime, mask]);
+      }
+      return;
+    }
     if (event.service === "qRoadEncodeIdx") {
       const value = event.decoded || {};
       this.cameraIndexes.push({
@@ -764,6 +817,9 @@ class ReplayLogBuilder {
         sampleCount: events.length,
         recordCount: records.length,
         cameraFrameCount: indexes.length,
+        pv5LdwIntervals: this.pv5Identity === true && timestampBase > 0 && timestampBase <= baseMonoTime
+          ? buildPv5LdwIntervals(this.pv5LdwSamples, timestampBase, cameraDurationMs)
+          : [],
         syncMode: frameVideoTime.size ? "camera-frame" : "log-time",
         services: serviceCounts,
         rawEventCount: this.rawEventCount,

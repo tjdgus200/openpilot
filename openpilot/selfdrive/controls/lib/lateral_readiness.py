@@ -1,6 +1,8 @@
 import math
 from dataclasses import dataclass
 
+from openpilot.common.pv5_parked_dashcam import FRESH_NS, fresh
+
 
 LATERAL_SERVICES = ('modelV2', 'liveParameters', 'livePose', 'selfdriveState', 'onroadEvents')
 
@@ -15,6 +17,43 @@ class LateralStartupGate:
     if not self.ready:
       self.ready = service_ready(sm, boundary_service) and lateral_inputs_ready(sm, CS)
     return self.ready
+
+
+class Pv5SteeringResumeGate:
+  """Require a continuous 250 ms of new, valid estimates before a new lateral activation."""
+  def __init__(self):
+    self.epoch = 0
+    self.valid_since = 0
+    self.last_stamp = 0
+    self.active = False
+    self.waiting = False
+
+  def allow(self, sm, requested, driving_gear, now):
+    state = sm['selfdriveState']
+    epoch = state.pv5ParkedResumeMonoTime
+    qualified = True
+    if epoch or self.epoch:
+      state_stamp = sm.logMonoTime['selfdriveState']
+      state_ok = epoch <= state_stamp and fresh(sm.valid['selfdriveState'], state_stamp, now)
+      if state_ok and epoch > self.epoch:
+        self.epoch = epoch
+        self.valid_since = self.last_stamp = 0
+      stamp = sm.logMonoTime['liveParameters']
+      lp = sm['liveParameters']
+      if (not state_ok or state.parkedDashcamRequested or stamp <= self.epoch or
+          not fresh(sm.valid['liveParameters'], stamp, now) or not live_parameters_ready(sm) or
+          not (lp.angleOffsetValid and lp.angleOffsetAverageValid and lp.steerRatioValid and
+               lp.stiffnessFactorValid and math.isfinite(lp.angleOffsetAverageDeg))):
+        self.valid_since = 0
+      elif not self.valid_since or not 0 <= stamp - self.last_stamp < FRESH_NS:
+        self.valid_since = stamp
+      self.last_stamp = stamp
+      qualified = self.valid_since > 0 and stamp - self.valid_since >= FRESH_NS
+    # Existing fault/takeover policy owns a maneuver already in progress. An
+    # interruption drops active immediately and requires qualification on re-entry.
+    self.active = requested and (self.active or qualified)
+    self.waiting = driving_gear and not state.parkedDashcamRequested and not self.active and not qualified
+    return self.active
 
 
 def service_ready(sm, service):

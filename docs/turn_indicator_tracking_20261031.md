@@ -1,5 +1,10 @@
 # Turn indicator tracking and cancellation review — 2026-10-31
 
+> Upstream investigation/implementation history imported from ajouatom/openpilot.
+> References to its owner approvals, private captures, installations and test results
+> are upstream reports, not PV5 owner authorization or tests performed by this sync.
+> PV5 package selection and preservation follow [the PV5 sync record](pv5_wip_sync_20261101.md).
+
 The owner requests reliable audioTurn-to-completion indication, automatic cancellation
 when driving straight past a planned turn, and review of manual model-path departure
 and front-radar admission. This change affects the comma indicator source only.

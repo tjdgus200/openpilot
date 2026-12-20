@@ -28,6 +28,8 @@
 
 ExitHandler do_exit;
 static std::atomic<bool> pandad_is_onroad = false;
+static bool park_view_ir_override_active = false;
+static int park_view_ir_stock_percent = 0;
 
 bool check_all_connected(const std::vector<Panda *> &pandas) {
   for (Panda *panda : pandas) {
@@ -469,9 +471,14 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control) 
   static uint64_t last_driver_camera_t = 0;
   static uint16_t prev_fan_speed = 999;
   static int ir_pwr = 0;
+  static int parked_driver_ir_pwr = 0;
   static int prev_ir_pwr = 999;
   static uint32_t prev_frame_id = UINT32_MAX;
   static bool driver_view = false;
+  static bool prev_park_driver_view = false;
+  static bool park_ir_frame_after_lease = false;
+  static uint64_t park_ir_lease_start_boot_ns = 0;
+  static uint64_t prev_now_boot_ns = 0;
 
   // TODO: can we merge these?
   static FirstOrderFilter integ_lines_filter(0, 30.0, 0.05);
@@ -479,6 +486,41 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control) 
 
   {
     sm.update(0);
+    const uint64_t now_boot_ns = nanos_since_boot();
+    const uint64_t now_monotonic_ns = nanos_monotonic();
+    if (now_boot_ns < prev_now_boot_ns) {
+      // A clock discontinuity invalidates the parked-view frame handoff.
+      park_ir_lease_start_boot_ns = now_boot_ns;
+      park_ir_frame_after_lease = false;
+    }
+    prev_now_boot_ns = now_boot_ns;
+
+    bool park_driver_view_requested = false;
+    if (sm.valid("deviceState") && sm.alive("deviceState")) {
+      const auto device_event = sm["deviceState"];
+      const uint64_t device_time_ns = device_event.getLogMonoTime();
+      if (device_event.getValid() && device_time_ns > 0 && now_monotonic_ns >= device_time_ns &&
+          now_monotonic_ns - device_time_ns < 1500000000ULL) {
+        const auto device = device_event.getDeviceState();
+        const auto device_type = device.getDeviceType();
+        const bool supported_panda_ir = device_type == cereal::InitData::DeviceType::TICI ||
+                                         device_type == cereal::InitData::DeviceType::TIZI;
+        const bool park_context = device.getStarted() || device.getPv5ParkOffroad();
+        const bool below_red_thermal = static_cast<int>(device.getThermalStatus()) < 2;
+        park_driver_view_requested = supported_panda_ir && park_context && !device.getPv5ParkWakePending() &&
+                                     below_red_thermal && device.getPv5ParkDriverView();
+      }
+    }
+
+    if (park_driver_view_requested && !prev_park_driver_view) {
+      park_ir_lease_start_boot_ns = now_boot_ns;
+      park_ir_frame_after_lease = false;
+    } else if (!park_driver_view_requested) {
+      park_ir_lease_start_boot_ns = 0;
+      park_ir_frame_after_lease = false;
+    }
+    prev_park_driver_view = park_driver_view_requested;
+
     if (sm.updated("deviceState") && !no_fan_control) {
       // Fan speed
       uint16_t fan_speed = sm["deviceState"].getDeviceState().getFanSpeedPercentDesired();
@@ -500,7 +542,12 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control) 
       }
       prev_frame_id = event.getDriverCameraState().getFrameId();
 
-      cur_integ_lines = (driver_view ? integ_lines_filter_driver_view : integ_lines_filter).update(cur_integ_lines);
+      // Keep the stock filter selected above unchanged; warming the faster
+      // preview filter alongside it lets an admitted parked view respond
+      // without changing the ordinary DM output.
+      const int normal_integ_lines = integ_lines_filter.update(cur_integ_lines);
+      const int driver_integ_lines = integ_lines_filter_driver_view.update(cur_integ_lines);
+      cur_integ_lines = driver_view ? driver_integ_lines : normal_integ_lines;
       last_driver_camera_t = event.getLogMonoTime();
 
       if (cur_integ_lines <= CUTOFF_IL) {
@@ -510,18 +557,41 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control) 
       } else {
         ir_pwr = 100 * (cur_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL);
       }
+
+      if (driver_integ_lines <= CUTOFF_IL) {
+        parked_driver_ir_pwr = 0;
+      } else if (driver_integ_lines > SATURATE_IL) {
+        parked_driver_ir_pwr = 100;
+      } else {
+        parked_driver_ir_pwr = 100 * (driver_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL);
+      }
+
+      const uint64_t camera_time_ns = event.getLogMonoTime();
+      if (park_driver_view_requested && event.getValid() && camera_time_ns > park_ir_lease_start_boot_ns &&
+          camera_time_ns <= now_boot_ns) {
+        park_ir_frame_after_lease = true;
+      }
     }
 
     // Disable IR on input timeout
-    if (nanos_since_boot() - last_driver_camera_t > 1e9) {
+    if (now_boot_ns < last_driver_camera_t || now_boot_ns - last_driver_camera_t > 1e9) {
       ir_pwr = 0;
+      parked_driver_ir_pwr = 0;
     }
 
-    if (ir_pwr != prev_ir_pwr || sm.frame % 100 == 0) {
-      int16_t ir_panda = util::map_val(ir_pwr, 0, 100, 0, MAX_IR_PANDA_VAL); 
+    const uint64_t camera_time_ns = sm["driverCameraState"].getLogMonoTime();
+    const bool driver_camera_fresh = sm.valid("driverCameraState") && sm.alive("driverCameraState") &&
+                                     camera_time_ns > 0 && now_boot_ns >= camera_time_ns &&
+                                     now_boot_ns - camera_time_ns <= 1000000000ULL;
+    const bool parked_driver_ir = park_driver_view_requested && park_ir_frame_after_lease && driver_camera_fresh;
+    const int ir_output_percent = parked_driver_ir ? std::max({ir_pwr, parked_driver_ir_pwr, 2}) : ir_pwr;
+    park_view_ir_stock_percent = ir_pwr;
+    park_view_ir_override_active = parked_driver_ir && ir_output_percent != ir_pwr;
+    if (ir_output_percent != prev_ir_pwr || sm.frame % 100 == 0) {
+      int16_t ir_panda = util::map_val(ir_output_percent, 0, 100, 0, MAX_IR_PANDA_VAL);
       panda->set_ir_pwr(ir_panda);
-      Hardware::set_ir_power(ir_pwr); 
-      prev_ir_pwr = ir_pwr;
+      Hardware::set_ir_power(ir_output_percent);
+      prev_ir_pwr = ir_output_percent;
     }
   }
 }
@@ -612,6 +682,14 @@ void pandad_run(std::vector<Panda *> &pandas) {
 
     rk.keepTime();
   }
+
+  // Remove only the scoped parked-view delta. The stock DM output may
+  // legitimately remain illuminated after this process exits.
+  if (park_view_ir_override_active && !pandas.empty() && pandas[0]->connected()) {
+    const int16_t stock_ir_panda = util::map_val(park_view_ir_stock_percent, 0, 100, 0, MAX_IR_PANDA_VAL);
+    pandas[0]->set_ir_pwr(stock_ir_panda);
+  }
+  park_view_ir_override_active = false;
 
   // Close relay on exit to prevent a fault
   if (is_onroad && !engaged) {

@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import math
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from statistics import median
-
-from cluster_vehicle_models import ego_model_name
 
 from cluster_config import (
     AMBER,
@@ -115,6 +113,17 @@ CORNER_RADAR_INPUT_POINT_LIMIT = 64
 CORNER_RADAR_DISPLAY_POINT_LIMIT = 34
 RADAR_VEHICLE_DISPLAY_LIMIT = 10
 RADAR_MARKER_DISPLAY_LIMIT = 24
+HUD_RADAR_OVERLAP_LONGITUDINAL_M = 1.25
+HUD_RADAR_OVERLAP_LATERAL_M = 0.55
+HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M = 0.4
+HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M = 0.25
+HUD_RADAR_OVERLAP_SPEED_MPS = 1.0
+# Release-only margins for an existing match with comparable motion.
+HUD_RADAR_OVERLAP_RELEASE_LONGITUDINAL_M = 1.45
+HUD_RADAR_OVERLAP_RELEASE_LATERAL_M = 0.75
+HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS = 1.2
+HUD_RADAR_OVERLAP_RELEASE_S = 0.25
+HUD_RADAR_ASSOCIATION_GAP_S = 0.30
 DRIVE_CAMERA_FORWARD_SHIFT_M = 5.0
 DRIVE_CAMERA_EGO_BOTTOM_POSITION_M = (0.0, -6.0, 5.00)
 DRIVE_CAMERA_EGO_BOTTOM_TARGET_M = (0.0, 14.0, -1.00)
@@ -154,6 +163,18 @@ LANE_MARKING_SHADOW_HEIGHT_M = 0.026
 LANE_MARKING_HEIGHT_M = 0.044
 LANE_MARKING_BORDER_EXTRA_WIDTH_PX = 3
 LANE_MARKING_BORDER_COLOR = LIGHT_CLUSTER_THEME.lane_marking_border
+DRIVING_ASPHALT_COLOR = (30, 36, 43, 255)
+DRIVING_LANE_COLOR = (232, 236, 239, 255)
+DRIVING_UNKNOWN_LANE_COLOR = (127, 136, 145, 255)
+DRIVING_LEAD_BRAKE_COLOR = (226, 164, 69, 76)
+DRIVING_BSD_COLOR = (222, 66, 76, 103)
+DRIVING_BSD_VEHICLE_COLOR = (240, 48, 59)
+DRIVING_ROAD_WARNING_HEIGHT_M = 0.018
+DRIVING_LEAD_CORRIDOR_HALF_WIDTH_M = VEHICLE_WIDTH_M * 0.48
+DRIVING_WARNING_EDGE_INSET_M = 0.12
+DRIVING_LANE_MIN_PROBABILITY = 0.4
+DRIVING_NEAR_MODEL_POINT_MAX_M = 1.5
+DRIVING_BSD_BODY_CLEARANCE_M = 0.25
 ROAD_EDGE_SHADOW_HEIGHT_M = 0.032
 ROAD_EDGE_BODY_HEIGHT_M = 0.058
 ROAD_EDGE_HEIGHT_M = 0.074
@@ -242,8 +263,13 @@ class VehicleBox:
     cut_in: bool = False
     primary: bool = False
     annotate: bool = False
-    model_key: int = -1  # Radar track id (stable surrounding model choice)
-    model_name: str = "cybertruck"
+    front_track_id: int | None = None
+    radar_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
+    lateral_m: float | None = None
+    lateral_speed_mps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +287,12 @@ class RadarPointMarker:
     probability: float | None = None
     valid: int | None = None
     in_my_lane: int | None = None
+    front_track_id: int | None = None
+    radar_track_id: int | None = None
+    followed: bool = False
+    cut_in_stage: str = ""
+    traffic_caution: str = ""
+    source: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +360,13 @@ _MERGED_MESH_STRIP_CACHE: OrderedDict[
 
 
 @dataclass(frozen=True, slots=True)
+class BsdVehicleCue:
+    strip: MeshStrip
+    vehicle: VehicleBox
+    measured_index: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterScene:
     camera: CameraSpec
     scene_shift_x_m: float
@@ -338,6 +377,7 @@ class ClusterScene:
     planned_path: tuple[MeshStrip, ...]
     radar_points: tuple[RadarPointMarker, ...]
     vehicles: tuple[VehicleBox, ...]
+    bsd_vehicle_cues: tuple[BsdVehicleCue, ...] = ()
 
 
 def vec3_with_x_offset(vec: Vec3, x_offset_m: float) -> Vec3:
@@ -506,6 +546,7 @@ def strip_between_model_lines(
     height_m: float,
     longitudinal_scale: float = 1.0,
     extend_before_model: bool = False,
+    require_ordered_edges: bool = False,
 ) -> MeshStrip | None:
     if len(left_points) < 2 or len(right_points) < 2:
         return None
@@ -526,8 +567,17 @@ def strip_between_model_lines(
 
     left: list[Vec3] = []
     right: list[Vec3] = []
-    for forward_m in sample_range(scene_start_m, scene_end_m, steps):
-        relative_forward_m = render_relative_forward_m_from_scene(forward_m, scale)
+    if require_ordered_edges:
+        # The outlines are piecewise linear. Their source knots capture narrow
+        # crossings and preserve the measured edge shape without oversampling.
+        edge_samples = (render_scene_forward_m_for_scale(point.forward_m, scale) for point in (*left_points, *right_points))
+        forward_samples = tuple(sorted({
+            scene_start_m, scene_end_m, *(m for m in edge_samples if scene_start_m < m < scene_end_m),
+        }))
+    else:
+        forward_samples = sample_range(scene_start_m, scene_end_m, steps)
+    for forward_m in forward_samples:
+        relative_forward_m = min(relative_end_m, render_relative_forward_m_from_scene(forward_m, scale))
         left_lateral = (
             left_points[0].lateral_m + left_lateral_shift_m
             if extend_before_model and relative_forward_m < left_points[0].forward_m
@@ -540,6 +590,8 @@ def strip_between_model_lines(
         )
         if left_lateral is None or right_lateral is None:
             continue
+        if require_ordered_edges and not (math.isfinite(left_lateral) and math.isfinite(right_lateral) and left_lateral < right_lateral):
+            return None
         if left_lateral <= right_lateral:
             left.append(Vec3(left_lateral, forward_m, height_m))
             right.append(Vec3(right_lateral, forward_m, height_m))
@@ -801,11 +853,11 @@ def lane_marking_segments_for_marking(
                     centerline,
                     start_m,
                 )
-            if marking.style == "solid":
+            if marking.style in ("solid", "unknown"):
                 return (centerline,)
             return dashed_centerline_segments(centerline)
 
-    if marking.style == "solid":
+    if marking.style in ("solid", "unknown"):
         return (lane_centerline(marking.offset, steering, lane_width_m, start_m, end_m, STATIC_LINE_STEPS, 0.0),)
 
     segments: list[tuple[Vec3, ...]] = []
@@ -903,7 +955,7 @@ def lane_marking_strip_groups_from_centerline(
     heights = tuple(height_m for _, _, height_m in specs)
     left_groups: list[list[Vec3]] = [[] for _ in specs]
     right_groups: list[list[Vec3]] = [[] for _ in specs]
-    if style == "solid":
+    if style in ("solid", "unknown"):
         append_lane_marking_segment_strip_groups(centerline, half_widths, heights, left_groups, right_groups)
         return finish_lane_marking_strip_groups(left_groups, right_groups, specs)
 
@@ -1298,7 +1350,7 @@ def cached_lane_offset_strip_groups(
         return cached
 
     placeholder_specs = model_line_placeholder_specs(geometry_specs)
-    if style == "solid":
+    if style in ("solid", "unknown"):
         centerline = lane_centerline(
             cache_offset,
             cache_steering,
@@ -1569,8 +1621,6 @@ def planned_path_strips(
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
     profile_add: ProfileAdd | None = None,
 ) -> tuple[MeshStrip, ...]:
-    if clean_ui_enabled():
-        return clean_planned_path_strips(state, lane_width_m, blockers, theme)  # EV6 HUD patch v8
     profile_stage = profile_scene_start(profile_add)
     points = model_path_centerline(state, lane_width_m, blockers)
     model_driven = bool(points)
@@ -1735,7 +1785,7 @@ def path_metric_color(accel_mps2: float) -> Color:
     return 70, 152, 255, 145
 
 
-def radar_points_for_display(state: ClusterUiState) -> tuple[RadarPoint, ...]:
+def radar_points_for_display(state: ClusterUiState, *, exact_ids: bool = False) -> tuple[RadarPoint, ...]:
     points = state.radar_points
     if any(radar_position_is_zero(point.longitudinal_m, point.lateral_m) for point in points):
         points = tuple(
@@ -1743,7 +1793,7 @@ def radar_points_for_display(state: ClusterUiState) -> tuple[RadarPoint, ...]:
             for point in points
             if not radar_position_is_zero(point.longitudinal_m, point.lateral_m)
         )
-    if state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
+    if exact_ids or state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
         return points
     return merged_radar_points(points, state)
 
@@ -1778,13 +1828,15 @@ def corner_radar_points_for_cluster_display(
     points: tuple[RadarPoint, ...],
     state: ClusterUiState,
     lane_width_m: float,
+    *,
+    exact_ids: bool = False,
 ) -> tuple[RadarPoint, ...]:
     del lane_width_m
     if not points:
         return ()
     bounded = tuple(sorted(points, key=lambda point: radar_point_display_priority(point, state)))
     bounded = bounded[:CORNER_RADAR_INPUT_POINT_LIMIT]
-    if state.radar_display_mode != CLUSTER_RADAR_DISPLAY_DETAIL:
+    if not exact_ids and state.radar_display_mode != CLUSTER_RADAR_DISPLAY_DETAIL:
         bounded = merged_radar_points(bounded, state)
     return tuple(sorted(bounded, key=lambda point: radar_point_display_priority(point, state)))[
         :CORNER_RADAR_DISPLAY_POINT_LIMIT
@@ -1798,7 +1850,9 @@ def radar_point_display_priority(point: RadarPoint, state: ClusterUiState) -> tu
     in_my_lane = point.in_my_lane is not None and point.in_my_lane > 0
     valid = point.valid is None or point.valid > 0
     return (
+        0 if state.is_real_pv5 and (point.followed or point.cut_in_stage or point.traffic_caution) else 1,
         0 if detected_match else 1,
+        0 if state.is_real_pv5 and point.front_track_id is not None else 1,
         0 if hazardous_motion else 1,
         0 if point.promotion_held else 1,
         0 if in_my_lane else 1,
@@ -1866,6 +1920,19 @@ def detected_vehicle_is_rear_car_state_summary(vehicle: DetectedVehicle) -> bool
 
 def detected_vehicle_is_corner_summary(vehicle: DetectedVehicle) -> bool:
     return vehicle.label in CORNER_RADAR_LABELS and vehicle_source_is_adas(vehicle.source)
+
+
+def pv5_front_corner_summary_marker(vehicle: DetectedVehicle) -> RadarPoint | None:
+    if (
+        vehicle.label not in ("LF", "RF") or not detected_vehicle_is_corner_summary(vehicle)
+        or vehicle.followed or vehicle.cut_in or vehicle.cut_in_stage or vehicle.traffic_caution or vehicle.primary
+    ):
+        return None
+    return RadarPoint(
+        vehicle.label, vehicle.longitudinal_m, vehicle.lateral_m, "cornerRadar",
+        relative_speed_mps=vehicle.relative_speed_mps, absolute_speed_kph=vehicle.absolute_speed_kph,
+        lateral_speed_mps=vehicle.lateral_speed_mps, probability=vehicle.probability,
+    )
 
 
 def detected_vehicle_is_zero_radar_sample(vehicle: DetectedVehicle) -> bool:
@@ -1994,15 +2061,22 @@ def radar_point_markers(
     max_forward_m: float = ROAD_FAR_M + 30.0,
     x_offset_m: float = 0.0,
     lateral_speed_offset_mps: float = 0.0,
+    points: tuple[RadarPoint, ...] | None = None,
+    exact_ids: bool = False,
 ) -> tuple[RadarPointMarker, ...]:
     markers: list[RadarPointMarker] = []
-    for point in sorted(state.radar_points, key=lambda item: radar_point_display_priority(item, state)):
-        if radar_point_hidden_by_vehicle_box(point, vehicle_points, state):
+    for point in sorted(
+        state.radar_points if points is None else points,
+        key=lambda item: radar_point_display_priority(item, state),
+    ):
+        if radar_point_hidden_by_vehicle_box(point, vehicle_points, state, exact_ids=exact_ids):
             continue
         forward_m = render_scene_forward_m(point.longitudinal_m, state)
         if forward_m < min_forward_m or forward_m > max_forward_m:
             continue
-        color = radar_point_color(point)
+        is_tentative_corner = (state.is_real_pv5 and radar_point_is_raw_corner(point) and not point.promotion_held
+                               and not (point.followed or point.cut_in_stage or point.traffic_caution))
+        color = (116, 126, 136, 180) if is_tentative_corner else radar_point_color(point)
         absolute_speed_kph = radar_point_absolute_speed_kph(point, state)
         markers.append(
             RadarPointMarker(
@@ -2012,6 +2086,12 @@ def radar_point_markers(
                     0.20,
                 ),
                 radius_m=radar_point_radius(point),
+                front_track_id=point.front_track_id,
+                radar_track_id=point.radar_track_id,
+                followed=point.followed,
+                cut_in_stage=point.cut_in_stage,
+                traffic_caution=point.traffic_caution,
+                source=point.source,
                 color=color,
                 label=point.label,
                 longitudinal_m=point.longitudinal_m,
@@ -2034,13 +2114,17 @@ def radar_point_hidden_by_vehicle_box(
     point: RadarPoint,
     vehicle_points: tuple[RadarPoint, ...],
     state: ClusterUiState,
+    *,
+    exact_ids: bool = False,
 ) -> bool:
+    if state.is_real_pv5:
+        return any(pv5_radar_points_share_identity(point, vehicle_point) for vehicle_point in vehicle_points)
     if state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
         return any(point.label == vehicle_point.label for vehicle_point in vehicle_points)
-    return any(radar_points_same_vehicle(point, vehicle_point) for vehicle_point in vehicle_points)
+    return any(same_radar_vehicle(point, vehicle_point, exact_ids=exact_ids) for vehicle_point in vehicle_points)
 
 
-def radar_vehicle_points(state: ClusterUiState, lane_width_m: float) -> tuple[RadarPoint, ...]:
+def radar_vehicle_points(state: ClusterUiState, lane_width_m: float, *, exact_ids: bool = False) -> tuple[RadarPoint, ...]:
     selected: list[RadarPoint] = []
     candidates = sorted(
         (
@@ -2051,7 +2135,8 @@ def radar_vehicle_points(state: ClusterUiState, lane_width_m: float) -> tuple[Ra
         key=lambda point: radar_point_display_priority(point, state),
     )
     for point in candidates:
-        if any(radar_points_same_vehicle(point, existing) for existing in selected):
+        if any(pv5_radar_points_share_identity(point, existing) if state.is_real_pv5
+               else same_radar_vehicle(point, existing, exact_ids=exact_ids) for existing in selected):
             continue
         selected.append(point)
         if len(selected) >= RADAR_VEHICLE_DISPLAY_LIMIT:
@@ -2298,10 +2383,24 @@ def ttc_from_relative_speed(longitudinal_m: float, relative_speed_mps: float | N
     return min(99.9, longitudinal_m / max(0.15, -relative_speed_mps))
 
 
+def same_radar_vehicle(left: RadarPoint, right: RadarPoint, *, exact_ids: bool) -> bool:
+    left_id, right_id = hud_track_id(left), hud_track_id(right)
+    if exact_ids and left_id is not None and right_id is not None:
+        return left_id == right_id
+    return radar_points_same_vehicle(left, right)
+
+
 def radar_points_same_vehicle(left: RadarPoint, right: RadarPoint) -> bool:
     return (
         abs(left.longitudinal_m - right.longitudinal_m) <= RADAR_VEHICLE_DEDUP_LONGITUDINAL_M
         and abs(left.lateral_m - right.lateral_m) <= RADAR_VEHICLE_DEDUP_LATERAL_M
+    )
+
+
+def pv5_radar_points_share_identity(left: RadarPoint, right: RadarPoint) -> bool:
+    left_id, right_id = hud_track_id(left), hud_track_id(right)
+    return left.source == right.source and (
+        left_id == right_id if left_id is not None and right_id is not None else left.label == right.label
     )
 
 
@@ -2343,7 +2442,14 @@ def radar_vehicle_box(
         confidence=confidence,
         label=point.label,
         source=point.source,
+        front_track_id=point.front_track_id,
+        radar_track_id=point.radar_track_id,
+        followed=point.followed,
+        cut_in_stage=point.cut_in_stage,
+        traffic_caution=point.traffic_caution,
         longitudinal_m=point.longitudinal_m,
+        lateral_m=point.lateral_m,
+        lateral_speed_mps=point.lateral_speed_mps,
         relative_speed_mps=point.relative_speed_mps,
         absolute_speed_kph=radar_point_absolute_speed_kph(point, state),
         acceleration_mps2=point.relative_accel_mps2,
@@ -2356,6 +2462,19 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
         return False
     if abs(point.lateral_m) > lane_width_m * RADAR_VEHICLE_MAX_LATERAL_LANES:
         return False
+    if state.is_real_pv5 and point.lane_relation is not None:
+        # held_vehicle keeps only the shape of a continuously measured track.
+        # It conveys neither a lane assignment nor a control or warning role.
+        return point.lane_relation in ("ego", "left_adjacent", "right_adjacent", "held_vehicle", "moving_vehicle")
+    pv5_corner = state.is_real_pv5 and radar_point_is_raw_corner(point)
+    if pv5_corner and (point.followed or point.cut_in_stage or point.traffic_caution):
+        return True
+    if pv5_corner and not point.promotion_held:
+        return False
+    if state.is_real_pv5 and point.source == "liveTracks" and point.valid == 0 and not (
+        point.followed or point.cut_in_stage or point.traffic_caution
+    ):
+        return False
     outside_road_edge_m = radar_point_road_edge_outside_distance_m(point, state, lane_width_m)
     if (
         point.longitudinal_m <= RADAR_NEAR_ROAD_EDGE_VEHICLE_BLOCK_DISTANCE_M
@@ -2363,7 +2482,7 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
         and outside_road_edge_m > RADAR_ROAD_EDGE_OUTSIDE_MARGIN_M
     ):
         return False
-    if radar_point_is_confirmed_vehicle_source(point):
+    if not pv5_corner and radar_point_is_confirmed_vehicle_source(point):
         return True
     meaningful_motion = radar_point_has_meaningful_motion(point, state)
     if radar_point_is_outside_outer_lane(point, state, lane_width_m) and not meaningful_motion:
@@ -2421,6 +2540,54 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
     if radar_point_is_moving_raw_vehicle(point, state, lane_width_m):
         return True
     return False
+
+
+def apply_traffic_projection(state: ClusterUiState, projection) -> ClusterUiState:
+    """Apply fresh PV5 front-track lane relations to the existing radar layer.
+
+    Raw front points are replaced as one display layer on every update. This
+    intentionally clears them when projection is invalid/expired, while
+    preserving native corner radar and semantic detections (L1/L2/cutin/BSD).
+    Existing RadarPoint records supply kinematics and source identity.
+    """
+    if not state.is_real_pv5:
+        return state
+
+    projected = {}
+    if getattr(projection, "status", None) == "projected":
+        for track in getattr(projection, "tracks", ()):
+            track_id = getattr(track, "track_id", None)
+            relation = getattr(track, "lane_relation", "unknown")
+            forward = getattr(track, "forward_m", None)
+            lateral = getattr(track, "lateral_m", None)
+            if (type(track_id) is int and track_id >= 0 and relation in
+                    ("ego", "left_adjacent", "right_adjacent", "held_vehicle", "moving_vehicle", "unknown", "outside_road")
+                    and isinstance(forward, (int, float)) and math.isfinite(forward)
+                    and isinstance(lateral, (int, float)) and math.isfinite(lateral)):
+                projected[track_id] = (float(forward), float(lateral), relation, getattr(track, "status", None))
+
+    updated_points = []
+    for point in state.radar_points:
+        if point.unmeasured_front_radar:
+            continue
+        # front_track_id is assigned only to measured frontRadar sources by
+        # the native liveTracks decoder; corner and reconstructed legacy data
+        # keep their existing path.
+        if point.source == "liveTracks" and point.front_track_id is not None:
+            item = projected.get(point.front_track_id)
+            if item is None:
+                continue
+            forward, lateral, relation, status = item
+            # Avoid filling a weak-lane scene with static roadside dots.
+            if (relation == "unknown" and status == "geometry-unavailable" and abs(lateral) > 2.2
+                    and not radar_point_has_meaningful_motion(point, state)):
+                continue
+            updated_points.append(replace(point, longitudinal_m=forward, lateral_m=lateral, lane_relation=relation))
+        else:
+            updated_points.append(point)
+    if tuple(updated_points) == state.radar_points and state.traffic_projection_active:
+        return state
+    return replace(state, radar_points=tuple(updated_points), traffic_projection_active=True)
 
 
 def radar_point_is_confirmed_vehicle_source(point: RadarPoint) -> bool:
@@ -2647,12 +2814,10 @@ def radar_point_vehicle_heading(
     lateral_speed_offset_mps: float = 0.0,
 ) -> tuple[float, float, float, float]:
     longitudinal_speed_kph = radar_point_absolute_speed_kph(point, state)
-    oncoming = (clean_ui_enabled() and longitudinal_speed_kph is not None
-                and longitudinal_speed_kph <= -RADAR_MOVING_VEHICLE_MIN_SPEED_KPH)
     return vehicle_heading_from_velocity(
         longitudinal_speed_kph,
         radar_point_heading_lateral_speed_mps(point, state, lateral_speed_offset_mps),
-        (-1.0, 0.0, 0.0, -1.0) if oncoming else (1.0, 0.0, 0.0, 1.0),  # EV6 HUD patch v5
+        (1.0, 0.0, 0.0, 1.0),
         min_speed_kph=1.0 if point.source == "cornerRadar" else RADAR_MOVING_VEHICLE_MIN_SPEED_KPH,
         min_component_mps=CORNER_RADAR_HEADING_COMPONENT_MIN_MPS if point.source == "cornerRadar" else 0.0,
     )
@@ -2854,7 +3019,12 @@ def vehicle_box(
     x_offset_m: float = 0.0,
     center_x_m_override: float | None = None,
     center_z_m_offset: float = 0.0,
-    model_key: int = -1,
+    front_track_id: int | None = None,
+    radar_track_id: int | None = None,
+    followed: bool = False,
+    cut_in_stage: str = "",
+    traffic_caution: str = "",
+    lateral_m: float | None = None,
 ) -> VehicleBox:
     confidence = clamp(confidence, 0.0, 1.0)
     alpha = int(92 + 163 * confidence)
@@ -2903,6 +3073,13 @@ def vehicle_box(
         label=label,
         source=source,
         longitudinal_m=actual_longitudinal_m,
+        lateral_m=lateral_m,
+        lateral_speed_mps=lateral_speed_mps,
+        front_track_id=front_track_id,
+        radar_track_id=radar_track_id,
+        followed=followed,
+        cut_in_stage=cut_in_stage,
+        traffic_caution=traffic_caution,
         relative_speed_mps=relative_speed_mps,
         absolute_speed_kph=absolute_speed_kph,
         acceleration_mps2=acceleration_mps2,
@@ -2910,7 +3087,6 @@ def vehicle_box(
         cut_in=cut_in,
         primary=primary,
         annotate=annotate,
-        model_key=model_key,
     )
 
 
@@ -2991,54 +3167,13 @@ def translate_vec3_x(point: Vec3, shift_x_m: float) -> Vec3:
 def translate_vehicle_box_x(vehicle: VehicleBox, shift_x_m: float) -> VehicleBox:
     if abs(shift_x_m) <= 0.0001:
         return vehicle
-    return VehicleBox(
-        center=translate_vec3_x(vehicle.center, shift_x_m),
-        right_x=vehicle.right_x,
-        right_y=vehicle.right_y,
-        forward_x=vehicle.forward_x,
-        forward_y=vehicle.forward_y,
-        width_m=vehicle.width_m,
-        length_m=vehicle.length_m,
-        height_m=vehicle.height_m,
-        body_color=vehicle.body_color,
-        side_color=vehicle.side_color,
-        rear_color=vehicle.rear_color,
-        top_highlight=vehicle.top_highlight,
-        outline_color=vehicle.outline_color,
-        confidence=vehicle.confidence,
-        label=vehicle.label,
-        source=vehicle.source,
-        longitudinal_m=vehicle.longitudinal_m,
-        relative_speed_mps=vehicle.relative_speed_mps,
-        absolute_speed_kph=vehicle.absolute_speed_kph,
-        acceleration_mps2=vehicle.acceleration_mps2,
-        ttc_s=vehicle.ttc_s,
-        cut_in=vehicle.cut_in,
-        primary=vehicle.primary,
-        annotate=vehicle.annotate,
-        model_key=vehicle.model_key,
-        model_name=vehicle.model_name,
-    )
+    return replace(vehicle, center=translate_vec3_x(vehicle.center, shift_x_m))
 
 
 def translate_radar_marker_x(marker: RadarPointMarker, shift_x_m: float) -> RadarPointMarker:
     if abs(shift_x_m) <= 0.0001:
         return marker
-    return RadarPointMarker(
-        center=translate_vec3_x(marker.center, shift_x_m),
-        radius_m=marker.radius_m,
-        color=marker.color,
-        label=marker.label,
-        longitudinal_m=marker.longitudinal_m,
-        lateral_m=marker.lateral_m,
-        relative_speed_mps=marker.relative_speed_mps,
-        absolute_speed_kph=marker.absolute_speed_kph,
-        lateral_speed_mps=marker.lateral_speed_mps,
-        relative_accel_mps2=marker.relative_accel_mps2,
-        probability=marker.probability,
-        valid=marker.valid,
-        in_my_lane=marker.in_my_lane,
-    )
+    return replace(marker, center=translate_vec3_x(marker.center, shift_x_m))
 
 
 def road_surface_offsets(state: ClusterUiState, route_mode: bool) -> tuple[float, float]:
@@ -3078,123 +3213,10 @@ def road_edge_color(
     return base[0], base[1], base[2], int(clamp(alpha, 120, 245))
 
 
-# EV6 HUD patch v14: Kia EV6 body 4.68 x 1.88 x 1.55 m. The ego model (ev6_cluster.obj) is normalised to a unit
-# box whose width includes the mirrors (body 0.878, mirrors 0.959) and whose height is 1.065, so scale to match.
-EV6_EGO_LENGTH_M = 4.68
-EV6_EGO_WIDTH_M = 1.88 / 0.878
-EV6_EGO_HEIGHT_M = 1.55 / 1.065
-
-
-def ev6_ego_vehicle_box(box: VehicleBox) -> VehicleBox:
-    # keep the front bumper where it was (the path, lead distance and radar overlay are measured from it)
-    back = (EV6_EGO_LENGTH_M - box.length_m) * 0.5
-    center = Vec3(box.center.x - box.forward_x * back, box.center.y - box.forward_y * back,
-                  box.center.z + (EV6_EGO_HEIGHT_M - box.height_m) * 0.5)
-    return replace(box, center=center, width_m=EV6_EGO_WIDTH_M, length_m=EV6_EGO_LENGTH_M, height_m=EV6_EGO_HEIGHT_M)
-
-
-def clean_ui_enabled() -> bool:
-    """Keep the imported driving UI dormant on this P/R-only branch.
-
-    Deliberately not a Param, environment override or device-file switch.
-    Enabling this code requires a separate reviewed source change.
-    """
-    return False
-
-
-CLEAN_PATH_RAIL_GAP_M = 1.6  # EV6 HUD patch v8: distance between the two rails
-CLEAN_PATH_RAIL_WIDTH_M = 0.14
-CLEAN_PATH_SOLID_M = 15.0  # fully opaque up to here, then fades out towards PATH_END_M
-CLEAN_PATH_FADE_STEP_M = 5.0
-CLEAN_PATH_BRAKE_MPS2 = -1.5  # whole path turns amber when the plan brakes this hard
-
-
-def _clean_path_pieces(points: tuple[Vec3, ...]) -> list[tuple[tuple[Vec3, ...], float]]:
-    # split a polyline at CLEAN_PATH_SOLID_M and every CLEAN_PATH_FADE_STEP_M after it -> (piece, opacity)
-    cuts = [CLEAN_PATH_SOLID_M]
-    while cuts[-1] < PATH_END_M:
-        cuts.append(cuts[-1] + CLEAN_PATH_FADE_STEP_M)
-    pieces: list[tuple[tuple[Vec3, ...], float]] = []
-    current = [points[0]]
-    cut_index = 0
-    for prev, point in zip(points, points[1:], strict=False):
-        while cut_index < len(cuts) and prev.y < cuts[cut_index] <= point.y:
-            t = (cuts[cut_index] - prev.y) / max(1e-6, point.y - prev.y)
-            split = Vec3(prev.x + (point.x - prev.x) * t, cuts[cut_index], prev.z + (point.z - prev.z) * t)
-            current.append(split)
-            pieces.append((tuple(current), 0.0))
-            current = [split]
-            cut_index += 1
-        current.append(point)
-    pieces.append((tuple(current), 0.0))
-    span = max(1.0, PATH_END_M - CLEAN_PATH_SOLID_M)
-    result = []
-    for piece, _ in pieces:
-        if len(piece) < 2:
-            continue
-        mid_y = (piece[0].y + piece[-1].y) * 0.5
-        opacity = 1.0 if mid_y <= CLEAN_PATH_SOLID_M else clamp(1.0 - (mid_y - CLEAN_PATH_SOLID_M) / span, 0.0, 1.0)
-        if opacity > 0.02:
-            result.append((piece, opacity))
-    return result
-
-
-def clean_planned_path_strips(
-    state: ClusterUiState,
-    lane_width_m: float,
-    blockers: tuple[PathBlocker, ...],
-    theme: ClusterTheme = LIGHT_CLUSTER_THEME,
-) -> tuple[MeshStrip, ...]:
-    points = model_path_centerline(state, lane_width_m, blockers)
-    if not points:
-        end_m = planned_path_end_m(state, blockers)
-        steps = max(4, int(PLANNED_PATH_FALLBACK_STEPS * (end_m - PATH_START_M) / (PATH_END_M - PATH_START_M)))
-        points = tuple(
-            Vec3(road_world_x(planned_path_lane_offset(state, forward_m), forward_m, state.steering, lane_width_m),
-                 forward_m, PATH_HEIGHT_M)
-            for forward_m in sample_range(PATH_START_M, end_m, steps)
-        )
-    if len(points) < 2:
-        return ()
-    end_m = model_path_end_m(state, lane_width_m, blockers)
-    last, before = points[-1], points[-2]
-    if end_m is not None and last.y < end_m - 0.05 and last.y - before.y > 1e-3:
-        # model points are sparse: run the last segment on to the stop point (lead car's rear bumper)
-        t = (end_m - last.y) / (last.y - before.y)
-        points = (*points, Vec3(last.x + (last.x - before.x) * t, end_m, last.z))
-    accels = [point.accel_mps2 for point in state.model_path[:8] if point.accel_mps2 is not None]
-    if accels and min(accels) <= CLEAN_PATH_BRAKE_MPS2:
-        rgb = AMBER[:3]
-    else:
-        rgb = (90, 160, 255) if theme.is_dark else (40, 120, 235)
-    floor_alpha = 70 if theme.is_dark else 45
-    outline = strip_from_centerline(points, CLEAN_PATH_RAIL_GAP_M, (0, 0, 0, 0))
-    strips: list[MeshStrip] = []
-    layers = (
-        (points, CLEAN_PATH_RAIL_GAP_M, floor_alpha, PATH_SHADOW_LAYER_M),
-        (outline.left, CLEAN_PATH_RAIL_WIDTH_M, 240, PATH_BODY_LAYER_M),
-        (outline.right, CLEAN_PATH_RAIL_WIDTH_M, 240, PATH_BODY_LAYER_M),
-    )
-    for line, width_m, alpha, height_m in layers:
-        line = tuple(Vec3(point.x, point.y, height_m) for point in line)
-        for piece, opacity in _clean_path_pieces(line):
-            strips.append(strip_from_centerline(piece, width_m, (rgb[0], rgb[1], rgb[2], int(alpha * opacity))))
-    marker_points = model_path_centerline(state, lane_width_m, ()) if blockers else points
-    strips.extend(follow_distance_marker_strips(state, marker_points or points, lane_width_m))
-    return tuple(strips)
-
-
 def road_edge_3d_layers(
     color: Color,
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
 ) -> tuple[RoadEdgeLayer, ...]:
-    if clean_ui_enabled():
-        # v6: one slim line; amber/red still mean "close to the road edge"
-        if tuple(color[:3]) == tuple(theme.road_edge[:3]):
-            line = (176, 184, 194, 150) if theme.is_dark else (120, 128, 138, 170)
-        else:
-            line = (color[0], color[1], color[2], 225)
-        return ((5, line, ROAD_EDGE_HEIGHT_M, 0.0),)
     base_rgb = color[:3]
     alpha = color[3]
     shadow_alpha = max(theme.road_edge_backing[3], int(alpha * 0.58))
@@ -3546,6 +3568,202 @@ def lane_highlight_color(route_mode: bool) -> Color:
     return LANE_HIGHLIGHT_COLOR[0], LANE_HIGHLIGHT_COLOR[1], LANE_HIGHLIGHT_COLOR[2], alpha
 
 
+def driving_model_lane_index(marking: LaneMarking) -> int | None:
+    if marking.model_index is not None:
+        return marking.model_index
+    offsets = (-1.5, -0.5, 0.5, 1.5)
+    index = min(range(len(offsets)), key=lambda i: abs(marking.offset - offsets[i]))
+    return index if abs(marking.offset - offsets[index]) <= 0.30 else None
+
+
+def driving_lane_marking_appearance(state: ClusterUiState, marking: LaneMarking) -> tuple[str, Color, int]:
+    index = driving_model_lane_index(marking)
+    kind = {1: state.left_native_lane_kind, 2: state.right_native_lane_kind}.get(index)
+    if kind in ("solid", "dashed"):
+        return kind, DRIVING_LANE_COLOR, 7
+    return "unknown", DRIVING_UNKNOWN_LANE_COLOR, 2
+
+
+def driving_lane_is_measured(marking: LaneMarking | None, probability: float | None) -> bool:
+    return (
+        marking is not None
+        and probability is not None
+        and math.isfinite(probability)
+        and probability >= DRIVING_LANE_MIN_PROBABILITY
+        and marking.model_points[0].forward_m <= DRIVING_NEAR_MODEL_POINT_MAX_M
+    )
+
+
+def driving_lead_brake_strip(
+    state: ClusterUiState, left: LaneMarking, right: LaneMarking, lane_width_m: float, road_end_m: float,
+) -> MeshStrip | None:
+    distance = state.lead_braking_distance_m
+    lateral = state.lead_braking_lateral_m
+    if not state.lead_braking or distance is None or lateral is None or not state.model_path:
+        return None
+    if not math.isfinite(distance) or not math.isfinite(lateral) or distance <= 0.0:
+        return None
+    if state.model_path[0].forward_m > DRIVING_NEAR_MODEL_POINT_MAX_M:
+        return None
+
+    # Radar and raw model samples are both ego-relative, with positive lateral
+    # to the right here. Evaluate the target before applying scene shifts.
+    target_left = model_line_lateral_at_forward(left.model_points, distance)
+    target_right = model_line_lateral_at_forward(right.model_points, distance)
+    if target_left is None or target_right is None or not target_left <= lateral <= target_right:
+        return None
+
+    lines = (
+        (left.model_points, left.model_lateral_shift_m),
+        (right.model_points, right.model_lateral_shift_m),
+        (state.left_road_edge_points, state.left_road_edge_lateral_shift_m),
+        (state.right_road_edge_points, state.right_road_edge_lateral_shift_m),
+    )
+    scale = longitudinal_render_distance_scale(state)
+    end_m = min(
+        distance, render_relative_forward_m_from_scene(road_end_m, scale),
+        state.model_path[-1].forward_m, *(points[-1].forward_m for points, _ in lines),
+    )
+    if end_m <= 0.0:
+        return None
+    samples = sorted({
+        0.0, end_m,
+        *(point.forward_m for points in (state.model_path, *(points for points, _ in lines))
+          for point in points if 0.0 < point.forward_m < end_m),
+    })
+    left_vertices: list[Vec3] = []
+    right_vertices: list[Vec3] = []
+    ego_x = ego_anchor_x_m(state, lane_width_m)
+    for sample in samples:
+        left_x, right_x, road_left_x, road_right_x = (
+            model_line_lateral_at_forward(points, sample, shift) for points, shift in lines
+        )
+        path_lateral_m = model_path_lateral_at_forward(state, sample)
+        if any(value is None or not math.isfinite(value) for value in
+               (left_x, right_x, road_left_x, road_right_x, path_lateral_m)):
+            break
+        center_x = ego_x + path_lateral_m
+        # Stop the corridor if the path leaves the lane. Inset the mesh from the
+        # measured boundaries so it stays under the marking even on a curve.
+        if not max(left_x, road_left_x) <= center_x <= min(right_x, road_right_x):
+            break
+        left_x = max(left_x + DRIVING_WARNING_EDGE_INSET_M, road_left_x + DRIVING_WARNING_EDGE_INSET_M,
+                     center_x - DRIVING_LEAD_CORRIDOR_HALF_WIDTH_M)
+        right_x = min(right_x - DRIVING_WARNING_EDGE_INSET_M, road_right_x - DRIVING_WARNING_EDGE_INSET_M,
+                      center_x + DRIVING_LEAD_CORRIDOR_HALF_WIDTH_M)
+        if left_x >= right_x:
+            break
+        y = render_scene_forward_m_for_scale(sample, scale)
+        left_vertices.append(Vec3(left_x, y, DRIVING_ROAD_WARNING_HEIGHT_M))
+        right_vertices.append(Vec3(right_x, y, DRIVING_ROAD_WARNING_HEIGHT_M))
+    if len(left_vertices) < 2:
+        return None
+    return MeshStrip(tuple(left_vertices), tuple(right_vertices), DRIVING_LEAD_BRAKE_COLOR)
+
+
+def driving_bsd_strip(
+    state: ClusterUiState, side: int, inner: LaneMarking, outer: LaneMarking, road_start_m: float, road_end_m: float,
+) -> MeshStrip | None:
+    near_point = inner.model_points[0]
+    # Physical clearance is measured from the ego body to that side's model
+    # line. Ignore steering, blinkers and the animated lane grid for this test.
+    if not 0.0 <= side * near_point.lateral_m <= VEHICLE_WIDTH_M * 0.5 + DRIVING_BSD_BODY_CLEARANCE_M:
+        return None
+    if outer.model_points[0].forward_m > DRIVING_NEAR_MODEL_POINT_MAX_M:
+        return None
+
+    # The forward model does not see the rear quarter. Continue its first
+    # lateral samples straight rearward over this short display-only patch.
+    road_points, road_shift = (
+        (state.left_road_edge_points, state.left_road_edge_lateral_shift_m) if side < 0
+        else (state.right_road_edge_points, state.right_road_edge_lateral_shift_m)
+    )
+    if road_points[0].forward_m > DRIVING_NEAR_MODEL_POINT_MAX_M:
+        return None
+    inner_x = near_point.lateral_m + inner.model_lateral_shift_m
+    outer_x = outer.model_points[0].lateral_m + outer.model_lateral_shift_m
+    road_x = road_points[0].lateral_m + road_shift
+    outer_x = side * min(side * outer_x, side * road_x)
+    if not all(math.isfinite(x) for x in (inner_x, outer_x)):
+        return None
+    adjacent_width_m = side * (outer_x - inner_x)
+    if adjacent_width_m < VEHICLE_WIDTH_M:
+        return None
+    left_x, right_x = sorted((inner_x + side * adjacent_width_m * 0.17, inner_x + side * adjacent_width_m * 0.77))
+    start_m = max(road_start_m, EGO_FORWARD_M - VEHICLE_LENGTH_M * 1.13)
+    end_m = min(road_end_m, EGO_FORWARD_M - VEHICLE_LENGTH_M * 0.58)
+    if end_m <= start_m:
+        return None
+    return MeshStrip(
+        tuple(Vec3(left_x, y, DRIVING_ROAD_WARNING_HEIGHT_M) for y in (start_m, end_m)),
+        tuple(Vec3(right_x, y, DRIVING_ROAD_WARNING_HEIGHT_M) for y in (start_m, end_m)),
+        DRIVING_BSD_COLOR,
+    )
+
+
+def driving_road_warning_strips(
+    state: ClusterUiState, markings: tuple[LaneMarking, ...], lane_width_m: float, road_start_m: float, road_end_m: float,
+) -> tuple[MeshStrip, ...]:
+    measured = {
+        driving_model_lane_index(marking): marking
+        for marking in markings if marking.visible and len(marking.model_points) >= 2
+    }
+    left, right = measured.get(1), measured.get(2)
+    left_valid = driving_lane_is_measured(left, state.left_lane_probability)
+    right_valid = driving_lane_is_measured(right, state.right_lane_probability)
+    strips: list[MeshStrip] = []
+    if left is not None and right is not None and left_valid and right_valid:
+        braking = driving_lead_brake_strip(state, left, right, lane_width_m, road_end_m)
+        if braking is not None:
+            strips.append(braking)
+    for side, active, valid, inner, outer in (
+        (-1, state.bsd_left, left_valid, left, measured.get(0)),
+        (1, state.bsd_right, right_valid, right, measured.get(3)),
+    ):
+        if active and valid and inner is not None and outer is not None:
+            warning = driving_bsd_strip(state, side, inner, outer, road_start_m, road_end_m)
+            if warning is not None:
+                strips.append(warning)
+    return tuple(strips)
+
+
+def driving_bsd_vehicle_cues(
+    strips: tuple[MeshStrip, ...], vehicles: tuple[VehicleBox, ...], lane_width_m: float,
+) -> tuple[BsdVehicleCue, ...]:
+    cues = []
+    for strip in strips:
+        if strip.color != DRIVING_BSD_COLOR:
+            continue
+        left, right = strip.left[-1].x, strip.right[-1].x
+        near, far = strip.left[0].y, strip.left[-1].y
+        center_x = (left + right) * 0.5
+        # Center the warning vehicle over the rear patch. Position it relative
+        # to the ego model so clipping the road strip cannot move it forward.
+        center_y = EGO_FORWARD_M - VEHICLE_LENGTH_M * .88
+        candidates = (
+            (i, vehicle) for i, vehicle in enumerate(vehicles)
+            if vehicle.source and vehicle.source != "ego"
+            and (vehicle.radar_track_id is not None
+                 or vehicle.label not in ("LR", "RR"))
+            and left <= vehicle.center.x <= right
+            and near - vehicle.length_m * 0.5 <= vehicle.center.y <= far + vehicle.length_m * 0.5
+            and vehicle.center.y < EGO_FORWARD_M
+        )
+        measured = min(candidates, key=lambda item: math.hypot(
+            item[1].center.x - center_x, item[1].center.y - center_y,
+        ), default=None)
+        if measured is not None:
+            index, vehicle = measured
+        else:
+            index = None
+            vehicle = vehicle_box(0.0, center_y, 0.0, lane_width_m, DRIVING_BSD_VEHICLE_COLOR, False,
+                                  center_x_m_override=center_x)
+            vehicle = replace(vehicle, longitudinal_m=None, width_m=min(vehicle.width_m * .78, right - left),
+                              length_m=vehicle.length_m * .72, height_m=vehicle.height_m * .82)
+        cues.append(BsdVehicleCue(strip, vehicle, index))
+    return tuple(cues)
+
+
 def bsd_lane_marking_offsets(state: ClusterUiState) -> tuple[float, ...]:
     offsets: list[float] = []
     if state.left_blindspot:
@@ -3588,7 +3806,6 @@ def data_geometry_mode_for_state(state: ClusterUiState) -> bool:
 
 
 SCENE_STATE_FIELDS = (
-    "car_fingerprint",
     "speed_kph",
     "steering",
     "vision_yaw_rate_rps",
@@ -3608,9 +3825,24 @@ SCENE_STATE_FIELDS = (
     "extra_right_lane_visible",
     "left_blindspot",
     "right_blindspot",
+    "world_lane_markings",
+    "world_lane_geometry_fresh",
+    "left_native_lane_kind",
+    "right_native_lane_kind",
+    "left_lane_probability",
+    "right_lane_probability",
+    "bsd_left",
+    "bsd_right",
+    "lead_braking",
+    "lead_braking_distance_m",
+    "lead_braking_lateral_m",
     "model_path",
     "route_overlay",
     "detected_vehicles",
+    "hud_track_vehicles",
+    "is_real_pv5",
+    "traffic_projection_active",
+    "hud_model_leads",
     "radar_points",
     "radar_display_mode",
     "radar_source_color_mode",
@@ -3618,6 +3850,7 @@ SCENE_STATE_FIELDS = (
     "right_road_edge_offset",
     "left_road_edge_points",
     "right_road_edge_points",
+    "road_edges_fresh",
     "left_road_edge_lateral_shift_m",
     "right_road_edge_lateral_shift_m",
     "left_road_edge_distance_m",
@@ -3634,19 +3867,326 @@ def cluster_scene_state_key(state: ClusterUiState) -> tuple[object, ...]:
     return tuple(getattr(state, field) for field in SCENE_STATE_FIELDS)
 
 
+def hud_track_id(item: DetectedVehicle | RadarPoint) -> int | None:
+    track_id = item.radar_track_id if item.radar_track_id is not None else item.front_track_id
+    return track_id if track_id is not None and track_id >= 0 else None
+
+
+def merge_hud_track_roles(base, other):
+    stages = {"risk": 1, "confirmed": 2}
+    severities = {"caution": 1, "critical": 2}
+    stage = max((base, other), key=lambda item: stages.get(item.cut_in_stage, 0))
+    caution = max((base, other), key=lambda item: severities.get(item.traffic_caution, 0))
+    return replace(base, followed=base.followed or other.followed,
+                   cut_in_stage=stage.cut_in_stage,
+                   traffic_caution=caution.traffic_caution)
+
+
+def hud_model_lead_matches_anchor(model: DetectedVehicle, anchor: DetectedVehicle | RadarPoint) -> bool:
+    if not math.isfinite(anchor.longitudinal_m) or anchor.longitudinal_m <= 0.0:
+        return False
+    tolerance = max(3.0, min(7.0, anchor.longitudinal_m * 0.08))
+    if not (abs(model.longitudinal_m - anchor.longitudinal_m) <= tolerance
+            and abs(model.lateral_m - anchor.lateral_m) <= 1.0):
+        return False
+    if model.relative_speed_mps is not None and anchor.relative_speed_mps is not None:
+        return abs(model.relative_speed_mps - anchor.relative_speed_mps) <= 2.0
+    if model.absolute_speed_kph is not None and anchor.absolute_speed_kph is not None:
+        return abs(model.absolute_speed_kph - anchor.absolute_speed_kph) <= 7.2
+    return False
+
+
+def hud_model_lead_at_measured_front(
+    lead: DetectedVehicle, points: tuple[RadarPoint, ...], taken_ids: set[int | None],
+) -> DetectedVehicle:
+    point = min(
+        (point for point in points
+         if point.front_track_id is not None and hud_track_id(point) not in taken_ids
+         and not (point.followed or point.cut_in_stage or point.traffic_caution)
+         and hud_model_lead_matches_anchor(lead, point)),
+        key=lambda point: (abs(point.longitudinal_m - lead.longitudinal_m), abs(point.lateral_m - lead.lateral_m)),
+        default=None,
+    )
+    if point is None:
+        return lead
+    # The model corroborates a body even when the measured point is stationary
+    # and would only qualify as a marker. Keep the radar's position and identity.
+    return DetectedVehicle(
+        point.label, point.longitudinal_m, point.lateral_m, source=point.source,
+        probability=lead.probability, relative_speed_mps=point.relative_speed_mps,
+        absolute_speed_kph=point.absolute_speed_kph, lateral_speed_mps=point.lateral_speed_mps,
+        ttc_s=ttc_from_relative_speed(point.longitudinal_m, point.relative_speed_mps),
+        front_track_id=point.front_track_id, radar_track_id=point.radar_track_id,
+    )
+
+
+def hud_tracks_for_scene(state: ClusterUiState) -> tuple[tuple[DetectedVehicle, ...], tuple[RadarPoint, ...]]:
+    detections = state.detected_vehicles
+    if state.hud_track_vehicles is not None:
+        # Use the fresh role feed for radar-backed leads even when it is empty.
+        # Held legacy cut-in events must not color a recycled ID in modes 8/9.
+        labels = {vehicle.label for vehicle in state.hud_track_vehicles if vehicle.radar_track_id is None}
+        ids = {vehicle.radar_track_id for vehicle in state.hud_track_vehicles if vehicle.radar_track_id is not None}
+        detections = (*state.hud_track_vehicles, *(
+            vehicle for vehicle in detections
+            if hud_track_id(vehicle) not in ids and (vehicle.source != "radarState" or (
+                vehicle.front_track_id is None and not vehicle.cut_in and vehicle.label not in labels
+            ))
+        ))
+    if state.hud_model_leads is not None:
+        detections = tuple(vehicle for vehicle in detections if vehicle.source != "modelV2.leadsV3")
+        if state.hud_model_leads:
+            lead = state.hud_model_leads[0]
+            if not any(hud_model_lead_matches_anchor(lead, vehicle)
+                       for vehicle in state.hud_track_vehicles or ()
+                       if vehicle.followed or vehicle.label in ("L1", "L2")):
+                taken_ids = {hud_track_id(vehicle) for vehicle in detections}
+                detections = (*detections, hud_model_lead_at_measured_front(lead, state.radar_points, taken_ids))
+
+    by_id = {}
+    unassociated = []
+    for vehicle in detections:
+        track_id = hud_track_id(vehicle)
+        if track_id is None:
+            unassociated.append(vehicle)
+        else:
+            by_id[track_id] = merge_hud_track_roles(by_id[track_id], vehicle) if track_id in by_id else vehicle
+
+    points_by_id = {}
+    unassociated_points = []
+    for point in state.radar_points:
+        track_id = hud_track_id(point)
+        if radar_position_is_zero(point.longitudinal_m, point.lateral_m):
+            continue
+        if track_id in by_id:
+            if state.hud_track_vehicles is None:
+                by_id[track_id] = merge_hud_track_roles(by_id[track_id], point)
+            continue
+        if track_id is None:
+            unassociated_points.append(point)
+        else:
+            points_by_id[track_id] = merge_hud_track_roles(points_by_id[track_id], point) if track_id in points_by_id else point
+    return (*unassociated, *by_id.values()), (*unassociated_points, *points_by_id.values())
+
+
+HudRadarDraw = RadarPointMarker | VehicleBox
+
+
+def hud_radar_overlap(left: HudRadarDraw, right: HudRadarDraw, *, release: bool = False) -> bool:
+    coordinates = (left.longitudinal_m, left.lateral_m, right.longitudinal_m, right.lateral_m)
+    if any(value is None or not math.isfinite(value) for value in coordinates):
+        return False
+    longitudinal_gap_m = abs(left.longitudinal_m - right.longitudinal_m)
+    lateral_gap_m = abs(left.lateral_m - right.lateral_m)
+    longitudinal_limit = HUD_RADAR_OVERLAP_RELEASE_LONGITUDINAL_M if release else HUD_RADAR_OVERLAP_LONGITUDINAL_M
+    lateral_limit = HUD_RADAR_OVERLAP_RELEASE_LATERAL_M if release else HUD_RADAR_OVERLAP_LATERAL_M
+    if longitudinal_gap_m > longitudinal_limit or lateral_gap_m > lateral_limit:
+        return False
+    if left.longitudinal_m * right.longitudinal_m < 0:
+        return False
+
+    # Use measured motion where both draws have it. With no comparable
+    # longitudinal speed, suppress only nearly coincident measurements.
+    left_speed, right_speed = left.relative_speed_mps, right.relative_speed_mps
+    speed_limit = HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS if release else HUD_RADAR_OVERLAP_SPEED_MPS
+    if left_speed is None or right_speed is None:
+        left_speed = None if left.absolute_speed_kph is None else left.absolute_speed_kph / 3.6
+        right_speed = None if right.absolute_speed_kph is None else right.absolute_speed_kph / 3.6
+    if left_speed is None or right_speed is None:
+        if (longitudinal_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LONGITUDINAL_M
+                or lateral_gap_m > HUD_RADAR_OVERLAP_WITHOUT_SPEED_LATERAL_M):
+            return False
+    elif not (abs(left_speed - right_speed) <= speed_limit):
+        return False
+    # A missing lateral estimate cannot corroborate a cross-traffic return.
+    left_lateral, right_lateral = left.lateral_speed_mps, right.lateral_speed_mps
+    have_both_velocities = all(speed is not None for speed in (left_speed, right_speed, left_lateral, right_lateral))
+    lateral_speed_limit = HUD_RADAR_OVERLAP_RELEASE_SPEED_MPS if release and have_both_velocities else HUD_RADAR_OVERLAP_SPEED_MPS
+    return abs((left_lateral or 0.0) - (right_lateral or 0.0)) <= lateral_speed_limit
+
+
+def hud_radar_draw_has_role(item: HudRadarDraw) -> bool:
+    return bool(item.followed or item.cut_in_stage or item.traffic_caution
+                or (isinstance(item, VehicleBox) and (item.primary or item.cut_in)))
+
+
+HudRadarTrackKey = tuple[str, int]
+HudRadarPair = tuple[HudRadarTrackKey, HudRadarTrackKey]
+
+
+def hud_radar_track_key(item: HudRadarDraw) -> HudRadarTrackKey | None:
+    for source, track_id in (("front", item.front_track_id), ("radar", item.radar_track_id)):
+        if type(track_id) is int and track_id >= 0:
+            return source, track_id
+    return None
+
+
+class HudRadarAssociations:
+    """Keep only direct matches between IDs present in the current HUD scene."""
+
+    def __init__(self) -> None:
+        self.matches: dict[HudRadarPair, float] = {}
+        self.strict_pairs: set[HudRadarPair] = set()
+        self.release_at = math.inf
+        self.now: float | None = None
+        self.source_times: tuple[int | None, ...] = ()
+        self.fresh_source = False
+
+    def advance(self, now: float, source_times: tuple[int | None, ...]) -> bool:
+        """Return whether cached draw selections need to be recomputed."""
+        previous = self.now
+        broken_source = len(source_times) != len(self.source_times) or any(
+            (current is None) != (prior is None)
+            or (current is not None and prior is not None
+                and not 0 <= current - prior <= HUD_RADAR_ASSOCIATION_GAP_S * 1e9)
+            for prior, current in zip(self.source_times, source_times)
+        )
+        reset = previous is None or not 0 <= now - previous <= HUD_RADAR_ASSOCIATION_GAP_S or broken_source
+        self.now = now
+        # The last timestamp is the raw track generation. A new lead message
+        # alone cannot renew evidence from held raw tracks.
+        self.fresh_source = bool(source_times) and (
+            not self.source_times or source_times[-1] != self.source_times[-1]
+        )
+        self.source_times = source_times
+        if reset:
+            self.matches.clear()
+            self.strict_pairs.clear()
+            self.release_at = math.inf
+        return reset or now >= self.release_at
+
+    def reuse_scene(self) -> None:
+        # Stationary returns can arrive in new packets without changing the
+        # cached geometry. Drawing the same packet does not renew its evidence.
+        if self.fresh_source and self.now is not None:
+            for pair in self.strict_pairs:
+                self.matches[pair] = self.now + HUD_RADAR_OVERLAP_RELEASE_S
+
+
+def deduplicate_hud_radar_draws(
+    vehicles: tuple[VehicleBox, ...],
+    points: tuple[RadarPointMarker, ...],
+    classified_ids: set[int],
+    associations: HudRadarAssociations | None = None,
+) -> tuple[tuple[VehicleBox, ...], tuple[RadarPointMarker, ...]]:
+    def priority(index: int) -> tuple[bool, bool, bool, bool]:
+        item = draws[index]
+        return (
+            hud_radar_draw_has_role(item),
+            item.front_track_id in classified_ids,
+            isinstance(item, VehicleBox),
+            keys.get(index) in preferred,
+        )
+
+    def suppressible(index: int, anchor_index: int) -> bool:
+        item, anchor = draws[index], draws[anchor_index]
+        if hud_radar_draw_has_role(item) and hud_radar_draw_has_role(anchor):
+            return False
+        if (item.front_track_id in classified_ids and anchor.front_track_id in classified_ids
+                and item.front_track_id != anchor.front_track_id):
+            return False
+        strict = hud_radar_overlap(item, anchor)
+        item_key, anchor_key = keys.get(index), keys.get(anchor_index)
+        if associations is None or associations.now is None or item_key is None or anchor_key is None or item_key == anchor_key:
+            return strict
+        pair = (item_key, anchor_key)
+        if strict:
+            strict_pairs.add(pair)
+            matches[pair] = (
+                associations.matches[pair] if not associations.fresh_source and pair in associations.matches
+                else associations.now + HUD_RADAR_OVERLAP_RELEASE_S
+            )
+            return True
+        end = associations.matches.get(pair, -math.inf)
+        if associations.now < end and hud_radar_overlap(item, anchor, release=True):
+            matches[pair] = end
+            release_times.append(end)
+            return True
+        return False
+
+    # Match against actual retained draws, so a suppressed reflection cannot
+    # bridge the gap between two separate objects. Keep the winner's own ID.
+    draws = (*vehicles, *points)
+    radar_sources = ("radarState", "liveTracks", "radarPoint", "cornerRadar")
+    radar_indices = [index for index, item in enumerate(draws) if (
+        isinstance(item, RadarPointMarker) or item.radar_track_id is not None or item.front_track_id is not None
+        or item.source in radar_sources or RADAR_MERGED_SOURCE_TAG in item.source or item.source.startswith("CAN 0x")
+    )]
+    keys: dict[int, HudRadarTrackKey] = {}
+    preferred: set[HudRadarTrackKey] = set()
+    matches: dict[HudRadarPair, float] = {}
+    strict_pairs: set[HudRadarPair] = set()
+    release_times: list[float] = []
+    if associations is not None:
+        identified = {index: key for index in radar_indices if (key := hud_radar_track_key(draws[index])) is not None}
+        occurrences = Counter(identified.values())
+        keys = {index: key for index, key in identified.items() if occurrences[key] == 1}
+        present = set(keys.values())
+        preferred = {winner for duplicate, winner in associations.matches if duplicate in present and winner in present}
+    kept: list[int] = []
+    for index in sorted(radar_indices, key=priority, reverse=True):
+        if not any(suppressible(index, anchor) for anchor in kept):
+            kept.append(index)
+    if associations is not None:
+        associations.matches = matches
+        associations.strict_pairs = strict_pairs
+        associations.release_at = min(release_times, default=math.inf)
+    keep_indices = set(range(len(draws))).difference(radar_indices).union(kept)
+    return (
+        tuple(item for index, item in enumerate(vehicles) if index in keep_indices),
+        tuple(item for index, item in enumerate(points, len(vehicles)) if index in keep_indices)[:RADAR_MARKER_DISPLAY_LIMIT],
+    )
+
+
 def build_cluster_scene(
     state: ClusterUiState,
     profile_add: ProfileAdd | None = None,
     highlight_lane_lit: bool = True,
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
+    labeled_front_points: tuple[RadarPoint, ...] = (),
+    show_road_surface: bool = False,
+    show_track_roles: bool = False,
+    deduplicate_radar_markers: bool = False,
+    radar_associations: HudRadarAssociations | None = None,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
+    if state.is_real_pv5 and state.traffic_projection_active and labeled_front_points:
+        # HUD role labels are a fallback source for front points hidden by a
+        # native VehicleBox. Require the same fresh point to remain in the
+        # current PV5 projection, while retaining points owned by a semantic
+        # lead detection. This prevents the label cache from reviving an
+        # expired/invalid raw front track after apply_traffic_projection.
+        current_points = {
+            point.front_track_id: point for point in state.radar_points
+            if point.source == "liveTracks" and point.front_track_id is not None
+        }
+        labeled_front_points = tuple(
+            replace(current_points[point.front_track_id], label=point.label)
+            for point in labeled_front_points
+            if point.front_track_id is not None and point.front_track_id in current_points
+        )
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
     longitudinal_scale = longitudinal_render_distance_scale(state)
+    show_track_roles = show_track_roles or show_road_surface
+    if show_track_roles:
+        detections, points = hud_tracks_for_scene(state)
+        state = replace(state, detected_vehicles=detections, radar_points=points)
+    if state.is_real_pv5:
+        bodies: list[DetectedVehicle] = []
+        summary_markers: list[RadarPoint] = []
+        for vehicle in state.detected_vehicles:
+            marker = pv5_front_corner_summary_marker(vehicle)
+            if marker is None:
+                bodies.append(vehicle)
+            elif not radar_position_is_zero(marker.longitudinal_m, marker.lateral_m):
+                summary_markers.append(marker)
+        if summary_markers:
+            state = replace(state, detected_vehicles=tuple(bodies), radar_points=(*state.radar_points, *summary_markers))
     all_raw_corner_points = raw_corner_radar_points(state.radar_points)
     raw_corner_active = bool(all_raw_corner_points)
     if (
         raw_corner_active
+        and not state.is_real_pv5
         and cluster_camera_view_is_road_camera(state.camera_view_mode)
         and any(detected_vehicle_is_lead_one_or_two(vehicle) for vehicle in state.detected_vehicles)
     ):
@@ -3655,13 +4195,20 @@ def build_cluster_scene(
             for point in all_raw_corner_points
             if not corner_radar_point_is_in_ego_lane(point, state, lane_width_m)
         )
-    raw_corner_points = corner_radar_points_for_cluster_display(all_raw_corner_points, state, lane_width_m)
-    display_radar_points = raw_corner_points if raw_corner_active else radar_points_for_display(state)
+    raw_corner_points = corner_radar_points_for_cluster_display(
+        all_raw_corner_points, state, lane_width_m, exact_ids=show_track_roles or state.is_real_pv5,
+    )
+    if state.is_real_pv5:
+        display_radar_points = (*raw_corner_points, *(
+            point for point in radar_points_for_display(state, exact_ids=True) if not radar_point_is_raw_corner(point)
+        ))
+    else:
+        display_radar_points = raw_corner_points if raw_corner_active else radar_points_for_display(state, exact_ids=show_track_roles)
     display_detected_vehicles = detected_vehicles_without_zero_radar_samples(state.detected_vehicles)
-    if raw_corner_active:
+    if raw_corner_active and not state.is_real_pv5:
         display_detected_vehicles = tuple(
             vehicle for vehicle in display_detected_vehicles
-            if vehicle.cut_in
+            if vehicle.cut_in or vehicle.cut_in_stage or vehicle.followed
             or detected_vehicle_is_front_lead(vehicle)
             or detected_vehicle_is_rear_car_state_summary(vehicle)
         )
@@ -3688,7 +4235,7 @@ def build_cluster_scene(
     radar_vehicle_x_offset_m = relative_scene_x_offset_m
     camera = scene_camera(state, lane_width_m, anchor_x_m)
     camera_active = state.surround_view_active
-    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m)
+    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m, exact_ids=show_track_roles or state.is_real_pv5)
     selected_radar_vehicle_boxes = tuple(
         radar_vehicle_box(point, state, lane_width_m, theme, corner_lateral_speed_offset_mps)
         for point in selected_radar_vehicle_points
@@ -3737,19 +4284,29 @@ def build_cluster_scene(
     lane_model_ms = 0.0
     lane_offset_ms = 0.0
     lane_collect_ms = 0.0
-    bsd_marking_offsets = bsd_lane_marking_offsets(state)
-    for marking in state.lanes:
+    bsd_marking_offsets = () if show_road_surface else bsd_lane_marking_offsets(state)
+    driving_markings = state.lanes if state.world_lane_markings is None else state.world_lane_markings
+    markings = driving_markings if show_road_surface else state.lanes
+    for marking in markings:
         if not marking.visible:
             continue
+        if show_road_surface:
+            if not state.world_lane_geometry_fresh or len(marking.model_points) < 2:
+                continue
+            marking_style, marking_color, marking_width = driving_lane_marking_appearance(state, marking)
+        else:
+            marking_style = marking.style
+            marking_color = rgba(lane_marking_color_for_state(marking, bsd_marking_offsets))
+            marking_width = marking.width
         marking_specs = (
             (
-                marking.width + LANE_MARKING_BORDER_EXTRA_WIDTH_PX,
+                marking_width + LANE_MARKING_BORDER_EXTRA_WIDTH_PX,
                 theme.lane_marking_border,
                 LANE_MARKING_SHADOW_HEIGHT_M,
             ),
             (
-                marking.width,
-                rgba(lane_marking_color_for_state(marking, bsd_marking_offsets)),
+                marking_width,
+                marking_color,
                 LANE_MARKING_HEIGHT_M,
             ),
         )
@@ -3762,7 +4319,7 @@ def build_cluster_scene(
                 road_start_m,
                 road_end_m,
                 marking_specs,
-                marking.style,
+                marking_style,
                 True,
                 longitudinal_scale,
                 profile_add,
@@ -3771,6 +4328,8 @@ def build_cluster_scene(
             if profile_add is not None:
                 lane_model_ms += (time.perf_counter() - profile_step) * 1000.0
         if strip_groups is None:
+            if show_road_surface:
+                continue
             profile_step = profile_scene_start(profile_add)
             strip_groups = lane_offset_strip_groups(
                 marking.offset,
@@ -3779,7 +4338,7 @@ def build_cluster_scene(
                 road_start_m,
                 road_end_m,
                 marking_specs,
-                marking.style,
+                marking_style,
             )
             if profile_add is not None:
                 lane_offset_ms += (time.perf_counter() - profile_step) * 1000.0
@@ -3809,15 +4368,10 @@ def build_cluster_scene(
         camera_active,
         target_offset,
     )
-    if clean_ui_enabled():
-        model_name = ego_model_name(state.car_fingerprint)
-        if model_name == "ev6":
-            ego_vehicle = ev6_ego_vehicle_box(ego_vehicle)
-        ego_vehicle = replace(ego_vehicle, model_name=model_name)
     show_ego_vehicle = not cluster_camera_view_is_road_camera(state.camera_view_mode)
     merged_radar_labels = frozenset[str]()
     if route_mode:
-        if raw_corner_active:
+        if show_track_roles or raw_corner_active or state.is_real_pv5:
             merged_detected_vehicles = state.detected_vehicles
         elif state.radar_display_mode == CLUSTER_RADAR_DISPLAY_DETAIL:
             merged_detected_vehicles = state.detected_vehicles
@@ -3846,7 +4400,13 @@ def build_cluster_scene(
                 confidence=detected.probability,
                 label=detected.label,
                 source=detected.source,
+                front_track_id=detected.front_track_id,
+                radar_track_id=detected.radar_track_id,
+                followed=detected.followed,
+                cut_in_stage=detected.cut_in_stage,
+                traffic_caution=detected.traffic_caution,
                 longitudinal_m=detected.longitudinal_m,
+                lateral_m=detected.lateral_m,
                 relative_speed_mps=detected.relative_speed_mps,
                 absolute_speed_kph=detected.absolute_speed_kph
                 if detected.absolute_speed_kph is not None
@@ -3863,7 +4423,6 @@ def build_cluster_scene(
                 annotate=vehicle_badge_has_special_info(detected),
                 center_x_m_override=detected.lateral_m + relative_scene_x_offset_m,
                 center_z_m_offset=DETECTED_VEHICLE_DISPLAY_HEIGHT_OFFSET_M,
-                model_key=detected.radar_track_id if detected.radar_track_id is not None else -1,
             )
             for detected in render_detected_vehicles
         )
@@ -3873,8 +4432,7 @@ def build_cluster_scene(
         detected_blockers = tuple(
             PathBlocker(
                 clamp(detected.lateral_m / lane_width_m, -2.2, 2.2),
-                render_scene_forward_m(detected.longitudinal_m, state)
-                + (VEHICLE_LENGTH_M * 0.5 if clean_ui_enabled() and detected.longitudinal_m > 0.0 else 0.0),  # EV6 HUD patch v8
+                render_scene_forward_m(detected.longitudinal_m, state),
                 VEHICLE_LENGTH_M,
             )
             for detected in blocking_detected_vehicles
@@ -3883,7 +4441,8 @@ def build_cluster_scene(
             (point, box)
             for point, box in zip(selected_radar_vehicle_points, selected_radar_vehicle_boxes)
             if point.label not in merged_radar_labels
-            and not radar_point_hidden_by_detected_vehicle(point, render_detected_vehicles, state)
+            and (show_track_roles or state.is_real_pv5
+                 or not radar_point_hidden_by_detected_vehicle(point, render_detected_vehicles, state))
         )
         visible_radar_vehicle_points = tuple(point for point, _ in visible_radar_vehicle_pairs)
         visible_radar_vehicle_boxes_raw = tuple(box for _, box in visible_radar_vehicle_pairs)
@@ -3908,7 +4467,26 @@ def build_cluster_scene(
     profile_scene_add(profile_add, "scene.build.vehicles", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
-    road_surface = MeshStrip((), (), rgba(theme.road))
+    road_surface = MeshStrip((), (), DRIVING_ASPHALT_COLOR if show_road_surface else rgba(theme.road))
+    if show_road_surface and state.road_edges_fresh and state.left_road_edge_points and state.right_road_edge_points:
+        road_surface = strip_between_model_lines(
+            state.left_road_edge_points,
+            state.right_road_edge_points,
+            state.left_road_edge_lateral_shift_m,
+            state.right_road_edge_lateral_shift_m,
+            road_start_m,
+            road_end_m,
+            road_steps,
+            DRIVING_ASPHALT_COLOR,
+            -0.015,
+            longitudinal_scale=longitudinal_scale,
+            extend_before_model=True,
+            require_ordered_edges=True,
+        ) or road_surface
+    warnings = ()
+    if road_surface.left and state.world_lane_geometry_fresh and (state.lead_braking or state.bsd_left or state.bsd_right):
+        warnings = driving_road_warning_strips(state, driving_markings, lane_width_m, road_start_m, road_end_m)
+        highlight_lanes.extend(warnings)
     profile_scene_add(profile_add, "scene.build.road_surface", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
@@ -3934,6 +4512,7 @@ def build_cluster_scene(
             max_forward_m=road_end_m if camera_active else ROAD_FAR_M + 30.0,
             x_offset_m=relative_scene_x_offset_m,
             lateral_speed_offset_mps=corner_lateral_speed_offset_mps,
+            exact_ids=show_track_roles or state.is_real_pv5,
         )
     else:
         hidden_merged_radar_points = tuple(point for point in state.radar_points if point.label in merged_radar_labels)
@@ -3945,7 +4524,37 @@ def build_cluster_scene(
             max_forward_m=road_end_m if camera_active else ROAD_FAR_M + 30.0,
             x_offset_m=relative_scene_x_offset_m,
             lateral_speed_offset_mps=corner_lateral_speed_offset_mps,
+            exact_ids=show_track_roles or state.is_real_pv5,
         )
+    if labeled_front_points:
+        # A nearby corner reflection or vision box may hide a front track in the
+        # standard scene. Keep its measured position instead of labeling the neighbor.
+        vehicle_ids = {vehicle.front_track_id for vehicle in vehicles if vehicle.front_track_id is not None}
+        radar_points = tuple(
+            replace(point, front_track_id=None) if point.front_track_id in vehicle_ids else point
+            for point in radar_points
+            if not show_track_roles or point.front_track_id not in vehicle_ids
+        )
+        rendered_ids = vehicle_ids | {point.front_track_id for point in radar_points if point.front_track_id is not None}
+        missing_points = tuple(
+            point for point in labeled_front_points
+            if point.front_track_id is not None and point.front_track_id not in rendered_ids
+        )
+        if missing_points:
+            front_markers = radar_point_markers(
+                state,
+                lane_width_m,
+                min_forward_m=road_start_m,
+                max_forward_m=road_end_m if camera_active else ROAD_FAR_M + 30.0,
+                x_offset_m=relative_scene_x_offset_m,
+                points=missing_points,
+            )
+            radar_points = (*front_markers, *radar_points)
+    if deduplicate_radar_markers:
+        classified_ids = {point.front_track_id for point in labeled_front_points if point.front_track_id is not None}
+        vehicles, radar_points = deduplicate_hud_radar_draws(vehicles, radar_points, classified_ids, radar_associations)
+    else:
+        radar_points = radar_points[:RADAR_MARKER_DISPLAY_LIMIT]
     profile_scene_add(profile_add, "scene.build.radar_points", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
@@ -3959,6 +4568,7 @@ def build_cluster_scene(
         planned_path=tuple(planned_path),
         radar_points=tuple(radar_points),
         vehicles=tuple(vehicles),
+        bsd_vehicle_cues=driving_bsd_vehicle_cues(warnings, vehicles, lane_width_m),
     )
     profile_scene_add(profile_add, "scene.build.pack", profile_stage)
     return scene

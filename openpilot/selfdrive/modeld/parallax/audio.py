@@ -84,7 +84,7 @@ class AlertSounds:
 class AudioBuffer:
   def __init__(self):
     self.alerts = AlertSounds()
-    self.last_log = 0.
+    self.last_log = float('-inf')
     self.reset()
 
   def reset(self):

@@ -41,7 +41,12 @@ def clean_record(value, now):
 
 def signal_packet(now=None, path=signals.DISPLAY_PATH):
   now = time.monotonic() if now is None else now
-  enabled = signals.display_requested()
+  try:
+    enabled = signals.display_requested()
+  except Exception:
+    # Optional display metadata must not interrupt battery/BSD/vehicle packets
+    # when Params is unavailable during an update or its first initialization.
+    return dict(version=1, enabled=False, record=None)
   value = None
   if enabled:
     try:

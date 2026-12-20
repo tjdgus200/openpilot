@@ -221,6 +221,7 @@ const int HYUNDAI_PARAM_CANFD_HDA2_ALT_STEERING = 128;
 bool hyundai_canfd_alt_buttons = false;
 bool hyundai_canfd_hda2_alt_steering = false;
 bool hyundai_canfd_buffered_fwd = false;
+static bool hyundai_canfd_pv5_scc_queue_3 = false;
 const int HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX = 2048;
 bool hyundai_canfd_cluster_rx_forwarding = false;
 // CanfdBlinkerKick (HyundaiSafetyFlags.CANFD_BLINKER_KICK, camera-SCC harness only, see hyundai_canfd_init). Without it
@@ -477,7 +478,8 @@ static void canfd_bfwd_push(CanfdBufferedFwd* st, const CANPacket_t* pkt) {
   st->last_push_us = now;
 
   // Keep the newest host commands when a burst fills the queue.
-  if (st->count >= CANFD_BFWD_MAX_QUEUE) {
+  const uint8_t queue_limit = (hyundai_canfd_pv5_scc_queue_3 && (st->addr == 0x1A0) && (st->dst_bus == 0)) ? 3U : CANFD_BFWD_MAX_QUEUE;
+  if (st->count >= queue_limit) {
     st->head = (st->head + 1U) % CANFD_BFWD_MAX_QUEUE;
     st->count--;
     st->overflow_count++;
@@ -697,6 +699,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     return accepted;
   }
 
+  // The PV5 camera owns 0x160. Do not let a host copy start the stock
+  // suppression timer. Leave normal RX forwarding and relay checks intact.
+  if (hyundai_canfd_pv5_scc_queue_3 && (addr == 0x160) && (GET_BUS(to_send) == 0)) {
+    return false;
+  }
+
   if (hyundai_canfd_cluster_rx_forwarding && (GET_BUS(to_send) == 0)) {
     HyundaiCanfdCluster *cluster = hyundai_canfd_cluster_find(addr);
     if (cluster != NULL) {
@@ -886,7 +894,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
   if (hyundai_canfd_cluster_rx_forwarding && (bus_num == 2)) {
     HyundaiCanfdCluster *cluster = hyundai_canfd_cluster_find(addr);
     if (cluster != NULL) {
-      hyundai_canfd_cluster_forward(cluster, to_send, now);
+      hyundai_canfd_cluster_forward(cluster, to_send, now, hyundai_canfd_pv5_scc_queue_3);
       // One output per stock RX, including startup/stale fallback. Skip the
       // old direct-TX blocking timer, which could otherwise drop stock frames.
       return 0;
@@ -962,7 +970,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
   return 0;
 }
 
-static safety_config hyundai_canfd_init(uint16_t param) {
+static safety_config hyundai_canfd_init_common(uint16_t param, bool pv5_requested) {
   hyundai_alt2_reset();
   hyundai_canfd_cluster_reset();
 
@@ -982,7 +990,10 @@ static safety_config hyundai_canfd_init(uint16_t param) {
 
   hyundai_common_init(param);
   // Bit4096 is retired and stays reserved: old/mixed configs cannot enable Kick.
-  hyundai_canfd_kick = GET_FLAG(param, HYUNDAI_PARAM_CANFD_BLINKER_KICK) && hyundai_camera_scc && !GET_FLAG(param, 4096);
+  // Mixed configurations cannot authorize either optional path.
+  const bool kick_requested = GET_FLAG(param, HYUNDAI_PARAM_CANFD_BLINKER_KICK);
+  hyundai_canfd_pv5_scc_queue_3 = pv5_requested && !kick_requested && hyundai_camera_scc && hyundai_longitudinal;
+  hyundai_canfd_kick = kick_requested && !pv5_requested && hyundai_camera_scc && !GET_FLAG(param, 4096);
 
   gen_crc_lookup_table_16(0x1021, hyundai_canfd_crc_lut);
   hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
@@ -1092,8 +1103,27 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   return ret;
 }
 
+static safety_config hyundai_canfd_init(uint16_t param) {
+  return hyundai_canfd_init_common(param, false);
+}
+
+static safety_config hyundai_canfd_pv5_init(uint16_t param) {
+  return hyundai_canfd_init_common(param, true);
+}
+
 const safety_hooks hyundai_canfd_hooks = {
   .init = hyundai_canfd_init,
+  .rx = hyundai_canfd_rx_hook,
+  .tx = hyundai_canfd_tx_hook,
+  .fwd = hyundai_canfd_fwd_hook,
+  .rx_tx = hyundai_canfd_rx_tx_hook,
+  .get_counter = hyundai_canfd_get_counter,
+  .get_checksum = hyundai_canfd_get_checksum,
+  .compute_checksum = hyundai_common_canfd_compute_checksum,
+};
+
+const safety_hooks hyundai_canfd_pv5_hooks = {
+  .init = hyundai_canfd_pv5_init,
   .rx = hyundai_canfd_rx_hook,
   .tx = hyundai_canfd_tx_hook,
   .fwd = hyundai_canfd_fwd_hook,

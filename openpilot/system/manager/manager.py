@@ -15,14 +15,21 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.atc_params import migrate_atc_params
 from openpilot.common.lateral_geometry_params import migrate_lateral_geometry_params
+from openpilot.common.pv5_steer_recovery_params import migrate_recovery_mode
 from openpilot.common.stopping_params import get_stopping_speed
 from openpilot.common.repo_update import release_boot_lock
 from openpilot.common.text_window import TextWindow
 from openpilot.system.hardware import HARDWARE
 from openpilot.system.manager.camera_config import configure_wide_camera
+from openpilot.system.manager.internal_model_prep import InternalModelPrep
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
-from openpilot.system.manager.process import ensure_running
+from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkInferenceHandoff, ParkTelemetry
+from openpilot.system.manager.park_view import ParkViewAdmission
+from openpilot.system.parkview.admission import ParkViewAdmissionLease
+from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
+from openpilot.system.parkview.config import configured as park_view_configured
+from openpilot.system.manager.process import PythonProcess, ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.manager.update_status import UpdateStatus
 from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
@@ -88,6 +95,7 @@ def manager_init() -> UpdateStatus:
   configure_monitoring(params)
   migrate_atc_params(params)
   migrate_lateral_geometry_params(params)
+  migrate_recovery_mode(params)
 
   # set unset params to their default value
   for k in params.all_keys():
@@ -97,6 +105,10 @@ def manager_init() -> UpdateStatus:
 
   get_stopping_speed(params, blocking=True)
   configure_wide_camera(params)
+
+  # Freeze before the first Python pre-import, including forked workers.
+  from openpilot.common.pv5_rust_status import configure
+  configure(params)
 
   # Create folders needed for msgq
   try:
@@ -149,6 +161,10 @@ def manager_init() -> UpdateStatus:
 
 
 def manager_cleanup() -> None:
+  park_view = managed_processes.get('pv5_park_view')
+  had_park_view = park_view is not None and park_view.proc is not None
+  if park_view is not None and park_view.enabled:
+    ParkViewAdmissionLease().revoke()
   # send signals to kill all procs
   for p in managed_processes.values():
     p.stop(block=False)
@@ -156,6 +172,8 @@ def manager_cleanup() -> None:
   # ensure all are killed
   for p in managed_processes.values():
     p.stop(block=True)
+  if had_park_view:
+    clear_camera_lease()
 
   cloudlog.info("everything is dead")
 
@@ -165,6 +183,124 @@ def clear_ignition_on_params(params: Params) -> None:
   # it first so an old-session write cannot land after the ignition reset.
   managed_processes["dmonitoringd"].stop(block=True)
   params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
+
+
+def _park_camera_device_fresh(device_valid, device_log_ns, now_ns):
+  return device_valid and 0 < device_log_ns <= now_ns and now_ns - device_log_ns < 1_500_000_000
+
+
+def park_camera_admitted(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
+  device_fresh = _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+  return (not started and device_fresh and device.pv5ParkOffroad and not device.pv5ParkWakePending
+          and not telemetry_only and lens in ('road', 'wide', 'driver'))
+
+
+def park_camera_lease_keeps_full_profile(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
+  """Keep normal road streams available for an active viewer during Park telemetry-only."""
+  device_fresh = _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+  return (started and device.started and device_fresh and telemetry_only and not device.pv5ParkOffroad
+          and not device.pv5ParkWakePending and lens in ('road', 'wide', 'driver'))
+
+
+def park_camera_retain_full_profile(selfdrived_alive, camerad_alive, camerad_shutting_down, camerad_cmdline):
+  """Retain only a healthy, already-running normal profile during stack teardown."""
+  return (selfdrived_alive and camerad_alive and not camerad_shutting_down
+          and camerad_cmdline == ['./camerad'])
+
+
+def _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_camera_lens, retain_full_camera,
+                         keep_full_telemetry_camera):
+  """Append local park stops without deleting caller gates such as BLOCK."""
+  not_run = list(base_not_run)
+  if parked_offroad:
+    keep_camera = park_camera_lens is not None or retain_full_camera
+    not_run.extend(name for name in PARK_TELEMETRY_STOP if name != 'camerad' or not keep_camera)
+    not_run.extend(('updated', 'pv5_basemap_install'))
+  elif telemetry_only:
+    not_run.extend(name for name in PARK_TELEMETRY_STOP
+                   if name != 'camerad' or not keep_full_telemetry_camera)
+  return not_run
+
+
+PARK_CAMERA_RETRY_COOLDOWN_NS = 30_000_000_000
+PARK_CAMERA_MEMORY_LIMIT_PERCENT = 90
+PARK_CAMERA_BUFFER_CONSUMERS = (
+  'modeld', 'dmonitoringmodeld', 'signalcolord', 'encoderd', 'stream_encoderd',
+  'carrot_vision_encoderd', 'xiaoge_data',
+)
+
+
+def park_camera_memory_pressured(device, device_valid, device_log_ns, now_ns):
+  """Use only the already-admitted fresh DeviceState sample for parked starts."""
+  return (_park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+          and device.memoryUsagePercent > PARK_CAMERA_MEMORY_LIMIT_PERCENT)
+
+
+def park_camera_consumers_stopping(not_run):
+  # These consumers can keep imported camera buffers alive after camerad exits.
+  # Check children already scheduled to stop, including on their first stop tick.
+  for name in PARK_CAMERA_BUFFER_CONSUMERS:
+    if name in not_run:
+      process = managed_processes.get(name)
+      if process is not None and process.proc is not None and process.proc.exitcode is None:
+        return True
+  return False
+
+
+class ParkCameraRetryGate:
+  """Throttle only unexpected camera exits during an admitted parked camera lease."""
+  def __init__(self, cooldown_ns=PARK_CAMERA_RETRY_COOLDOWN_NS):
+    self.cooldown_ns = cooldown_ns
+    self._retry_after_ns = 0
+
+  def defer(self, process, now_ns):
+    proc = process.proc
+    if proc is not None:
+      if not process.shutting_down and proc.exitcode is not None:
+        # ensure_running reaps this exited child in the same supervision tick.
+        self._retry_after_ns = now_ns + self.cooldown_ns
+        return True
+      # A running camera may have recovered during the cooldown; never kill it
+      # just to honor a delay intended only for cold starts.
+      return False
+    return now_ns < self._retry_after_ns
+
+
+def _park_camera_cmdline(lens):
+  if lens is None:
+    return ['./camerad']
+  if lens not in ('road', 'wide', 'driver'):
+    raise ValueError(f'invalid Park View camera lens: {lens!r}')
+  return ['./camerad', '--park-view', lens]
+
+
+def _reconcile_park_camera_profile(lens):
+  """Switch camerad profiles only after the previous child has exited."""
+  process = managed_processes['camerad']
+  cmdline = _park_camera_cmdline(lens)
+  if process.cmdline == cmdline:
+    return
+
+  if process.proc is not None:
+    process.stop(block=False)
+  # Set argv immediately after requesting shutdown. If the old child exits
+  # between this point and ensure_running's reap, the replacement must still
+  # use the selected profile. NativeProcess.start will not overlap a live child.
+  process.cmdline = cmdline
+
+
+def ensure_running_with_park_camera(started, params, CP, not_run, retain_running, park_camera_lens=None,
+                                    retain_full_camera=False, only_if_running=(), park_view_allowed=False):
+  """Apply a Park View profile while preserving manager enable and block gates."""
+  _reconcile_park_camera_profile(park_camera_lens)
+  retain_running = tuple(retain_running) + (('camerad',) if retain_full_camera else ())
+  extra_running = ('camerad',) if park_camera_lens is not None else ()
+  if park_view_allowed:
+    extra_running += ('pv5_park_view',)
+  conditional = {'only_if_running': only_if_running} if only_if_running else {}
+  return ensure_running(managed_processes.values(), started, params=params, CP=CP, not_run=not_run,
+                        retain_running=retain_running, extra_running=extra_running,
+                        **conditional)
 
 
 def read_rss_kb(pid: int) -> int:
@@ -177,7 +313,7 @@ def read_rss_kb(pid: int) -> int:
     pass
   return 0
 
-def manager_thread(update_status: UpdateStatus) -> None:
+def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
@@ -195,23 +331,129 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignore += ["micd", "soundd", "loggerd"]
     params.put_bool("RecordAudio", False)
 
-  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2', 'carState'], poll='deviceState')
+  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2',
+                            'carState', 'carControl', 'parkedDashcamState'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
   xiaoge_startup = XiaogeStartupGate()
+  park_telemetry = ParkTelemetry()
+  handoff = ParkInferenceHandoff()
+  park_camera_retry = ParkCameraRetryGate()
+  park_view = managed_processes.get('pv5_park_view')
+  supervise_park_view = park_view is not None and park_view.enabled and park_view.name not in ignore
+  view_admission = ParkViewAdmission()
+  view_lease = ParkViewAdmissionLease() if park_view is not None and park_view.enabled else None
+  if view_lease is not None:
+    view_lease.revoke()
 
   write_onroad_params(False, params)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
 
+  # The UI is supervised before any optional Crumbly download or QCOM build.
+  if internal_prep is not None:
+    internal_prep.arm()
   print_timer = 0
 
   started_prev = False
   ignition_prev = False
+  supervised_at = 0.0
+  park_view_ready = False
+  park_view_retiring = False
 
   while True:
-    sm.update(1000)
-    now = time.monotonic()
+    watch_park_view = (park_view_retiring or (supervise_park_view and park_view.proc is not None)
+                       or (view_lease is not None and view_lease.deadline is not None))
+    sm.update(100 if park_telemetry.watching or watch_park_view or view_admission.watching else 1000)
+    now_ns = time.monotonic_ns()
+    now = now_ns / 1e9
+    if park_view_retiring and (park_view.proc is None or park_view.proc.exitcode is not None):
+      if park_view.proc is not None:
+        park_view.stop(block=False)
+      # The old child could have replaced the camera lease after the first
+      # unlink but before SIGKILL took effect. It can no longer recreate it.
+      clear_camera_lease()
+      park_view_retiring = False
+    park_view_live = (supervise_park_view and park_view.proc is not None
+                      and park_view.proc.exitcode is None and not park_view.shutting_down)
+    supervise_due = sm.updated['deviceState'] or now - supervised_at >= 1.0
+    device = sm['deviceState']
+    device_valid = sm.valid['deviceState']
+    device_log_ns = sm.logMonoTime['deviceState']
+    memory_pressured = supervise_park_view and park_camera_memory_pressured(device, device_valid, device_log_ns, now_ns)
+    started = device.started
+    parked_offroad = not started and (device.pv5ParkOffroad or device.pv5ParkWakePending)
+    was_park_telemetry = park_telemetry.active
+    telemetry_only = park_telemetry.update(sm, params, now_ns)
+    parked = parked_offroad or telemetry_only
+    park_view_allowed = False
+    view_deferred = False
+    if supervise_park_view and (view_admission.watching or watch_park_view or supervise_due):
+      # Observe P before enrollment, without adding any subscribers. Recheck
+      # owner configuration on maturity, normal supervision or an active grant.
+      deadline = view_admission.update(sm, now_ns)
+      if deadline is not None:
+        # The independent viewer and low-power dwell can mature in either order.
+        view_deferred = handoff.defer_view(managed_processes, parked, park_telemetry.watching, device_log_ns, now_ns)
+        if parked:
+          view_deferred |= park_camera_consumers_stopping(PARK_TELEMETRY_STOP)
+      if (not park_view_retiring and deadline is not None and (park_view_live or not (memory_pressured or view_deferred))
+          and (not park_view_ready or watch_park_view or supervise_due) and park_view_configured()):
+        park_view_allowed = view_lease.publish(deadline)
+      park_view_ready = deadline is not None
+      had_view_lease = view_lease.deadline is not None
+      if not park_view_allowed and had_view_lease:
+        view_lease.revoke()
+      if not park_view_allowed and had_view_lease and not park_view_live:
+        # A service that exited before the poll can still have left a lease.
+        clear_camera_lease()
+    park_view_revoked = park_view_live and not park_view_allowed
+    # Wake supervision for an initial grant. An already granted viewer that
+    # exited unexpectedly must wait for the regular process supervision tick.
+    park_view_new_grant = park_view_allowed and not watch_park_view
+    if park_view_revoked:
+      # SIGKILL releases the viewer's sockets and in-process workers even if
+      # JPEG encoding, status reads or audio teardown are blocked.
+      park_view.stop(block=False)
+      clear_camera_lease()
+      park_view_retiring = park_view.proc is not None
+    if internal_prep is not None and internal_prep.armed:
+      park_view_busy = park_view_live or park_view_retiring
+      internal_prep.update(sm, now_ns, park_view_busy or was_park_telemetry)
+    # Observe the parked lease faster than deviceState, while keeping regular
+    # supervision and publication on the existing deviceState cadence.
+    if not supervise_due and telemetry_only == was_park_telemetry and not park_view_revoked and not park_view_new_grant:
+      continue
+    supervised_at = now
+    if park_view_allowed and not park_view_live:
+      # Revoke an earlier child's camera lease before admitting a replacement.
+      clear_camera_lease()
 
-    started = sm['deviceState'].started
+    requested_camera_lens = (camera_lease_lens()
+                             if park_view_live and park_view_allowed and (parked_offroad or telemetry_only) else None)
+    park_camera_lens = None
+    if parked_offroad and requested_camera_lens is not None:
+      if park_camera_admitted(device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns,
+                              started, telemetry_only, requested_camera_lens):
+        park_camera_lens = requested_camera_lens
+    keep_full_telemetry_camera = False
+    if telemetry_only and requested_camera_lens is not None:
+      keep_full_telemetry_camera = park_camera_lease_keeps_full_profile(
+        device, sm.valid['deviceState'], sm.logMonoTime['deviceState'], now_ns, started, telemetry_only,
+        requested_camera_lens)
+    retain_full_camera = False
+    if park_camera_lens is not None:
+      # Process-state reads stay inside an already admitted deep-Park lease.
+      selfdrived = managed_processes.get('selfdrived')
+      selfdrived_alive = selfdrived is not None and selfdrived.proc is not None and selfdrived.proc.is_alive()
+      if selfdrived_alive:
+        camerad = managed_processes['camerad']
+        camerad_alive = camerad.proc is not None and camerad.proc.is_alive()
+        retain_full_camera = park_camera_retain_full_profile(
+          selfdrived_alive, camerad_alive, camerad.shutting_down, camerad.cmdline)
+        # Even without a retainable camera, don't cold-start a selected-only
+        # profile under the outgoing selfdrived process. It will be reconsidered
+        # on the next normal supervision cycle after that process exits.
+        park_camera_lens = None
+    entering_park_offroad = parked_offroad and started_prev
 
     if started and not started_prev:
       params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
@@ -231,8 +473,48 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignition_prev = ignition
 
     xiaoge_ready = xiaoge_startup.update(started, sm, sm['carParams'], params.get_bool('ControlsReady'), now)
-    not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
-    ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=not_run)
+    base_not_run = ignore if xiaoge_ready else [*ignore, 'xiaoge_data']
+    if parked_offroad:
+      # Ignition is still on. Keep optional driving/media tasks and unattended
+      # updates stopped. The existing driver monitor retains its lockout state.
+      if entering_park_offroad:
+        for process in managed_processes.values():
+          if isinstance(process, PythonProcess) and process.proc is not None:
+            process.spawn_on_next_start()
+    if parked_offroad or telemetry_only:
+      not_run = _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_camera_lens,
+                                     retain_full_camera, keep_full_telemetry_camera)
+    else:
+      not_run = base_not_run
+    park_camera_requested = (park_camera_lens is not None or retain_full_camera
+                             or keep_full_telemetry_camera)
+    park_camera_blocked_by_existing_gate = 'camerad' in not_run
+    # Keep an existing viewer available for status, even when allocations for
+    # a replacement viewer or an optional camera restart must wait.
+    only_if_running = ('pv5_park_view',) if park_view_allowed and (memory_pressured or view_deferred) else ()
+    memory_ready = (handoff.cold and _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
+                    and 0 < device.memoryUsagePercent <= PARK_CAMERA_MEMORY_LIMIT_PERCENT)
+    only_if_running += handoff.supervise(managed_processes, parked, started, park_view_retiring, memory_ready,
+                                         device_log_ns, now_ns)
+    if park_camera_requested and not park_camera_blocked_by_existing_gate:
+      camera_process = managed_processes['camerad']
+      if memory_pressured or park_camera_consumers_stopping(not_run):
+        # Applied after reaping. This also covers a child exit or profile change
+        # between sampling pressure and deciding which processes to start.
+        only_if_running += ('camerad',)
+      if park_camera_retry.defer(camera_process, now_ns) and 'camerad' not in not_run:
+        not_run.append('camerad')
+    if telemetry_only and not parked_offroad:
+      if not was_park_telemetry:
+        # A cold wake happens after the manager's IPC threads are live.
+        for process in managed_processes.values():
+          if process.name in PARK_TELEMETRY_STOP and isinstance(process, PythonProcess):
+            process.spawn_on_next_start()
+    # The local exception still respects p.enabled and not_run (including BLOCK).
+    desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
+                                              ('dmonitoringd',) if parked_offroad else (), park_camera_lens,
+                                              retain_full_camera=retain_full_camera,
+                                              only_if_running=only_if_running, park_view_allowed=park_view_allowed)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
@@ -242,8 +524,12 @@ def manager_thread(update_status: UpdateStatus) -> None:
     cloudlog.debug(running)
 
     # send managerState
-    msg = messaging.new_message('managerState', valid=True)
+    # A rapid OFF/ON can still be reaping an old child that is wanted again.
+    # Publish the actual PID/running state, but do not call this transition
+    # healthy until the old child exits and its replacement starts.
+    msg = messaging.new_message('managerState', valid=not any(p.shutting_down for p in desired))
     msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values()]
+    msg.managerState.pv5ParkTelemetryOnly = telemetry_only
     # Check in the normal-priority manager, never in the 100 Hz control loop.
     msg.managerState.rebootRequired = update_status.update(now)
     pm.send('managerState', msg)
@@ -280,12 +566,16 @@ def main() -> None:
   # SystemExit on sigterm
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
 
+  internal_prep = InternalModelPrep()
   try:
-    manager_thread(update_status)
+    manager_thread(update_status, internal_prep)
   except Exception:
     traceback.print_exc()
     sentry.capture_exception()
+    # The launcher only takes over with a recovery screen on a failed exit.
+    raise
   finally:
+    internal_prep.close()
     manager_cleanup()
 
   params = Params()

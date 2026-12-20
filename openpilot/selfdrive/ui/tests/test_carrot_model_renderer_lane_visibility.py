@@ -143,6 +143,7 @@ def model_renderer_module(monkeypatch):
 def test_lane_draw_skips_zero_alpha_projection(model_renderer_module, monkeypatch):
   module = model_renderer_module
   renderer = object.__new__(module.ModelRenderer)
+  renderer._pv5_lane_codes = None
   renderer._carrot_show_lane_info = 1
   renderer._lane_line_probs = np.array([0.3, 0.31, np.nan, 0.9], dtype=np.float32)
   renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
@@ -228,6 +229,7 @@ def test_lane_dash_segments_are_anchored_and_truncated(model_renderer_module):
 def test_negative_lane_type_keeps_model_geometry_visible(model_renderer_module, monkeypatch):
   module = model_renderer_module
   renderer = object.__new__(module.ModelRenderer)
+  renderer._pv5_lane_codes = None
   renderer._carrot_show_lane_info = 1
   renderer._lane_line_probs = np.ones(4, dtype=np.float32)
   renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
@@ -432,3 +434,67 @@ def test_blind_spot_invalid_service_keeps_only_valid_oem_input(model_renderer_mo
   sm.valid[invalid_service] = False
   renderer._draw_blind_spot_carrot(sm)
   assert draws == expected_draws
+
+
+def test_pv5_lane_render_uses_only_oem_codes_and_expires_overlay(model_renderer_module, monkeypatch):
+  module = model_renderer_module
+  renderer = object.__new__(module.ModelRenderer)
+  renderer._carrot_show_lane_info = 1
+  renderer._lane_line_probs = np.ones(4, dtype=np.float32)
+  renderer._road_edge_stds = np.zeros(2, dtype=np.float32)
+  renderer._lane_lines = [
+    module.ModelPoints(raw_points=np.array([[0.0, i, 0.0], [40.0, i, 0.0]], dtype=np.float32))
+    for i in range(4)
+  ]
+  renderer._car_space_transform = np.eye(3, dtype=np.float32)
+  renderer._clip_region = None
+  renderer._get_path_length_idx = lambda *_args: 1
+  renderer._map_line_to_polygon = lambda points, *_args: points[:, :2]
+  renderer._draw_polygon_outline_carrot = lambda *_args: pytest.fail("merged lane code was used")
+  monkeypatch.setattr(module, "project_lane_segments", lambda segments, *_args: [segment[:, :2] for segment in segments])
+
+  class SM(dict):
+    valid = {"carState": True, "modelV2": True, "carParams": True}
+    alive = {"carState": True}
+
+  sample_ns = 1_000_000_000
+  marking = SimpleNamespace(displayMonoTime=sample_ns, leftDisplayCode=0, rightDisplayCode=1)
+  sm = SM(carState=SimpleNamespace(canValid=True, canTimeout=False, pv5LaneMarking=marking,
+                                   leftLaneLine=24, rightLaneLine=20),
+          carParams=SimpleNamespace(notCar=False, carFingerprint="KIA_PV5"))
+  monkeypatch.setattr(module.ui_state, "CP", None, raising=False)
+  monkeypatch.setattr(module.ui_state, "sm", sm, raising=False)
+  monkeypatch.setattr(module.time, "monotonic_ns", lambda: sample_ns)
+  draws, keys = [], []
+  monkeypatch.setattr(module, "draw_polygon_solid",
+                      lambda polygon, color: draws.append((int(polygon[0, 1]), (color.r, color.g, color.b))))
+  renderer._overlay_state = SimpleNamespace(key=0, enabled=True, urgent=False)
+  renderer._paint = lambda _rect: renderer._draw_lane_lines_carrot(sm)
+
+  def draw(rect, callback, key, **_kwargs):
+    keys.append(key)
+    callback(rect)
+
+  renderer._overlay = SimpleNamespace(draw=draw)
+  renderer._render(None)
+  assert draws.count((1, (255, 255, 255))) > 1
+  assert draws.count((2, (255, 255, 255))) == 1
+  assert [side for side, color in draws if color == module.UNKNOWN_LANE_COLOR] == [0, 3]
+
+  draws.clear()
+  marking.rightDisplayCode = -1
+  renderer._render(None)
+  assert draws.count((1, (255, 255, 255))) > 1
+  assert draws.count((2, module.UNKNOWN_LANE_COLOR)) == 1
+
+  draws.clear()
+  monkeypatch.setattr(module.time, "monotonic_ns", lambda: sample_ns + 250_000_001)
+  renderer._render(None)
+  assert draws == [(side, module.UNKNOWN_LANE_COLOR) for side in range(4)]
+  assert len(set(keys)) == 3
+
+  draws.clear()
+  monkeypatch.setattr(module.time, "monotonic_ns", lambda: sample_ns)
+  sm.valid = dict(sm.valid, carState=False)
+  renderer._render(None)
+  assert draws == [(side, module.UNKNOWN_LANE_COLOR) for side in range(4)]

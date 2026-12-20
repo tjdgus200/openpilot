@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import json
 from typing import Protocol
 
+from openpilot.selfdrive.carrot.xiaoge.jetson_lane import LANE_CODES, MAX_AGE_NS
+
 
 XIAOGE_LANE_TIMEOUT_NS = 4_000_000_000
 XIAOGE_BLINDSPOT_TIMEOUT_NS = 1_500_000_000
@@ -22,6 +24,7 @@ class XiaogeVisionResult:
   blindspot_received_nanos: int
   left_blindspot_received_nanos: int = 0
   right_blindspot_received_nanos: int = 0
+  jetson_codes: tuple[int, int] | None = None
 
 
 class VisionState(Protocol):
@@ -61,6 +64,9 @@ def parse_xiaoge_vision_payload(payload: bytes) -> XiaogeVisionResult:
   by_side = blindspot.get("receivedMonoTimeNanosBySide", {})
   if not isinstance(by_side, dict):
     raise ValueError("blindspot.receivedMonoTimeNanosBySide must be an object")
+  codes = lane.get("jetsonCodes")
+  if codes is not None and (not isinstance(codes, list) or len(codes) != 2 or any(type(v) is not int or v not in LANE_CODES for v in codes)):
+    raise ValueError("invalid Jetson lane codes")
   return XiaogeVisionResult(
     _lane_type(lane.get("leftLine"), "lane.leftLine"),
     _lane_type(lane.get("rightLine"), "lane.rightLine"),
@@ -72,6 +78,7 @@ def parse_xiaoge_vision_payload(payload: bytes) -> XiaogeVisionResult:
     blindspot_received_nanos,
     _received_nanos(by_side.get("left", blindspot_received_nanos), "blindspot.receivedMonoTimeNanosBySide.left"),
     _received_nanos(by_side.get("right", blindspot_received_nanos), "blindspot.receivedMonoTimeNanosBySide.right"),
+    tuple(codes) if codes is not None else None,
   )
 
 
@@ -100,12 +107,21 @@ def xiaoge_blindspot_vision(result: XiaogeVisionResult | None, now_nanos: int) -
   )
 
 
-def apply_xiaoge_vision_result(CS: VisionState, result: XiaogeVisionResult | None, now_nanos: int) -> bool:
+def apply_xiaoge_vision_result(CS: VisionState, result: XiaogeVisionResult | None, now_nanos: int, *, pv5=False) -> bool:
   if result is None:
     return False
 
   applied = False
-  if result.lane_valid and _is_fresh(result.lane_received_nanos, now_nanos, XIAOGE_LANE_TIMEOUT_NS):
+  if result.jetson_codes is not None:
+    if pv5 and result.lane_valid and _is_fresh(result.lane_received_nanos, now_nanos, MAX_AGE_NS):
+      left, right = result.jetson_codes
+      if left >= 0:
+        CS.leftLaneLine = left
+        applied = True
+      if right >= 0:
+        CS.rightLaneLine = right
+        applied = True
+  elif not pv5 and result.lane_valid and _is_fresh(result.lane_received_nanos, now_nanos, XIAOGE_LANE_TIMEOUT_NS):
     if result.left_lane >= 0:
       CS.leftLaneLine = merge_xiaoge_lane_type(CS.leftLaneLine, result.left_lane)
       applied = True

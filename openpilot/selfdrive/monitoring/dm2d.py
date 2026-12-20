@@ -6,10 +6,10 @@ import time
 from openpilot.cereal import car
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal.services import SERVICE_LIST
+from openpilot.common import pv5_parked_dashcam
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_DMON, Ratekeeper, config_realtime_process
 from openpilot.selfdrive.monitoring.config import experimental_mode
-from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
 from openpilot.selfdrive.monitoring.dm2 import DriverMonitoring2
 from openpilot.selfdrive.monitoring.dm2_cadence import DmRatekeeper
 from openpilot.selfdrive.monitoring.dm2_context import (AutomaticCancelFilter, CameraAvailability, CancelPressSequence,
@@ -18,6 +18,17 @@ from openpilot.selfdrive.monitoring.dm2_context import (AutomaticCancelFilter, C
 
 INPUT_FRESHNESS_SECONDS = 0.25
 SESSION_DISABLED_PARAM = "DriverMonitoringSessionDisabled"
+
+
+def is_real_pv5(cp):
+  return (cp is not None and cp.brand == "hyundai" and cp.carFingerprint == "KIA_PV5" and
+          not getattr(cp, "notCar", True))
+
+
+def pv5_session_reenable_allowed(cp, setting_enabled, session_disabled, disable_pending, gear, stationary_pause):
+  """Only a real PV5 may use the physical CANCEL gesture to resume this session's DM."""
+  return (is_real_pv5(cp) and setting_enabled and (session_disabled or disable_pending) and
+          gear != car.CarState.GearShifter.park and not stationary_pause)
 
 
 def traffic_observations(radar):
@@ -187,8 +198,10 @@ def cancel_echo_filter_required(cp):
   return cp is None or cp.brand != "hyundai" or not cp.openpilotLongitudinalControl
 
 
-def record_automatic_cancel_requests(sock, automatic_cancel, now, replay, filter_required):
+def record_automatic_cancel_requests(sock, automatic_cancel, now, replay, filter_required, after_ns=0):
   for packet in messaging.drain_sock(sock, wait_for_one=False):
+    if after_ns and packet.logMonoTime <= after_ns:
+      continue
     event_time = packet.logMonoTime / 1e9
     packet_now = now if replay else time.monotonic()
     # card actuates every alive carControl packet, including one whose validity
@@ -203,6 +216,9 @@ def run_dm2(params, experimental, initial_car_params=None):
   replay = "REPLAY" in os.environ
   services = ['carState', 'selfdriveState', 'modelV2', 'radarState', 'liveCalibration', 'carParams', 'driverStateV2',
               'carControl', 'longitudinalPlan']
+  parked_supported = pv5_parked_dashcam.supported(replay)
+  if parked_supported:
+    services.extend(('parkedDashcamState', 'managerState', 'deviceState'))
   # Preserve driver-camera cadence on device. Replay uses modelV2 because a
   # disabled route intentionally has no driverStateV2 messages.
   sm = messaging.SubMaster(services, poll='modelV2' if replay else 'driverStateV2')
@@ -215,7 +231,6 @@ def run_dm2(params, experimental, initial_car_params=None):
   cancel_sequence = CancelPressSequence()
   automatic_cancel = AutomaticCancelFilter()
   filter_automatic_cancel = cancel_echo_filter_required(initial_car_params)
-  bluetooth = CommandReader('attention')
   camera_health = CameraAvailability()
   touch_evidence = SteeringTouchEvidence()
   rk = Ratekeeper(int(1 / DT_DMON), print_delay_threshold=None) if replay else DmRatekeeper(DT_DMON)
@@ -227,12 +242,57 @@ def run_dm2(params, experimental, initial_car_params=None):
   setting_enabled = params.get_bool("DriverMonitoringEnabled")
   session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
   monitoring_enabled = setting_enabled and not session_disabled
-  disable_write_pending = enable_write_pending = False
+  disable_write_pending = False
+  enable_write_pending = False
+  enable_wait_for_disable_commit = False
+  current_car_params = initial_car_params
   last_fresh_car_state = -math.inf
+  parked_previous = False
+  deep_idle = False
+  last_deep_wake_ns = 0
+  resume_after_ns = 0
   next_mode_check = time.monotonic() + 0.5
   while True:
-    sm.update(int(DT_DMON * 1000))
+    # No driver-camera frames in deep park. Block on the existing poll and
+    # recheck motion / lease loss, without driving the 20 Hz policy loop.
+    sm.update(100 if deep_idle else int(DT_DMON * 1000))
     now = dm_clock(sm, replay)
+    if parked_supported:
+      stamp_ns = time.monotonic_ns()
+      if (pv5_parked_dashcam.offroad_park_requested(sm, stamp_ns, include_wake=True)
+          or pv5_parked_dashcam.telemetry_only_requested(sm, stamp_ns)):
+        if not deep_idle:
+          deep_idle = parked_previous = True
+          # Release both unconflated readers; nothing from the parked period
+          # may accumulate and later count as a driver intervention.
+          input_sock = control_sock = None
+          dm.update_parked_reset(now, False)
+          pm.send('driverMonitoringState', dm.get_state_packet(valid=False))
+        continue
+      if deep_idle:
+        deep_idle = False
+        last_deep_wake_ns = stamp_ns
+        input_sock = messaging.sub_sock('carState', conflate=False)
+        control_sock = messaging.sub_sock('carControl', conflate=False)
+        last_fresh_car_state = -math.inf
+      if pv5_parked_dashcam.monitoring_pause_allowed(sm, stamp_ns):
+        parked_previous = True
+        # Do not interpret stopped-camera data or retain parked input as credit.
+        messaging.drain_sock(input_sock, wait_for_one=False)
+        messaging.drain_sock(control_sock, wait_for_one=False)
+        dm.update_parked_reset(now, False)
+        pm.send('driverMonitoringState', dm.get_state_packet(valid=False))
+        rk.keep_time()
+        continue
+      if parked_previous:
+        parked_previous = False
+        resume_after_ns = stamp_ns
+        camera_health = CameraAvailability()
+        cancel_sequence.reset_input_stream()
+        automatic_cancel.reset_input_stream()
+        inputs = InteractionEdges()
+        touch_evidence = SteeringTouchEvidence()
+
     mode_now = time.monotonic()
     if mode_now >= next_mode_check:
       dm.set_experimental(experimental_mode(params))
@@ -242,20 +302,36 @@ def run_dm2(params, experimental, initial_car_params=None):
       session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
       requested_enabled = setting_enabled and not session_disabled
       if disable_write_pending:
-        # Keep the local gate closed until the asynchronous session marker is
-        # observable, retrying at the ordinary two-second settings cadence.
+        # A completed disable write is the barrier before any pending resume clear.
         if session_disabled:
           disable_write_pending = False
         elif rk.frame % 40 == 0:
           params.put_bool_nonblocking(SESSION_DISABLED_PARAM, True)
         requested_enabled = False
-      elif enable_write_pending:
-        # Same for the re-enable gesture: monitor again at once and retry the clear until it is observable.
-        if not session_disabled:
+      if enable_write_pending:
+        # A persistent Web OFF setting always wins. A queued session-marker clear may finish, but
+        # this worker never creates or keeps a monitor active while the persistent switch is OFF.
+        if not setting_enabled:
           enable_write_pending = False
-        elif rk.frame % 40 == 0:
-          params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
-        requested_enabled = setting_enabled
+          enable_wait_for_disable_commit = False
+          requested_enabled = False
+        elif disable_write_pending:
+          # Let the pending True write finish first. Params writes use a FIFO queue; after observing
+          # True, this branch appends False and stops all further True retries.
+          requested_enabled = True
+        elif session_disabled:
+          if enable_wait_for_disable_commit:
+            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+            enable_wait_for_disable_commit = False
+          elif rk.frame % 40 == 0:
+            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+          # Resume promptly after the recognized physical gesture. Retry the marker clear in the
+          # background; the local monitor state is initialized once below, not on each retry.
+          requested_enabled = True
+        else:
+          enable_write_pending = False
+          enable_wait_for_disable_commit = False
+          requested_enabled = True
       if requested_enabled and not monitoring_enabled:
         dm = new_driver_monitor(params, experimental_mode(params))
         traffic, inputs = TrafficContext(), InteractionEdges()
@@ -270,12 +346,12 @@ def run_dm2(params, experimental, initial_car_params=None):
       demo_mode = params.get_bool("IsDriverViewEnabled")
       rhd_saved = params.get_bool("IsRhdDetected")
     if sm.updated['carParams']:
-      cp = sm['carParams']
-      covered = side_coverage(params, cp)
+      current_car_params = sm['carParams']
+      covered = side_coverage(params, current_car_params)
       # Stock-ACC speed button injection can be indistinguishable from driver
       # input after a gateway echo. Do not grant credit on that configuration.
-      allow_speed_buttons = cp.openpilotLongitudinalControl or params.get_int("SpeedFromPCM") == 0
-      new_filter_automatic_cancel = cancel_echo_filter_required(cp)
+      allow_speed_buttons = current_car_params.openpilotLongitudinalControl or params.get_int("SpeedFromPCM") == 0
+      new_filter_automatic_cancel = cancel_echo_filter_required(current_car_params)
       if new_filter_automatic_cancel != filter_automatic_cancel:
         automatic_cancel = AutomaticCancelFilter()
       filter_automatic_cancel = new_filter_automatic_cancel
@@ -284,14 +360,21 @@ def run_dm2(params, experimental, initial_car_params=None):
     valid = sm.all_checks(state_services) and cs.canValid
     if replay:
       valid = valid and replay_services_fresh(sm, state_services, now)
+    pv5_stationary_pause = (not monitoring_enabled and
+                            pv5_session_reenable_allowed(current_car_params, setting_enabled, session_disabled,
+                                                         disable_write_pending,
+                                                         cs.gearShifter, stationary_pause=False) and
+                            stationary_pause_eligible(sm, now, demo_mode))
     response = False
-    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel)
+    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel, last_deep_wake_ns)
     state_packets = messaging.drain_sock(input_sock, wait_for_one=False)
     # carControl causes the transmitted CANCEL. Drain once more after taking
     # the carState snapshot so a cross-socket delivery race cannot make the
     # resulting gateway echo look like a physical press.
-    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel)
+    record_automatic_cancel_requests(control_sock, automatic_cancel, now, replay, filter_automatic_cancel, last_deep_wake_ns)
     for packet in state_packets:
+      if last_deep_wake_ns and packet.logMonoTime <= last_deep_wake_ns:
+        continue
       sample = packet.carState
       event_time = packet.logMonoTime / 1e9
       packet_now = now if replay else time.monotonic()
@@ -310,16 +393,35 @@ def run_dm2(params, experimental, initial_car_params=None):
         # The disable gesture is deliberately conservative: every received
         # non-CANCEL button event breaks consecutiveness, even where stock-ACC
         # speed-button echoes cannot be distinguished from physical input.
-        # owner 12-13: the same three presses bring a session-disabled DM back for this drive. A DM turned off in
-        # the settings (DriverMonitoringEnabled) is not touched.
-        if cancel_sequence.update(event_time, physical_buttons):
-          if monitoring_enabled:
+        if monitoring_enabled:
+          if cancel_sequence.update(event_time, physical_buttons):
             monitoring_enabled = False
-            disable_write_pending, enable_write_pending = True, False
+            disable_write_pending = True
+            enable_write_pending = False
             params.put_bool_nonblocking(SESSION_DISABLED_PARAM, True)
-          elif setting_enabled and (session_disabled or disable_write_pending):
-            disable_write_pending, enable_write_pending = False, True
-            params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+        elif (not enable_write_pending and pv5_session_reenable_allowed(
+            current_car_params, setting_enabled, session_disabled, disable_write_pending,
+            sample.gearShifter, pv5_stationary_pause)):
+          if cancel_sequence.update(event_time, physical_buttons):
+            # Re-read both gates at the gesture edge. If a disable write is pending, resume locally
+            # but wait for its True marker before enqueueing False so a late write cannot undo resume.
+            setting_enabled = params.get_bool("DriverMonitoringEnabled")
+            session_disabled = params.get_bool(SESSION_DISABLED_PARAM)
+            if pv5_session_reenable_allowed(current_car_params, setting_enabled, session_disabled,
+                                            disable_write_pending,
+                                            sample.gearShifter, pv5_stationary_pause):
+              if disable_write_pending and session_disabled:
+                disable_write_pending = False
+              enable_write_pending = True
+              enable_wait_for_disable_commit = disable_write_pending and not session_disabled
+              if not enable_wait_for_disable_commit:
+                params.put_bool_nonblocking(SESSION_DISABLED_PARAM, False)
+            else:
+              cancel_sequence.reset_input_stream()
+        elif is_real_pv5(current_car_params):
+          # Do not carry a partial PV5 resume gesture through persistent OFF, P, or an existing
+          # stationary DM pause. Other vehicles retain their original disabled-state behavior.
+          cancel_sequence.reset_input_stream()
         response |= inputs.update(event_time, sample.gasPressed, sample.brakePressed, sample.steeringPressed, buttons)
       else:
         cancel_sequence.reset_input_stream()
@@ -329,10 +431,6 @@ def run_dm2(params, experimental, initial_car_params=None):
     if now - last_fresh_car_state >= INPUT_FRESHNESS_SECONDS:
       cancel_sequence.reset_input_stream()
       automatic_cancel.reset_input_stream()
-    bt_action = bluetooth.read(allowed=valid and monitoring_enabled, now=now)
-    if bt_action is not None:
-      response = True
-      inputs.last_response = now
     if not monitoring_enabled:
       camera_ok = False
       if demo_mode:
@@ -366,19 +464,24 @@ def run_dm2(params, experimental, initial_car_params=None):
                   len(model.laneLineProbs) == 4 and min(model.laneLineProbs[1], model.laneLineProbs[2]) > 0.8 and
                   not cs.leftBlinker and not cs.rightBlinker)
       strict, clear = traffic.update(now, traffic_observations(sm['radarState']), road_ok, straight, covered)
-    camera_ok = camera_health.update(now, camera_sample_usable(sm, dm.wheel_on_right, demo_mode,
+    driver_frame_ns = sm['driverStateV2'].cameraFrameMonoTime if parked_supported else 0
+    after_resume = not resume_after_ns or driver_frame_ns > resume_after_ns
+    camera_ok = camera_health.update(now, after_resume and camera_sample_usable(sm, dm.wheel_on_right, demo_mode,
                                                               replay_now=now if replay else None) and
                                      0 <= now - sm.logMonoTime['driverStateV2'] / 1e9 < 0.5)
-    touch_held, touch_edge = touch_evidence.update(now, cs.steeringTouch, valid)
+    touch_held, touch_edge = touch_evidence.update(now, cs.steeringTouch, valid and
+                                                   (not last_deep_wake_ns or cs.steeringTouch.sampleMonoTime > last_deep_wake_ns))
     if touch_edge:
       inputs.last_response = max(inputs.last_response, cs.steeringTouch.sampleMonoTime / 1e9)
       response = True
     dm.configure_context(now, camera_ok, strict, clear)
     if valid:
       dm.record_interaction(inputs.last_response)
+    assessed_frame_ns = 0
     if camera_ok:
       if sm.updated['driverStateV2'] and (valid or demo_mode):
         dm.run_step(sm, demo=demo_mode)
+        assessed_frame_ns = driver_frame_ns
     elif valid:
       dm.run_without_camera((response or touch_held) and valid, sm['selfdriveState'].enabled,
                             cs.vEgo < dm.settings._ALERT_MIN_SPEED,
@@ -388,6 +491,8 @@ def run_dm2(params, experimental, initial_car_params=None):
     packet.driverMonitoringState.cameraUnavailable = not camera_ok
     packet.driverMonitoringState.dm2Experimental = dm.experimental
     packet.driverMonitoringState.dm2Disabled = False
+    if parked_supported:
+      packet.driverMonitoringState.cameraFrameMonoTime = assessed_frame_ns
     packet.driverMonitoringState.dm2StrictTimeRemaining = max(0.0, traffic.strict_until - now)
     packet.driverMonitoringState.dm2WheelTimeoutFactor = dm.wheel_factor
     pm.send('driverMonitoringState', packet)

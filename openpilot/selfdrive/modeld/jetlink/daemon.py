@@ -12,20 +12,28 @@ import time
 import numpy as np
 
 from openpilot.common.jetlink_peer import classify_auto_peer, may_provision
+from openpilot.common.jetlink_update_failure import failure_fields
 from openpilot.common.jetson_model import is_jetson
+from openpilot.common import pv5_parked_dashcam
 from openpilot.selfdrive.modeld.jetlink import VENDOR
-from openpilot.selfdrive.modeld.jetlink.link import (SOCKET, STATUS, REQUEST, REPLY, PacketReader, send, send_parts)
+from openpilot.selfdrive.modeld.jetlink.link import (SOCKET, STATUS, REQUEST, REPLY, PacketReader, send, send_parts,
+                                                     WIDE_LABELS_IPC_FLAG, WIDE_YOLO_PREVIEW_IPC_FLAG, LANE_LEFT_IPC, LANE_RIGHT_IPC, LANE_COLOR_IPC)
 from openpilot.selfdrive.modeld.jetlink.phase import Publisher as PhasePublisher
 from openpilot.selfdrive.modeld.jetlink.mac import prepare, PreparationDeferred
 from openpilot.selfdrive.modeld.jetlink.compat import ProtocolChoice
+from openpilot.selfdrive.modeld.jetlink.cleanup import CleanupFailure, UnsafeCleanupError
 from openpilot.selfdrive.modeld.jetlink.mobile import transport_mode, setup_gadget, MobileCable, AutoTransport, MobileLinkError
 from openpilot.selfdrive.modeld.jetlink.power import UsbInputPower
 from openpilot.selfdrive.modeld.jetlink.scheduling import UsbCompletionPriority
 from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, model_name
 from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, check_loaded
 from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, wait_for_boot_update,
+                                                      BootReceiverRequired, legacy_usb_receiver_required,
                                                        RuntimeHandoff, ConnectionStartup, same_signed_release)
 from jetlink.client import JetlinkClient
+from jetlink import pv5_fast
+from jetlink.protocol import WIDE_LABELS_CAPABILITY, WIDE_YOLO_PREVIEW_CAPABILITY
+from jetlink.protocol import LANE_REVIEW_CAPABILITY, LANE_COLOR_CAPABILITY, pack_lane_result, pack_color_result
 from jetlink.transport.base import LinkError, LinkTimeout
 from jetlink.transport.ffs import FfsTransport
 
@@ -38,16 +46,14 @@ ACTIVE_UDC = None
 SESSION_DETACHED = False
 log = logging.getLogger('carrot.jetlink')
 LAST_STATUS_EVENT = None
+LAST_UPDATE_FAILURE = None
 sys.path.insert(0, str(VENDOR.parents[1] / 'tools/jetlink'))
 from hud_protocol import Publisher, HUD_MESSAGE
+from hud_rate import IdleBudget, request_ready
 from hud_wifi import publisher as display_publisher, USB_CAPABILITY as HUD_USB_CAPABILITY
 from hud_navi import CAPABILITY as NAVI_CAPABILITY, MESSAGE as NAVI_MESSAGE
-from hud_navi import send_ready_after_reply, send_ready_during_inference, PUMP_CAPABILITY
+from hud_navi import send_ready_after_reply, PUMP_CAPABILITY
 from wifi_protocol import CAPABILITY as WIFI_CAPABILITY, Publisher as WifiPublisher
-
-
-class UnsafeCleanupError(LinkError):
-  pass
 
 
 def update_affinity():
@@ -66,34 +72,62 @@ def update_affinity():
       pass
 
 
-def publish_hud(client, publisher):
+def publish_hud(client, publisher, *, include_media=True, parked_only=False, offroad_only=False, admit=None, admit_send=None):
   # Packet construction/Cap'n Proto encoding is in the publisher child. These
   # scopes measure only snapshot access and synchronous writes on the USB owner.
-  metrics = dict(display_snapshot_read_ms=0., display_hud_send_ms=0., display_media_read_ms=0.,
-                 display_media_send_ms=0., display_hud_bytes=0, display_media_bytes=0)
-  if publisher is not None:
+  metrics = {'display_snapshot_read_ms': 0., 'display_hud_send_ms': 0., 'display_media_read_ms': 0.,
+             'display_media_send_ms': 0., 'display_hud_bytes': 0, 'display_media_bytes': 0}
+  if publisher is not None and (admit is None or admit()):
     started = time.monotonic()
     try:
       packet = publisher.packet()
     except Exception:
       log.exception('display snapshot unavailable')
       return metrics
+    if (parked_only and not publisher.park_telemetry_only) or offroad_only != getattr(publisher, 'park_offroad_packet', False):
+      return metrics  # Never send a pending road snapshot after entry.
     ready = time.monotonic()
     metrics['display_snapshot_read_ms'] = (ready - started) * 1000
-    if packet:
+    if packet and ((admit_send or admit) is None or (admit_send or admit)()):
       client.t.send(HUD_MESSAGE, client._next_seq(), [packet])
       metrics['display_hud_bytes'] = len(packet)
     sent = time.monotonic()
     metrics['display_hud_send_ms'] = (sent - ready) * 1000
-    # At most one small fragment per inference window. No video
+    # At most one small fragment per call. No video
     # decoding or unbounded stream draining occurs on the USB owner's thread.
-    media = publisher.media_packet()
+    media = publisher.media_packet() if include_media and (admit is None or admit()) else None
     ready = time.monotonic()
     metrics['display_media_read_ms'] = (ready - sent) * 1000
     if media:
       client.t.send(NAVI_MESSAGE, client._next_seq(), [media])
       metrics['display_media_bytes'] = len(media)
     metrics['display_media_send_ms'] = (time.monotonic() - ready) * 1000
+  return metrics
+
+
+def publish_idle_hud(client, publisher, budget, connection, *, navigation=False, fast_receiver=False):
+  """Admit expendable display work only while no model request is ready.
+
+  This is admission control, not a hard USB deadline. Never cancel a partly
+  written framed message: doing so corrupts the shared inference stream.
+  """
+  def admit():
+    return budget.within_window(time.monotonic()) and not request_ready(connection, 0.)
+  def admit_send():
+    return budget.within_window(time.monotonic(), writing=True) and not request_ready(connection, 0.)
+  def admit_media():
+    return budget.within_window(time.monotonic(), media=True) and not request_ready(connection, 0.)
+
+  budget.open_window(time.monotonic())
+  if not admit():
+    return {}
+  metrics = publish_hud(client, publisher, include_media=False, admit=admit, admit_send=admit_send) or {}
+  budget.observe(time.monotonic(), metrics)
+  budget.open_media_window(time.monotonic())
+  if navigation and admit_media():
+    started = time.monotonic()
+    send_ready_after_reply(client, publisher, fast_receiver=fast_receiver, admit=admit_media)
+    budget.observe(time.monotonic(), {'display_media_send_ms': (time.monotonic() - started) * 1000})
   return metrics
 
 
@@ -133,8 +167,24 @@ def _role_attached():
 
 
 def publish(status, spec=None, **extra):
-  global LAST_STATUS_EVENT
-  record = dict(state=status, updated=time.monotonic(), model=model_name(spec) if spec else 'App selection',
+  global LAST_STATUS_EVENT, LAST_UPDATE_FAILURE
+  now = time.monotonic()
+  peer = extra.get('peer') or {}
+  update = extra.get('host_update') or {}
+  update_failure_state = None
+  if status == 'updating' and is_jetson(peer) and update.get('state') in ('failed', 'receiver_required'):
+    update_failure_state = update['state']
+    update_failure_fields = failure_fields(update) if update_failure_state == 'failed' else {}
+    extra.pop('error', None)
+    extra['host_update'] = {'state': update_failure_state, **update_failure_fields}
+    LAST_UPDATE_FAILURE = {'updated': now, 'state': update_failure_state, **update_failure_fields}
+  elif (status not in ('connecting', 'retrying', 'updating') or (peer and not is_jetson(peer)) or
+        update.get('state') in ('ready', 'waiting_comma_reboot')):
+    LAST_UPDATE_FAILURE = None
+  if LAST_UPDATE_FAILURE is not None:
+    extra['host_update_failure'] = LAST_UPDATE_FAILURE
+  record = dict(state=status, updated=now, rust=pv5_fast.activity(), model=model_name(spec) if spec else 'App selection',
+                rust_boot=os.getenv('PV5_RUST_MANAGED', 'unknown'),
                 sha256=spec.sha256 if spec else None,
                 transport=SESSION_MODE if TRANSPORT_MODE == 'auto' else TRANSPORT_MODE,
                 configured_transport=TRANSPORT_MODE, **extra)
@@ -142,11 +192,13 @@ def publish(status, spec=None, **extra):
   temporary.write_text(json.dumps(record))
   os.replace(temporary, STATUS)
   preparation = extra.get('preparation') or {}
-  peer = extra.get('peer') or {}
   event = dict(state=status, stage=preparation.get('stage'), detail=str(extra.get('error') or '')[:300],
                message=str(preparation.get('message') or '')[:300], transport=record['transport'],
                host=peer.get('carrot_host'), source_commit=peer.get('carrot_source_commit'),
                loaded_sha256=peer.get('loaded'), requested_sha256=JETSON_SPEC.sha256 if is_jetson(peer) else record['sha256'])
+  if update_failure_state is not None:
+    event['update_failure_state'] = update_failure_state
+    event.update(update_failure_fields)
   if event != LAST_STATUS_EVENT:
     from openpilot.common.swaglog import cloudlog
     # SwagLogger treats the presence of "error" as ERROR, even an empty string.
@@ -220,21 +272,47 @@ class CarrotTransport(FfsTransport):
     return super()._wait_for_host_ready()
 
   def close(self):
-    reader = getattr(self, '_reader', None)
-    watchdog = getattr(getattr(self, '_write_guard', None), 'thread', None)
-    gadget = getattr(self, 'gadget', None)
-    super().close()
+    # FfsTransport.close clears _reader even if its bounded join times out.
+    # Retain the original objects across repeated close calls and recovery.
+    threads = getattr(self, '_cleanup_threads', [])
+    for thread in (getattr(self, '_reader', None), getattr(getattr(self, '_write_guard', None), 'thread', None)):
+      if thread is not None and thread not in threads:
+        threads.append(thread)
+    self._cleanup_threads = threads
+    self._cleanup_started = True
+    try:
+      super().close()
+    except Exception as exc:
+      raise UnsafeCleanupError(f'FunctionFS cleanup incomplete: {exc}', check=self.cleanup_complete) from exc
+    problem = self._cleanup_problem()
+    if problem:
+      raise UnsafeCleanupError(problem, check=self.cleanup_complete)
+
+  def cleanup_complete(self):
+    """Observe only; no USB writes, joins, new workers, or native teardown."""
+    return self._cleanup_problem() is None
+
+  def _cleanup_problem(self):
+    if not getattr(self, '_cleanup_started', False) or not getattr(self, '_closing', False):
+      return 'FunctionFS cleanup has not completed; refusing to rebind'
+    threads = (*getattr(self, '_cleanup_threads', ()), *getattr(self, '_close_threads', ()))
+    if any(thread.is_alive() for thread in threads):
+      return 'FunctionFS cleanup left an active reader/watchdog/endpoint closer; refusing to rebind'
     if getattr(getattr(self, '_aio_reader', None), 'context', None) is not None:
-      raise UnsafeCleanupError('FunctionFS AIO cleanup incomplete; refusing to rebind')
-    if any(thread is not None and thread.is_alive() for thread in (reader, watchdog)):
-      raise UnsafeCleanupError('FunctionFS cleanup left an active reader/watchdog; refusing to rebind')
+      return 'FunctionFS AIO cleanup incomplete; refusing to rebind'
+    if getattr(self, '_request_writer', None) is not None:
+      return 'FunctionFS native writer cleanup incomplete; refusing to rebind'
+    if any(getattr(self, name, -1) not in (-1, None) for name in ('_state_fd', 'ep_in', 'ep_out', 'ep0')):
+      return 'FunctionFS endpoint cleanup incomplete; refusing to rebind'
+    gadget = getattr(self, 'gadget', None)
     if gadget is not None:
       try:
         bound = (Path(gadget) / 'UDC').read_text().strip()
-      except OSError as exc:
-        raise UnsafeCleanupError(f'Cannot verify FunctionFS controller cleanup: {exc}') from exc
+      except OSError:
+        return 'Cannot verify FunctionFS controller cleanup; refusing to rebind'
       if bound:
-        raise UnsafeCleanupError(f'FunctionFS controller remains bound to {bound}; refusing to rebind')
+        return 'FunctionFS controller remains bound; refusing to rebind'
+    return None
 
   def _widen_affinity(self):
     os.sched_setaffinity(0, set(range(min(4, os.cpu_count() or 1))))
@@ -246,14 +324,125 @@ class CarrotTransport(FfsTransport):
     os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(1))
 
 
-def serve_local(listener, client, peer, wifi=None):
+def parked_telemetry_reader():
+  if not pv5_parked_dashcam.supported():
+    return lambda **_: False
+  from openpilot.common.params import Params
+  params = sm = None
+  next_poll = next_eligibility = 0
+  last_car_params = None
+  real_pv5 = False
+
+  def requested(*, offroad_only=False):
+    nonlocal params, sm, next_poll, next_eligibility, last_car_params, real_pv5
+    now = time.monotonic_ns()
+    if now >= next_eligibility:
+      next_eligibility = now + 1_000_000_000
+      try:
+        if params is None:
+          params = Params()
+        opted_in = (params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
+                    and pv5_parked_dashcam.setting_enabled(params))
+        raw = (params.get('CarParams') or params.get('CarParamsPersistent')) if opted_in else None
+      except Exception:
+        # Optional standby must not interrupt normal inference on a missing
+        # Params directory or a native Params build without the new setting.
+        raw = None
+      if raw != last_car_params:
+        last_car_params = raw
+        real_pv5 = False
+        if raw:
+          from capnp import KjException
+          from openpilot.cereal import car
+          try:
+            with car.CarParams.from_bytes(raw) as cp:
+              real_pv5 = cp.brand == 'hyundai' and pv5_parked_dashcam.supported_for(cp)
+          except (KjException, TypeError, ValueError):
+            pass
+      if real_pv5 and sm is None:
+        from openpilot.cereal import messaging
+        sm = messaging.SubMaster(['managerState', 'deviceState'])
+        next_poll = 0
+      elif not real_pv5:
+        sm = None
+    if sm is None:
+      return False
+    if now >= next_poll:
+      sm.update(0)
+      now = time.monotonic_ns()
+      next_poll = now + 500_000_000
+    if pv5_parked_dashcam.offroad_park_requested(sm, now):
+      return True
+    stamp = sm.logMonoTime['managerState']
+    # Only manager owns the stop/restart decision. A missed car sample can
+    # revoke the screen lease sooner without starting a parked engine warm-up.
+    return (not offroad_only and real_pv5 and sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS
+            and sm['managerState'].pv5ParkTelemetryOnly)
+
+  return requested
+
+
+def serve_parked_display(client, peer, requested, params, *, offroad_requested=None):
+  # A Jetson can reconnect after modeld has stopped. Keep the negotiated
+  # display transport alive without requesting or warming an engine.
+  if not host_attached():
+    raise LinkError('Jetson disconnected before parked display')
+  publisher = None
+  if peer.get('carrot_host') == 'jetson' and peer.get(HUD_USB_CAPABILITY) is True:
+    publisher = display_publisher(client, peer, lambda **_: Publisher(offroad_park=True, parked_only=True))
+  next_status = 0.
+  connected = None
+  try:
+    while host_attached() and requested():
+      started = time.monotonic()
+      if started >= next_status:
+        client.last_state = client.state()
+        hud_connected = publisher is not None and client.last_state.get('carrot_hud_connected') is True
+        if hud_connected != connected:
+          params.put_bool_nonblocking('ClusterHudConnected', hud_connected)
+          connected = hud_connected
+        publish('parked', peer=peer, telemetry=client.last_state, telemetry_updated=time.monotonic())
+        next_status = started + 2.
+      if publisher is not None and peer.get(HUD_USB_CAPABILITY) is True:
+        publish_parked_hud(client, publisher, offroad_requested)
+      time.sleep(max(.001, started + .05 - time.monotonic()))
+  finally:
+    if publisher is not None:
+      publisher.close()
+  if not host_attached():
+    raise LinkError('Jetson disconnected during parked display')
+
+
+def publish_parked_hud(client, publisher, offroad_requested):
+  if offroad_requested is not None and offroad_requested():
+    return publish_hud(client, publisher, include_media=False, parked_only=True, offroad_only=True)
+  return publish_hud(client, publisher, include_media=False, parked_only=True)
+
+
+def serve_local(listener, client, peer, wifi=None, parked_telemetry=None, *, resident_retry=None, offroad_requested=None):
   from blink_protocol import Sender as BlinkerSender
-  publisher = display_publisher(client, peer, Publisher)
+  factory = Publisher
+  if peer.get('carrot_host') == 'jetson' and peer.get(HUD_USB_CAPABILITY) is True:
+    factory = lambda **kwargs: Publisher(offroad_park=True, **kwargs)
+  publisher = display_publisher(client, peer, factory)
   phase = PhasePublisher()
   blinker = None
+
+  def set_parked(parked):
+    nonlocal blinker
+    if publisher is not None and hasattr(publisher, 'set_media_paused'):
+      publisher.set_media_paused(parked)
+    if parked:
+      if blinker is not None:
+        blinker.close()
+        blinker = None
+    elif blinker is None:
+      blinker = BlinkerSender(client, peer)
+    return blinker if blinker is not None and blinker.worker is not None else None
+
   try:
-    blinker = BlinkerSender(client, peer)
-    _serve_local(listener, client, peer, publisher, phase, wifi, blinker if blinker.enabled else None)
+    _serve_local(listener, client, peer, publisher, phase, wifi, parked_telemetry=parked_telemetry,
+                 set_parked=set_parked, resident_retry=resident_retry, offroad_requested=offroad_requested)
   finally:
     if blinker is not None:
       blinker.close()
@@ -262,58 +451,126 @@ def serve_local(listener, client, peer, wifi=None):
       publisher.close()
 
 
-def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None):
+def select_n16_exact_map(client, params, peer):
+  if not getattr(client, 'n16_exact_map_available', False):
+    return False
+  try:
+    from openpilot.selfdrive.navigation.local_tiles import is_pv5
+    enabled = peer.get('carrot_host') == 'jetson' and is_pv5(params.get('CarParams'))
+  except Exception:
+    enabled = False
+  return client.select_n16_exact_map(enabled)
+
+
+def jetson_nav_preview(spec, params, peer):
+  if peer.get('carrot_host') != 'jetson':
+    return None
+  try:
+    # Display-only capability. Do not relax negotiated projection or map codecs.
+    shapes = spec.packed_shapes
+    if (not spec.stateful or shapes.get('nav_map') != (1, 1, 256, 256)
+        or shapes.get('navigation') != (1, 47)):
+      return None
+    from openpilot.cereal import car, messaging
+    raw = params.get('CarParams')
+    cp = messaging.log_from_bytes(raw, car.CarParams) if raw else None
+    if cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+      from openpilot.selfdrive.navigation.model_input_preview import JetsonNavInputPreview
+      return JetsonNavInputPreview(spec, params)
+  except Exception:
+    # An optional local preview must never obstruct the inference connection.
+    pass
+  return None
+
+
+def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=None, parked_telemetry=None, set_parked=None,
+                 *, resident_retry=None, offroad_requested=None):
   from openpilot.common.params import Params
   from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
   from openpilot.common.swaglog import cloudlog
   params = Params()
   diagnostics = RuntimeDiagnostics('jetlinkd', cloudlog.event, peak_metric='usb_exchange_ms')
-  from openpilot.selfdrive.modeld.jetlink.performance_log import PerformanceLog
-  performance_log = PerformanceLog(cloudlog.event, peer, getattr(client.spec, 'sha256', None))
   from tools.jetlink.model_library import Client as ModelLibrary  # noqa: TID251 -- shared standalone host protocol
   library = ModelLibrary(peer)
+  from openpilot.selfdrive.modeld.jetlink.park_update import Watcher as ParkUpdateWatcher
+  park_update = ParkUpdateWatcher(peer, params, resident_retry=resident_retry)
   last_status = 0.
   last_ping = time.monotonic()
   telemetry_updated = 0.
-  last_state_request = time.monotonic()
   hud_connected = None
   spec = client.spec
   usb_display = publisher is not None and (peer.get('carrot_host') != 'jetson' or peer.get(HUD_USB_CAPABILITY) is True)
   requested = True
   follows_app = peer.get('protocol') == 3 and may_provision(peer, session_mode())
+  idle_budget = IdleBudget()
+  was_parked = None
+
+  def display_idle(connection, parked=False):
+    if not usb_display:
+      return {}
+    if parked:
+      return publish_parked_hud(client, publisher, offroad_requested)
+    return publish_idle_hud(client, publisher, idle_budget, connection,
+                            navigation=bool(peer.get(NAVI_CAPABILITY)),
+                            fast_receiver=peer.get(PUMP_CAPABILITY) is True)
+
   while host_attached():
-    if follows_app and requested and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad'):
+    parked = parked_telemetry is not None and parked_telemetry()
+    if parked and (not is_jetson(peer) or peer.get(HUD_USB_CAPABILITY) is not True):
+      # Retire an independent legacy Wi-Fi/media worker before standby.
+      # The next HELLO enters the status-only wait for this peer.
+      raise PreparationDeferred('Host session paused while ignition is on in Park')
+    if parked != was_parked:
+      if set_parked is not None:
+        blinker = set_parked(parked)
+      last_status = 0.
+    if not parked:
+      if was_parked:
+        client.last_state = client.state()
+        check_loaded(client, client.last_state)
+        telemetry_updated = last_ping = time.monotonic()
+      park_update.tick(client)
+    was_parked = parked
+    if not parked and follows_app and requested and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad'):
       # The App's Use Model must not compete with our old ENGINE_REQ.
       # HELLO clears that request without dropping the physical cable.
       fresh_peer = client.hello()
       check_loaded(client, fresh_peer)
       requested = False
     if time.monotonic() - last_status >= 1:
-      update_affinity()
-      publish('ready', spec=spec, peer=peer, telemetry=client.last_state, telemetry_updated=telemetry_updated)
+      if not parked:
+        update_affinity()
+      publish('parked' if parked else 'ready', spec=None if parked else spec,
+              peer=peer, telemetry=client.last_state, telemetry_updated=telemetry_updated)
       last_status = time.monotonic()
     try:
+      if hasattr(listener, 'settimeout'):
+        listener.settimeout(1. / (2 * getattr(publisher, 'target_fps', 10)))
       connection, _ = listener.accept()
     except TimeoutError:
-      library.idle(client, params)
-      if time.monotonic() - last_ping > (.2 if blinker is not None else 2):
+      if not parked:
+        library.idle(client, params)
+        if blinker is not None:
+          blinker.send(client)
+        if wifi is not None:
+          wifi.send(client)
+      display_idle(listener, parked)
+      if time.monotonic() - last_ping > 2:
         client.last_state = client.state()
-        check_loaded(client, client.last_state)
+        if not parked:
+          check_loaded(client, client.last_state)
         telemetry_updated = time.monotonic()
         last_ping = time.monotonic()
-      if blinker is not None:
-        blinker.send(client)
-      if wifi is not None:
-        wifi.send(client)
-      if usb_display:
-        publish_hud(client, publisher)
       continue
     with connection:
-      connection.settimeout(.1 if blinker is not None else .5)
+      if parked or (parked_telemetry is not None and parked_telemetry()):
+        continue  # Return ownership to modeld only after the parked lease ends.
+      connection.settimeout(.5)
       from jetlink import deferred_map
       reader = PacketReader(REQUEST.size + spec.warped_nbytes + spec.wire_packed_nbytes + deferred_map.META.size)
       from openpilot.selfdrive.modeld.jetlink import shared_input
       shared = None
+      nav_preview = None
       first_request = True
       try:
         if not requested:
@@ -329,13 +586,34 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         from jetlink import parallax_wire as px
         if spec.sha256 == px.MODEL_SHA:
           hello[px.CAPABILITY] = px.SPEC_SHA
+        wide_labels_available = getattr(client, 'wide_labels_available', False)
+        lane_available = getattr(client, 'lane_review_available', False)
+        color_available = getattr(client, 'lane_color_available', False)
+        if color_available:
+          hello[LANE_COLOR_CAPABILITY] = True
+        if lane_available:
+          hello[LANE_REVIEW_CAPABILITY] = True
+        wide_yolo_preview_available = wide_labels_available and getattr(client, 'wide_yolo_preview_available', False)
+        if wide_labels_available:
+          hello[WIDE_LABELS_CAPABILITY] = True
+        if wide_yolo_preview_available:
+          hello[WIDE_YOLO_PREVIEW_CAPABILITY] = True
         if compact_reply:
-          hello[projection.IPC_CAPABILITY] = projection.descriptor()
+          hello[projection.IPC_CAPABILITY] = projection.descriptor(kr=projection.kr_eligible(spec))
         if deferred_available:
-          hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor()
+          hello[deferred_map.IPC_CAPABILITY] = deferred_map.descriptor(kr=projection.kr_eligible(spec))
+          if select_n16_exact_map(client, params, peer):
+            hello[deferred_map.EXACT_CAPABILITY] = deferred_map.descriptor(exact=True)
+        nav_preview = jetson_nav_preview(spec, params, peer)
+        if nav_preview is not None:
+          client.retain_nav_pixels = True
+          if client.map_sender is not None:
+            client.map_sender.retain_pixels = True
         send(connection, json.dumps(hello).encode())
         while host_attached():
-          loop_started, cpu_started = time.monotonic(), time.thread_time()
+          park_update.tick(client)
+          loop_started = time.monotonic()
+          cpu_started = time.thread_time() if diagnostics.enabled else 0.
           if time.monotonic() - last_status >= 1:
             update_affinity()
             if publisher is not None:
@@ -349,19 +627,42 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             last_status = time.monotonic()
           receive_started = time.monotonic()
           try:
+            target_fps = getattr(publisher, 'target_fps', 10)
+            if usb_display and not request_ready(connection, 1. / (2 * target_fps)):
+              # A ready model request always wins. Poll before the original
+              # complete-packet read: never shorten its partial-read deadline.
+              if (parked_telemetry is not None
+                  and (idle_budget.last_model is None or time.monotonic() - idle_budget.last_model > .5)
+                  and parked_telemetry()):
+                break
+              display_idle(connection)
+              if (time.monotonic() - last_ping > 2
+                  and (idle_budget.last_model is None or time.monotonic() - idle_budget.last_model > .5)
+                  and not request_ready(connection, 0.)):
+                client.last_state = client.state()
+                check_loaded(client, client.last_state)
+                telemetry_updated = time.monotonic()
+                last_ping = time.monotonic()
+              continue
             request = reader.receive(connection)
           except TimeoutError:
+            if parked_telemetry is not None and parked_telemetry():
+              break
             if blinker is not None:
               blinker.send(client)
             if wifi is not None:
               wifi.send(client)
-            if usb_display:
-              publish_hud(client, publisher)
-            client.last_state = client.state()
-            check_loaded(client, client.last_state)
-            telemetry_updated = time.monotonic()
+            display_idle(connection)
+            if time.monotonic() - last_ping > 2:
+              client.last_state = client.state()
+              check_loaded(client, client.last_state)
+              telemetry_updated = time.monotonic()
+              last_ping = time.monotonic()
             continue
+          if parked_telemetry is not None and parked_telemetry():
+            break
           received = time.monotonic()
+          idle_budget.model_started(received)
           if first_request and bytes(request) == shared_input.SETUP:
             first_request = False
             shared = shared_input.Reader.offer(connection, spec)
@@ -387,37 +688,46 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             frame, reset, source_sof = REQUEST.unpack_from(request)
             images = np.frombuffer(request, np.uint8, spec.warped_nbytes, REQUEST.size).reshape(spec.warped_shape)
             packed = np.frombuffer(request, np.float32, spec.wire_packed_nelem, REQUEST.size + spec.warped_nbytes)
-          if (reset not in range(8) or (reset & projection.IPC_FLAG and not compact_reply) or
+          lane_flags = reset & (LANE_LEFT_IPC | LANE_RIGHT_IPC)
+          color = bool(reset & LANE_COLOR_IPC)
+          side = lane_flags // LANE_LEFT_IPC
+          invalid_lane = (not color_available or not side) if color else (side and (not lane_available or side == 3))
+          if (reset not in range(256) or invalid_lane or (side and reset & 1) or
+              (reset & WIDE_LABELS_IPC_FLAG and not wide_labels_available) or
+              (reset & WIDE_YOLO_PREVIEW_IPC_FLAG and not (wide_yolo_preview_available and reset & WIDE_LABELS_IPC_FLAG)) or
+              (reset & projection.IPC_FLAG and not compact_reply) or
               bool(reset & deferred_map.IPC_FLAG) != (nav_meta is not None) or
               (nav_meta is not None and not deferred_available)):
             raise ValueError('invalid reset flag')
           client.project_output = bool(reset & projection.IPC_FLAG)
-          if not np.all(np.isfinite(packed)):
+          if not pv5_fast.finite(packed):
             raise ValueError('invalid local model context')
           started = time.monotonic()
           map_options = {'nav_metadata': nav_meta} if nav_meta is not None else {}
-          # Output ownership needs fresh receiver health within 500 ms. The
-          # usual 1 Hz display telemetry would repeatedly expire that lease.
-          want_state = blinker is not None or time.monotonic() - last_state_request >= 1
-          seq = client.infer_begin(images, packed, frame, reset=bool(reset & 1),
-                                   want_state=want_state, **map_options)
-          if want_state:
-            last_state_request = time.monotonic()
+          if lane_flags:
+            map_options['lane_color_side' if color else 'lane_review_side'] = side
+          if reset & WIDE_LABELS_IPC_FLAG:
+            map_options['wide_labels'] = True
+          if reset & WIDE_YOLO_PREVIEW_IPC_FLAG:
+            map_options['wide_yolo_preview'] = True
+          sample_nav = nav_preview is not None and nav_preview.due(int(received * 1e9))
+          if sample_nav and shared_request:
+            map_options['capture_inline_nav'] = True
+            map_options['retain_inline_nav_pixels'] = nav_preview.preview_requested
+          seq = client.infer_begin(images, packed, frame, reset=bool(reset & 1), want_state=(frame % 20 == 0), **map_options)
           sent = time.monotonic()
           if peer.get('carrot_host') == 'jetson':
             phase.sent(source_sof)
           phase_done = time.monotonic()
+          # flush_map may replace the selected reference with the next frame's
+          # image. Keep the immutable original cache entry for this sample.
+          deferred_sample = sample_nav and client.last_map_used
+          sent_map = client.map_sender.cached if deferred_sample else None
           map_bytes = client.flush_map() if nav_meta is not None else 0
           map_done = time.monotonic()
           display_metrics = {}
-          early_media_ms = 0.
-          early_media_bytes = 0
-          if usb_display and peer.get(NAVI_CAPABILITY):
-            display_metrics = publish_hud(client, publisher) or {}
-            if peer.get('carrot_host') == 'jetson' and peer.get(PUMP_CAPABILITY) is True and not map_bytes:
-              early_started = time.monotonic()
-              early_media_bytes = send_ready_during_inference(client, publisher, sent)
-              early_media_ms = (time.monotonic() - early_started) * 1000
+          # Nothing display-only may run between submit and reply to modeld.
+          # A faster GPU must never wait behind a slow HUD snapshot/media write.
           hud_done = time.monotonic()
           previous_state = client.last_state
           output = client.infer_end(seq)
@@ -428,8 +738,20 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           if client.last_state is not previous_state:
             telemetry_updated = time.monotonic()
           completed = time.monotonic()
+          idle_budget.completed(completed, completed - started)
+          shared_nav = None
+          if sample_nav and shared_request:
+            try:
+              shared_nav = packed[nav_preview.navigation_slice].copy()
+            except MemoryError:
+              pass
           try:
-            send_parts(connection, REPLY.pack(frame, *client.last_timings), output)
+            lane_tail = ()
+            if color:
+              lane_tail = (pack_color_result(client.last_color_review),)
+            elif lane_flags:
+              lane_tail = (pack_lane_result(client.last_lane_review),)
+            send_parts(connection, REPLY.pack(frame, *client.last_timings), output, *lane_tail)
           finally:
             # Preserve the send/response split even when modeld already timed
             # out and the local reply raises BrokenPipeError.
@@ -437,56 +759,77 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
               log.warning('USB frame %d: send %.1f response %.1f IPC %.1f ms', frame,
                           (sent-started)*1000, (completed-sent)*1000, (time.monotonic()-completed)*1000)
           replied = time.monotonic()
+          if sample_nav:
+            try:
+              inline_map = client.preview_inline_map if shared_request and not deferred_sample else None
+              have_map = ('pixels' in sent_map if sent_map is not None else not shared_request or inline_map is not None)
+              have_navigation = not shared_request or shared_nav is not None
+              if have_map and have_navigation and idle_budget.allowed(replied) and not request_ready(connection, 0.):
+                nav_preview.publish(nav_preview.sample(packed, int(received * 1e9), int(completed * 1e9),
+                                                       shared_nav=shared_nav, inline_map=inline_map,
+                                                       deferred_cache=sent_map, metadata=nav_meta))
+            except Exception:
+              # Optional display data must not interfere with the active connection.
+              nav_preview.next_sample = int(replied * 1e9) + 1_000_000_000
+            finally:
+              if shared_request:
+                client.preview_inline_map = None
           if blinker is not None:
             blinker.send(client)
-          if usb_display and not peer.get(NAVI_CAPABILITY):
-            display_metrics = publish_hud(client, publisher) or {}
-          elif usb_display and not (peer.get('carrot_host') == 'jetson' and peer.get(PUMP_CAPABILITY) is True):
-            # modeld already has its reply. Drain only a bounded ready tail;
-            # never add these fragments before infer_end or delay its reply.
-            send_ready_after_reply(client, publisher, fast_receiver=peer.get(PUMP_CAPABILITY) is True)
+          # Reply first. If the next model request is already queued, or this
+          # exchange used its budget, skip display work altogether.
+          display_metrics = display_idle(connection)
           tail_done = time.monotonic()
           if wifi is not None:
             wifi.send(client)
           finished = time.monotonic()
           # Record in rlog as well as stderr. Receive time includes normal idle
           # waiting; the reply tail may delay admission of the NEXT request.
-          diagnostics.record(
-            context={'frame_id': frame, 'usb_seq': seq},
-            housekeeping_ms=(receive_started-loop_started)*1000,
-            ipc_receive_ms=(received-receive_started)*1000,
-            ipc_request_bytes=wire_request_bytes,
-            ipc_shared_input=int(shared_request),
-            request_parse_ms=(started-received)*1000,
-            usb_send_ms=(sent-started)*1000,
-            request_bytes=getattr(client, 'last_request_bytes', spec.infer_req_nbytes),
-            phase_ms=(phase_done-sent)*1000,
-            map_stage_ms=(map_done-phase_done)*1000,
-            map_stage_bytes=map_bytes,
-            map_deferred_used=int(nav_meta is not None and getattr(client, 'last_map_used', False)),
-            hud_ms=(hud_done-phase_done)*1000,
-            usb_response_ms=(completed-hud_done)*1000,
-            # Same-frame totals: HUD overlaps server execution, so separate
-            # aggregate maxima must never be added to estimate response latency.
-            usb_exchange_ms=(completed-started)*1000,
-            submit_to_response_ms=(completed-sent)*1000,
-            display_early_media_ms=early_media_ms,
-            display_early_media_bytes=early_media_bytes,
-            ipc_reply_ms=(replied-completed)*1000,
-            display_tail_ms=(tail_done-replied)*1000,
-            wifi_tail_ms=(finished-tail_done)*1000,
-            server_gpu_ms=client.last_timings[0]/1000,
-            server_queue_ms=client.last_timings[1]/1000,
-            server_total_ms=client.last_timings[2]/1000,
-            loop_ms=(finished-loop_started)*1000,
-            thread_cpu_ms=(time.thread_time()-cpu_started)*1000,
-            **display_metrics,
-            **receive_metrics,
-          )
-          performance_log.record(client.last_state, telemetry_updated, frame, seq, client.last_timings)
+          if diagnostics.enabled:
+            diagnostics.record(
+              context={'frame_id': frame, 'usb_seq': seq},
+              housekeeping_ms=(receive_started-loop_started)*1000,
+              ipc_receive_ms=(received-receive_started)*1000,
+              ipc_request_bytes=wire_request_bytes,
+              ipc_shared_input=int(shared_request),
+              request_parse_ms=(started-received)*1000,
+              usb_send_ms=(sent-started)*1000,
+              request_bytes=getattr(client, 'last_request_bytes', spec.infer_req_nbytes),
+              phase_ms=(phase_done-sent)*1000,
+              map_stage_ms=(map_done-phase_done)*1000,
+              map_stage_bytes=map_bytes,
+              map_deferred_used=int(nav_meta is not None and getattr(client, 'last_map_used', False)),
+              hud_ms=(hud_done-phase_done)*1000,
+              usb_response_ms=(completed-hud_done)*1000,
+              # Display runs only after this frame's IPC reply. Its idle tail
+              # must not be attributed to this frame's inference exchange.
+              usb_exchange_ms=(completed-started)*1000,
+              submit_to_response_ms=(completed-sent)*1000,
+              display_early_media_ms=0.,
+              display_early_media_bytes=0,
+              ipc_reply_ms=(replied-completed)*1000,
+              display_tail_ms=(tail_done-replied)*1000,
+              wifi_tail_ms=(finished-tail_done)*1000,
+              server_gpu_ms=client.last_timings[0]/1000,
+              server_queue_ms=client.last_timings[1]/1000,
+              server_total_ms=client.last_timings[2]/1000,
+              loop_ms=(finished-loop_started)*1000,
+              thread_cpu_ms=(time.thread_time()-cpu_started)*1000,
+              **display_metrics,
+              **receive_metrics,
+            )
+      except RuntimeHandoff:
+        raise
       except (ConnectionError, BrokenPipeError, ValueError) as exc:
         log.info('local client ended: %s', exc)
       finally:
+        if nav_preview is not None:
+          client.retain_nav_pixels = False
+          if client.map_sender is not None:
+            client.map_sender.retain_pixels = False
+            if client.map_sender.cached is not None:
+              client.map_sender.cached.pop('pixels', None)
+          nav_preview.close()
         if shared is not None:
           shared.close()
     last_ping = time.monotonic()
@@ -539,16 +882,38 @@ def main():
   tcp_seen = False
   mobile_unavailable = False
   startup = ConnectionStartup()
+  from openpilot.selfdrive.modeld.jetlink.park_update import ResidentRetry, wait_for_running_update
+  resident_retry = ResidentRetry()
   usb_power = UsbInputPower()
+  parked_telemetry = parked_telemetry_reader()
+  parked_telemetry()  # Subscribe before USB HELLO so an already-parked reconnect sees hardwared.
   try:
     while True:
       usb_power.step()
-      update_affinity()
-      if cleanup_error:
-        publish('blocked', peer=None, error=cleanup_error)
+      if not usb_power.protected:
+        # PV5 always uses independent main power. Fail only the optional link.
+        publish('blocked', peer=None, error=usb_power.error)
         time.sleep(1)
         continue
+      update_affinity()
+      if cleanup_error:
+        if isinstance(cleanup_error, CleanupFailure) and cleanup_error.poll(time.monotonic()):
+          # All old workers, native buffers, endpoint closers and UDC ownership
+          # are gone. A new owner still performs HELLO, prepare and reset warmup.
+          log.info('Jetlink cleanup verified complete; retrying a fresh session')
+          cleanup_error = None
+          owner = cable = peer = None
+          usb_probes, usb_mode, tcp_seen = 0, None, False
+          ACTIVE_UDC, SESSION_DETACHED = None, False
+          SESSION_MODE = TRANSPORT_MODE
+          publish('retrying', peer=None, preparation={'stage': 'cleanup-complete'})
+          continue  # Recheck the USB input-power policy before opening anything.
+        publish('blocked', peer=None, error=cleanup_error)
+        time.sleep(1)  # Keep status fresh while ownership is rechecked every 5s.
+        continue
       if SESSION_DETACHED or not host_attached():
+        if not _role_attached():
+          resident_retry = ResidentRetry()
         from openpilot.common.params import Params
         road_params = Params()
         startup.absent(offroad=road_params.get_bool('IsOffroad'), onroad=road_params.get_bool('IsOnroad'))
@@ -635,6 +1000,7 @@ def main():
         transport.protocol_version = wire_protocol.version
         client = JetlinkClient(transport, name='carrot-jetlink', allow_output_projection=True,
                                allow_request_chunks=os.getenv('JETLINK_REQUEST_CHUNKS', '1') != '0')
+        client.pv5_rust = os.environ.get('PV5_RUST_MANAGED') == '1' and os.environ.get('PV5_RUST_FAST') == '1'
         if TRANSPORT_MODE == 'auto' and transport is owner and usb_mode is None and not mobile_unavailable:
           usb_probes += 1
           publish('connecting', peer=None, preparation={'stage': 'usb-probe',
@@ -655,6 +1021,19 @@ def main():
         speed = (Path('/sys/class/udc') / udc / 'current_speed').read_text().strip()
         validate_speed(speed, TRANSPORT_MODE, peer=peer, selected=session_mode())
         ACTIVE_UDC = udc
+        from openpilot.common.params import Params
+        params = Params()
+        def peer_parked():
+          return parked_telemetry(offroad_only=not is_jetson(peer))
+
+        def offroad_requested():
+          return parked_telemetry(offroad_only=True)
+
+        def wait_for_park_exit():
+          if peer_parked():
+            serve_parked_display(client, peer, peer_parked, params, offroad_requested=offroad_requested)
+
+        wait_for_park_exit()
         if peer.get(WIFI_CAPABILITY) is True:
           # No network is needed to confirm a matching signed pin. Keep
           # provisioning in the worker and pump it during normal operation.
@@ -666,9 +1045,17 @@ def main():
           log.info('jetlink_boot wifi_wait=%s seconds=%.3f gate=%s', wait_wifi, time.monotonic()-started,
                    peer.get(BOOT_UPDATE_CAPABILITY) is True)
         wait_for_boot_update(client, peer, wifi, host_attached, publish)
+        wait_for_running_update(client, peer, params, host_attached, publish, wifi=wifi, resident_retry=resident_retry)
         publish('loading', peer=peer)
-        from openpilot.common.params import Params
-        params = Params()
+        from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
+        from openpilot.selfdrive.modeld.jetlink.update_permission import Permission, wait_for_permission
+        setup_permission = Permission(params, allow_parked=(peer.get('engine_state') == 'none'
+                                                           and 'loaded' in peer and peer['loaded'] is None),
+                                      allow_internal=peer.get('carrot_internal_update_v1') is True) if is_jetson(peer) else None
+        needs_setup = setup_permission is not None and peer.get('loaded') != JETSON_SPEC.sha256
+        def setup_allowed(permission=setup_permission, current=params):
+          return not peer_parked() and (permission.allowed() if permission is not None else (
+            current.get_bool('IsOffroad') and not current.get_bool('IsOnroad')))
         last_progress = 0.
 
         def progress(stage, fraction, message, current_peer=peer):
@@ -677,8 +1064,21 @@ def main():
             publish('loading', peer=current_peer, preparation={'stage': stage, 'fraction': fraction, 'message': str(message)[:160]})
             last_progress = time.monotonic()
 
-        peer = wait_for_selection(client, peer, progress)
-        prepare(client, peer, lambda current=params: current.get_bool('IsOffroad') and not current.get_bool('IsOnroad'),
+        peer = wait_for_selection(client, peer, progress, wait_for_park_exit)
+        if needs_setup:
+          legacy_receiver = legacy_usb_receiver_required(peer)
+          def waiting_for_park(report=progress, current_wifi=wifi, current_client=client):
+            wait_for_park_exit()
+            if legacy_receiver and setup_permission.reason == 'boot_receiver_required':
+              publish('updating', peer=peer, host_update={'state': 'receiver_required'})
+            else:
+              report('waiting-park', None, 'Jetson setup waits for fresh Park and zero speed')
+            if current_wifi is not None:
+              current_wifi.send(current_client)
+            current_client.state()
+          wait_for_permission(setup_permission, host_attached, waiting_for_park)
+        wait_for_park_exit()
+        prepare(client, peer, setup_allowed,
                 host_attached, progress, mode=session_mode())
         spec = client.spec
         if spec is None:
@@ -691,20 +1091,35 @@ def main():
         # Warm independently of camera/modeld; every real session resets state.
         usb_priority.start(peer, bulk_usb=transport is owner)
         for frame in range(10):
+          wait_for_park_exit()
+          if needs_setup and not setup_allowed():
+            raise PreparationDeferred('Jetson setup requires fresh Park/zero-speed state or offroad')
           client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.wire_packed_nelem, np.float32), frame, reset=True)
+        if needs_setup and not setup_allowed():
+          raise PreparationDeferred('Jetson setup permission expired')
         log.info('Jetlink ready: %s', peer)
         startup.ready_once = True
-        serve_local(listener, client, peer, wifi)
+        if is_jetson(peer):
+          from openpilot.common.jetlink_maintenance import lease
+          lease().release()
+        if is_jetson(peer):
+          serve_local(listener, client, peer, wifi, parked_telemetry, resident_retry=resident_retry,
+                      offroad_requested=offroad_requested)
+        else:
+          serve_local(listener, client, peer, wifi, peer_parked)
       except RuntimeHandoff as exc:
         handed_off = True
         log.info('%s', exc)
-        publish('connecting', peer=peer, preparation={'stage': 'runtime-handoff'})
+        publish('connecting', peer=peer, preparation={'stage': exc.stage})
+      except BootReceiverRequired as exc:
+        log.info('%s', exc)
+        publish('updating', peer=peer, host_update={'state': 'receiver_required'})
       except PreparationDeferred as exc:
         log.info('%s', exc)
         publish('loading', peer=peer, preparation={'stage': 'waiting', 'message': str(exc)})
       except UnsafeCleanupError as exc:
         log.exception('Jetlink constructor cleanup was unsafe')
-        cleanup_error = f'Unsafe Jetlink cleanup; restart/reboot offroad before retrying: {exc}'[:300]
+        cleanup_error = CleanupFailure(f'Unsafe Jetlink cleanup; waiting for verified release: {exc}', (exc.check,))
         publish('blocked', peer=None, error=cleanup_error)
       except MobileLinkError as exc:
         log.exception('Jetlink cable setup failed')
@@ -729,17 +1144,17 @@ def main():
             Params().put_bool_nonblocking('ClusterHudConnected', False)
           except Exception:
             log.exception('Jetlink HUD cleanup failed')
-        cleanup_error = close_resources(usb_priority, wifi, client) or cleanup_error
+        cleanup_error = CleanupFailure.combine(close_resources(usb_priority, wifi, client), cleanup_error)
         if client is None and transport is not owner:
-          cleanup_error = close_resources(transport) or cleanup_error
+          cleanup_error = CleanupFailure.combine(close_resources(transport), cleanup_error)
         if TRANSPORT_MODE not in ('auto', 'ios'):
           if client is None:
-            cleanup_error = close_resources(owner) or cleanup_error
+            cleanup_error = CleanupFailure.combine(close_resources(owner), cleanup_error)
           owner = None
         elif transport is owner or cable is None or getattr(cable, 'listener', None) is None:
           # Failed startup is not a valid persistent listener. Do not retry a
           # gadget whose cleanup could not prove the previous owner is gone.
-          cleanup_error = close_resources(cable, owner) or cleanup_error
+          cleanup_error = CleanupFailure.combine(close_resources(cable, owner), cleanup_error)
           cable = owner = None
         peer = None
         SESSION_MODE = TRANSPORT_MODE
@@ -751,8 +1166,9 @@ def main():
 
 
 def close_resources(*resources):
-  """Log every cleanup failure; caller must block rather than reclaim unsafely."""
+  """Keep every failed ownership proof; unknown failures require manual repair."""
   failures = []
+  checks = []
   for resource in resources:
     if resource is not None:
       try:
@@ -760,7 +1176,11 @@ def close_resources(*resources):
       except Exception as exc:
         log.exception('Jetlink %s cleanup failed', type(resource).__name__)
         failures.append(f'{type(resource).__name__}: {exc}')
-  return ('Unsafe Jetlink cleanup; restart/reboot offroad before retrying: ' + '; '.join(failures))[:300] if failures else None
+        checks.append(exc.check if isinstance(exc, UnsafeCleanupError) else None)
+  if not failures:
+    return None
+  action = 'waiting for verified release' if all(callable(check) for check in checks) else 'restart/reboot offroad before retrying'
+  return CleanupFailure(f'Unsafe Jetlink cleanup; {action}: ' + '; '.join(failures), checks)
 
 
 def session_mode():
@@ -801,12 +1221,14 @@ def validate_speed(speed, mode, peer=None, selected=None):
     log.warning('Recognized %s App is using USB 2; real-time throughput is not guaranteed', selected)
 
 
-def wait_for_selection(client, peer, progress):
+def wait_for_selection(client, peer, progress, wait_for_park_exit=None):
   if peer.get('protocol') != 3 or not may_provision(peer, session_mode()):
     return peer
   while peer.get('loaded') is None:
     if not host_attached():
       raise PreparationDeferred('Jetlink host disconnected before App model preparation')
+    if wait_for_park_exit is not None:
+      wait_for_park_exit()
     progress('app-selection', None, 'With ignition off, select Use Model in the Jetlink App')
     time.sleep(1)
     current = client.state()

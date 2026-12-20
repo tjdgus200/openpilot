@@ -44,8 +44,10 @@ def hud_module(monkeypatch):
   raylib.GREEN = Color(0, 255, 0, 255)
   raylib.YELLOW = Color(255, 255, 0, 255)
   for name in (
+    "draw_circle_v",
     "draw_line_ex",
     "draw_rectangle_gradient_v",
+    "draw_rectangle_rec",
     "draw_rectangle_rounded",
     "draw_rectangle_rounded_lines_ex",
     "draw_text_ex",
@@ -65,6 +67,7 @@ def hud_module(monkeypatch):
       pass
 
   fake_ui_state = SimpleNamespace(
+    CP=None,
     params=None,
     sm=None,
     started_frame=0,
@@ -343,9 +346,41 @@ def test_speed_panel_reuses_one_snapshot(hud_module, monkeypatch):
   assert renderer._disp_timer == 63
 
 
+@pytest.mark.parametrize(("car_params", "visible"), (
+  (SimpleNamespace(notCar=False, carFingerprint='KIA_PV5'), False),
+  (SimpleNamespace(notCar=False, carFingerprint='KIA_EV6'), True),
+  (SimpleNamespace(notCar=True, carFingerprint='KIA_PV5'), True),
+  (None, True),
+))
+def test_legacy_turn_card_is_hidden_only_for_real_pv5(hud_module, monkeypatch, car_params, visible):
+  module, fake_ui_state = hud_module
+  renderer = module.HudRenderer()
+  fake_ui_state.CP = car_params
+  fake_ui_state.sm = {"carrotMan": SimpleNamespace(
+    activeCarrot=2, xTurnInfo=2, xDistToTurn=124, nGoPosDist=4200, nGoPosTime=300,
+    atcType="turn right", szSdiDescr="Parking enforcement point", szPosRoadName="", szTBTMainText="",
+  )}
+  draw_calls = []
+  monkeypatch.setattr(renderer, "_draw_round_box", lambda *args, **kwargs: draw_calls.append("box"))
+  monkeypatch.setattr(renderer, "_draw_texture_rect", lambda texture, *args: draw_calls.append(texture))
+  monkeypatch.setattr(module, "draw_text_ui_style", lambda text, *args, **kwargs: draw_calls.append(text))
+
+  renderer._draw_turn_info_hud(module.rl.Rectangle(0, 0, 2160, 1080))
+
+  if visible:
+    assert draw_calls[:3] == ["box", "box", renderer._ic_turn_r]
+    assert "124 m" in draw_calls
+    assert "Parking enforcement point" in draw_calls
+    assert any(isinstance(call, str) and call.startswith("도착: 5.0분") for call in draw_calls)
+    assert draw_calls[-1] == "4.2km"
+  else:
+    assert draw_calls == []
+
+
 def test_device_info_updates_only_on_first_frame_or_new_service_frame(hud_module, monkeypatch):
   module, fake_ui_state = hud_module
   renderer = object.__new__(module.HudRenderer)
+  renderer._mounting_angle = module.MountingAngleDisplay()
   renderer._display_clock = SimpleNamespace(tick=lambda: 1.0)
   renderer._blink_phase = 0.0
   renderer._device_info_loaded = False
@@ -383,6 +418,7 @@ def test_device_info_updates_only_on_first_frame_or_new_service_frame(hud_module
 def test_device_display_cache_follows_service_receive_frames(hud_module):
   module, fake_ui_state = hud_module
   renderer = object.__new__(module.HudRenderer)
+  renderer._mounting_angle = module.MountingAngleDisplay()
   renderer._display_clock = SimpleNamespace(tick=lambda: 1.0)
   renderer._blink_phase = 0.0
   renderer._device_info_loaded = False
@@ -591,14 +627,25 @@ def test_date_text_formats_only_when_minute_key_changes(hud_module, monkeypatch)
   assert len(draw_calls) == 8
 
 
+@pytest.mark.parametrize("real_pv5", (False, True))
 @pytest.mark.parametrize("reuse", (False, True))
-def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, reuse):
-  module, _ = hud_module
+def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, reuse, real_pv5):
+  module, state = hud_module
+  if real_pv5:
+    state.CP = SimpleNamespace(carFingerprint="KIA_PV5", notCar=False)
+    state.is_onroad = lambda: True
   renderer = object.__new__(module.HudRenderer)
+  renderer._mounting_angle = module.MountingAngleDisplay()
+  renderer._driving_feedback = SimpleNamespace(draw=lambda *a, **k: None, draw_popup=lambda *a, **k: None)
+  renderer._show_tpms = 0
+  renderer._engaged = False
+  monkeypatch.setitem(sys.modules, "openpilot.common.indicator_display", SimpleNamespace(draw=lambda *a, **k: None))
   renderer.is_cruise_available = False
   renderer._show_plot_mode = 6
   renderer._font_display = object()
+  renderer._font_semi_bold = object()
   renderer._overlay_state = None
+  renderer._clean_layout = None
   renderer._blink_timer = renderer._disp_timer = 0
   renderer._overlay = SimpleNamespace(draw=lambda rect, callback, key, **kwargs: None if reuse else callback(rect))
   calls = []
@@ -627,6 +674,67 @@ def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, re
   ]) + ["button", "animation"]
 
 
+def test_info_bar_only_keeps_popup_and_indicator_above_the_bar(hud_module, monkeypatch):
+  module, _ = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  calls = []
+  renderer._clean_layout = SimpleNamespace(info_bar_only=True)
+  renderer._font_display = renderer._font_semi_bold = None
+  renderer._plot_renderer = SimpleNamespace(update=lambda mode: calls.append(("plot", mode)))
+  renderer._refresh_hud_params = lambda now: None
+  renderer._draw_clean_layout = lambda rect, now: calls.append("bar")
+  renderer._engaged = False
+  renderer._driving_feedback = SimpleNamespace(draw_popup=lambda *args, **kwargs: calls.append("popup"))
+  monkeypatch.setitem(sys.modules, "openpilot.common.indicator_display",
+                      SimpleNamespace(draw=lambda *args: calls.append("indicator")))
+  renderer._render(module.rl.Rectangle(0, 0, 2160, 1080))
+  assert calls == [("plot", 0), "bar", "indicator", "popup"]
+
+
+@pytest.mark.parametrize("failed,jetlink_badge,expected", (
+  (False, None, []), (True, None, ["eGPU ERROR"]), (False, ("JetLink error", "error"), ["JetLink error"]),
+))
+def test_info_bar_only_retains_gpu_fault_badges(hud_module, monkeypatch, failed, jetlink_badge, expected):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.usbgpu_present = state.usbgpu_compiled = True
+  state.usbgpu_startup_failed = failed
+  state.jetlink_badge = jetlink_badge
+  drawn = []
+  monkeypatch.setattr(module.rl, "draw_text_ex", lambda _, text, *args: drawn.append(text))
+  renderer._draw_egpu_badge(module.rl.Rectangle(0, 0, 2160, 1080), warnings_only=True, compact_jetson=True)
+  assert drawn == expected
+
+
+@pytest.mark.parametrize('badge', [('jetSON READY', 'ready'), ('jetSON 사용 중', 'active')])
+def test_compact_header_replaces_duplicate_healthy_jetson_badge(hud_module, monkeypatch, badge):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.jetlink_badge = badge
+  drawn = []
+  monkeypatch.setattr(module.rl, 'draw_text_ex', lambda _, text, *args: drawn.append(text))
+  rect = module.rl.Rectangle(0, 0, 2160, 1080)
+  renderer._draw_egpu_badge(rect, compact_jetson=True)
+  assert drawn == []
+  renderer._draw_egpu_badge(rect)
+  assert drawn == [badge[0]]
+
+
+def test_detailed_jetson_warning_clears_the_status_header(hud_module, monkeypatch):
+  module, state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._font_display = renderer._font_semi_bold = None
+  state.jetlink_badge = ('Jetson 업데이트 USB 전송 실패 · 재시도 대기', 'error')
+  boxes = []
+  monkeypatch.setattr(module.rl, 'draw_rectangle_rounded', lambda rect, *_: boxes.append(rect))
+  rect = module.rl.Rectangle(0, 0, 2100, 1020)
+  renderer._draw_egpu_badge(rect, warnings_only=True, compact_jetson=True)
+  assert len(boxes) == 1
+  assert boxes[0].y >= module.DRIVING_HEADER_HEIGHT
+
+
 def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_module):
   module, _ = hud_module
   sm = {
@@ -648,407 +756,163 @@ def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_mod
   assert not override.force_persist
 
 
-@pytest.mark.parametrize("desired_source", ["hda", "hda_curve", "hda_ramp", "vturn"])
-@pytest.mark.parametrize(
-  ("curve_speed_kph", "is_ramp", "is_metric", "jtype", "jside", "jdist", "expected_label", "expected_text", "expected_badge"),
-  (
-    (85.0, True, True, 1, 2, 220, "ramp", "85", "FORK -> 220m"),
-    (100.0, False, False, 0, 0, 0, "curve", "62", None),
-    (250.0, False, True, 0, 0, 0, None, None, None),
-    (0.0, False, True, 0, 0, 0, None, None, None),
-  ),
-)
-def test_conditional_curve_ramp_and_junction_hud_draws(
-  hud_module, monkeypatch, curve_speed_kph, is_ramp, is_metric, jtype, jside, jdist,
-  expected_label, expected_text, expected_badge, desired_source,
-):
-  module, fake_ui_state = hud_module
-  renderer = object.__new__(module.HudRenderer)
-  renderer._set_speed_override = module.SetSpeedOverride()
-  renderer._txt_speed_bg = object()
-  renderer._font_display = object()
-  renderer._debug_speed_panel = False
-  renderer._engaged = True
-  renderer.is_cruise_set = True
-  renderer.speed = 80.0
-  renderer.set_speed = 100.0
-  renderer._cruise_speed_text_last = None
-  renderer._cruise_speed_animation_text = ""
-  renderer._cruise_speed_animation_time = 0
-  renderer._draw_texture_rect = lambda *args, **kwargs: None
-  fake_ui_state.is_metric = is_metric
-  fake_ui_state.sm = {
-    "carState": SimpleNamespace(),
-    "carrotMan": SimpleNamespace(
-      desiredSpeed=70.0,
-      desiredSource=desired_source,
-      vehicleNaviCurveCurrentSpeed=curve_speed_kph,
-      vehicleNaviCurveIsRamp=is_ramp,
-      vehicleNaviJunctionType=jtype,
-      vehicleNaviJunctionSide=jside,
-      vehicleNaviJunctionDistance=jdist,
-    ),
-    "longitudinalPlan": SimpleNamespace(cruiseTarget=100.0),
-  }
-  draws = []
-  monkeypatch.setattr(module, "draw_text_ui_style", lambda *args, **kwargs: draws.append(args))
-
-  renderer._draw_carrot_speed_panel(140, 600)
-
-  preview_draws = [args for args in draws if args[1] == 485]
-  override_draws = [args for args in draws if args[1] == 390 and args[2] in (555, 500)]
-  curve_source = desired_source in ("hda_curve", "hda_ramp", "vturn")
-  if curve_source:
-    # Curve-family overrides always render in the right-hand curve slot (one number, fixed position), never at x=390.
-    assert not any(args[0] in ("curve", "ramp", "vturn") for args in override_draws)
-    assert len([args for args in preview_draws if args[2] == 555]) == 1
-    assert any(args[0] in ("curve", "ramp", "vturn") and args[2] == 504 for args in preview_draws)
-  elif expected_text is None:
-    assert preview_draws == []
-  else:
-    speed_draw = next(args for args in preview_draws if args[0] == expected_text)
-    label_draw = next(args for args in preview_draws if args[0] == expected_label)
-    assert speed_draw[2:5] == (555, 44, module.COLORS.VEHICLE_NAVI_LAVENDER)
-    assert label_draw[2:5] == (504, 26, module.COLORS.VEHICLE_NAVI_LAVENDER)
-
-  if expected_badge is None:
-    assert not any("FORK" in args[0] or "MERGE" in args[0] for args in draws)
-  else:
-    badge_draw = next(args for args in draws if args[0] == expected_badge)
-    assert badge_draw[1:5] == (390, 465, 24, module.COLORS.VEHICLE_NAVI_LAVENDER)
-
-
-def test_turn_info_hud_uses_cjk_display_font_for_road_and_sdi_texts(hud_module, monkeypatch):
+def test_pv5_set_speed_steps_update_the_direction_without_restarting_the_pulse(hud_module):
   module, _ = hud_module
-  renderer = object.__new__(module.HudRenderer)
-  font_bold = object()
-  font_display = object()
-  renderer._font_bold = font_bold
-  renderer._font_display = font_display
-  renderer._draw_round_box = lambda *args, **kwargs: None
-  renderer._draw_turn_icon = lambda *args, **kwargs: None
-  renderer._format_turn_distance_text = lambda d: f"{d}m"
-  renderer._format_eta_text = lambda t: "12:30"
-  renderer._format_go_pos_distance_text = lambda d: "1.2km"
+  feedback = module.SetSpeedFeedback()
 
-  text_fonts = []
-  measured_fonts = []
-  monkeypatch.setattr(renderer, "_draw_text_left_bottom", lambda text, x, y, size, color, font=None, **kwargs: text_fonts.append((text, font)))
-  monkeypatch.setattr(module, "draw_text_ui_style", lambda *args, **kwargs: None)
-  monkeypatch.setattr(module, "measure_text_cached", lambda font, text, size: measured_fonts.append((text, font)) or SimpleNamespace(x=100, y=30))
-
-  info = {
-    "n_go_pos_dist": 1200,
-    "n_go_pos_time": 120,
-    "tbt_main_text": "下一段路名称",
-    "x_turn_info": 1,
-    "x_dist_to_turn": 200,
-    "atc_type": "",
-    "sdi_descr": "",
-    "road_name": "当前道路名称",
-  }
-  monkeypatch.setattr(renderer, "_get_turn_info_hud_data", lambda: info)
-  rect = module.rl.Rectangle(0, 0, 1920, 1080)
-  renderer._draw_turn_info_hud(rect)
-
-  info["sdi_descr"] = "区间测速"
-  renderer._draw_turn_info_hud(rect)
-
-  fonts_by_text = dict(text_fonts)
-  assert fonts_by_text["下一段路名称"] is font_display
-  assert fonts_by_text["当前道路名称"] is font_display
-  assert fonts_by_text["区间测速"] is font_display
-  assert dict(measured_fonts)["区间测速"] is font_display
+  assert feedback.update(70, True, 1, 10., True) == (1., 0)
+  assert feedback.update(71, True, 1, 11., True) == (1.2, 1)
+  scale, direction = feedback.update(75, True, 1, 11.5, True)
+  assert 1. < scale < 1.2 and direction == 1
+  assert feedback.update(80, True, 1, 12., True) == (1., 1)
+  assert feedback.update(80, True, 1, 12.81, True) == (1., 0)
+  assert feedback.update(79, True, 1, 13., True) == (1.2, -1)
 
 
-def test_lane_info_hud_draws_colors_arrows_and_avoids_tbt_overlap(hud_module, monkeypatch):
-  module, fake_ui_state = hud_module
-  renderer = object.__new__(module.HudRenderer)
-  renderer._font_display = object()
+def test_pv5_set_speed_feedback_reseeds_across_alert_invalid_data_units_and_session(hud_module):
+  module, _ = hud_module
+  feedback = module.SetSpeedFeedback()
 
-  boxes = []
-  arrows = []
-  texts = []
-  monkeypatch.setattr(renderer, "_draw_round_box", lambda x, y, w, h, color, **kwargs: boxes.append((x, y, w, h, color, kwargs)))
-  monkeypatch.setattr(renderer, "_draw_lane_arrow", lambda code, cx, cy, size, color: arrows.append((code, cx, cy, size, color)))
-  monkeypatch.setattr(module, "draw_text_ui_style", lambda text, x, y, size, color, **kwargs: texts.append((text, x, y)))
-  monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
-
-  class FakeSm(dict):
-    def __init__(self, data, recv_time):
-      super().__init__(data)
-      self.recv_time = recv_time
-
-  fake_ui_state.sm = FakeSm(
-    {
-      "carrotNavi": SimpleNamespace(
-        connected=True,
-        laneCurrent=SimpleNamespace(
-          meta=SimpleNamespace(present=True),
-          visible=True,
-          count=4,
-          currentLane=2,
-          turnInfo=[2, 8, 8, 32],
-          available=[0, 8, 8, 32],
-          etcInfo=[0, 128, 0, 0],
-        ),
-      ),
-    },
-    recv_time={"carrotNavi": 99.0},
-  )
-  # Case 1: TBT card visible -> lane panel must sit cleanly above tbt_top (rect.height - 310)
-  monkeypatch.setattr(renderer, "_get_turn_info_hud_data", lambda: {"n_go_pos_dist": 1200, "n_go_pos_time": 120})
-  rect = module.rl.Rectangle(0, 0, 2160, 1080)
-  renderer._draw_lane_info_hud(rect)
-
-  outer_panel = boxes[0]
-  tbt_top = int(rect.y + rect.height - 250) - 60
-  assert outer_panel[1] + outer_panel[3] < tbt_top
-  assert len(boxes) == 5  # 1 outer + 4 lane cells
-  assert [a[0] for a in arrows] == [2, 8, 8, 32]
-  assert boxes[1][4] == module.rl.Color(105, 112, 125, 165)  # 0 -> grey
-  assert boxes[2][4] == module.rl.Color(125, 225, 145, 195)  # etcInfo 0x80 -> recommended
-  assert boxes[3][4] == module.rl.Color(95, 185, 255, 185)   # nonzero direction mask -> available
-  assert boxes[2][5]["line_thickness"] == 2  # currentLane index base is not guessed
-  assert boxes[1][5]["line_thickness"] == 2
-  assert texts == [("-/4", outer_panel[0] + outer_panel[2] - 74, outer_panel[1] + outer_panel[3] * 0.5 + 22)]
-
-  # Case 2: unknown currentLane (-1) & TBT hidden -> "-/4" at bottom-right without overflow
-  boxes.clear()
-  texts.clear()
-  fake_ui_state.sm["carrotNavi"] = SimpleNamespace(
-    connected=True,
-    laneCurrent=SimpleNamespace(
-      meta=SimpleNamespace(present=True),
-      visible=True,
-      count=4,
-      currentLane=-1,
-      turnInfo=[],
-      available=[1, 1, 1, 0],
-      etcInfo=[],
-    ),
-  )
-  monkeypatch.setattr(renderer, "_get_turn_info_hud_data", lambda: {"n_go_pos_dist": 0, "n_go_pos_time": 0})
-  renderer._draw_lane_info_hud(rect)
-  assert texts[0][0] == "-/4"
-  assert boxes[0][1] + boxes[0][3] <= rect.height
-
-  # Case 3: stale data (>5s) does not draw
-  boxes.clear()
-  fake_ui_state.sm.recv_time["carrotNavi"] = 90.0
-  renderer._draw_lane_info_hud(rect)
-  assert boxes == []
+  assert feedback.update(70, True, 1, 10., True) == (1., 0)
+  assert feedback.update(71, True, 1, 11., True) == (1.2, 1)
+  assert feedback.update(72, True, 1, 11.1, False) == (1., 0)
+  assert feedback.update(75, True, 1, 11.2, True) == (1., 0)
+  assert feedback.update(None, True, 1, 11.3, True) == (1., 0)
+  assert feedback.update(73, True, 1, 11.4, True) == (1., 0)
+  assert feedback.update(45, False, 1, 11.5, True) == (1., 0)
+  assert feedback.update(48, False, 2, 11.6, True) == (1., 0)
+  assert feedback.update(49, False, 2, 11.7, True) == (1.2, 1)
+  assert feedback.update(50, False, 2, 11.8, True, stock=True) == (1., 0)
 
 
-@pytest.fixture
-def lane_hud(hud_module, monkeypatch):
-  module, state = hud_module
-  renderer = object.__new__(module.HudRenderer)
-  renderer._font_display = object()
-  lane = SimpleNamespace(meta=SimpleNamespace(present=True, receivedMonoTimeNanos=1), visible=True,
-                         count=4, currentLane=2, turnInfo=[2, 8, 8, 32], available=[0, 8, 8, 32], etcInfo=[0, 128, 0, 0])
-  class Sm(dict):
-    recv_time = {"carrotNavi": 99.0}
-  state.sm = Sm(carrotNavi=SimpleNamespace(connected=True, laneCurrent=lane))
-  monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
-  return module, renderer, state.sm, lane
+@pytest.mark.parametrize('direction', (-1, 1))
+def test_pv5_set_speed_feedback_stays_at_set_anchor(hud_module, monkeypatch, direction):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  labels, lines, fills = [], [], []
+  monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_line_ex', lambda *args: lines.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda *args: fills.append(args))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  status = (drawing.ControlStatus.COMMA, drawing.ControlStatus.COMMA)
+
+  module.render_bottom_bar(rect, None, '97', 'km/h', '104', status)
+  baseline = next(label for label in labels if label[0] == '104')
+  assert lines == []
+  assert len(fills) == 2
+  labels.clear()
+  fills.clear()
+
+  module.render_bottom_bar(rect, None, '97', 'km/h', '103', status,
+                           set_speed_scale=1.2, set_speed_direction=direction)
+  pulse = next(label for label in labels if label[0] == '103')
+  assert pulse[1:3] == baseline[1:3]
+  assert pulse[3] == pytest.approx(baseline[3] * 1.2)
+  box, _, _, fill = fills[-1]
+  assert len(fills) == 3 and fill == drawing.SET_SPEED_PULSE_BG
+  assert box.x < pulse[1] < box.x + box.width
+  assert box.y < pulse[2] < box.y + box.height
+  assert len(lines) == 2 and all(line[3] == drawing.ACCENT for line in lines)
+  arrow_base, arrow_tip = lines[0][:2]
+  assert direction * (arrow_base.y - arrow_tip.y) > 0
+  assert arrow_base.x - lines[0][2] / 2 - pulse[1] >= 145
+  assert lines[1][1].x + lines[1][2] / 2 < box.x + box.width
 
 
-@pytest.mark.parametrize("received", [None, 0, -1, 101, float("nan"), float("inf"), 94.99])
-def test_lane_hud_rejects_missing_invalid_or_stale_receipt(lane_hud, received):
-  _, renderer, sm, _ = lane_hud
-  sm.recv_time = {} if received is None else {"carrotNavi": received}
-  assert renderer._get_lane_info_hud_data() is None
+def test_control_feedback_is_independent_and_blinks_only_for_fresh_on_off_edges(hud_module):
+  module, _ = hud_module
+  status = module.ControlStatus
+  feedback = module.CommaControlFeedback()
+  off, on, unknown = status.INACTIVE, status.COMMA, status.UNKNOWN
+
+  assert feedback.update((off, on), 1, 10.0, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.1, True) == (True, False)
+  assert feedback.update((on, on), 1, 10.34, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.45, True) == (True, False)
+  assert feedback.update((on, on), 1, 10.59, True) == (False, False)
+  assert feedback.update((on, off), 1, 10.60, True) == (False, True)
+  assert feedback.update((on, unknown), 1, 10.61, True) == (False, False)
+  assert feedback.update((on, on), 1, 10.62, True) == (False, False)
+  assert feedback.update((off, on), 1, 10.63, False) == (False, False)
+  assert feedback.update((off, off), 1, 10.64, True) == (False, False)
+  assert feedback.update((on, on), 2, 10.65, True) == (False, False)
+  assert feedback.update((off, off), 2, 11.00, True) == (False, False)
+  assert feedback.update((off, status.STOCK), 2, 11.10, True) == (False, True)
 
 
-@pytest.mark.parametrize("count", [-1, 0, 17, 32767])
-def test_lane_hud_does_not_invent_or_truncate_lane_count(lane_hud, count):
-  _, renderer, _, lane = lane_hud
-  lane.count = count
-  assert renderer._get_lane_info_hud_data() is None
+def test_control_feedback_blinks_on_comma_oem_handoff_and_keeps_unassisted_transitions_quiet(hud_module):
+  module, _ = hud_module
+  status = module.ControlStatus
+  feedback = module.CommaControlFeedback()
+
+  assert feedback.update((status.INACTIVE, status.COMMA), 1, 10., True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.STOCK), 1, 10.1, True) == (False, True)
+  assert feedback.update((status.INACTIVE, status.STOCK), 1, 10.3, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.COMMA), 1, 10.34, True) == (False, True)
+  assert feedback.update((status.INACTIVE, status.UNKNOWN), 1, 10.4, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.INACTIVE), 1, 10.5, True) == (False, False)
+  assert feedback.update((status.INACTIVE, status.DRIVER), 1, 10.6, True) == (False, False)
 
 
-def test_lane_hud_preserves_on_change_records_and_honors_clear(lane_hud):
-  _, renderer, sm, lane = lane_hud
-  # The item can be unchanged for a long time while fresh publisher heartbeats
-  # retain it; only an explicit clear/disconnect removes an on-change item.
-  assert renderer._get_lane_info_hud_data() is not None
-  lane.meta.present = False
-  assert renderer._get_lane_info_hud_data() is None
-  lane.meta.present = True
-  lane.visible = False
-  assert renderer._get_lane_info_hud_data() is None
-  lane.visible = True
-  sm['carrotNavi'].connected = False
-  assert renderer._get_lane_info_hud_data() is None
-
-
-@pytest.mark.parametrize("code", [None, 0, -1, 64, 32767])
-def test_unknown_lane_direction_is_not_drawn_as_straight(lane_hud, monkeypatch, code):
-  module, renderer, _, _ = lane_hud
-  triangles = []
-  monkeypatch.setattr(module.rl, 'draw_triangle', lambda *args: triangles.append(args), raising=False)
-  renderer._draw_lane_arrow(code, 100, 100, 40, module.rl.WHITE)
-  assert triangles == []
-
-
-def test_lane_arrowheads_have_raylib_front_face_winding(lane_hud, monkeypatch):
-  module, renderer, _, _ = lane_hud
-  triangles = []
-  monkeypatch.setattr(module.rl, 'draw_triangle', lambda a, b, c, color: triangles.append((a, b, c)), raising=False)
-  for code in (1, 2, 4, 8, 16, 32):
-    renderer._draw_lane_arrow(code, 100, 100, 40, module.rl.WHITE)
-  assert len(triangles) == 6
-  for a, b, c in triangles:
-    assert (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x) < 0
-
-
-@pytest.mark.parametrize("width,height,tbt", [(2160, 1080, False), (1200, 1080, True), (2160, 480, True)])
-def test_lane_card_avoids_bottom_tpms_left_hud_and_header(lane_hud, monkeypatch, width, height, tbt):
-  module, renderer, _, _ = lane_hud
-  boxes = []
-  monkeypatch.setattr(renderer, '_draw_round_box', lambda x, y, w, h, *a, **kw: boxes.append((x,y,w,h)))
-  monkeypatch.setattr(renderer, '_draw_lane_arrow', lambda *a: None)
-  monkeypatch.setattr(module, 'draw_text_ui_style', lambda *a, **kw: None)
-  monkeypatch.setattr(renderer, '_get_turn_info_hud_data', lambda: {'n_go_pos_dist': int(tbt), 'n_go_pos_time': int(tbt)})
-  renderer._draw_lane_info_hud(module.rl.Rectangle(30, 40, width, height))
-  if height < 700:
-    assert boxes == []
-  else:
-    x, y, w, h = boxes[0]
-    assert x >= 30 + 505
-    assert y >= 40 + 300
-    assert y+h < 40+height-230
-    assert x+w <= 30+width-10
-
-
-@pytest.mark.parametrize("mask,tips", [
-  (1, [(-.45, .55)]), (2, [(-1, -.15)]), (4, [(-1, -1)]),
-  (8, [(0, -1)]), (16, [(1, -1)]), (32, [(1, -.15)]),
-  (12, [(-1, -1), (0, -1)]), (10, [(-1, -.15), (0, -1)]),
-  (40, [(0, -1), (1, -.15)]),
-])
-def test_tmap_lane_flags_and_combined_directions(lane_hud, monkeypatch, mask, tips):
-  module, renderer, _, _ = lane_hud
-  actual = []
-  monkeypatch.setattr(module.rl, 'draw_triangle', lambda tip, *args: actual.append((tip.x, tip.y)), raising=False)
-  renderer._draw_lane_arrow(mask, 100, 200, 40, module.rl.WHITE)
-  assert len(actual) == len(tips)
-  for actual_tip, (x, y) in zip(actual, tips):
-    assert actual_tip == pytest.approx((100 + x * 13.6, 200 + y * 13.6))
-
-
-@pytest.mark.parametrize("available,etc,expected", [(2, 0, 'available'), (2, 128, 'recommended'),
-  (0, 128, 'unknown'), (-1, 128, 'unknown'), (255, 128, 'unknown'), (8, 0, 'unknown'), (2, -1, 'available')])
-def test_lane_guidance_colors_use_direction_and_recommendation_flags(lane_hud, monkeypatch, available, etc, expected):
-  module, renderer, _, lane = lane_hud
-  lane.count, lane.turnInfo, lane.available, lane.etcInfo = 1, [2], [available], [etc]
+def test_on_off_control_tiles_use_distinct_fills_and_keep_pulse_in_the_tile(hud_module, monkeypatch):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  status = module.ControlStatus
   fills = []
-  monkeypatch.setattr(renderer, '_draw_round_box', lambda x, y, w, h, color, **kw: fills.append(color))
-  monkeypatch.setattr(renderer, '_draw_lane_arrow', lambda *args: None)
-  monkeypatch.setattr(module, 'draw_text_ui_style', lambda *a, **kw: None)
-  monkeypatch.setattr(renderer, '_get_turn_info_hud_data', lambda: {'n_go_pos_dist': 1, 'n_go_pos_time': 1})
-  renderer._draw_lane_info_hud(module.rl.Rectangle(0, 0, 2160, 1080))
-  colors = {'available': (95, 185, 255, 185), 'recommended': (125, 225, 145, 195), 'unknown': (105, 112, 125, 165)}
-  assert fills[1] == module.rl.Color(*colors[expected])
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda rect, _radius, _segments, fill: fills.append((rect, fill)))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.COMMA, status.INACTIVE))
+  assert [fill for _, fill in fills] == [drawing.CONTROL_ACTIVE_BG, drawing.CONTROL_INACTIVE_BG]
+  baseline = fills[:]
+  fills.clear()
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.COMMA, status.INACTIVE), control_pulse=(True, False))
+  assert fills[0] == (baseline[0][0], drawing.CONTROL_PULSE_BG[status.COMMA])
+  assert fills[1] == baseline[1]
 
 
-def test_lane_hud_validity_and_inconsistent_array_lengths(lane_hud):
-  _, renderer, sm, lane = lane_hud
-  sm.valid = {'carrotNavi': False}
-  assert renderer._get_lane_info_hud_data() is None
-  sm.valid['carrotNavi'] = True
-  lane.etcInfo = [0] * 5
-  assert renderer._get_lane_info_hud_data() is None
-  lane.etcInfo = []
-  assert renderer._get_lane_info_hud_data() is not None
-
-
-def test_lane_hud_reads_real_cereal_bridge_and_clears(lane_hud):
-  from openpilot.cereal import log
-  from openpilot.selfdrive.carrot.carrot_navi_cereal import build_carrot_navi_payload
-
-  _, renderer, sm, _ = lane_hud
-  snapshot = {'connected': True, 'items': {'lane_current': {'present': True, 'sequence': 7,
-    'received_mono_ns': 1, 'value': {'count': 3, 'visible': True, 'current_lane': 0,
-      'turn_info': [10, 8, 32], 'available': [8, 8, 0], 'etc_info': [0, 128, 0]}}}}
-  message = log.Event.new_message()
-  message.init('carrotNavi')
-  message.carrotNavi = build_carrot_navi_payload(snapshot, publish_mono_ns=99_000_000_000)
-  sm['carrotNavi'] = message.carrotNavi
-  info = renderer._get_lane_info_hud_data()
-  assert info == {'count': 3, 'turn_info': [10, 8, 32], 'available': [8, 8, 0], 'etc_info': [0, 128, 0]}
-  snapshot['items']['lane_current']['present'] = False
-  message.carrotNavi = build_carrot_navi_payload(snapshot, publish_mono_ns=100_000_000_000)
-  sm['carrotNavi'] = message.carrotNavi
-  assert renderer._get_lane_info_hud_data() is None
-def test_turn_info_hud_renders_compact_stock_navi_atc_without_goal_eta(hud_module, monkeypatch):
-  module, fake_ui_state = hud_module
-  renderer = object.__new__(module.HudRenderer)
-  renderer._font_display = object()
-  renderer._font_bold = object()
-  renderer._ic_turn_l = object()
-  renderer._draw_texture_rect = lambda *args, **kwargs: None
-  boxes = []
-  renderer._draw_round_box = lambda *args, **kwargs: boxes.append((args[:5], kwargs.get("line_color")))
-  texts = []
-  monkeypatch.setattr(module, "draw_text_ui_style", lambda *args, **kwargs: texts.append((args[0], args[4])))
-
-  fake_ui_state.is_metric = True
-  fake_ui_state.sm = {
-    "carrotMan": SimpleNamespace(
-      activeCarrot=0,
-      xTurnInfo=1,
-      xDistToTurn=1232,
-      nGoPosDist=0,
-      nGoPosTime=0,
-      atcType="turn left prepare",
-      szSdiDescr="",
-      szPosRoadName="",
-      szTBTMainText="좌회전",
-    ),
-  }
-
-  renderer._draw_turn_info_hud(module.rl.Rectangle(0, 0, 2160, 1080))
-  assert boxes[0][0][2] == 360  # compact card width
-  assert boxes[0][1] == module.rl.WHITE  # original white card border
-  assert boxes[1][0][4] == module.rl.Color(0, 255, 0, 100)  # original green prepare fill
-  assert ("좌회전", module.rl.WHITE) in texts
-  assert ("1.2 km", module.rl.WHITE) in texts
-  assert ("ATC 준비", module.rl.Color(180, 255, 180, 255)) in texts
-
-  # Inactive TBT without goal distance stays hidden
-  boxes.clear()
-  texts.clear()
-  fake_ui_state.sm["carrotMan"].xTurnInfo = -1
-  fake_ui_state.sm["carrotMan"].atcType = "none"
-  renderer._draw_turn_info_hud(module.rl.Rectangle(0, 0, 2160, 1080))
-  assert boxes == []
-  assert texts == []
-
-
-def test_gas_override_uses_vnavi_purple_only_while_vnavi_is_active(hud_module):
+def test_paused_and_off_steering_tiles_are_distinct(hud_module, monkeypatch):
   module, _ = hud_module
-  sm_vnavi = {
-    "longitudinalPlan": SimpleNamespace(cruiseTarget=0.0),
-    "carrotMan": SimpleNamespace(
-      desiredSpeed=45,
-      desiredSource="gas",
-      vehicleNaviAvailable=True,
-      remote="",
-    ),
-  }
-  ov_vnavi = module.SetSpeedOverride().compute(sm_vnavi, set_speed_kph=60)
-  assert (ov_vnavi.active, ov_vnavi.label, ov_vnavi.speed_color_mode) == (True, "gas", 3)
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  status = module.ControlStatus
+  fills, labels, borders = [], [], []
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded', lambda _rect, _radius, _segments, fill: fills.append(fill))
+  monkeypatch.setattr(drawing.rl, 'draw_rectangle_rounded_lines_ex', lambda *_args: borders.append(_args[-2:]))
+  monkeypatch.setattr(drawing, 'layout_label', lambda text, _x, _y, size, *_args, **_kwargs: labels.append((text, size)))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
 
-  sm_ext = {
-    "longitudinalPlan": SimpleNamespace(cruiseTarget=0.0),
-    "carrotMan": SimpleNamespace(
-      desiredSpeed=45,
-      desiredSource="gas",
-      vehicleNaviAvailable=True,
-      remote="192.168.1.10",
-    ),
-  }
-  ov_ext = module.SetSpeedOverride().compute(sm_ext, set_speed_kph=60)
-  assert (ov_ext.active, ov_ext.label, ov_ext.speed_color_mode) == (True, "gas", 2)
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.PAUSED, status.PAUSED))
+  assert fills == [drawing.CONTROL_PAUSED_BG, drawing.CONTROL_PAUSED_BG]
+  assert labels.count(('일시정지', 72.)) == 2
+  assert ('조향', 46.) in labels and ('가감속', 46.) in labels
+  assert borders == [(4., drawing.CONTROL_PAUSED_BORDER)] * 2
+  fills.clear()
+  labels.clear()
+
+  drawing.render_bottom_bar(rect, None, '20', 'km/h', '--', (status.INACTIVE, status.DRIVER))
+  assert fills == [drawing.CONTROL_OFF_BG, drawing.CONTROL_INACTIVE_BG]
+  assert ('꺼짐', 72.) in labels and ('운전자', 72.) in labels
+
+
+def test_posted_limit_sign_disappears_when_the_data_expires(hud_module, monkeypatch):
+  module, _ = hud_module
+  drawing = sys.modules[module.render_bottom_bar.__module__]
+  labels, circles = [], []
+  monkeypatch.setattr(drawing, 'layout_label', lambda *args, **kwargs: labels.append(args))
+  monkeypatch.setattr(drawing.rl, 'draw_circle_v', lambda *args: circles.append(args))
+  rect = module.rl.Rectangle(30, 20, 2100, 1020)
+  status = (drawing.ControlStatus.COMMA, drawing.ControlStatus.STOCK)
+
+  drawing.render_bottom_bar(rect, None, '101', 'km/h', '102', status, posted_limit=103)
+
+  actual = next(label for label in labels if label[0] == '101')
+  limit = next(label for label in labels if label[0] == '103')
+  target = next(label for label in labels if label[0] == '102')
+  assert actual[1] < limit[1] < target[1]
+  assert [circle[2] for circle in circles] == [drawing.POSTED_LIMIT_RING, drawing.INK]
+  assert all(circle[0].x == limit[1] and circle[0].y == limit[2] for circle in circles)
+
+  labels.clear()
+  circles.clear()
+  drawing.render_bottom_bar(rect, None, '101', 'km/h', '102', status)
+  assert circles == []
+  assert ('--', *limit[1:3]) == next(label[:3] for label in labels if label[0] == '--')

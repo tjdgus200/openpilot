@@ -95,3 +95,43 @@ def test_heartbeat_retains_route_identity_and_offroad_keeps_geometry(monkeypatch
   man.carrot_serv.active_carrot = 2
   assert man.carrot_navi_route() == ([], [], 300)
   assert man.navi_points == [(127.1, 37.5), (127.2, 37.6)]
+
+
+def test_pv5_route_horizon_stays_on_first_partial_segment():
+  from openpilot.selfdrive.carrot.carrot_man import get_path_after_distance, haversine
+
+  current = (0.001, 0.)
+  for vertices in ([(0., 0.), (0.01, 0.)], [(0., 0.), (0.01, 0.), (0.01, 0.01)]):
+    path, index, projected = get_path_after_distance(0, vertices, current, 300., clip_first_segment=True)
+    assert index == 0 and projected == current
+    assert len(path) == 2 and path[1][1] == 0.
+    assert abs(haversine(*path[0], *path[1]) - 300.) < 1e-6
+    legacy, _, _ = get_path_after_distance(0, vertices, current, 300.)
+    assert legacy[1] == vertices[1]
+
+  # At and just beyond a real turn, retain the original geometry exactly.
+  vertices = [(0., 0.), (.003, 0.), (.003, .003)]
+  turn_distance = haversine(*current, *vertices[1])
+  for distance in (turn_distance, turn_distance + 0.01, 300.):
+    assert get_path_after_distance(0, vertices, current, distance, clip_first_segment=True) == get_path_after_distance(0, vertices, current, distance)
+
+
+def test_onroad_route_clips_sparse_geometry_only_for_pv5():
+  from types import SimpleNamespace
+  import pytest
+  pytest.importorskip('shapely')
+
+  man = _man()
+  man.navi_points = [(0., 0.), (.01, 0.), (.01, .01)]
+  man.navi_points_start_index = 0
+  man.navi_points_active = man.navd_active = True
+  man.carrot_serv = SimpleNamespace(active_carrot=2, vpPosPointLon=.001, vpPosPointLat=0.,
+                                   bearing=0., nRoadLimitSpeed=40., autoNaviSpeedDecelRate=1.5,
+                                   autoNaviSpeedCtrlEnd=7.)
+  man.sm = {'carState': SimpleNamespace(vEgo=20.)}
+  legacy = man.carrot_navi_route()
+  assert man.carrot_navi_route(pv5=False) == legacy
+  points, distances, speed = man.carrot_navi_route(pv5=True)
+  assert len(points) == len(distances) and 290. <= distances[-1] <= 300.
+  assert legacy[1][-1] > 1000. and all(point[0] == 0. for point in points)
+  assert speed == 300.

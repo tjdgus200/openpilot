@@ -9,8 +9,10 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.monitoring.dm_alerts import driver_monitoring_hud_alert
-from opendbc.car.hyundai.stop_object import signal_stop_object_requested
+from openpilot.selfdrive.controls.lib.pv5_collision_chime import CollisionChimeRequest
+from opendbc.car.hyundai.pv5_stop_object import signal_stop_object_requested
 from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible, stock_cancel_only
 
 
 class Messages(dict):
@@ -42,7 +44,7 @@ def new_message(service):
   return message
 
 
-def publish_fixture(brand, flags, enabled):
+def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
   # Execute the entire production method with real cereal messages. Only live
   # IPC, settings and the physical blinker reader are replaced.
   path = Path(__file__).parents[1] / 'controlsd.py'
@@ -55,27 +57,47 @@ def publish_fixture(brand, flags, enabled):
     'get_carrot_man': get_carrot_man,
     'driver_monitoring_hud_alert': driver_monitoring_hud_alert,
     'signal_stop_object_requested': signal_stop_object_requested,
-    'messaging': NS(new_message=new_message),
+    'stock_cancel_only': stock_cancel_only,
   }
+  clock = NS(now=1_000_000_000)
+
+  def stamped_message(service):
+    message = new_message(service)
+    message.logMonoTime = clock.now
+    return message
+
+  namespace['messaging'] = NS(new_message=stamped_message)
   exec(compile(ast.Module(body=[publish], type_ignores=[]), str(path), 'exec'), namespace)
-  cp = car.CarParams.new_message(brand=brand, flags=flags, openpilotLongitudinalControl=True)
+  cp = car.CarParams.new_message(brand=brand, carFingerprint=fingerprint, flags=flags, openpilotLongitudinalControl=True)
   cp.lateralTuning.init('pid')
   sent = {}
   control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None,
+               pv5_steering_resume=None, pv5_collision_chime=None,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
                params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False,
-               lat_hud_state=lambda lat_active, lac_log: 0,  # Controls.lat_hud_state is outside the compiled publish()
                LoC=NS(long_control_state='off', pid=NS(p=0.0, i=0.0, f=0.0)),
                pm=NS(send=lambda service, message: sent.update({service: message})))
   cc = car.CarControl.new_message(enabled=enabled, longActive=enabled)
+  cc.actuators.longControlState = 'stopping' if enabled else 'off'
   lac_log = log.ControlsState.LateralPIDState.new_message()
+  control.clock = clock
   return control, sent, lambda: namespace['publish'](control, cc, lac_log)
 
 
-@pytest.mark.parametrize('brand,flags', [
-  ('hyundai', int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC)),
-  ('hyundai', 0),
-  ('toyota', 0),
+def test_parked_steering_wait_status_follows_current_control_decision():
+  control, sent, publish = publish_fixture('hyundai', 0, True)
+  for waiting in (True, False):
+    control.pv5_steering_resume = NS(waiting=waiting)
+    publish()
+    with log.Event.from_bytes(sent['controlsState'].to_bytes()) as msg:
+      assert msg.controlsState.pv5SteeringZeroWaiting == waiting
+
+
+@pytest.mark.parametrize('brand,flags,fingerprint', [
+  ('hyundai', int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC), 'KIA_PV5'),
+  ('hyundai', int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC), 'KIA_EV6'),
+  ('hyundai', 0, 'KIA_PV5'),
+  ('toyota', 0, 'KIA_PV5'),
 ])
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('service,age,valid', [
@@ -89,12 +111,37 @@ def publish_fixture(brand, flags, enabled):
   ('radarState', -1, True),
   ('radarState', 0, False),
 ])
-def test_complete_publish_checks_message_age_and_publishes_both_services(brand, flags, enabled, service, age, valid):
-  control, sent, publish = publish_fixture(brand, flags, enabled)
+def test_complete_publish_checks_message_age_and_publishes_both_services(brand, flags, fingerprint, enabled, service, age, valid):
+  control, sent, publish = publish_fixture(brand, flags, enabled, fingerprint)
   control.sm.recv_frame[service] -= age
   control.sm.valid[service] = valid
   publish()
   assert set(sent) == {'controlsState', 'carControl'}
   assert all(message.valid for message in sent.values())
-  expected = brand == 'hyundai' and flags != 0 and enabled and valid and 0 <= age <= 20
+  expected = brand == 'hyundai' and fingerprint == 'KIA_PV5' and flags != 0 and enabled and valid and 0 <= age <= 20
   assert sent['carControl'].carControl.hudControl.signalStopObject == expected
+
+
+@pytest.mark.parametrize('fingerprint', ['KIA_PV5', 'KIA_EV6'])
+@pytest.mark.parametrize('enabled', [False, True])
+def test_publish_routes_only_real_pv5_collision_edges_with_original_timestamp(fingerprint, enabled):
+  flags = int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC)
+  control, sent, publish = publish_fixture('hyundai', flags, enabled, fingerprint)
+  if scc_decel_eligible(control.CP):
+    control.pv5_collision_chime = CollisionChimeRequest()
+  edge = control.clock.now
+  control.sm.logMonoTime['selfdriveState'] = edge
+  control.sm['selfdriveState'] = log.SelfdriveState.new_message(
+    alertType='fcw/permanent', alertStatus='critical', alertSound='stopStop',
+  )
+  publish()
+  assert sent['carControl'].carControl.hudControl.pv5CollisionChimeMonoTime == (edge if fingerprint == 'KIA_PV5' else 0)
+
+  control.clock.now += 50_000_000
+  control.sm.logMonoTime['selfdriveState'] = control.clock.now
+  publish()
+  assert sent['carControl'].carControl.hudControl.pv5CollisionChimeMonoTime == (edge if fingerprint == 'KIA_PV5' else 0)
+
+  control.sm.valid['selfdriveState'] = False
+  publish()
+  assert sent['carControl'].carControl.hudControl.pv5CollisionChimeMonoTime == 0

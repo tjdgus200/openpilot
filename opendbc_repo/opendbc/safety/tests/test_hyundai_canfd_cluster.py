@@ -51,7 +51,10 @@ def load_native(output):
 class Hooks:
   def __init__(self, lib, param=157):
     self.lib = lib
-    lib.alt2_test_init(param)
+    if param & PV5_SCC_QUEUE_3:
+      assert lib.cluster_pv5_init(param & 0xffff) == 0
+    else:
+      lib.alt2_test_init(param)
 
   def packet(self, address, data, now, tx=False, bus=None, extended=False, relay=False):
     if bus is None:
@@ -305,3 +308,157 @@ def test_direct_cluster_setting_preserves_control_fifo_and_reuse(native, address
       results.append(hooks.rx(address, stock, 110000 + index * 10000, bus=2 - bus))
     return results
   assert run(157) == run(157 | DIRECT_TX)
+
+
+PV5_SCC_QUEUE_3 = 1 << 16  # test-only selector, never sent in the uint16 parameter
+PV5_LEGACY_PARAM = 45
+CONTROL_QUEUE_CASES = [(0x1A0, 0, 32), (0x12A, 0, 16), (0x0CB, 0, 24),
+                       (0x0EA, 2, 24), (0x1AA, 2, 16), (0x175, 2, 24)]
+
+
+def control_queue_message(address, size, counter, marker):
+  data = bytearray(size)
+  data[3] = marker
+  data[2] = counter
+  if address == 0x1A0:  # zero acceleration in both offset-encoded fields
+    data[16:19] = bytes([0xFF, 0xF3, 0x3F])
+  elif address == 0x12A:
+    data[6] = 8  # zero torque, no request
+  return checksum(address, data)
+
+
+@pytest.mark.parametrize("address,bus,size", CONTROL_QUEUE_CASES)
+def test_pv5_queue_depth_flag_limits_only_selected_control_fifo(native, address, bus, size):
+  def run(param):
+    hooks = Hooks(native, param)
+    # Each run starts with a fresh safety initialization. Seven pushes exercise
+    # both the legacy six-frame capacity and the PV5 three-frame capacity.
+    for index in range(7):
+      frame = control_queue_message(address, size, index, 41 + index)
+      assert hooks.tx(address, frame, 100_000 + index * 10_000, bus=bus) == 3
+
+    outputs = []
+    for index in range(8):  # drain queue, then observe both bounded last-frame reuses
+      stock = control_queue_message(address, size, 100 + index, 90)
+      result, forwarded = hooks.rx(address, stock, 200_000 + index * 10_000, bus=2 - bus)
+      assert result == bus
+      assert forwarded[2] == 100 + index
+      assert forwarded == checksum(address, forwarded)
+      outputs.append(forwarded[3])
+    return outputs
+
+  legacy = run(PV5_LEGACY_PARAM)
+  opted_in = run(PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3)
+  # Seven host frames leave six newest entries in legacy mode and three newest
+  # entries under the opt-in. Once drained, the same two reuse slots apply.
+  assert legacy == [42, 43, 44, 45, 46, 47, 47, 47]
+  if address == 0x1A0:
+    assert run((PV5_LEGACY_PARAM & ~4) | PV5_SCC_QUEUE_3) == legacy  # no longitudinal control
+  assert run(PV5_LEGACY_PARAM | 4096) == legacy
+  assert run(PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3 | 32768) == legacy
+  assert run(PV5_LEGACY_PARAM | 1024) == legacy  # parked diagnostic bit
+  expected = [45, 46, 47, 47, 47, 90, 90, 90] if address == 0x1A0 else legacy
+  assert opted_in == expected
+  assert run(PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3 | DIRECT_TX) == expected
+
+
+@pytest.mark.parametrize("address,bus,size", CONTROL_QUEUE_CASES)
+def test_pv5_control_queues_still_wait_for_two_and_reset(native, address, bus, size):
+  hooks = Hooks(native, PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3)
+  stock = control_queue_message(address, size, 100, 90)
+  first = control_queue_message(address, size, 1, 51)
+  assert hooks.tx(address, first, 100_000, bus=bus) == 3
+  assert hooks.rx(address, stock, 110_000, bus=2 - bus) == (bus, stock)
+
+  second = control_queue_message(address, size, 2, 52)
+  assert hooks.tx(address, second, 120_000, bus=bus) == 3
+  assert hooks.rx(address, stock, 130_000, bus=2 - bus)[1][3] == 51
+
+  # Reinitializing with the legacy parameter must clear queued and reused data.
+  Hooks(native, PV5_LEGACY_PARAM)
+  assert hooks.rx(address, stock, 140_000, bus=2 - bus) == (bus, stock)
+
+
+PV5_LONG = PV5_LEGACY_PARAM | PV5_SCC_QUEUE_3
+
+
+def fca_frame(alert=0, sound=0, icon=0, alt=0, image=0, counter=0, host=False):
+  data = bytearray(32)
+  data[2] = counter
+  data[3] = icon | (alt << 3)
+  data[5] = image << 2
+  data[16] = alert
+  data[20] = sound
+  if host:
+    # Sentinels sharing the same bytes (including DM), plus an independent chime.
+    data[3] |= 0xC0
+    data[5] |= 0xE3
+    data[16] |= 0x80
+    data[20] |= 0x30
+    data[21] = 5
+    data[26] = 0xAF
+  return checksum(0x161, data)
+
+
+@pytest.mark.parametrize("alert", [1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26])
+def test_pv5_fca_first_rx_and_release(native, alert):
+  h = Hooks(native, PV5_LONG)
+  assert h.tx(0x161, fca_frame(host=True)) == 3
+  assert h.rx(0x161, fca_frame(alert, counter=254)) == (0, fca_frame(alert, counter=254, host=True))
+  active = (alert, 3, 2, 3, 2)
+  assert h.rx(0x161, fca_frame(*active, counter=255), 52000) == (0, fca_frame(*active, counter=255, host=True))
+  assert h.tx(0x161, fca_frame(*active, counter=23, host=True), 53000) == 3
+  # A blinking icon can go dark without ending the audible warning.
+  assert h.rx(0x161, fca_frame(alert, 3), 102000) == (0, fca_frame(alert, 3, host=True))
+  assert h.rx(0x161, fca_frame(counter=1), 152000) == (0, fca_frame(counter=1, host=True))
+
+
+@pytest.mark.parametrize("fields", [{"icon": 2}, {"alt": 3}, {"sound": 3}, {"sound": 6}])
+def test_pv5_fca_single_field_and_faults(native, fields):
+  h = Hooks(native, PV5_LONG)
+  stock = fca_frame(**fields)
+  host = fca_frame(host=True)
+  assert h.rx(0x161, stock, 0) == (0, stock)
+  assert h.tx(0x161, host, 10) == 3
+  assert h.rx(0x161, stock, 11) == (0, fca_frame(**fields, host=True))
+  assert h.rx(0x161, stock, 12, relay=True) == (-1, stock)
+  assert h.rx(0x161, stock, 150010) == (0, stock)
+  for fault in ("crc", "extended", "length"):
+    bad = bytearray(stock)
+    if fault == "crc":
+      bad[0] ^= 1
+    if fault == "length":
+      bad = bad[:16]
+    assert h.tx(0x161, host, 200000) == 3
+    assert h.rx(0x161, bytes(bad), 201000, extended=fault == "extended") == (0, bytes(bad))
+    assert h.rx(0x161, stock, 202000) == (0, stock)
+
+
+@pytest.mark.parametrize("direct", [0, DIRECT_TX])
+def test_pv5_160_is_camera_owned(native, direct):
+  h = Hooks(native, PV5_LONG | direct)
+  for counter in (254, 255, 0, 1):
+    stock = message(0x160, counter, length=16)
+    assert h.tx(0x160, stock) == 0
+    assert h.rx(0x160, stock) == (0, stock)
+    assert h.rx(0x160, stock, relay=True) == (-1, stock)
+  h = Hooks(native, PV5_LEGACY_PARAM | direct)
+  assert h.tx(0x160, stock) == 1
+  assert h.rx(0x160, stock)[0] == -1
+
+
+def test_pv5_fca_ordinary_and_other_modes(native):
+  host = fca_frame(host=True)
+  stock = fca_frame(33, icon=1, alt=1, image=2)
+  h = Hooks(native, PV5_LONG)
+  assert h.tx(0x161, host) == 3
+  assert h.rx(0x161, stock) == (0, host)
+  warning = fca_frame(1, 3, 2)
+  assert h.rx(0x161, warning, bus=0) == (2, warning)
+  for param in (PV5_LEGACY_PARAM, PV5_LONG & ~4):
+    h = Hooks(native, param)
+    assert h.tx(0x161, host) == 3
+    assert h.rx(0x161, warning) == (0, host)
+  h = Hooks(native, PV5_LONG | DIRECT_TX)
+  assert h.tx(0x161, host) == 1
+  assert h.rx(0x161, warning)[0] == -1

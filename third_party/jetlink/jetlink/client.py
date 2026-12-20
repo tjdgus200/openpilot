@@ -104,6 +104,12 @@ class JetlinkClient:
     self._infer_frame_id: int | None = None
     self._infer_flags = 0
     self._stateful_v2 = False
+    self.wide_labels_available = False
+    self.lane_review_available = False
+    self.last_lane_review = None
+    self.lane_color_available = False
+    self.last_color_review = None
+    self.wide_yolo_preview_available = False
     self._nav_u8 = False
     # Native comma measurements show LZ4 encoding costs more than USB savings.
     # Keep exact map packing; full-block compression requires an explicit trial.
@@ -113,6 +119,8 @@ class JetlinkClient:
     self._allow_request_chunks = allow_request_chunks
     self._allow_output_projection = allow_output_projection
     self._parallax_negotiated = False
+    self._kr_projection = False
+    self._kr_map = False
     self._projection_negotiated = False
     self._projection_spec = None
     self._projection_spec_ok = False
@@ -124,8 +132,8 @@ class JetlinkClient:
   def output_projection_available(self) -> bool:
     if self.spec is not self._projection_spec:
       self._projection_spec = self.spec
-      self._projection_spec_ok = projection.eligible(self.spec)
-    return self._projection_negotiated and self._projection_spec_ok
+      self._projection_spec_ok = projection.negotiated(self.spec, self._projection_negotiated, self._kr_projection)
+    return self._projection_spec_ok
 
   # -- construction ---------------------------------------------------------
 
@@ -239,9 +247,19 @@ class JetlinkClient:
     so this is also how a new owner of the gadget takes over one the server
     never saw end; see Session._greet."""
     self._stateful_v2 = False
+    self.wide_labels_available = False
+    self.lane_review_available = False
+    self.last_lane_review = None
+    self.lane_color_available = False
+    self.last_color_review = None
+    self.wide_yolo_preview_available = False
     self._nav_u8 = False
     self._lz4 = False
     self._deferred_map = False
+    self._n16_exact_map = False
+    self.use_n16_exact_map = False
+    self._kr_projection = False
+    self._kr_map = False
     self.map_sender = None
     for layer in _transport_layers(self.t):
       if hasattr(type(layer), '_send_bounded_request'):
@@ -254,12 +272,17 @@ class JetlinkClient:
     seq = self._next_seq()
     version = self._protocol_version()
     client = {'nonce': self.nonce, 'name': self.name}
+    if getattr(self, 'pv5_rust', False) is True:
+      client['pv5_rust_abi'] = 3
     from jetlink import deferred_map
     if version == 2:
       client[px.CAPABILITY] = px.SPEC_SHA
       client[deferred_map.CAPABILITY] = deferred_map.descriptor()
+      client[deferred_map.EXACT_CAPABILITY] = deferred_map.descriptor(exact=True)
+      client[deferred_map.KR_CAPABILITY] = deferred_map.descriptor(kr=True)
     if version == 2 and self._allow_output_projection:
       client[projection.CAPABILITY] = projection.descriptor()
+      client[projection.KR_CAPABILITY] = projection.descriptor(kr=True)
     if version == 3:
       link = self._link_info()
       if link:
@@ -279,11 +302,22 @@ class JetlinkClient:
       raise LinkError(f"server selected protocol {selected!r}, transport speaks protocol {version}")
     self._stateful_v2 = selected == 2 and response.get('stateful_v2') is True
     self._parallax_negotiated = self._stateful_v2 and response.get(px.CAPABILITY) == px.SPEC_SHA
+    self.wide_labels_available = (selected == 2 and response.get('carrot_host') == 'jetson'
+                                  and response.get(P.WIDE_LABELS_CAPABILITY) is True)
+    self.wide_yolo_preview_available = self.wide_labels_available and response.get(P.WIDE_YOLO_PREVIEW_CAPABILITY) is True
+    self.lane_review_available = (self._stateful_v2 and response.get('carrot_host') == 'jetson'
+                                  and response.get(P.LANE_REVIEW_CAPABILITY) is True)
+    self.lane_color_available = (self._stateful_v2 and response.get('carrot_host') == 'jetson'
+                                 and response.get(P.LANE_COLOR_CAPABILITY) is True)
     self._projection_negotiated = (self._allow_output_projection and self._stateful_v2 and
                                   projection.matches(response.get(projection.CAPABILITY)))
     from jetlink.packed_codec import CAPABILITY
     self._nav_u8 = self._stateful_v2 and response.get(CAPABILITY) is True
     self._deferred_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.CAPABILITY))
+    self._n16_exact_map = self._deferred_map and deferred_map.matches(response.get(deferred_map.EXACT_CAPABILITY), exact=True)
+    self._kr_projection = (self._allow_output_projection and self._stateful_v2 and
+                           projection.matches(response.get(projection.KR_CAPABILITY), kr=True))
+    self._kr_map = self._nav_u8 and deferred_map.matches(response.get(deferred_map.KR_CAPABILITY), kr=True)
     from jetlink.block_codec import CAPABILITY as LZ4_CAPABILITY, library
     self._lz4 = (self._allow_block_compression and self._stateful_v2 and
                  response.get(LZ4_CAPABILITY) is True and library() is not None)
@@ -436,8 +470,18 @@ class JetlinkClient:
         continue
 
   @property
+  def n16_exact_map_available(self):
+    return getattr(self, '_n16_exact_map', False) and projection.eligible(self.spec)
+
+  def select_n16_exact_map(self, enabled):
+    # A USB connection may outlive an individual modeld client.
+    self.map_sender = None
+    self.use_n16_exact_map = enabled and self.n16_exact_map_available
+    return self.use_n16_exact_map
+
+  @property
   def deferred_map_available(self):
-    return bool(getattr(self, '_deferred_map', False) and projection.eligible(self.spec))
+    return projection.negotiated(self.spec, getattr(self, '_deferred_map', False), self._kr_map)
 
   def flush_map(self):
     sender = getattr(self, 'map_sender', None)
@@ -456,7 +500,8 @@ class JetlinkClient:
 
   def infer_begin(self, warped: np.ndarray, packed: np.ndarray, frame_id: int = 0,
                   reset: bool = False, want_state: bool = False, deadline: float | None = None,
-                  nav_metadata=None) -> int:
+                  nav_metadata=None, wide_labels=False, wide_yolo_preview=False, lane_review_side=0, lane_color_side=0,
+                  capture_inline_nav=False, retain_inline_nav_pixels=False) -> int:
     """Send a frame and return immediately with its sequence number.
 
     Split from infer_end so the caller can work while the Jetson is busy;
@@ -477,6 +522,14 @@ class JetlinkClient:
       packed = _protocol3_packed(self.spec, packed)
     seq = self._next_seq()
     flags = (P.Flag.RESET_QUEUES if reset else 0) | (P.Flag.WANT_STATE if want_state else 0)
+    if not reset and lane_color_side in (1, 2, 3) and self.lane_color_available and version == 2:
+      flags |= P.LANE_COLOR_FLAG | (lane_color_side * P.LANE_LEFT_FLAG)
+    elif not reset and lane_review_side in (1, 2) and self.lane_review_available and version == 2:
+      flags |= P.LANE_LEFT_FLAG if lane_review_side == 1 else P.LANE_RIGHT_FLAG
+    if wide_labels and self.wide_labels_available and version == 2:
+      flags |= P.WIDE_LABELS_FLAG
+      if wide_yolo_preview and self.wide_yolo_preview_available:
+        flags |= P.WIDE_YOLO_PREVIEW_FLAG
     if self.project_output:
       if version != 2 or not self.output_projection_available:
         raise LinkError('driving-output projection was not negotiated for this model')
@@ -488,11 +541,12 @@ class JetlinkClient:
       self._infer_frame_id = frame_id
       self.last_map_used = False
       if nav_metadata is not None:
-        from jetlink.deferred_map import Sender
-        if not self.deferred_map_available or version != 2:
+        from jetlink import deferred_map
+        if version != 2 or not self.deferred_map_available:
           raise LinkError('deferred map was not negotiated')
-        if getattr(self, 'map_sender', None) is None:
-          self.map_sender = Sender(self.spec)
+        if getattr(self, 'map_sender', None) is None or self.map_sender.spec is not self.spec:
+          self.map_sender = deferred_map.Sender(self.spec, retain_pixels=getattr(self, 'retain_nav_pixels', False),
+                                                exact=getattr(self, 'use_n16_exact_map', False))
         packed, map_flags = self.map_sender.prepare(packed, frame_id, reset, nav_metadata)
         flags |= map_flags
         self.last_map_used = self.map_sender.used
@@ -503,6 +557,28 @@ class JetlinkClient:
         packed, compressed = encode(packed, self.spec)
         if compressed:
           flags |= FLAG
+      if capture_inline_nav:
+        self.preview_inline_map = None
+        if not self.last_map_used:
+          try:
+            from jetlink import packed_codec
+            offset = packed_codec._layout(self.spec)
+            if nav_metadata is not None and map_flags & deferred_map.FLAG:
+              # Inline seeds prefix the packed context with a cache header.
+              offset += deferred_map.UPDATE.size
+            compact_map = bool(flags & packed_codec.FLAG)
+            size = packed_codec.MAP_PIXELS * (1 if compact_map else 4)
+            raw_map = memoryview(packed)[offset:offset + size]
+            # The encoder's immutable payload can survive the IPC reply. For a
+            # mutable shared slot, snapshot pixels only when the preview uses them.
+            if isinstance(packed, bytes):
+              self.preview_inline_map = (raw_map, compact_map)
+            elif retain_inline_nav_pixels:
+              self.preview_inline_map = (bytes(raw_map), compact_map)
+            else:
+              self.preview_inline_map = bool(np.frombuffer(raw_map, np.float32).any())
+          except Exception:
+            pass
       parts = (warped, packed)
       if version == 2 and self.spec.stateful and self._lz4 and not flags & 64:
         from jetlink.block_codec import encode as encode_block, FLAG as LZ4_FLAG
@@ -560,6 +636,20 @@ class JetlinkClient:
     if msg.payload.nbytes < end:
       self.dead = True
       raise LinkError('inference response is missing model outputs')
+    self.last_lane_review = None
+    self.last_color_review = None
+    if self._infer_flags & P.LANE_COLOR_FLAG:
+      if msg.payload.nbytes < end + P.COLOR_RESULT.size:
+        raise LinkError('missing color lane result')
+      row = P.COLOR_RESULT.unpack_from(msg.payload, end)
+      if P.valid_color_result(*row):
+        self.last_color_review = row
+      end += P.COLOR_RESULT.size
+    elif self._infer_flags & P.LANE_MASK:
+      if msg.payload.nbytes < end + P.LANE_RESULT.size:
+        raise LinkError('incomplete negotiated lane review field')
+      self.last_lane_review = P.LANE_RESULT.unpack_from(msg.payload, end)
+      end += P.LANE_RESULT.size
     if msg.payload.nbytes > end:
       if not (self._infer_flags & P.Flag.WANT_STATE):
         self.dead = True

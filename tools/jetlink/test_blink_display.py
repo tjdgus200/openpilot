@@ -88,21 +88,6 @@ def test_packet_extra_is_allowlisted_and_bounded():
   assert len(json.dumps(value))<d.MAX_BYTES
 
 
-def test_manual_turn_reason_and_existing_hud_compatibility(tmp_path):
-  from hud_protocol import encode_snapshot
-  path = tmp_path / 'display'
-  args = inputs()
-  args.update(hold={'source': 'observation', 'direction': 'left'}, observed_source='manual_turn')
-  Publisher(path).update(10., **args)
-  value = json.loads(path.read_text())
-  assert value['origin'] == 'manual_turn' and value['reason'] == 'turning'
-  assert '수동 턴' in d.lines(value)[0]
-  packet = json.loads(encode_snapshot({'indicator_display': value}))
-  assert packet['indicator_display']['origin'] == 'manual'
-  assert packet['indicator_display']['reason'] == 'turning'
-  assert value['origin'] == 'manual_turn'
-
-
 def test_prepare_schema_round_trip():
   from openpilot.cereal import log
   md=log.ModelDataV2.new_message()
@@ -124,3 +109,13 @@ def test_snapshot_pressure_drops_optional_indicator_before_existing_media():
   value={'indicator_display':record(), 'events':{}, 'cameras':{'image':'x'*(96*1024-100)}}
   result=json.loads(encode_snapshot(value))
   assert 'indicator_display' not in result and result['cameras']['image']
+
+
+def test_optional_badge_waits_for_font_without_touching_graphics(monkeypatch):
+  import sys
+  from types import SimpleNamespace
+  monkeypatch.setattr(d, 'current', record)
+  # No graphics methods exist: partial renderer initialization must still allow
+  # the caller to render the existing alert/BSD overlays after this returns.
+  monkeypatch.setitem(sys.modules, 'pyray', SimpleNamespace())
+  d.draw(0, 0, 460, None, 24)

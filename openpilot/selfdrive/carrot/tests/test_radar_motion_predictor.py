@@ -1269,6 +1269,48 @@ def test_controller_filters_same_row_proximity_without_projected_entry() -> None
   assert output.lead_cutin_risk is None
 
 
+@pytest.mark.parametrize("side", (1., -1.))
+@pytest.mark.parametrize("corner", (False, True))
+def test_pv5_adjacent_front_hazard_precedes_display_occlusion(side, corner):
+  controller = DPathRadarController(pv5_refinements=True, prefer_corner_radar=corner)
+  points = (Point(32, 8., side * 3.2, v_rel=3.), Point(33, 13., side * 3.2, v_rel=-12.),
+            Point(34, 4., -side * 7.0))
+  if corner:
+    points += (Point(237, 8., side * 3.2, v_rel=3., source="corner235"),)
+  output = controller.update(1., 20., points, model_with_lead(30., 0., 20.))
+  assert output.pv5_lane_radar_blocked == (side > 0., side < 0.)
+  assert all(obj.track_id != 33 for obj in visible_motion_points(points, STRAIGHT_PATH))
+  if corner:
+    assert all(obj["radarTrackId"] != 33 for obj in output.leads_left + output.leads_right)
+  clear = controller.update(1.05, 20., tuple(p for p in points if p.track_id != 33), model_with_lead(30., 0., 20.))
+  assert clear.pv5_lane_radar_blocked == (False, False)
+  assert clear.pv5_lane_radar_occupied == (side > 0., side < 0.)
+
+
+def test_pv5_presence_chime_uses_measured_adjacent_front_tracks_only():
+  controller = DPathRadarController(pv5_refinements=True)
+  model = model_with_lead(30., 0., 20.)
+  other = (Point(32, 30., 0.), Point(33, 30., -7.), Point(34, 30., 3.2, measured=False),
+           Point(235, 30., -3.2, source="corner235"), Point(37, -2., -3.2))
+  assert controller.update(1., 20., other, model).pv5_lane_radar_occupied == (False, False)
+  points = other + (Point(35, 45., -3.2, v_rel=2.), Point(36, 55., 3.2, v_rel=2.))
+  result = controller.update(1.05, 20., points, model)
+  assert result.pv5_lane_radar_occupied == (True, True)
+  assert result.pv5_lane_radar_blocked == (False, False)
+
+
+@pytest.mark.parametrize("xs,mode,skew,expected", [
+  ((0., 100.), 1, 0., (False, False)), ((0., 100.), -2, 0., None), ((0., 100.), 1, .151, None),
+  ((), 1, 0., None), ((0., 0.), 1, 0., None), ((0., 4.), 1, 0., None), ((0., 20., 10., 90.), 1, 0., None),
+])
+def test_pv5_empty_front_assessment_requires_usable_geometry_and_alignment(xs, mode, skew, expected):
+  controller = DPathRadarController(pv5_refinements=True, enable_radar_tracks=mode)
+  model = model_with_lead(30., 0., 20.)
+  model.position.x, model.position.y = xs, (0.,) * len(xs)
+  output = controller.update(1., 20., (), model, radar_to_model_time_s=skew)
+  assert output.pv5_lane_radar_blocked == expected
+
+
 def test_occluded_point_keeps_history_but_is_not_exposed_until_visible() -> None:
   predictor = RadarMotionPredictor()
   prediction = None
@@ -3760,8 +3802,9 @@ def test_distinct_stopped_body_cannot_replace_l1_without_clear_persistent_vision
 
 @pytest.mark.parametrize("side", [-1, 1])
 @pytest.mark.parametrize("interruption", ["none", "id", "gap", "vision", "parallel"])
-def test_close_offset_xyv_requires_continuous_overlap(side, interruption):
-  matcher = VisionRadarMatcher()
+@pytest.mark.parametrize("enabled", [False, True])
+def test_close_offset_xyv_requires_continuous_overlap(side, interruption, enabled):
+  matcher = VisionRadarMatcher(enable_close_xyv_handoff=enabled)
   held, near = snapshot_radar_points((
     Point(48, 14., 0.2 * side, trackState=2), Point(61, 4., 1.4 * side, trackState=2),
   ), v_ego=2.)
@@ -3776,7 +3819,7 @@ def test_close_offset_xyv_requires_continuous_overlap(side, interruption):
     observation = None if interruption == "vision" and i == 2 else vision
     results.append(matcher._stationary_closer_handoff_ready(stationary, moving, observation, stamp))
   first = next((i for i, ready in enumerate(results) if ready), None)
-  assert first == {"none": 4, "id": 7, "gap": 7, "vision": 7, "parallel": None}[interruption]
+  assert first == ({"none": 4, "id": 7, "gap": 7, "vision": 7, "parallel": None}[interruption] if enabled else None)
 
 
 def test_stationary_front_hands_off_to_offset_closer_vision_range() -> None:
@@ -5925,7 +5968,7 @@ def test_uncertain_vision_range_requires_continuous_accepted_front(mode, change)
 @pytest.mark.parametrize("mode", (2, 3))
 @pytest.mark.parametrize("x_std", (2.0, 0.0, -10.0, float("nan"), float("inf")))
 def test_moving_front_releases_when_vision_range_is_precise_or_invalid(mode, x_std):
-  controller = DPathRadarController(enable_radar_tracks=mode, cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, enable_radar_tracks=mode, cut_in_sensitivity=0)
   point = seed_moving_range_front(controller)
   for index in range(1, 7):
     output = controller.update(
@@ -5940,7 +5983,7 @@ def test_moving_front_releases_when_vision_range_is_precise_or_invalid(mode, x_s
 @pytest.mark.parametrize("mode", (2, 3))
 @pytest.mark.parametrize("radar_d,vision_d", ((90.0, 73.0), (40.0, 30.0)))
 def test_uncertain_range_cannot_hide_much_nearer_or_close_visual_car(mode, radar_d, vision_d):
-  controller = DPathRadarController(enable_radar_tracks=mode, cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, enable_radar_tracks=mode, cut_in_sensitivity=0)
   point = seed_moving_range_front(controller, d_rel=radar_d)
   for index in range(1, 6):
     output = controller.update(
@@ -5955,7 +5998,7 @@ def test_uncertain_range_cannot_hide_much_nearer_or_close_visual_car(mode, radar
 
 @pytest.mark.parametrize("mode", (2, 3))
 def test_moving_front_range_retention_releases_for_stopped_visual_lead(mode):
-  controller = DPathRadarController(enable_radar_tracks=mode, cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, enable_radar_tracks=mode, cut_in_sensitivity=0)
   previous = seed_moving_range_front(controller)
   for index in range(1, 6):
     time_s = index * 0.05
@@ -8830,7 +8873,7 @@ def seed_vision_transition_front(controller):
 @pytest.mark.parametrize("mode", (1, 2, 3))
 @pytest.mark.parametrize("period", (0.025, 0.05, 0.10))
 def test_healthy_front_switches_after_200ms_of_consistent_vision(mode, period):
-  controller = DPathRadarController(enable_radar_tracks=mode, cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, enable_radar_tracks=mode, cut_in_sensitivity=0)
   point = seed_vision_transition_front(controller)
   for index in range(round(0.30 / period) + 1):
     elapsed = index * period
@@ -8846,7 +8889,7 @@ def test_healthy_front_switches_after_200ms_of_consistent_vision(mode, period):
 
 @pytest.mark.parametrize("flash_frames", (1, 2, 3))
 def test_short_visual_outlier_keeps_current_radar_kinematics(flash_frames):
-  controller = DPathRadarController(cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, cut_in_sensitivity=0)
   point = seed_vision_transition_front(controller)
   for index in range(1, 12):
     time_s = index * 0.05
@@ -8861,7 +8904,7 @@ def test_short_visual_outlier_keeps_current_radar_kinematics(flash_frames):
 
 @pytest.mark.parametrize("change", ("distance", "velocity", "lateral", "model_ego_velocity"))
 def test_visual_discontinuities_restart_transition_confirmation(change):
-  controller = DPathRadarController(cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, cut_in_sensitivity=0)
   point = seed_vision_transition_front(controller)
   for index in range(1, 20):
     time_s = index * 0.05
@@ -8887,7 +8930,7 @@ def test_visual_discontinuities_restart_transition_confirmation(change):
   "off_path", "gap", "reverse_time", "invalid_path", "vision_mode",
 ))
 def test_vision_transition_does_not_retain_broken_radar(change):
-  controller = DPathRadarController(cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, cut_in_sensitivity=0)
   point = seed_vision_transition_front(controller)
   model = model_with_lead(30.0, 0.0, 10.0)
   assert controller.update(0.05, 25.0, (point,), model).lead_one["radarTrackId"] == 281
@@ -8921,7 +8964,7 @@ def test_vision_transition_does_not_retain_broken_radar(change):
 
 
 def test_repeated_model_time_does_not_confirm_vision_transition():
-  controller = DPathRadarController(cut_in_sensitivity=0)
+  controller = DPathRadarController(enable_vision_transition=True, cut_in_sensitivity=0)
   point = seed_vision_transition_front(controller)
   model = model_with_lead(30.0, 0.0, 10.0)
   for _ in range(20):

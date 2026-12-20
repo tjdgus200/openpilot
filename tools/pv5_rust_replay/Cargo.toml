@@ -1,0 +1,8 @@
+[package]
+name = "pv5-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+overflow-checks = true

@@ -48,6 +48,7 @@ cdef extern from "msgq/visionipc/visionipc_client.h":
     VisionIpcClient(string, VisionStreamType, bool)
     VisionBuf * recv(VisionIpcBufExtra *, int)
     bool connect(bool)
+    bool connect_with_timeout(int) nogil
     bool is_connected()
     @staticmethod
     set[VisionStreamType] getAvailableStreams(string, bool)

@@ -205,7 +205,7 @@ def test_session_message_path_touches_lease_without_changing_inference():
 
 def test_session_leases_claimed_transport_before_read_ahead_wrapper(monkeypatch):
   import server
-  raw = object()
+  raw = SimpleNamespace()
   class Reader:
     def __init__(self, transport): self.transport = transport
   def initialize(session, transport):
@@ -219,6 +219,7 @@ def test_session_leases_claimed_transport_before_read_ahead_wrapper(monkeypatch)
   monkeypatch.setattr(server, 'SessionLease', lambda transport:seen.append(transport))
   session = server.CarrotSession(raw)
   assert seen == [raw] and session.t.transport is raw
+  assert raw.measure_send_ready == server.PERF_DIAGNOSTICS
 
 
 def test_default_jetson_claim_starts_owned_helper_and_throttles_heartbeats(monkeypatch):

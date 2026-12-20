@@ -21,6 +21,61 @@ from jetlink.transport.base import LinkError, StreamTransport
 from jetlink.transport.tcp import TcpTransport
 
 
+@pytest.mark.parametrize('peer,capable,side,reset,expected', [
+  ('jetson', True, 1, False, V2.LANE_LEFT_FLAG), ('jetson', True, 2, False, V2.LANE_RIGHT_FLAG),
+  ('jetson', True, 2, True, 0), ('jetson', False, 2, False, 0), ('mac', True, 1, False, 0),
+])
+@pytest.mark.parametrize('kind', [0, 3, 5, 11])
+def test_optional_lane_review_does_not_change_model_vector(peer, capable, side, reset, expected, kind):
+  hello = {'protocol': 2, 'stateful_v2': True, 'carrot_host': peer, V2.LANE_REVIEW_CAPABILITY: capable}
+  output = np.arange(link.SPEC.output_nelem, dtype=np.float32)
+  trailer = V2.pack_lane_result((17, side, kind, .75)) if expected else b''
+  response = V2.pack_infer_resp(18, V2.Status.OK, 2, 3, 4) + output.tobytes() + trailer + b'{"temp_c":41}'
+  stream = MemoryStream(incoming=packet(2, V2.Msg.HELLO_RESP, 1, json.dumps(hello).encode())
+                        + packet(2, V2.Msg.INFER_RESP, 2, response))
+  client = JetlinkClient(stream)
+  client.hello()
+  stream.out.clear()
+  client.spec = link.SPEC
+  seq = client.infer_begin(np.zeros(client.spec.warped_shape, np.uint8),
+                           np.zeros(client.spec.packed_nelem, np.float32), 18, reset=reset,
+                           want_state=True, lane_review_side=side)
+  _, flags = V2.unpack_infer_req(stream.out[V2.HEADER_SIZE:])
+  assert flags & V2.LANE_MASK == expected
+  # Camera bytes and float inputs are sent once, irrespective of review type.
+  expected_request_bytes = V2.INFER_REQ_SIZE + client.spec.warped_nbytes + client.spec.packed_nbytes
+  assert len(stream.out) == V2.HEADER_SIZE + expected_request_bytes
+  assert len(trailer) == (10 if expected else 0)
+  np.testing.assert_array_equal(client.infer_end(seq), output)
+  assert client.last_state == {'temp_c': 41}
+  assert client.last_lane_review == ((17, side, kind, .75) if expected else None)
+
+
+@pytest.mark.parametrize('side', [0, 1, 2, 3])
+@pytest.mark.parametrize('capable', [False, True])
+def test_color_reply_negotiation_and_image_size(side, capable):
+  hello = {'protocol': 2, 'stateful_v2': True, 'carrot_host': 'jetson', V2.LANE_COLOR_CAPABILITY: capable}
+  row = (5, side, 1 if side & 1 else 0, 2 if side & 2 else 0, .875 if side & 1 else 0., .75 if side & 2 else 0., 3.25)
+  enabled = bool(side and capable)
+  trailer = V2.pack_color_result(row) if enabled else b''
+  output = np.arange(link.SPEC.output_nelem, dtype=np.float32)
+  response = V2.pack_infer_resp(6, V2.Status.OK, 2, 3, 4) + output.tobytes() + trailer + b'{"temp_c":41}'
+  stream = MemoryStream(incoming=packet(2, V2.Msg.HELLO_RESP, 1, json.dumps(hello).encode())
+                        + packet(2, V2.Msg.INFER_RESP, 2, response))
+  client = JetlinkClient(stream)
+  client.hello()
+  stream.out.clear()
+  client.spec = link.SPEC
+  seq = client.infer_begin(np.zeros(client.spec.warped_shape, np.uint8), np.zeros(client.spec.packed_nelem, np.float32),
+                           6, want_state=True, lane_color_side=side)
+  _, flags = V2.unpack_infer_req(stream.out[V2.HEADER_SIZE:])
+  assert flags & (V2.LANE_COLOR_FLAG | V2.LANE_MASK) == (V2.LANE_COLOR_FLAG | side * V2.LANE_LEFT_FLAG if enabled else 0)
+  assert len(stream.out) == V2.HEADER_SIZE + V2.INFER_REQ_SIZE + client.spec.warped_nbytes + client.spec.packed_nbytes
+  np.testing.assert_array_equal(client.infer_end(seq), output)
+  assert client.last_color_review == (row if enabled else None)
+  assert client.last_lane_review is None and client.last_state == {'temp_c': 41}
+
+
 class MemoryStream(StreamTransport):
   def __init__(self, version=2, incoming=b'', gadget=False):
     super().__init__()
@@ -112,6 +167,29 @@ def test_hello_metadata_cannot_override_strict_header(hello):
   with pytest.raises((LinkError, ValueError)):
     compat.ProtocolAttempts().hello(stream)
   assert stream.closed
+
+
+@pytest.mark.parametrize('label_capable,preview_capable,peer', [
+  (True, True, 'jetson'), (True, False, 'jetson'), (False, True, 'jetson'), (True, True, 'mac'),
+])
+def test_wide_preview_request_is_scoped_to_negotiated_jetson(label_capable, preview_capable, peer):
+  hello = {'protocol': 2, 'stateful_v2': True, 'carrot_host': peer,
+           V2.WIDE_LABELS_CAPABILITY: label_capable, V2.WIDE_YOLO_PREVIEW_CAPABILITY: preview_capable}
+  stream = MemoryStream(incoming=packet(2, V2.Msg.HELLO_RESP, 1, json.dumps(hello).encode()))
+  client = JetlinkClient(stream)
+  client.hello()
+  client.spec = link.SPEC
+  images = np.zeros(client.spec.warped_shape, np.uint8)
+  packed = np.zeros(client.spec.packed_nelem, np.float32)
+  for frame, request_labels, request_preview in ((1, False, True), (2, True, False), (3, True, True)):
+    stream.out.clear()
+    client.infer_begin(images, packed, frame, wide_labels=request_labels, wide_yolo_preview=request_preview)
+    message = MemoryStream(incoming=stream.out).recv(1)
+    fid, flags = V2.unpack_infer_req(message.payload)
+    labels = peer == 'jetson' and label_capable and request_labels
+    assert fid == frame
+    assert bool(flags & V2.WIDE_LABELS_FLAG) == labels
+    assert bool(flags & V2.WIDE_YOLO_PREVIEW_FLAG) == (labels and preview_capable and request_preview)
 
 
 def test_v3_request_omits_previous_features_preserves_scalars_and_resets():

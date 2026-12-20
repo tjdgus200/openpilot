@@ -832,3 +832,32 @@ def test_bsd_drops_camera_work_from_before_a_toggle(monkeypatch, vision_service,
   service.run_camera()
   assert service.inference_count == 0
   assert service.vasm_result["updatedMonoTimeNanos"] == 0
+
+def test_pv5_observer_uses_jetson_only_and_preserves_camera_time(monkeypatch, message_transport):
+  class Settings:
+    def get(self, _name):
+      return None
+
+  monkeypatch.setattr(v_asm_server.LaneInference, "load", lambda _: pytest.fail("local lane ONNX was loaded"))
+  service = VASMService(v_asm_server.DEFAULT_MODEL_PATH, params=Settings(), jetson_lane=True)
+  assert not service.lane_inference.valid
+  now = 12_000_000_000
+  capture = now - 50_000_000
+  monkeypatch.setattr(v_asm_server, "boot_time_ns", lambda: now)
+  monkeypatch.setattr(v_asm_server.time, "monotonic_ns", lambda: now - 2_000_000_000)
+  message_transport.publish("modelV2", meta={"pv5LaneColorMonoTime": capture, "pv5LaneInferMs": 6.25,
+    "pv5LaneColorLeft": 3, "pv5LaneConfidenceLeft": .91, "pv5LaneColorRight": 2, "pv5LaneConfidenceRight": .93})
+  service._update_jetson_lane()
+  assert service.lane_inference_count == 1
+  assert service.status()["lane"]["resultFresh"]
+  assert not service.bsd_enabled
+  event = messaging.log_from_bytes(message_transport.sent[-1][1])
+  sample = parse_xiaoge_vision_payload(bytes(event.customReservedRawData0))
+  assert sample.jetson_codes == (21, 10)
+  assert sample.lane_received_nanos == capture - 2_000_000_000
+  service._update_jetson_lane()
+  assert service.lane_inference_count == len(message_transport.sent) == 1
+  now += 210_000_000
+  service._update_jetson_lane()
+  assert len(message_transport.sent) == 2
+  assert not service.status()["lane"]["resultFresh"]

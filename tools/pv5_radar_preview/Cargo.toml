@@ -1,0 +1,10 @@
+[package]
+name = "pv5-radar-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+overflow-checks = true
+
+[workspace]

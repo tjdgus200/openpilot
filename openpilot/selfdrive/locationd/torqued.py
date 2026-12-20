@@ -7,6 +7,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import car, log
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.params import Params
+from openpilot.common.pv5_torque import pv5_uses_angle_pid
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.swaglog import cloudlog
@@ -251,11 +252,12 @@ def main(demo=False):
   sm = messaging.SubMaster(['carControl', 'carOutput', 'carState', 'liveCalibration', 'livePose', 'liveDelay'], poll='livePose')
 
   params = Params()
-  estimator = TorqueEstimator(messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams))
+  CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+  estimator = None if pv5_uses_angle_pid(CP) else TorqueEstimator(CP)
 
   while True:
     sm.update()
-    if sm.all_checks():
+    if estimator is not None and sm.all_checks():
       for which in sm.updated.keys():
         if sm.updated[which]:
           t = sm.logMonoTime[which] * 1e-9
@@ -263,12 +265,22 @@ def main(demo=False):
 
     # 4Hz driven by livePose
     if sm.frame % 5 == 0:
-      pm.send('liveTorqueParameters', estimator.get_msg(valid=sm.all_checks(), with_points=DEBUG))
+      valid = sm.all_checks()
+      if estimator is None:
+        msg = messaging.new_message('liveTorqueParameters', valid=valid)
+        msg.liveTorqueParameters.version = VERSION
+        msg.liveTorqueParameters.decay = MIN_FILTER_DECAY
+      else:
+        msg = estimator.get_msg(valid=valid, with_points=DEBUG)
+      data = msg.to_bytes()
+      pm.send('liveTorqueParameters', data)
 
-    # Cache points every 60 seconds while onroad
-    if sm.frame % 240 == 0:
-      msg = estimator.get_msg(valid=sm.all_checks(), with_points=True)
-      params.put_nonblocking("LiveTorqueParameters", msg.to_bytes())
+      # Keep the existing cache cadence, including the first frame. In angle
+      # mode cache the neutral message so it replaces earlier learned values.
+      if sm.frame % 240 == 0:
+        if estimator is not None:
+          data = estimator.get_msg(valid=sm.all_checks(), with_points=True).to_bytes()
+        params.put_nonblocking("LiveTorqueParameters", data)
 
 
 if __name__ == "__main__":

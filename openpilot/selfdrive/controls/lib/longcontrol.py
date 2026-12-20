@@ -7,7 +7,6 @@ from openpilot.selfdrive.controls.lib.carrot_cruise import longitudinal_targets
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
-from opendbc.car.hyundai.values import is_ray_pedal_control
 from openpilot.selfdrive.controls.lib.cruise_coasting import (
   CruiseCoastingControl, MAX_PLAN_AGE, coasting_relief, no_coasting_lead,
 )
@@ -80,12 +79,9 @@ class LongControl:
     self._refresh_stopping_accel()
     self.j_lead = 0.0
 
-    ray_pedal_control = is_ray_pedal_control(CP)
-    self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai" and not ray_pedal_control
+    self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai"
     if self.hyundai_fixed_longitudinal_tuning:
       self._apply_hyundai_longitudinal_tuning()
-    elif ray_pedal_control:
-      self._refresh_longitudinal_tuning()
     elif CP.brand == "toyota":
       self._apply_toyota_longitudinal_tuning()
 
@@ -135,13 +131,26 @@ class LongControl:
     self.pid.reset()
     self.coasting.reset()
 
+  def track_external_output(self, accel):
+    # PV5's fixed Ki=0 avoids integrator windup while the downstream SCC
+    # experiment selects a stronger raw request. Retain P/F diagnostics and
+    # track the emitted output for later stopping/handover state transitions.
+    from opendbc.car.hyundai.scc_decel import eligible
+    if not eligible(self.CP) or not math.isfinite(accel) or not -4.0 <= accel <= 2.5:
+      return False
+    self.last_output_accel = float(accel)
+    self.pid.control = float(accel)
+    return True
+
   def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState, parallax=None):
 
     soft_hold_active = CS.softHoldActive > 0
     a_target_ff = long_plan.aTarget
     v_target_now = long_plan.vTargetNow
     j_target_now = long_plan.jTargetNow
-    a_target_ff, v_target_now, should_stop = longitudinal_targets(parallax, CS.vEgo, a_target_ff, v_target_now, long_plan.shouldStop)
+    should_stop = long_plan.shouldStop
+    if parallax is not None:
+      a_target_ff, v_target_now, should_stop = longitudinal_targets(parallax, CS.vEgo, a_target_ff, v_target_now, long_plan.shouldStop)
 
     self.readParamCount += 1
     if self.readParamCount >= 100:

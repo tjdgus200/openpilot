@@ -1,4 +1,4 @@
-from openpilot.cereal import car
+from openpilot.cereal import car, log
 from openpilot.cereal import messaging
 from openpilot.cereal.messaging import SubMaster, PubMaster
 from openpilot.selfdrive.ui.soundd import (
@@ -11,7 +11,6 @@ from openpilot.selfdrive.ui.soundd import (
 )
 
 import os
-import logging
 import time
 import wave
 import numpy as np
@@ -26,8 +25,10 @@ AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 class _SoundSubMaster:
   def __init__(self, countdown, *, selfdrive_updated=False, carrot_updated=True):
     self.updated = {"selfdriveState": selfdrive_updated, "carrotMan": carrot_updated}
+    self.recv_time = {"selfdriveState": time.monotonic()}
     self.services = {
-      "selfdriveState": SimpleNamespace(alertSound=SimpleNamespace(raw=AudibleAlert.none), alertType=""),
+      "selfdriveState": SimpleNamespace(alertSound=SimpleNamespace(raw=AudibleAlert.none), alertType="",
+                                        alertStatus=log.SelfdriveState.AlertStatus.normal, enabled=False),
       "carrotMan": SimpleNamespace(leftSec=countdown),
     }
 
@@ -36,9 +37,101 @@ class _SoundSubMaster:
 
 
 class TestSoundd:
-  @pytest.fixture(autouse=True)
-  def local_logging(self, monkeypatch):
-    monkeypatch.setattr('openpilot.selfdrive.ui.soundd.cloudlog', logging.getLogger('test.soundd'))
+  def test_critical_alert_reaches_full_pcm_even_when_muted_and_restores_normal_gain(self):
+    soundd = Soundd.__new__(Soundd)
+    soundd.current_alert = AudibleAlert.none
+    soundd.current_alert_type = ''
+    soundd.current_sound_frame = 0
+    soundd.current_volume = 0.0
+    soundd.loaded_sounds = {AudibleAlert.warningImmediate: np.array([0.375, -0.375], dtype=np.float32)}
+    soundd.critical_gains = {AudibleAlert.warningImmediate: 1.0 / 0.375}
+    sm = _SoundSubMaster(0, selfdrive_updated=True)
+    state = sm['selfdriveState']
+    state.alertStatus = log.SelfdriveState.AlertStatus.critical
+    soundd.get_audible_alert(sm)
+    np.testing.assert_allclose(soundd.get_sound_data(2), [1.0, -1.0])
+
+    state.alertStatus = log.SelfdriveState.AlertStatus.normal
+    state.alertSound.raw = AudibleAlert.warningImmediate
+    soundd.get_audible_alert(sm)
+    np.testing.assert_allclose(soundd.get_sound_data(2), 0.0)
+
+  def test_timeout_warning_takes_priority_over_navigation_updates(self):
+    soundd = Soundd.__new__(Soundd)
+    soundd.current_alert = AudibleAlert.none
+    soundd.current_alert_type = ''
+    soundd.current_sound_frame = 0
+    soundd.current_volume = 0.0
+    soundd.loaded_sounds = {AudibleAlert.warningImmediate: np.array([0.5], dtype=np.float32)}
+    soundd.critical_gains = {AudibleAlert.warningImmediate: 2.0}
+    sm = _SoundSubMaster(10)
+    sm['selfdriveState'].enabled = True
+    sm.recv_time['selfdriveState'] -= SELFDRIVE_STATE_TIMEOUT + 1
+    soundd.get_audible_alert(sm)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 1.0)
+
+  def test_steering_attention_plays_once_and_yields_to_critical_alert(self):
+    soundd = Soundd.__new__(Soundd)
+    soundd.current_alert = AudibleAlert.none
+    soundd.current_sound_frame = 0
+    soundd.current_volume = 0.0
+    soundd.carrot_count_down = 100
+    soundd.loaded_sounds = {AudibleAlert.prompt: np.array([0.5], dtype=np.float32),
+                            AudibleAlert.warningImmediate: np.array([-0.5], dtype=np.float32)}
+    soundd.critical_gains = dict.fromkeys(soundd.loaded_sounds, 2.0)
+    sm = _SoundSubMaster(100, selfdrive_updated=False, carrot_updated=False)
+    soundd.get_audible_alert(sm, steering_attention=True)
+    np.testing.assert_allclose(soundd.get_sound_data(2), [1.0, 0.0])
+    soundd.get_audible_alert(sm, steering_attention=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 0.0)
+    soundd.get_audible_alert(sm)
+
+    sm.updated['selfdriveState'] = True
+    sm['selfdriveState'].alertStatus = log.SelfdriveState.AlertStatus.critical
+    soundd.get_audible_alert(sm, steering_attention=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), -1.0)
+    sm['selfdriveState'].alertStatus = log.SelfdriveState.AlertStatus.normal
+    soundd.get_audible_alert(sm, steering_attention=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 1.0)
+
+  def test_angle_limit_sound_without_dm_and_escalation_from_attention(self):
+    soundd = Soundd.__new__(Soundd)
+    soundd.current_alert = AudibleAlert.none
+    soundd.current_sound_frame = 0
+    soundd.current_volume = 0.
+    soundd.carrot_count_down = 100
+    soundd.loaded_sounds = {AudibleAlert.prompt: np.array([0.5], dtype=np.float32)}
+    soundd.critical_gains = {AudibleAlert.prompt: 2.}
+    sm = _SoundSubMaster(100, carrot_updated=False)
+    soundd.get_audible_alert(sm, steering_limit=True)
+    assert soundd.current_alert_type == 'pv5SteeringAngleLimit'
+    np.testing.assert_allclose(soundd.get_sound_data(1), 1.)
+    soundd.get_audible_alert(sm, steering_limit=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 0.)
+    soundd.get_audible_alert(sm)
+    sm.updated['selfdriveState'] = True
+    soundd.get_audible_alert(sm, steering_attention=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 1.)
+    soundd.get_audible_alert(sm, steering_limit=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), 1.)
+
+  def test_angle_limit_sound_yields_to_critical_and_cancels_stale_pending(self):
+    soundd = Soundd.__new__(Soundd)
+    soundd.current_alert = AudibleAlert.none
+    soundd.current_sound_frame = 0
+    soundd.current_volume = 0.
+    soundd.carrot_count_down = 100
+    soundd.loaded_sounds = {AudibleAlert.prompt: np.array([0.5], dtype=np.float32),
+                            AudibleAlert.warningImmediate: np.array([-0.5], dtype=np.float32)}
+    soundd.critical_gains = dict.fromkeys(soundd.loaded_sounds, 2.)
+    sm = _SoundSubMaster(100, selfdrive_updated=True)
+    sm['selfdriveState'].alertStatus = log.SelfdriveState.AlertStatus.critical
+    soundd.get_audible_alert(sm, steering_limit=True)
+    np.testing.assert_allclose(soundd.get_sound_data(1), -1.)
+    sm['selfdriveState'].alertStatus = log.SelfdriveState.AlertStatus.normal
+    soundd.get_audible_alert(sm)  # No delayed steering beep after its source disappears.
+    assert not soundd.steering_attention_pending
+    assert soundd.current_alert == AudibleAlert.none
 
   @pytest.mark.parametrize('name', ['driverDistracted', 'driverUnresponsive'])
   @pytest.mark.parametrize('volume', [0., 0.05, 0.69, 0.7, 0.85, 1., 1.5])
@@ -165,38 +258,6 @@ class TestSoundd:
     soundd.update_alert(AudibleAlert.none)
 
     assert soundd.current_alert == AudibleAlert.none
-    assert soundd.current_sound_frame == 0
-
-  def test_navigation_countdown_waits_for_lane_sentence_but_uses_latest_count(self):
-    soundd = Soundd.__new__(Soundd)
-    soundd.current_alert = AudibleAlert.laneChange
-    soundd.current_alert_type = 'audioLaneChange/warning'
-    soundd.current_sound_frame = 0
-    soundd.current_volume = 1.
-    soundd.carrot_count_down = 100
-    samples = np.ones(100, dtype=np.float32)
-    soundd.loaded_sounds = {AudibleAlert.laneChange: samples, AudibleAlert.audio5: samples}
-    soundd.get_sound_data(20)  # The short selfdrive event has already ended.
-    soundd.get_audible_alert(_SoundSubMaster(7))
-    assert soundd.current_alert == AudibleAlert.laneChange
-    assert soundd.current_sound_frame == 20
-    soundd.get_sound_data(80)
-    soundd.get_audible_alert(_SoundSubMaster(5))
-    assert soundd.current_alert == AudibleAlert.audio5
-    assert soundd.carrot_count_down == 5
-
-  def test_urgent_alert_still_interrupts_lane_sentence(self):
-    soundd = Soundd.__new__(Soundd)
-    soundd.current_alert = AudibleAlert.laneChange
-    soundd.current_alert_type = 'audioLaneChange/warning'
-    soundd.current_sound_frame = 20
-    soundd.carrot_count_down = 100
-    soundd.loaded_sounds = {AudibleAlert.laneChange: [0] * 100, AudibleAlert.warningImmediate: [0] * 100}
-    sm = _SoundSubMaster(7)
-    sm['selfdriveState'].alertSound = SimpleNamespace(raw=AudibleAlert.warningImmediate)
-    sm['selfdriveState'].alertType = 'driverDistracted3/permanent'
-    soundd.get_audible_alert(sm)
-    assert soundd.current_alert == AudibleAlert.warningImmediate
     assert soundd.current_sound_frame == 0
 
   def test_unsupported_alert_is_ignored(self):

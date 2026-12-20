@@ -10,21 +10,25 @@ import time
 
 STATUS = Path('/dev/shm/carrot-jetlink-health.json')
 THERMAL = Path('/sys/class/thermal')
+HWMON = Path('/sys/class/hwmon')
+POWER_POLL_SECONDS = .5
+SLOW_POLL_SECONDS = 1.
 
 
-def power_health(value):
-  setup = (value.get('performance') or {}).get('power_setup') or {}
-  state = setup.get('state')
+def power_health(value, setup):
+  state = setup.get('state', 'setup_unavailable')
+  # Reuse existing health delivery; no new sampler, worker or per-frame I/O.
+  value['power_setup'] = {'state': state}
   messages = {
     'super_profile_missing': 'MAXN_SUPER profile missing: check Jetson image / QSPI firmware',
-    'super_firmware_required': 'Non-Super boot firmware detected: install matching Orin Nano Super firmware; SD/Git update alone cannot select MAXN_SUPER',
     'unsupported_board': 'Automatic MAXN_SUPER needs the supported Orin Nano board',
     'reboot_required': 'MAXN_SUPER pending: full Jetson reboot required',
     'mode_apply_failed': 'MAXN_SUPER selection failed: check boot power setup',
     'mode_verify_failed': 'MAXN_SUPER selection could not be verified',
     'clock_apply_failed': 'MAXN_SUPER clock setup failed',
     'firmware_clock_limit': 'MAXN_SUPER GPU ceiling below 1000MHz: check image / QSPI firmware',
-    'setup_failed': 'Jetson power setup failed: see jetsonPerformance log',
+    'setup_failed': 'Jetson startup power setup failed',
+    'setup_unavailable': 'Jetson startup power setup result unavailable',
   }
   if state in messages:
     value['reason'] = '; '.join(filter(None, [value.get('reason'), messages[state]]))[:240]
@@ -99,6 +103,36 @@ def thermal_health(root=THERMAL):
           'temp_c': max((s['temp_c'] for s in sensors), default=None), 'sensors': sensors}
 
 
+def module_power(root=HWMON):
+  """INA3221 VDD_IN module power in watts; never sum overlapping rails.
+
+  NVIDIA hwmon voltage/current inputs use mV/mA. Only the existing health
+  worker calls this, once per sample; no subprocess or sysfs write is used.
+  """
+  rails = []
+  try:
+    for monitor in root.glob('hwmon*'):
+      try:
+        if (monitor / 'name').read_text().strip() != 'ina3221':
+          continue
+        for channel in (1, 2, 3):
+          label = monitor / f'in{channel}_label'
+          if label.read_text().strip() == 'VDD_IN':
+            rails.append((monitor / f'in{channel}_input', monitor / f'curr{channel}_input'))
+      except OSError:
+        continue
+    if len(rails) != 1:
+      return None  # Missing or ambiguous total-module sensor is not zero watts.
+    voltage = int(rails[0][0].read_text())
+    current = int(rails[0][1].read_text())
+    power = voltage * current / 1_000_000
+    if not 1000 <= voltage <= 60000 or current < 0 or not 0 <= power <= 200:
+      return None
+    return power
+  except (OSError, ValueError, TypeError):
+    return None
+
+
 def network_addresses():
   result = subprocess.run(['ip', '-j', '-4', 'addr', 'show', 'scope', 'global'],
                           capture_output=True, text=True, timeout=1, check=True)
@@ -116,6 +150,8 @@ def network_addresses():
 
 class HostHealth:
   def __init__(self):
+    from power_setup import read_status
+    self.power_setup = read_status()  # Startup has finished; read once per process.
     self.error = None
     self.snapshot = {}
     threading.Thread(target=self._run, name='carrot-host-health', daemon=True).start()
@@ -130,18 +166,20 @@ class HostHealth:
     return {**value, 'age_s': age} if 0 <= age < 3 else {}
 
   def _run(self):
-    from host_performance import read_snapshot
+    next_slow, slow = 0., {}
     while True:
       started = time.monotonic()
       try:
-        value = thermal_health()
-        value['performance'] = read_snapshot()
-        power_health(value)
-        storage_health(value)
-        try:
-          value['addresses'] = network_addresses()
-        except (OSError, ValueError, subprocess.SubprocessError):
-          value['addresses'] = []
+        if started >= next_slow:
+          slow = thermal_health()
+          power_health(slow, self.power_setup)
+          storage_health(slow)
+          try:
+            slow['addresses'] = network_addresses()
+          except (OSError, ValueError, subprocess.SubprocessError):
+            slow['addresses'] = []
+          next_slow = started + SLOW_POLL_SECONDS
+        value = {**slow, 'power_w': module_power()}
         error = self.error
         if error and 0 <= started - error[0] < 30:
           value.update(severity='error', reason=error[1], runtime_error=True)
@@ -152,7 +190,8 @@ class HostHealth:
         os.replace(temporary, STATUS)
       except Exception:
         pass  # Expiry exposes failure; diagnostics cannot terminate inference.
-      time.sleep(1)
+      # Account for I/O time without catch-up bursts after a slow sensor.
+      time.sleep(max(.05, POWER_POLL_SECONDS - (time.monotonic() - started)))
 
 
 _health = None

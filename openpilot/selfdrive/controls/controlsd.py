@@ -7,6 +7,7 @@ from openpilot.cereal import car, log
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
+from openpilot.common.physical_indicator import HoldReader
 from openpilot.common.pid import MultiplicativeUnwindPID
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog
@@ -15,19 +16,26 @@ from collections import deque
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from opendbc.car.hyundai.stop_object import signal_stop_object_requested
+from opendbc.car.hyundai.pv5_stop_object import signal_stop_object_requested
+from opendbc.car.hyundai.stopping import ENTRY_SPEED as CANFD_STOP_ENTRY_SPEED
+from opendbc.car.hyundai.pv5_ccnc_display import PLAN_MAX_AGE_NS, plan_signal_state, supported as pv5_ccnc_supported
+from opendbc.car.hyundai.scc_decel import feedback_active as scc_decel_feedback_active, eligible as scc_decel_eligible, stock_cancel_only
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
 
-from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
-from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+from openpilot.selfdrive.controls.lib.lateral_mode import ModelLateral, read_lateral_mode
+from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelLongitudinal, read_longitudinal_mode
+from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
 from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate
+from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
-from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.pv5_collision_chime import CollisionChimeRequest
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -39,10 +47,10 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.carrot.carrot_controls import CarrotControls
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.monitoring.dm_alerts import driver_monitoring_hud_alert
-from openpilot.selfdrive.carrot.bluetooth.physical import HoldReader
-from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 
 State = log.SelfdriveState.OpenpilotState
+LaneChangeState = log.LaneChangeState
+LaneChangeDirection = log.LaneChangeDirection
 LAT_CURVATURE_SATURATION_ACCEL = 0.1  # infiniteCable2 LatControlCurvature: 곡률 기반 steer_limited 임계 (m/s^2 환산)
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
@@ -57,6 +65,14 @@ def lateral_control_allowed(selfdrive_active: bool, always_lateral: bool, lat_en
 
 
 class Controls:
+  pv5_steering_resume = None
+  pv5_scc_supported = False
+  pv5_accel_guard = None
+  pv5_collision_chime = None
+  model_lat = None
+  model_long = None
+  model_selected = False
+
   def __init__(self) -> None:
     self.params = Params()
     cloudlog.info("controlsd is waiting for CarParams")
@@ -64,14 +80,35 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
-    self.physical_blinker_hold = HoldReader(self.CP, self.params)
+    lateral_mode = read_lateral_mode(self.CP, self.params)
+    if lateral_mode in (2, 3):
+      self.model_lat = ModelLateral(lateral_mode)
+    mode = read_longitudinal_mode(self.CP, self.params)
+    self.pv5_scc_supported = scc_decel_eligible(self.CP)
+    if mode != 1:
+      from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+      queue_start = mode == 5 and self.pv5_scc_supported and not self.CP.radarUnavailable
+      self.model_long = ModelLongitudinal(V_CRUISE_MAX, fusion=mode == 2, plus=mode == 4,
+                                          enforcement=mode == 5, queue_start=queue_start)
+    if self.pv5_scc_supported and not self.CP.passive:
+      self.pv5_collision_chime = CollisionChimeRequest()
+      if self.params.get_bool("Pv5CutInAccelHold"):
+        self.pv5_accel_guard = Pv5AccelerationGuard()
+    self.pv5_ccnc_display = pv5_ccnc_supported(self.CP)
+    self.physical_blinker_hold = HoldReader(self.CP.carFingerprint, self.params)
+    self.is_real_pv5 = self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    if mode == 4 and self.is_real_pv5 and self.CP.brand == 'hyundai' and not self.CP.radarUnavailable:
+      self.model_long.plus.pv5_stationary = True
+      self.model_long.plus.pv5_queue_start = self.pv5_scc_supported
+    if self.is_real_pv5:
+      if self.CP.brand == 'hyundai' and not self.CP.passive and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
+        self.pv5_steering_resume = Pv5SteeringResumeGate()
 
     self.sm = messaging.SubMaster(['liveDelay', 'liveParameters', 'liveTorqueParameters', 'modelV2', 'selfdriveState',
                                    'liveCalibration', 'livePose', 'longitudinalPlan', 'carState', 'carOutput',
                                    'carrotMan', 'lateralPlan', 'radarState',
                                    'driverMonitoringState', 'onroadEvents', 'driverAssistance'], poll='selfdriveState')
     self.pm = messaging.PubMaster(['carControl', 'controlsState'])
-    self.lat_err_frames = 0
 
     self.steer_limited_by_safety = False
     self.curvature = 0.0
@@ -145,19 +182,22 @@ class Controls:
     model_v2 = self.sm['modelV2']
 
     CC = car.CarControl.new_message()
-    CC.enabled = self.sm['selfdriveState'].enabled
+    selfdrive = self.sm['selfdriveState']
+    CC.enabled = selfdrive.enabled
 
     # carrot
     gear = car.CarState.GearShifter
     driving_gear = CS.gearShifter not in (gear.neutral, gear.park, gear.reverse, gear.unknown)
-    lateral_enabled = driving_gear and self.params.get_bool("AlwaysLateral")
+    # AlwaysLateral does not use selfdrived's NO_ENTRY events.
+    lateral_enabled = (driving_gear and not selfdrive.parkedDashcamBlocking
+                       and self.params.get_bool("AlwaysLateral"))
     #self.soft_hold_active = CS.softHoldActive #car.OnroadEvent.EventName.softHold in [e.name for e in self.sm['onroadEvents']]
 
     # Check which actuators can be enabled
     below_min_speed = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, MIN_LATERAL_CONTROL_SPEED)
     # This Tesla engagement change must not relax other brands' speed gates.
     steer_at_standstill = self.CP.brand == "tesla" and self.CP.steerAtStandstill
-    CC.latActive = lateral_control_allowed(self.sm['selfdriveState'].active, lateral_enabled, CS.latEnabled,
+    CC.latActive = lateral_control_allowed(selfdrive.active, lateral_enabled, CS.latEnabled,
                                            CS.steerFaultTemporary, CS.steerFaultPermanent, below_min_speed,
                                            CS.standstill, steer_at_standstill)
     CC.latActive = self.carrot_controls.lat_suspend_control(CS, CC.latActive)
@@ -167,12 +207,39 @@ class Controls:
     inhibit_faulted_controls(CC, self.sm['onroadEvents'])
 
     # AlwaysLateral must also stop while manager drains workers for this reboot.
+    reboot_pending = False
     if self.params.get_bool("ImpactDashcamReboot"):
+      reboot_pending = True
       CC.enabled = CC.latActive = CC.longActive = False
+
+    model_lat = getattr(self, 'model_lat', None)
+    native_curvature = None
+    if model_lat is not None:
+      now_ns = time.monotonic_ns()
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+      native_curvature = model_lat.observe(self.sm, now_ns, boot_ns)
+      CC.latActive = CC.latActive and native_curvature is not None
+
+    if getattr(self, "pv5_steering_resume", None) is not None:
+      CC.latActive = self.pv5_steering_resume.allow(self.sm, CC.latActive, driving_gear, time.monotonic_ns())
+
+    if self.is_real_pv5 and CS.canValid and not CS.canTimeout:
+      # Publish the finalized lateral request, or explain why an inactive request may resume.
+      if CC.latActive:
+        CC.pv5LateralState = "active"
+      else:
+        requested = (selfdrive.active or lateral_enabled) and CS.latEnabled
+        can_resume = driving_gear and not (
+          self.CP.passive or selfdrive.parkedDashcamBlocking or reboot_pending or CS.steerFaultPermanent
+        )
+        CC.pv5LateralState = "paused" if requested and can_resume else "off"
 
     actuators = CC.actuators
 
-    set_lane_change_blinkers(CC, model_v2.meta)
+    # Enable blinkers while lane changing
+    if model_v2.meta.laneChangeState != LaneChangeState.off:
+      CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
+      CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
 
     if not CC.latActive:
       self.LaC.reset()
@@ -186,8 +253,42 @@ class Controls:
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
     parallax = carrot_cruise_candidate(self.sm, CS, CC.longActive, time.monotonic(), self.params)
-    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'], parallax)
+    if self.pv5_scc_supported and CC.longActive and not CS.brakePressed and not CS.gasPressed and self.sm.valid['carOutput']:
+      output = self.sm['carOutput'].actuatorsOutput
+      if (output.pv5SccDecelEnabled and output.pv5SccDecelActive
+          and scc_decel_feedback_active(self.CP, output, self.sm.logMonoTime['carOutput'], time.monotonic_ns())):
+        self.LoC.track_external_output(output.accel)
+    selector = getattr(self, 'model_long', None)
+    self.model_selected = False
+    if selector is not None:
+      now = time.monotonic_ns()
+      selector.observe(self.sm, now)
+      if not CC.longActive and selector.mode == 4:
+        selector.plus.reset()
+      if not CC.longActive and selector.queue is not None:
+        selector.queue.reset()
+      if CC.longActive and parallax is None:
+        dm = self.sm['driverMonitoringState']
+        forced = selfdrive.state == State.softDisabling or (not dm.dm2Disabled and dm.alertLevel == log.DriverMonitoringState.AlertLevel.three)
+        selected = selector.longitudinal(self.sm, now, forced, pid_accel_limits)
+        if selected is not None:
+          long_plan, pid_accel_limits, self.model_selected = selected
+    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'], *((parallax,) if parallax is not None else ()))
     actuators.parallaxActive = parallax is not None
+    # A fresh mode 4 model brake can be stronger than both the assist ceiling
+    # and LongControl's approach ramp. Bound this tick only: tracking it back
+    # into the one-way stopping ramp would latch a transient model request.
+    if (self.model_selected and self.is_real_pv5 and selector.mode == 4 and selector.accel < 0.
+        and self.LoC.long_control_state in (LongCtrlState.pid, LongCtrlState.stopping)
+        and CS.vEgo > CANFD_STOP_ENTRY_SPEED and not CS.standstill and not CS.cruiseState.standstill):
+      accel = min(accel, max(pid_accel_limits[0], selector.accel))
+    if self.pv5_accel_guard is not None:
+      limited = self.pv5_accel_guard.apply(
+        accel, self.sm, time.monotonic_ns(), CC.longActive and self.LoC.long_control_state == LongCtrlState.pid,
+      )
+      # Synchronize only the previous output. Keep the original feedforward and jerk diagnostics.
+      if 0.0 <= limited < accel and pid_accel_limits[0] <= limited and self.LoC.track_external_output(limited):
+        accel = limited
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)
     actuators.aTarget = float(aTarget)
@@ -196,8 +297,10 @@ class Controls:
     # Steering PID loop and lateral MPC
     lat_plan = self.sm['lateralPlan']
     curve_speed_abs = abs(self.sm['carrotMan'].vTurnSpeed)
-    self.lanefull_mode_enabled = (lat_plan.useLaneLines and curve_speed_abs > self.params.get_int("UseLaneLineCurveSpeed"))
-    if CC.latActive and len(lat_plan.curvatures) > 0 and (lat_plan.useLaneLines if self.is_vw_meb else self.lanefull_mode_enabled):
+    self.lanefull_mode_enabled = (model_lat is None and lat_plan.useLaneLines and
+                                  curve_speed_abs > self.params.get_int("UseLaneLineCurveSpeed"))
+    if model_lat is None and CC.latActive and len(lat_plan.curvatures) > 0 and (
+        lat_plan.useLaneLines if self.is_vw_meb else self.lanefull_mode_enabled):
       lat_smooth_seconds = self.params.get_float("LatSmoothSec") * 0.01
       steer_actuator_delay = self.params.get_float("SteerActuatorDelay") * 0.01
       if steer_actuator_delay == 0.0:
@@ -211,6 +314,11 @@ class Controls:
       new_desired_curvature = self.curvature
     elif parallax is not None and parallax.parallaxMode in (2, 3):
       new_desired_curvature = parallax.parallaxCurvature
+    elif native_curvature is not None:
+      # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.
+      new_desired_curvature = model_lat.control_target(native_curvature, self.desired_curvature, self.params, self.sm.frame)
+      if self.is_real_pv5 and model_lat.mode == 3:
+        CC.pv5LateralFilterCs = model_lat.filter_cs
     elif self.is_vw_meb:
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
@@ -228,9 +336,9 @@ class Controls:
         curvature = get_lag_adjusted_curvature(self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, steer_actuator_delay + lat_smooth_seconds, lat_plan.distances)
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
     else:
-      target_curvature = model_v2.action.desiredCurvature
-      laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
-      new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
+      model_curvature = model_v2.action.desiredCurvature
+      tau = laneless_curvature_smooth_tau(CS.vEgo, model_curvature, self.desired_curvature) if self.is_real_pv5 else 0.1
+      new_desired_curvature = smooth_value(model_curvature, self.desired_curvature, tau)
 
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
 
@@ -285,20 +393,6 @@ class Controls:
 
     return CC, lac_log
 
-  def lat_hud_state(self, lat_active, lac_log):
-    # HUDControl.latHudState for the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay) lane highlight: 0 lat off,
-    # 1 laneless, 2 lane mode, 3 angle error over the saturation threshold for 0.3 s, 4 controller saturated.
-    # Other brands' carcontrollers do not read it.
-    err = abs(getattr(lac_log, 'steeringAngleDesiredDeg', 0.) - getattr(lac_log, 'steeringAngleDeg', 0.))
-    self.lat_err_frames = self.lat_err_frames + 1 if lat_active and err > STEER_ANGLE_SATURATION_THRESHOLD else 0
-    if not lat_active:
-      return 0
-    if lac_log.saturated:
-      return 4
-    if self.lat_err_frames >= int(0.3 / DT_CTRL):
-      return 3
-    return 2 if self.lanefull_mode_enabled else 1
-
   def publish(self, CC, lac_log):
     CS = self.sm['carState']
 
@@ -318,6 +412,7 @@ class Controls:
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and self.CP.openpilotLongitudinalControl
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
+    CC.cruiseControl.pv5StockCancelOnly = stock_cancel_only(self.CP, CS, CC)
 
     carrot_man = get_carrot_man(self.sm)
     desired_kph = CS.vCruiseCluster if carrot_man is None else min(CS.vCruiseCluster, carrot_man.desiredSpeed)
@@ -327,6 +422,17 @@ class Controls:
       CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and speeds[-1] > 0.1
       vCluRatio = CS.vCluRatio if CS.vCluRatio > 0.5 else 1.0
       setSpeed = speeds[-1] / vCluRatio
+
+    if getattr(self, 'model_long', None) is not None:
+      # Neither the shadow plan nor a positive model action alone may request a restart.
+      CC.cruiseControl.resume = bool(CC.cruiseControl.resume and self.model_selected and
+                                     self.model_long.resume_allowed and CC.longActive)
+      if self.model_selected:
+        setSpeed = float(min(CS.vCruiseCluster, CS.vCruise) * CV.KPH_TO_MS)
+        if self.model_long.mode == 4 and self.model_long.plus.nav_kph:
+          setSpeed = min(setSpeed, self.model_long.plus.nav_kph * CV.KPH_TO_MS)
+        elif self.model_long.mode == 5 and self.model_long.enforcement_kph:
+          setSpeed = min(setSpeed, self.model_long.enforcement_kph * CV.KPH_TO_MS)
 
     hudControl = CC.hudControl
     hudControl.physicalBlinkerHold = self.physical_blinker_hold.read(CS.canValid)
@@ -394,12 +500,6 @@ class Controls:
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
     hudControl.driverMonitoringAlert = driver_monitoring_hud_alert(self.sm)
-    # Read only by the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay / CcncTrafficBackground): traffic-light
-    # background, lane highlight, target ring at the gap openpilot keeps, and stock texts for openpilot alerts.
-    hudControl.trafficState = self.sm['longitudinalPlan'].trafficState
-    hudControl.latHudState = self.lat_hud_state(CC.latActive, lac_log)
-    hudControl.desiredDistance = self.sm['longitudinalPlan'].desiredDistance
-    hudControl.alertType = self.sm['selfdriveState'].alertType
 
     radarState = self.sm['radarState']
     leadOne = radarState.leadOne
@@ -455,6 +555,24 @@ class Controls:
       else:
         self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
 
+    if getattr(self, "pv5_ccnc_display", False):
+      now_ns = time.monotonic_ns()
+      plan_ns = self.sm.logMonoTime['longitudinalPlan']
+      if self.sm.all_checks(['longitudinalPlan']) and plan_ns > 0 and 0 <= now_ns - plan_ns <= PLAN_MAX_AGE_NS:
+        hudControl.pv5CcncPlanMonoTime = plan_ns
+        if lp.hasLead and math.isfinite(lp.desiredDistance) and lp.desiredDistance > 0:
+          hudControl.pv5CcncTargetDistance = lp.desiredDistance
+        hudControl.pv5CcncTrafficState = plan_signal_state(lp)
+      lateral_ns = self.sm.logMonoTime['lateralPlan']
+      if CC.latActive and lateral_ns > 0 and self.sm.all_checks(['lateralPlan']) and 0 <= now_ns - lateral_ns <= PLAN_MAX_AGE_NS:
+        hudControl.pv5CcncLaneMonoTime = lateral_ns
+        if getattr(lac_log, "saturated", False):
+          hudControl.pv5CcncLaneHighlight = 5
+        elif self.sm['selfdriveState'].active and self.steer_limited_by_safety:
+          hudControl.pv5CcncLaneHighlight = 4
+        else:
+          hudControl.pv5CcncLaneHighlight = 3 if self.lanefull_mode_enabled else 1
+
     # TODO: both controlsState and carControl valids should be set by
     #       sm.all_checks(), but this creates a circular dependency
 
@@ -485,10 +603,25 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    if getattr(self, 'model_lat', None) is not None:
+      cs.lateralControlMode = self.model_lat.mode
+      cs.modelLateralActive = CC.latActive
+    if getattr(self, 'model_long', None) is not None:
+      cs.longitudinalControlMode = self.model_long.mode
+      cs.modelLongitudinalActive = self.model_selected
+      cs.fusionLeadLimited = self.model_selected and self.model_long.limited
+    if getattr(self, "pv5_steering_resume", None) is not None:
+      cs.pv5SteeringZeroWaiting = self.pv5_steering_resume.waiting
     self.pm.send('controlsState', dat)
 
     # carControl
     cc_send = messaging.new_message('carControl')
+    if self.pv5_collision_chime is not None:
+      hudControl.pv5CollisionChimeMonoTime = self.pv5_collision_chime.update(
+        self.sm['selfdriveState'], self.sm.logMonoTime['selfdriveState'], cc_send.logMonoTime,
+        valid=CS.canValid and not CS.canTimeout and self.sm.all_checks(['selfdriveState']),
+        dm_active=bool(hudControl.driverMonitoringAlert),
+      )
     cc_send.valid = CS.canValid
     cc_send.carControl = CC
     self.pm.send('carControl', cc_send)

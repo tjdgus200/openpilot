@@ -16,6 +16,7 @@ from openpilot.common.text_window import TextWindow
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.system.hardware import HARDWARE, AGNOS
 from openpilot.system.version import get_build_metadata
+from openpilot.system.manager.pv5_build_recovery import pv5_build_recovery_enabled
 
 MAX_CACHE_SIZE = 4e9 if "CI" in os.environ else 2e9
 CACHE_DIR = Path(os.environ.get("SCONS_CACHE_DIR") or ("/data/scons_cache" if AGNOS else "/tmp/scons_cache"))
@@ -238,6 +239,7 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
 
   extra_args = ["--minimal"] if minimal else []
   cache_option = "--cache-populate"
+  pv5_recovery = AGNOS and pv5_build_recovery_enabled()
 
   if AGNOS:
     HARDWARE.set_power_save(False)
@@ -283,11 +285,11 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
       spinner.update(message)
       compile_output.append(message.encode('utf8'))
       break
-    if AGNOS and HARDWARE.get_device_type() == "mici" and cache_option != "--cache-disable":
+    if pv5_recovery and cache_option != "--cache-disable":
       if remove_empty_build_outputs(Path(BASEDIR), CACHE_DIR):
-        spinner.update("Repairing empty build files; retrying without cache")
+        spinner.update("Repairing empty PV5 build files; retrying without cache")
         cache_option = "--cache-disable"
-        # One low-memory recovery attempt, including after the last normal attempt.
+        # One bounded low-memory recovery attempt; ordinary retries stay unchanged otherwise.
         attempts[attempt + 1:] = [1]
 
   if scons.returncode != 0:
@@ -312,13 +314,7 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
 
 
 def remove_empty_build_outputs(root: Path, cache_dir: Path) -> int:
-  """Delete zero-byte .o/.os/.a files so a failed comma four build can recover without a manual rebuild.
-
-  A power cut while SCons writes objects leaves zero-byte objects that SCons treats as up to date, so every later
-  boot fails to link. Only regular files are removed (never symlinks or .git), under the SCons cache lock so an
-  active builder is not disturbed. build() calls this only after a failed attempt on mici, then retries once at -j1
-  with --cache-disable. Returns the number of files removed.
-  """
+  """Delete only empty regular object/archive outputs while the shared cache is idle."""
   removed = 0
   try:
     with acquire_cache_lock(cache_dir):
@@ -332,9 +328,8 @@ def remove_empty_build_outputs(root: Path, cache_dir: Path) -> int:
           if stat.S_ISREG(info.st_mode) and info.st_size == 0:
             path.unlink()
             removed += 1
-            print(f"Removed empty build output: {path.relative_to(root)}")
   except (OSError, RuntimeError) as exc:
-    print(f"Empty build output recovery stopped: {exc}")
+    print(f"Empty PV5 build output recovery stopped: {exc}")
   return removed
 
 

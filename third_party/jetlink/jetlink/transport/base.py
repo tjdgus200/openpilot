@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from jetlink import protocol as P
+from jetlink import pv5_fast
 
 # Stops a corrupt length field making RxBuffer allocate gigabytes. A frame is
 # ~460 KB.
@@ -248,7 +249,13 @@ class StreamTransport(Transport):
     # cast('B'): slicing a float32 view in advance() would step by elements
     bufs = [memoryview(p).cast('B') for p in parts]
     length = sum(b.nbytes for b in bufs)
-    if self.tx_align:
+    version = 3 if P.VERSION == 3 else self.protocol_version
+    native = pv5_fast.wire_header(version, msg_type, seq, flags, length, self.tx_align)
+    if native is not None:
+      header, pad = native
+      if pad:
+        bufs.append(memoryview(_PAD)[:pad])
+    elif self.tx_align:
       # Never a short packet in this direction; see protocol.GADGET_TX_ALIGN.
       pad = -(P.HEADER_SIZE + length) % self.tx_align
       if pad:
@@ -257,11 +264,14 @@ class StreamTransport(Transport):
       # A bulk transfer only ends on a short packet; see protocol.PACKET_MULTIPLE.
       flags |= P.Flag.PADDED
       bufs.append(memoryview(_PAD)[:1])
-    if P.VERSION == 3:
-      header = P.pack_header(msg_type, seq, length, flags)
-    else:
-      header = P.pack_header(msg_type, seq, length, flags, version=self.protocol_version)
+    if native is None:
+      header = (P.pack_header(msg_type, seq, length, flags) if P.VERSION == 3 else
+                P.pack_header(msg_type, seq, length, flags, version=self.protocol_version))
     bufs.insert(0, memoryview(header))
+    # Host-only observation: framing is complete, no USB/TCP write started.
+    # Does not alter either protocol version or the response timing fields.
+    if getattr(self, 'measure_send_ready', False):
+      self.last_send_ready = (msg_type, seq, time.monotonic_ns())
     self._send_deadline = None if timeout is None else time.monotonic() + timeout
     try:
       while bufs:
@@ -339,7 +349,11 @@ class StreamTransport(Transport):
     end = None if timeout is None else time.monotonic() + timeout
     self._fill(P.HEADER_SIZE, timeout)
     try:
-      if P.VERSION == 3:
+      version = 3 if P.VERSION == 3 else self.protocol_version
+      native = pv5_fast.parse_header(self.rx.view, self.rx.start, version, self.rx_align)
+      if native is not None:
+        msg_type, seq, flags, length, pad = native
+      elif P.VERSION == 3:
         _, _, msg_type, seq, flags, length, _reserved = P.unpack_header(
           self.rx.view[self.rx.start:self.rx.start + P.HEADER_SIZE])
       else:
@@ -355,10 +369,8 @@ class StreamTransport(Transport):
       raise LinkError(f"protocol error, link unusable: {e}") from e
     # the remainder of the budget, so one recv cannot block for twice what it
     # was given
-    if self.rx_align:
-      pad = -(P.HEADER_SIZE + length) % self.rx_align
-    else:
-      pad = 1 if flags & P.Flag.PADDED else 0
+    if native is None:
+      pad = -(P.HEADER_SIZE + length) % self.rx_align if self.rx_align else int(bool(flags & P.Flag.PADDED))
     self._fill(P.HEADER_SIZE + length + pad,
                None if end is None else max(0.0, end - time.monotonic()))
     self.rx.take(P.HEADER_SIZE)

@@ -1,3 +1,4 @@
+from openpilot.selfdrive.selfdrived.vehicle_faults import VehicleFaultMonitor
 #!/usr/bin/env python3
 import os
 import time
@@ -11,6 +12,8 @@ from msgq.visionipc import VisionIpcClient, VisionStreamType
 
 from openpilot.common.params import Params
 from openpilot.common.impact_dashcam import ImpactDashcam
+from openpilot.common import pv5_parked_dashcam
+from openpilot.common.pv5_park_ssh import registration_deadline
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.runtime_diagnostics import communication_snapshot
@@ -23,8 +26,25 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, EmptyAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
-from openpilot.selfdrive.selfdrived.vehicle_faults import VehicleFaultMonitor
+from openpilot.selfdrive.selfdrived.pv5_lane_change_alert import (
+  ACTIVE_EVENT, LANE_CHANGE_EVENTS, apply_lane_change_popup, can_play_lane_change_chime, carried_lane_change_wait_direction,
+  LaneChangeCompleteNotice, completion_lateral_only,
+)
+from openpilot.selfdrive.selfdrived.pv5_lane_change_chime import LaneChangeChime, intersection_direction
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
+from openpilot.selfdrive.controls.lib.pv5_lead_departure_notice import Pv5LeadDepartureNotice
+from openpilot.selfdrive.selfdrived.pv5_lane_startup import LaneStartupCheck
+from openpilot.selfdrive.selfdrived.pv5_steering_risk import SteeringRisk
+from opendbc.car.hyundai.values import CarControllerParams as HyundaiControllerParams
+from opendbc.car.hyundai.scc_decel import eligible as scc_decel_eligible
+from openpilot.common.pv5_scc_warning import SccWarning
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, OEM_LDW_MAX_AGE_NS,
+  OEM_LDW_BSD_CRITICAL_ALERT, OEM_LDW_BSD_CRITICAL_TITLES, OEM_LDW_BSD_CRITICAL_REASON,
+)
+from openpilot.common.pv5_oem_bsd import boot_time_ns, oem_bsd_remaining_ns
+from openpilot.common.pv5_torque import pv5_uses_angle_pid
+from opendbc.car.hyundai.collision_warning import OffCruiseWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 from openpilot.selfdrive.controls.lib.cutin_alert import (
@@ -57,6 +77,10 @@ IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
 
 class SelfdriveD:
+  pv5_scc_supported = False
+  scc_warning = None
+  lane_change_complete = None
+
   def __init__(self, CP=None):
     self.params = Params()
     self.impact_dashcam = ImpactDashcam(self.params, Params("/dev/shm/params"))
@@ -72,7 +96,18 @@ class SelfdriveD:
     else:
       self.CP = CP
 
+    self.parked_dashcam = None
+    self.parked_dashcam_enabled = False
+    self.parked_telemetry_only_enabled = False
+    self.parked_registration_deadline = 0
+    if pv5_parked_dashcam.supported_for(self.CP, REPLAY or SIMULATION):
+      self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
+      self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
+      start_after = time.monotonic_ns() if self.parked_dashcam_enabled else 0
+      self.parked_dashcam = pv5_parked_dashcam.ParkedDashcamRequest(start_after=start_after)
     self.car_events = CarSpecificEvents(self.CP)
+    self.pv5_scc_supported = scc_decel_eligible(self.CP)
+    self.scc_warning = SccWarning() if self.pv5_scc_supported else None
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
@@ -85,6 +120,7 @@ class SelfdriveD:
     self.gps_packets = [self.gps_location_service]
     self.sensor_packets = ["accelerometer", "gyroscope"]
     self.use_wide_camera = bool(self.params.get("UseWideCamera", return_default=True))
+    self.require_dual_road_cameras = pv5_parked_dashcam.requires_dual_road_cameras(self.CP, self.use_wide_camera, REPLAY or SIMULATION)
     self.camera_packets = get_camera_packets(self.use_wide_camera)
 
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
@@ -92,6 +128,11 @@ class SelfdriveD:
 
     # Optional advisory input must not become a controls-readiness dependency.
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'liveTracks']
+    # PV5 angle control with PID/default tuning never consumes live torque estimates.
+    # Use the static controller contract, not the estimator's runtime useParams/valid
+    # flags: missing or invalid estimates must still block torque-controlled cars.
+    if pv5_uses_angle_pid(self.CP):
+      ignore += ['liveTorqueParameters']
     if SIMULATION:
       ignore += ['driverCameraState', 'managerState']
     if self.CP.notCar or SIMULATION:
@@ -102,18 +143,32 @@ class SelfdriveD:
       ignore += ['roadCameraState']
       if self.use_wide_camera:
         ignore += ['wideRoadCameraState']
+    parked_status = ['parkedDashcamState'] if self.parked_dashcam is not None else []
+    self.pv5_oem_ldw_supported = self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+    turn_nav = ['navInstructionCarrot'] if self.pv5_oem_ldw_supported and not self.CP.passive else []
+    ignore += parked_status + turn_nav  # Optional status cannot become a core readiness dependency.
     self.sm = messaging.SubMaster(['deviceState', 'pandaStates', 'peripheralState', 'modelV2', 'liveCalibration',
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'livePose', # 'liveDelay',
                                    'managerState', 'liveParameters', 'radarState', 'liveTracks', 'liveTorqueParameters',
                                    'carrotMan',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark', 'audioFeedback'] + \
-                                   self.camera_packets + self.sensor_packets + self.gps_packets,
+                                   self.camera_packets + self.sensor_packets + self.gps_packets + parked_status + turn_nav,
                                   ignore_alive=ignore, ignore_avg_freq=ignore,
                                   ignore_valid=ignore, frequency=int(1/DT_CTRL))
 
     # read params
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+    self.lane_change_chime = LaneChangeChime() if self.pv5_oem_ldw_supported and not self.CP.passive else None
+    if self.lane_change_chime is not None and not (REPLAY or SIMULATION):
+      self.lane_change_complete = LaneChangeCompleteNotice(time.monotonic_ns())
+    self.oem_ldw_side = 0
+    self.oem_ldw_episode = 0
+    self.oem_ldw_escalated = False
+    self.oem_ldw_bsd_side = 0
+    self.oem_ldw_bsd_until = 0
+    self.model_ldw_active = False
+    self.model_ldw_overlap = False
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -132,6 +187,7 @@ class SelfdriveD:
     self.active = False
     self.mismatch_counter = 0
     self.vehicle_fault_monitor = VehicleFaultMonitor(self.CP.carFingerprint)
+    self.pv5_brake_entry_rejected = False
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.distance_traveled = 0
@@ -147,7 +203,15 @@ class SelfdriveD:
     self.dm_lockout_set = self.params.get_bool("DriverTooDistracted")
     self.cutin_audio_tracker = CutinAlertTracker()
     self.radar_only_warning = RadarOnlyWarning(front_radar_distance_delay_s(self.CP))
+    self.pv5_lead_departure_notice = Pv5LeadDepartureNotice()
+    self.pv5_lane_startup = (LaneStartupCheck() if self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5'
+                             and not self.CP.notCar else None)
+    self.pv5_steering_risk = (SteeringRisk(HyundaiControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX)
+                              if self.pv5_oem_ldw_supported and not self.CP.passive and self.CP.steerControlType == 'angle' else None)
     self.car_state_time_s = 0.0
+    self.car_state_mono_time = 0
+    self.car_state_valid = False
+    self.off_cruise_warning = OffCruiseWarning()
     self.dm_uncertain_alerted = False
     self.dm_disabled_prev = False
     self.update_reboot_alerted = False
@@ -162,7 +226,6 @@ class SelfdriveD:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     self.atc_type_last = ""
-    self.atc_lane_change_state_last = None
     self.atc_turn_start = 0
     self.atc_turn_direction = LaneChangeDirection.none
 
@@ -202,10 +265,139 @@ class SelfdriveD:
     self.big_model_active = active
     return loading or time.monotonic() < self.big_model_ready_t + 5.0
 
+  def _parked_camera_stop_expected(self, CS) -> bool:
+    if self.parked_dashcam is None or not self.parked_dashcam_enabled:
+      return False
+    sm = self.sm
+    requested = self.parked_dashcam.requested
+    if not requested and (not self.parked_telemetry_only_enabled or sm['deviceState'].started):
+      return False
+
+    now = time.monotonic_ns()
+    stamp = sm.logMonoTime['managerState']
+    if not (sm.valid['managerState'] and 0 < stamp <= now < stamp + pv5_parked_dashcam.MANAGER_LEASE_NS):
+      return False
+    manager = sm['managerState']
+    if requested != manager.pv5ParkTelemetryOnly:
+      return False
+    if not requested:
+      # The Park request has cleared during offroad teardown. Only the outgoing
+      # supervisor cycle may still see the intentionally stopped road cameras.
+      if sm['deviceState'].pv5ParkWakePending or not pv5_parked_dashcam.offroad_park_requested(sm, now):
+        return False
+      worker = next((p for p in manager.processes if p.name == 'selfdrived'), None)
+      camera = next((p for p in manager.processes if p.name == 'camerad'), None)
+      if (worker is None or not worker.running or worker.shouldBeRunning
+          or camera is None or camera.shouldBeRunning or camera.exitCode != 0):
+        return False
+
+    return (not self.enabled and not self.active and self.state_machine.state == State.disabled
+            and pv5_parked_dashcam.telemetry_stationary(CS)
+            and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+            and pv5_parked_dashcam.fresh(sm.valid['carControl'], sm.logMonoTime['carControl'], now)
+            and pv5_parked_dashcam.parked(CS, sm['carControl']))
+
+  def _pandas_ready_for_brake_entry(self) -> bool:
+    configs = self.CP.safetyConfigs
+    pandas = self.sm['pandaStates']
+    if not self.sm.all_checks(['pandaStates']) or len(pandas) < len(configs):
+      return False
+
+    has_controller = False
+    for index, ps in enumerate(pandas):
+      if index >= len(configs):
+        if ps.safetyModel not in IGNORED_SAFETY_MODES:
+          return False
+        continue
+      config = configs[index]
+      if ps.safetyModel != config.safetyModel:
+        return False
+      if config.safetyModel in IGNORED_SAFETY_MODES:
+        continue
+      if (not ps.controlsAllowed or ps.safetyRxChecksInvalid or ps.safetyParam != config.safetyParam or
+          ps.alternativeExperience != self.CP.alternativeExperience):
+        return False
+      has_controller = True
+    return has_controller
+
+  def _update_pv5_brake_engagement(self, CS):
+    if self.CP.carFingerprint != 'KIA_PV5' or self.CP.notCar or self.CP.brand != 'hyundai':
+      return
+    if self.enabled or (CS.canValid and not CS.standstill):
+      self.pv5_brake_entry_rejected = False
+      return
+
+    # Carrot soft hold may produce another enable edge on the brake-release sample.
+    was_rejected = self.pv5_brake_entry_rejected
+    if CS.canValid and not CS.brakePressed:
+      self.pv5_brake_entry_rejected = False
+    held = CS.canValid and CS.brakePressed
+    if not (held or was_rejected) or not self.events.contains(ET.ENABLE) or self.events.contains(ET.NO_ENTRY):
+      return
+
+    # preEnabled already sets enabled=True. Check permission at admission only.
+    if held:
+      self.pv5_brake_entry_rejected = not self._pandas_ready_for_brake_entry()
+      if not self.pv5_brake_entry_rejected:
+        return
+    self.events.add(EventName.pedalPressed)
+
+  def update_pv5_lane_startup(self, CS):
+    check = getattr(self, 'pv5_lane_startup', None)
+    if check is None or check.done:
+      return
+    now = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    boot = now if REPLAY else boot_time_ns()
+    car_valid = pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+    model_valid = (self.sm.alive['modelV2'] and
+                   pv5_parked_dashcam.fresh(self.sm.valid['modelV2'], self.sm.logMonoTime['modelV2'], now))
+    if check.observe(boot, CS, self.sm['modelV2'], car_valid=car_valid, model_valid=model_valid):
+      self.events.add(EventName.pv5LaneGeometryMismatch)
+
+  def update_pv5_lead_departure_notice(self, CS):
+    # Keep this isolated so test fixtures without the optional CarState feed
+    # remain compatible; the notice has no control or planning consumers.
+    tracker = getattr(self, 'pv5_lead_departure_notice', None)
+    if tracker is None or not (self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar):
+      if tracker is not None:
+        tracker.reset()
+      return False
+
+    now_mono_ns = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    now_boot_ns = now_mono_ns if REPLAY else boot_time_ns()
+    car_fresh = pv5_parked_dashcam.fresh(
+      self.car_state_valid and CS.canValid and not CS.canTimeout, self.car_state_mono_time, now_mono_ns,
+    )
+    radar_valid = self.sm.valid.get('radarState', False) and self.sm.alive.get('radarState', False)
+    radar_fresh = radar_valid and pv5_parked_dashcam.fresh(
+      radar_valid, self.sm.logMonoTime['radarState'], now_mono_ns,
+    )
+    radar = self.sm['radarState']
+    radar_errors = getattr(radar, 'radarErrors', None)
+    radar_ok = radar_errors is not None and not any(
+      getattr(radar_errors, name, False)
+      for name in ('canError', 'radarFault', 'wrongConfig', 'radarUnavailableTemporary')
+    )
+    signal_notice_names = (EventName.trafficSignChanged, EventName.trafficSignGreen)
+    duplicate_stop_notice = any(
+      event in self.events.events or self.events.event_counters.get(event, 0) > 0
+      for event in signal_notice_names
+    )
+    fired = tracker.update(
+      now_boot_ns, now_mono_ns, self.sm.logMonoTime.get('radarState', 0), CS, radar,
+      enabled=car_fresh and radar_fresh and radar_ok,
+      duplicate_notice=duplicate_stop_notice,
+    )
+    if fired:
+      self.events.add(EventName.pv5LeadDeparted)
+    return fired
+
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
 
     self.events.clear()
+    pv5_park_shutdown = (self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5'
+                         and not self.CP.notCar)
     from openpilot.selfdrive.modeld.jetlink.link import fault_active
     if fault_active():
       self.events.add(EventName.commIssue)
@@ -225,6 +417,8 @@ class SelfdriveD:
 
     # Don't add any more events if not initialized
     if not self.initialized:
+      if pv5_park_shutdown:
+        self.car_events.reset_park_cancel()
       self.events.add(EventName.selfdriveInitializing)
       return
 
@@ -239,7 +433,31 @@ class SelfdriveD:
 
     # Don't add any more events while in dashcam mode
     if self.CP.passive:
+      if pv5_park_shutdown:
+        self.car_events.reset_park_cancel()
       return
+
+    if self.pv5_scc_supported:
+      scc_output = self.sm['carOutput'].actuatorsOutput
+      now_ns = int(self.car_state_time_s * 1e9) if REPLAY else time.monotonic_ns()
+      if self.scc_warning is None:
+        self.scc_warning = SccWarning()
+      cue = self.scc_warning.update(self.CP, CS, scc_output, self.sm.logMonoTime['carOutput'], now_ns,
+                                    enabled=self.enabled, output_valid=self.sm.valid['carOutput'],
+                                    radar=self.sm['radarState'], radar_stamp=self.sm.logMonoTime['radarState'],
+                                    radar_valid=self.sm.valid['radarState'])
+      if cue.level:
+        event = EventName.pv5SccDecelInfo if cue.level == 1 else EventName.pv5SccDecel if cue.audible else EventName.pv5SccDecelSilent
+        self.events.add(event)
+
+    if self.pv5_scc_supported:
+      # PERMANENT is display-only even while disabled; no engagement/actuator
+      # flag or generic WARNING behavior changes. Existing FCW remains separate.
+      warning_now_ns = self.car_state_mono_time if REPLAY else now_ns
+      cue = self.off_cruise_warning.update(CS, self.car_state_mono_time, warning_now_ns,
+                                           enabled=self.enabled, state_valid=self.car_state_valid)
+      if cue.level:
+        self.events.add(EventName.pv5CollisionRisk if cue.audible else EventName.pv5CollisionRiskSilent)
 
     cutin_enabled = self.enabled and self.sm.valid['radarState']
     cutin_candidates = tuple(
@@ -302,7 +520,21 @@ class SelfdriveD:
 
     self.events.add_from_msg(self.sm['longitudinalPlan'].events)  ## carrot
 
+    if pv5_park_shutdown:
+      SelfdriveD.update_pv5_lead_departure_notice(self, CS)
+      SelfdriveD.update_pv5_lane_startup(self, CS)
+
     # Add car events, ignore if CAN isn't valid
+    if pv5_park_shutdown:
+      if CS.canValid:
+        now_ns = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+        car_state_fresh = pv5_parked_dashcam.fresh(
+          self.car_state_valid and not CS.canTimeout, self.car_state_mono_time, now_ns,
+        )
+        self.car_events.observe_park_cancel(CS, fresh=car_state_fresh,
+                                            stamp_ns=self.car_state_mono_time, now_ns=now_ns)
+      else:
+        self.car_events.reset_park_cancel()
     if CS.canValid:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       self.events.add_from_msg(car_events)
@@ -352,10 +584,7 @@ class SelfdriveD:
       else:
         self.events.add(EventName.calibrationInvalid)
 
-    # Lane departure warning
-    if self.is_ldw_enabled and self.sm.valid['driverAssistance']:
-      if self.sm['driverAssistance'].leftLaneDeparture or self.sm['driverAssistance'].rightLaneDeparture:
-        self.events.add(EventName.ldw)
+    self.update_lane_departure_events(CS)
 
     if self.sm.updated['liveCalibration']:
       self.pose_calibrator.feed_live_calib(self.sm['liveCalibration'])
@@ -432,7 +661,7 @@ class SelfdriveD:
     if self.sm.recv_frame['managerState'] and (not_running - self.ignored_processes - dm_fallback_processes):
       self.events.add(EventName.processNotRunning)
     else:
-      if not SIMULATION and not self.rk.lagging:
+      if not SIMULATION and not self.rk.lagging and not self._parked_camera_stop_expected(CS):
         if not self.sm.all_alive(self.camera_packets):
           self.events.add(EventName.cameraMalfunction)
         elif not self.sm.all_freq_ok(self.camera_packets):
@@ -595,6 +824,8 @@ class SelfdriveD:
     CS = car_state.carState if car_state else self.CS_prev
     if car_state is not None:
       self.car_state_time_s = car_state.logMonoTime * 1e-9
+      self.car_state_mono_time = car_state.logMonoTime
+      self.car_state_valid = car_state.valid
 
     self.sm.update(0)
 
@@ -603,13 +834,14 @@ class SelfdriveD:
       # Leave room for model startup; healthy services can finish sooner.
       timed_out = self.sm.frame * DT_CTRL > 10.
       if all_valid or timed_out or (SIMULATION and not REPLAY):
-        available_streams = VisionIpcClient.available_streams("camerad", block=False)
-        if VisionStreamType.VISION_STREAM_ROAD not in available_streams:
-          self.sm.ignore_alive.append('roadCameraState')
-          self.sm.ignore_valid.append('roadCameraState')
-        if self.use_wide_camera and VisionStreamType.VISION_STREAM_WIDE_ROAD not in available_streams:
-          self.sm.ignore_alive.append('wideRoadCameraState')
-          self.sm.ignore_valid.append('wideRoadCameraState')
+        if not self.require_dual_road_cameras:
+          available_streams = VisionIpcClient.available_streams("camerad", block=False)
+          if VisionStreamType.VISION_STREAM_ROAD not in available_streams:
+            self.sm.ignore_alive.append('roadCameraState')
+            self.sm.ignore_valid.append('roadCameraState')
+          if self.use_wide_camera and VisionStreamType.VISION_STREAM_WIDE_ROAD not in available_streams:
+            self.sm.ignore_alive.append('wideRoadCameraState')
+            self.sm.ignore_valid.append('wideRoadCameraState')
 
         if REPLAY and any(ps.controlsAllowed for ps in self.sm['pandaStates']):
           self.state_machine.state = State.enabled
@@ -714,6 +946,73 @@ class SelfdriveD:
     if self.impact_dashcam.committed and not was_committed:
       cloudlog.warning("Impact dashcam countdown completed; openpilot disabled, reboot requested")
 
+  def update_lane_departure_events(self, CS):
+    model_ldw = (self.is_ldw_enabled and self.sm.valid['driverAssistance'] and
+                 (self.sm['driverAssistance'].leftLaneDeparture or self.sm['driverAssistance'].rightLaneDeparture))
+    if model_ldw:
+      self.events.add(EventName.ldw)
+    if not self.pv5_oem_ldw_supported:
+      return
+
+    now = self.car_state_mono_time if REPLAY else time.monotonic_ns()
+    fresh = pv5_parked_dashcam.fresh(self.car_state_valid and CS.canValid and not CS.canTimeout, self.car_state_mono_time, now)
+    side = (int(CS.pv5OemLaneDepartureLeft) | (int(CS.pv5OemLaneDepartureRight) << 1)) if fresh else 0
+
+    # The CAN parser's BSD timestamps use boot time and selfdriveState uses monotonic time.
+    # Carry forward only the remaining validity duration in the consumer's clock.
+    critical_side = 0
+    critical_until = 0
+    if side:
+      left, right = oem_bsd_remaining_ns(CS, now if REPLAY else boot_time_ns())
+      critical_side = side & ((1 if left else 0) | (2 if right else 0))
+      if critical_side:
+        remaining = max(left if critical_side & 1 else 0, right if critical_side & 2 else 0)
+        critical_until = min(now + remaining, self.car_state_mono_time + OEM_LDW_MAX_AGE_NS)
+    if self.oem_ldw_bsd_side and not critical_side:
+      self.AM.alerts.pop(OEM_LDW_BSD_CRITICAL_ALERT, None)
+    self.oem_ldw_bsd_side = critical_side
+    self.oem_ldw_bsd_until = critical_until
+
+    if side:
+      if not self.oem_ldw_side:
+        # A previously presented model LDW could already have played its prompt.
+        model_entry = self.AM.alerts.get(MODEL_LDW_ALERT)
+        model_already_covered = (not self.model_ldw_overlap and model_entry is not None and model_entry.active(self.sm.frame))
+        self.oem_ldw_episode = 0 if model_already_covered else self.car_state_mono_time
+      if critical_side:
+        self.oem_ldw_episode = 0
+        self.oem_ldw_escalated = True
+        self.AM.alerts.pop(OEM_LDW_ALERT, None)
+        self.events.add(EventName.pv5OemLaneDepartureBsd)
+      else:
+        self.events.add(EventName.pv5OemLaneDeparture)
+    elif self.oem_ldw_side:
+      self.AM.alerts.pop(OEM_LDW_ALERT, None)
+      self.oem_ldw_episode = 0
+      self.oem_ldw_escalated = False
+
+    # If the model starts after the OEM cue, mute its copy of the tone while
+    # retaining its original alert event, visualAlert and alert-manager duration.
+    if critical_side:
+      self.model_ldw_overlap = True
+    elif model_ldw and not self.model_ldw_active:
+      self.model_ldw_overlap = self.oem_ldw_escalated or bool(side and self.oem_ldw_side and self.oem_ldw_episode)
+    self.model_ldw_active = model_ldw
+    self.oem_ldw_side = side
+
+  def apply_oem_ldw_alert(self, ss):
+    ss.pv5OemLaneDepartureEpisode = self.oem_ldw_episode
+    ss.pv5OemLdwBsdUntil = self.oem_ldw_bsd_until
+    if ss.alertType == OEM_LDW_BSD_CRITICAL_ALERT:
+      ss.alertText1 = OEM_LDW_BSD_CRITICAL_TITLES[self.oem_ldw_bsd_side]
+      ss.alertText2 = OEM_LDW_BSD_CRITICAL_REASON
+      # Keep the existing stock HUD/CAN request even though this advisory won the screen.
+      ss.alertHudVisual = self.AM.top_alert_without(self.sm.frame, OEM_LDW_BSD_CRITICAL_ALERT).visual_alert
+    if self.oem_ldw_side and ss.alertType in (OEM_LDW_ALERT, MODEL_LDW_ALERT):
+      ss.alertText1 = OEM_LDW_TITLES[self.oem_ldw_side]
+    if self.model_ldw_overlap and ss.alertType == MODEL_LDW_ALERT:
+      ss.alertSound = car.CarControl.HUDControl.AudibleAlert.none
+
   def update_alerts(self, CS):
     clear_event_types = set()
     if ET.WARNING not in self.state_machine.current_alert_types:
@@ -733,28 +1032,12 @@ class SelfdriveD:
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
   def update_atc_events(self):
-    # Announce an actual ATC lane start once, including preparation-distance
-    # requests and subsequent lanes. A navigation phase change is not a start.
-    if not self.sm.alive['modelV2'] or not self.sm.valid['modelV2']:
-      self.atc_lane_change_state_last = None
-    elif self.sm.updated['modelV2']:
-      meta = self.sm['modelV2'].meta
-      if (meta.laneChangeState == LaneChangeState.laneChangeStarting and
-          meta.atcLaneChange and
-          self.atc_lane_change_state_last in (LaneChangeState.off, LaneChangeState.preLaneChange) and
-          self.sm.alive['carrotMan'] and self.sm.valid['carrotMan']):
-        # Cereal enum readers compare equal to integer constants but hash by
-        # their string name, so integer-key dictionary lookup drops real cues.
-        direction = str(meta.laneChangeDirection)
-        atc_type = self.sm['carrotMan'].atcType.removesuffix(' prepare')
-        if direction in ('left', 'right') and atc_type in (f'fork {direction}', f'atc {direction}', f'turn {direction}'):
-          self.events.add(EventName.audioLaneChange)
-      self.atc_lane_change_state_last = meta.laneChangeState
     if self.sm.alive['carrotMan']:
       atc_type = self.sm['carrotMan'].atcType
       if atc_type != self.atc_type_last:
         if "prepare" not in atc_type and "prepare" in self.atc_type_last: # fork left/right prepare -> fork left/right
-          pass
+          if "fork" in atc_type:
+            self.events.add(EventName.audioLaneChange)
         elif "prepare" in atc_type:
           pass
         elif "turn" in atc_type and "turn" not in self.atc_type_last:   # fork left/right -> turn left/right
@@ -774,6 +1057,8 @@ class SelfdriveD:
     ss.active = self.active
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
+    if self.parked_dashcam is not None:
+      self.parked_dashcam.publish_state(ss, self.parked_registration_deadline)
     ss.experimentalMode = self.experimental_mode
     ss.personality = self.personality
 
@@ -784,6 +1069,39 @@ class SelfdriveD:
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
+    self.apply_oem_ldw_alert(ss)
+    risk = getattr(self, 'pv5_steering_risk', None)
+    if risk is not None:
+      stamp = self.car_state_mono_time if REPLAY else ss_msg.logMonoTime
+      ss.pv5SteeringLimitRisk = risk.update(self.sm, CS, self.car_state_valid, self.car_state_mono_time,
+                                            stamp, stamp if REPLAY else boot_time_ns())
+    if (self.AM.current_alert.alert_type in LANE_CHANGE_EVENTS and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar
+        and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, ss_msg.logMonoTime)):
+      apply_lane_change_popup(ss, CS, self.sm, ss_msg.logMonoTime)
+    if self.lane_change_chime is not None:
+      now = self.car_state_mono_time if REPLAY else ss_msg.logMonoTime
+      inputs_valid = (self.sm.all_checks(['modelV2', 'carControl'])
+                      and pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+                      and pv5_parked_dashcam.fresh(self.sm.valid['carControl'], self.sm.logMonoTime['carControl'], now))
+      valid = self.active and inputs_valid
+      quiet = can_play_lane_change_chime(ss) and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none
+      ss.pv5LaneChangeChimeMonoTime = self.lane_change_chime.update(
+        now, CS, self.sm['modelV2'], self.sm['carControl'], stamp=self.sm.logMonoTime['modelV2'], valid=valid, quiet=quiet,
+        carried_pre_direction=carried_lane_change_wait_direction(ss), active_alert=ss.alertType == ACTIVE_EVENT,
+        turn_side=intersection_direction(self.sm, now, CS.vEgo))
+      if self.lane_change_complete is not None:
+        stamp = self.sm.logMonoTime['modelV2']
+        lateral_only = inputs_valid and completion_lateral_only(ss, CS, self.sm['carControl'])
+        complete_valid = (self.initialized and ((valid and self.state_machine.state == State.enabled) or lateral_only)
+                          and self.sm['deviceState'].started and self.sm['carControl'].latActive
+                          and CS.canValid and not CS.canTimeout and CS.gearShifter == 'drive'
+                          and not (CS.steeringPressed or CS.brakePressed or CS.regenBraking)
+                          and pv5_parked_dashcam.fresh(self.sm.valid['modelV2'], stamp, now)
+                          and self.car_state_mono_time > ss.pv5ParkedResumeMonoTime
+                          and self.sm.logMonoTime['carControl'] > ss.pv5ParkedResumeMonoTime
+                          and stamp > ss.pv5ParkedResumeMonoTime)
+        self.lane_change_complete.update(ss, self.sm['modelV2'].meta, now, stamp,
+                                         valid=complete_valid, lateral_only=lateral_only)
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start
@@ -799,15 +1117,60 @@ class SelfdriveD:
       self.pm.send('onroadEvents', ce_send)
     self.events_prev = self.events.names.copy()
 
+  def update_parked_dashcam(self, CS):
+    now = time.monotonic_ns()
+    current_control = pv5_parked_dashcam.fresh(self.sm.valid['carControl'], self.sm.logMonoTime['carControl'], now)
+    current_car = pv5_parked_dashcam.fresh(self.car_state_valid, self.car_state_mono_time, now)
+    # Recording can start before the driving stack has produced a model result.
+    allowed = (self.parked_dashcam_enabled and self.sm['deviceState'].started
+               and not self.enabled and not self.active and self.state_machine.state == State.disabled
+               and current_car and current_control
+               and pv5_parked_dashcam.parked(CS, self.sm['carControl']))
+    parked_gas = (self.parked_dashcam_enabled and current_car and CS.canValid and not CS.canTimeout
+                  and str(CS.gearShifter) == 'park' and CS.gasPressed)
+    standby = self.parked_telemetry_only_enabled
+    stationary = standby and allowed and pv5_parked_dashcam.telemetry_stationary(CS)
+    # MONOTONIC stops across suspend. Require continuous BOOTTIME observations
+    # as well while the opt-in standby interval is being measured.
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if stationary and hasattr(time, 'CLOCK_BOOTTIME') else None
+    requested = self.parked_dashcam.update(allowed, now, parked_gas=parked_gas, standby=standby, stationary=stationary, boot_ns=boot_ns)
+    if (not requested and 0 < self.parked_dashcam.last_resume < self.sm.logMonoTime['controlsState'] and
+        pv5_parked_dashcam.fresh(self.sm.valid['controlsState'], self.sm.logMonoTime['controlsState'], now) and
+        self.sm['controlsState'].pv5SteeringZeroWaiting):
+      self.events.add(EventName.pv5SteeringZeroChecking)
+    if (requested and self.sm['parkedDashcamState'].inferencePaused
+        and pv5_parked_dashcam.fresh(self.sm.valid['parkedDashcamState'], self.sm.logMonoTime['parkedDashcamState'], now)):
+      self.events.add(EventName.dashcamMode)
+    if self.parked_dashcam.resume_after and not requested:
+      pose = self.sm['livePose']
+      after = self.parked_dashcam.resume_after
+      downstream_services = ('longitudinalPlan', 'livePose', 'radarState', 'liveCalibration', 'liveParameters', 'driverAssistance')
+      new_plan_and_pose = all(after < self.sm.logMonoTime[k] <= now and now - self.sm.logMonoTime[k] < pv5_parked_dashcam.FRESH_NS
+                             for k in ('longitudinalPlan', 'livePose'))
+      downstream = (self.sm.all_checks(downstream_services) and new_plan_and_pose
+                    and pose.inputsOK and pose.sensorsOK and pose.posenetOK
+                    and pv5_parked_dashcam.pose_measurement_ready(self.sm, now, after)
+                    and pv5_parked_dashcam.monitoring_ready(self.sm, now, after))
+    else:
+      downstream = False
+    if self.parked_dashcam.block_engagement(
+        pv5_parked_dashcam.fresh(self.sm.valid['modelV2'], self.sm.logMonoTime['modelV2'], now),
+        self.sm['modelV2'].timestampEof, self.sm['longitudinalPlan'].modelMonoTime, downstream):
+      if EventName.selfdriveInitializing not in self.events.names:
+        self.events.add(EventName.selfdriveInitializing)
+
   def step(self):
     CS = self.data_sample()
     self.update_impact_dashcam(CS)
     self.update_events(CS)
+    if self.parked_dashcam is not None:
+      self.update_parked_dashcam(CS)
     if self.impact_dashcam.pending:
       self.events.add(EventName.impactDetected)
     if self.impact_dashcam.committed:
       self.events.add(EventName.impactDashcamReboot)
     if not self.CP.passive and self.initialized:
+      self._update_pv5_brake_engagement(CS)
       self.enabled, self.active = self.state_machine.update(self.events)
     self.update_alerts(CS)
 
@@ -829,6 +1192,16 @@ class SelfdriveD:
       self.is_metric = self.params.get_bool("IsMetric")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       self.personality = self.read_personality_param()
+      if self.parked_dashcam is not None:
+        self.parked_dashcam_enabled = pv5_parked_dashcam.setting_enabled(self.params)
+        self.parked_telemetry_only_enabled = self.params.get_bool(pv5_parked_dashcam.TELEMETRY_ONLY_PARAM)
+        # Keep marker I/O in this existing settings thread, and only inspect it
+        # for a real configured PV5 after the existing Park confirmation.
+        if self.parked_dashcam_enabled and self.parked_dashcam.requested and hasattr(time, 'CLOCK_BOOTTIME'):
+          now_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+          self.parked_registration_deadline = registration_deadline(now_boot) or 0
+        else:
+          self.parked_registration_deadline = 0
       time.sleep(0.1)
 
   def run(self):
@@ -845,8 +1218,8 @@ class SelfdriveD:
 
 
 def main():
-  # Keep the 100 Hz state loop with controlsd on CPU 6. CPU 7 hosts modeld
-  # and the lower-priority driver-monitoring model; preserve their CPU headroom.
+  # Pair short 100Hz state/control work on core6, leaving core4 for planning
+  # and radar preprocessing. Camerad remains SCHED_OTHER on the same core.
   config_realtime_process(6, Priority.CTRL_HIGH)
   s = SelfdriveD()
   s.run()

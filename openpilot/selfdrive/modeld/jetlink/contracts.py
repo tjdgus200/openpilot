@@ -8,6 +8,7 @@ from jetlink.spec import ModelSpec
 from jetlink import parallax_wire as px
 from jetlink import output_projection as projection
 from openpilot.common.jetson_model import read_spec
+from openpilot.selfdrive.modeld.output_validation import validate_parsed_outputs
 
 DEFAULT_SPEC = ModelSpec.from_dict(json.loads(Path(__file__).with_name('cinque_v2.json').read_text()))
 JETSON_SPEC = ModelSpec.from_dict(read_spec())
@@ -97,16 +98,14 @@ def model_name(spec):
   from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
   if spec.sha256 == PARALLAX_SHA:
     return 'Springbock + Parallax V4.0.4'
-  from openpilot.common.big_model_catalog import available, model_spec
-  for key, entry in available().items():
-    if spec.sha256 == model_spec(key)['sha256']:
-      checkpoint = re.findall(r'(?:^|/)([0-9a-f]{8})-[0-9a-f-]{27}(?=/|$)', spec.checkpoint or '')
-      suffix = f' ({checkpoint[-1]})' if checkpoint else ''
-      return entry['name'] + suffix
+  from openpilot.common.big_model_catalog import catalog, model_spec
+  for key, entry in catalog().items():
+    if entry.get('retired') is not True and spec.sha256 == model_spec(key)['sha256']:
+      return entry.get('display_name', entry['name'])
   return 'Cinque v2' if spec.sha256 == DEFAULT_SPEC.sha256 else f'App model {spec.sha256[:12]}'
 
 
-def parse_outputs(parser, spec, result):
+def parse_outputs(parser, spec, result, *, kr_projected=False):
   if spec.sha256 == px.MODEL_SHA:
     if result.shape != (px.REPLY,):
       raise ValueError('Invalid Jetson Parallax reply size')
@@ -118,10 +117,12 @@ def parse_outputs(parser, spec, result):
   if result.size != spec.output_nelem and result.size == projection.COUNT:
     # Only the negotiated exact N16 prefix may omit graph-owned features.
     # Do not fabricate zero hidden/map/navigation outputs for old consumers.
-    if not projection.eligible(spec) or result.shape != (projection.COUNT,):
+    if not projection.negotiated(spec, True, kr_projected) or result.shape != (projection.COUNT,):
       raise ValueError('Invalid projected Jetlink output contract')
-    return parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
-                                 if name not in projection.OMITTED})
+    return validate_parsed_outputs(parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
+                                                        if name not in projection.OMITTED}))
+  if result.shape != (spec.output_nelem,):
+    raise ValueError('Invalid full Jetlink output contract')
   outputs = {name: result[None, at] for name, at in spec.output_slices.items()}
   # Older queued exports use five plan hypotheses; publishing still consumes
   # the selected 33 x 15 plan, as it does for the direct-plan exports.
@@ -131,5 +132,5 @@ def parse_outputs(parser, spec, result):
     outputs = parser.parse_vision_outputs(outputs)
     parser.parse_categorical_crossentropy('desire_state', outputs, out_shape=(8,))
     outputs.update(plan=plan, plan_stds=stds)
-    return outputs
-  return parser.parse_outputs(outputs)
+    return validate_parsed_outputs(outputs)
+  return validate_parsed_outputs(parser.parse_outputs(outputs))

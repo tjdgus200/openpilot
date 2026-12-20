@@ -1,8 +1,11 @@
 import asyncio
 import json
 import os
+from urllib.parse import urlsplit
 
 from aiohttp import web
+
+from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
 
 from ..config import PARAMS_BACKUP_PATH
 from ..services.param_changes import (
@@ -74,6 +77,8 @@ async def api_params_bulk(request: web.Request) -> web.Response:
 async def api_param_set(request: web.Request) -> web.Response:
   try:
     body = await request.json()
+    if not isinstance(body, dict):
+      raise ValueError("expected JSON object")
   except Exception:
     return web.json_response({"ok": False, "error": "invalid json"}, status=400)
 
@@ -86,6 +91,32 @@ async def api_param_set(request: web.Request) -> web.Response:
   if name in INTERNAL_SESSION_PARAMS:
     return web.json_response({"ok": False, "error": "driver monitoring is controlled by the vehicle CANCEL gesture"}, status=403)
 
+  if name in (pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM, "Pv5RustFast"):
+    origin = request.headers.get("Origin")
+    try:
+      if (origin and urlsplit(origin).netloc != request.host) or request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return web.json_response({"ok": False, "error": "same-origin requests only"}, status=403)
+    except ValueError:
+      return web.json_response({"ok": False, "error": "invalid origin"}, status=403)
+    if request.content_type != "application/json":
+      return web.json_response({"ok": False, "error": "application/json required"}, status=415)
+    if type(value) not in (int, bool) or value not in (0, 1):
+      return web.json_response({"ok": False, "error": "setting requires a boolean"}, status=400)
+
+  if name == "Pv5RustFast":
+    if not HAS_PARAMS:
+      return web.json_response({"ok": False, "error": "device Params unavailable"}, status=503)
+    try:
+      from ..services.params import Params
+      from openpilot.common.pv5_rust_status import boot_choice
+      # Preserve the pre-write choice even if the web watchdog beat manager to startup.
+      boot_choice(Params())
+    except Exception:
+      return web.json_response({"ok": False, "error": "Rust boot setting unavailable"}, status=503)
+
+  if name == pv5_steer_recovery_params.PARAM and pv5_steer_recovery_params.parse_recovery_mode(value) is None:
+    return web.json_response({"ok": False, "error": "steering recovery mode requires 0, 1, or 2"}, status=400)
+
   # clamp using settings if numeric
   p = None
   try:
@@ -93,6 +124,12 @@ async def api_param_set(request: web.Request) -> web.Response:
     p = by_name.get(name)
   except Exception:
     pass
+
+  # A stale PV5 page must never turn a request for smoothed mode 3 into raw mode 2.
+  if name == "LateralControlMode":
+    allowed = ("1", "2", "3") if p and p.get("max") == 3 else ("1", "2")
+    if str(value) not in allowed:
+      return web.json_response({"ok": False, "error": "unsupported steering mode"}, status=400)
 
   # Read the old value before writing so the history can show what it replaced.
   previous = None
@@ -116,6 +153,8 @@ async def api_param_set(request: web.Request) -> web.Response:
 
   try:
     set_param_value(name, value, p)
+  except pv5_park_ssh.QualificationRequired:
+    return web.json_response({"ok": False, "error": "P단 자동 SSH 최초 등록과 검증이 필요합니다."}, status=409)
   except Exception as e:
     return web.json_response({"ok": False, "error": str(e)}, status=500)
 

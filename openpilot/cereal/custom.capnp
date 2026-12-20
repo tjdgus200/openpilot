@@ -49,13 +49,22 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	positionMonoTime @34 : UInt64; # time of the fused/predicted position
 	positionSource @35 :Text;
 	positionHeadingValid @36 :Bool;
-	vehicleNaviCurveCurrentSpeed @37 : Float32; # distance-adjusted 0x094/0x4BA/0x098 curve candidate at current position, kph; 0 when unavailable
-	vehicleNaviCurveIsRamp @38 : Bool; # true when the active curve candidate comes from a 0x098 branch ramp
-	vehicleNaviJunctionType @39 : UInt8; # 0 none, 1 diverge/fork, 2 merge
-	vehicleNaviJunctionSide @40 : UInt8; # 0 unknown, 1 left, 2 right
-	vehicleNaviJunctionDistance @41 : Int32; # meters to junction (0 while inside taper zone)
-	externalRouteActive @42 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
-	vehicleNaviAtcActive @43 : Bool; # current ATC guidance comes from stock navigation
+	decelCameraTargetKph @37 :Int32; # final camera target for the selected speed source, 0 if unavailable
+	decelCameraDistanceM @38 :Int32; # distance to that camera, 0 if unavailable or passed
+	postedSpeedLimitKph @39 :UInt16; # current posted road limit, 0 if unavailable
+	postedSpeedLimitMonoTime @40 :UInt64; # original source receipt, not CarrotMan publication time
+	pv5PositionUntil @41 :UInt64; # monotonic ns, 0 legacy, 1 no fix, otherwise earliest input expiry
+	modelPlusNavKph @42 :UInt16; # qualified navigation speed ceiling, 0 unavailable
+	modelPlusNavDecel @43 :Float32; # positive maximum navigation deceleration in m/s^2
+	modelEnforcementKph @44 :UInt16; # qualified camera or section speed ceiling, 0 unavailable
+	modelEnforcementDecel @45 :Float32; # positive maximum enforcement deceleration in m/s^2
+	vehicleNaviCurveCurrentSpeed @46 : Float32; # distance-adjusted 0x094/0x4BA/0x098 curve candidate at current position, kph; 0 when unavailable
+	vehicleNaviCurveIsRamp @47 : Bool; # true when the active curve candidate comes from a 0x098 branch ramp
+	vehicleNaviJunctionType @48 : UInt8; # 0 none, 1 diverge/fork, 2 merge
+	vehicleNaviJunctionSide @49 : UInt8; # 0 unknown, 1 left, 2 right
+	vehicleNaviJunctionDistance @50 : Int32; # meters to junction (0 while inside taper zone)
+	externalRouteActive @51 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
+	vehicleNaviAtcActive @52 : Bool; # current ATC guidance comes from stock navigation
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -279,7 +288,6 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-# BLE ELM327 OBD dongle (selfdrive/carrot/obd/obdd.py, dongle picked on the Carrot Web Bluetooth page). Display/logging only, never read by controls.
 struct ObdTire {
   pressurePsi @0 :Float32;
   temperatureC @1 :Float32;

@@ -19,6 +19,109 @@ from cluster_live import (
 )
 import cluster_live
 from cluster_models import ClusterAlert
+from cluster_models import RadarPoint
+
+
+@pytest.mark.parametrize('gear,shown,condition,expected', [
+  ('park', 'P', '', 'P'), ('reverse', 'R', '', 'R'), ('drive', 'D', '', None),
+  ('neutral', 'N', '', None), ('reverse', 'P', '', None), ('park', 'P', 'moving', None),
+  ('park', 'P', 'no_standstill', None), ('park', 'P', 'invalid_speed', None),
+  ('reverse', 'R', 'not_car', None), ('reverse', 'R', 'other', None), ('reverse', 'R', 'offroad', None),
+  ('reverse', 'R', 'stale', None), ('reverse', 'R', 'invalid_params', None),
+  ('reverse', 'R', 'can_fault', None), ('reverse', 'R', 'timeout', None),
+  ('drive', '1', '', None), ('drive', 'D', 'stale_device', None), ('park', 'D', '', None),
+])
+def test_pv5_hud_gear_requires_current_live_vehicle(gear, shown, condition, expected, monkeypatch):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel, source._energy_gauge_label = 3., 'battery'
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _: None
+  source._live_cluster_alert = lambda *_: None
+  source.sm = SimpleNamespace(steering_warning=0)
+  messages = {
+    'deviceState': SimpleNamespace(started=condition != 'offroad', startedMonoTime=100),
+    'carParams': SimpleNamespace(carFingerprint='other' if condition == 'other' else 'KIA_PV5',
+                                 notCar=condition == 'not_car'),
+    'carState': SimpleNamespace(gearShifter=gear, standstill=condition != 'no_standstill',
+                                canValid=condition != 'can_fault', canTimeout=condition == 'timeout',
+                                vEgo={'moving': .1, 'invalid_speed': float('nan')}.get(condition, 0.)),
+  }
+  source._service_data = messages.get
+  source._service_alive = lambda service: service in messages
+  source._service_valid = lambda service: service in messages and condition != 'invalid_params'
+  source._service_is_fresh = lambda service, *_: (
+    service == 'carState' and condition != 'stale' or service == 'deviceState' and condition != 'stale_device')
+  monkeypatch.setattr(cluster_live, 'driving_notice_events', lambda *_: ())
+  monkeypatch.setattr(cluster_live, 'lead_brake_sample', lambda *_: None)
+  state = replace(standby_state(), gear_text=shown, pv5_hud_gear='R')
+  result = source._with_live_hud_state(state)
+  assert result.pv5_hud_gear == expected
+  pv5_onroad = condition not in ('not_car', 'other', 'offroad', 'invalid_params')
+  assert result.trip_start_ns == (100 if pv5_onroad and condition != 'stale_device' else None)
+  assert result.trip_driving == (pv5_onroad and gear in ('drive', 'reverse', 'neutral')
+                                 and condition not in ('stale', 'can_fault', 'timeout'))
+
+
+@pytest.mark.parametrize('onroad,fresh', ((True, True), (True, False), (False, True)))
+def test_live_lane_probabilities_require_fresh_onroad_model(onroad, fresh, monkeypatch):
+    source = object.__new__(OpenpilotLiveSource)
+    source._max_lateral_accel = 3.0
+    source._energy_gauge_label = 'battery'
+    source._carrot_navi_media = None
+    source._current_carrot_navi = lambda _now: None
+    source.sm = SimpleNamespace(steering_warning=0)
+    messages = {'deviceState': SimpleNamespace(started=onroad),
+                'modelV2': SimpleNamespace(confidence='red', laneLineProbs=[1., .95, .82, 1.])}
+    source._service_data = messages.get
+    source._service_alive = lambda service: service == 'deviceState'
+    source._service_is_fresh = lambda service, *_: service == 'modelV2' and fresh
+    source._live_cluster_alert = lambda *_: None
+    decorated = source._with_live_hud_state(replace(standby_state(), left_lane_probability=1., right_lane_probability=1.))
+    assert decorated.left_lane_probability == (.95 if onroad and fresh else None)
+    assert decorated.right_lane_probability == (.82 if onroad and fresh else None)
+
+
+def test_live_source_applies_traffic_projection_and_clears_front_layer_when_unknown(monkeypatch):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "battery"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  source._live_cluster_alert = lambda *_args: None
+  source._vehicle_navi_turn = lambda _now: None
+  messages = {
+    "deviceState": SimpleNamespace(started=True),
+    "carParams": SimpleNamespace(carFingerprint="KIA_PV5", notCar=False),
+    "carState": SimpleNamespace(canValid=True, canTimeout=False, gearShifter="drive", vEgo=0.0),
+    "modelV2": SimpleNamespace(laneLineProbs=[1.0, .9, .9, 1.0]),
+    "liveTracks": SimpleNamespace(),
+  }
+  source._service_data = messages.get
+  source._service_alive = lambda service: service == "deviceState"
+  source._service_valid = lambda service: service in messages
+  source._service_is_fresh = lambda service, *_args: service in messages
+  source._service_source_stamp = lambda service: {"modelV2": 100, "liveTracks": 110}.get(service, 0)
+  source._service_receive_time = lambda _service: None
+  source._service_updated = lambda _service: False
+  source.sm = SimpleNamespace(steering_warning=0, source_monotonic_offset_ns=0)
+  front = RadarPoint("T34", 24.0, 1.0, "liveTracks", front_track_id=34, radar_track_id=34)
+  corner = RadarPoint("CR235_01", 20.0, -2.0, "cornerRadar", radar_track_id=235)
+  input_state = replace(standby_state(), radar_points=(front, corner))
+  calls = []
+  monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_args: ())
+  monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_args: None)
+  monkeypatch.setattr(cluster_live, "lane_line_probabilities", lambda *_args: (None, None))
+  monkeypatch.setattr(cluster_live, "pv5_nav_advisory", lambda *_args, **_kwargs: None)
+  monkeypatch.setattr(cluster_live.HudLaneTrafficCache, "project", lambda self, *args, **kwargs: (
+    calls.append((args, kwargs)) or SimpleNamespace(status="unknown", tracks=())))
+
+  result = source._with_live_hud_state(input_state)
+
+  assert result.is_real_pv5
+  assert result.radar_points == (corner,)
+  assert calls and calls[0][1]["model_event_ns"] == 100
+  assert calls[0][1]["tracks_event_ns"] == 110
+  assert calls[0][1]["suppress_outside_road"] is True
 
 
 @pytest.mark.parametrize(
@@ -28,10 +131,6 @@ from cluster_models import ClusterAlert
     ("hda", "cam"),
     ("hda_section", "section"),
     ("hda_bump", "bump"),
-    ("hda_curve", "curve"),
-    ("hda_ramp", "ramp"),
-    ("curve:v", "curve"),
-    ("ramp:v", "ramp"),
     ("school", "school"),
     ("route", "route"),
     ("vturn", "vturn"),
@@ -54,10 +153,6 @@ def test_deceleration_source_display_label(source, expected) -> None:
     ("hda", "cam", 3),
     ("hda_section", "section", 3),
     ("hda_bump", "bump", 3),
-    ("hda_curve", "curve", 3),
-    ("hda_ramp", "ramp", 3),
-    ("curve:v", "curve", 3),
-    ("ramp:v", "ramp", 3),
     ("school", "school", 3),
     ("route", "route", 4),
     ("model", "model", 2),
@@ -105,6 +200,96 @@ def test_usb_hud_shows_only_fresh_winning_maneuver(monkeypatch, reason, turn, la
   assert hud.cruise_override_label is None and hud.cruise_override_kph is None
   cm.desiredSource = "cam"
   assert source._with_live_hud_state(state).cruise_override_label == "cam"
+
+
+@pytest.mark.parametrize("source_stamp, carrot_fresh, expected_road, expected_camera", [
+  (14_900_000_000, True, 80, 50),
+  (12_000_000_000, True, None, 50),
+  (15_000_000_001, True, None, 50),
+  (14_900_000_000, False, None, None),
+])
+def test_posted_and_camera_targets_use_fresh_source_fields(monkeypatch, source_stamp, carrot_fresh, expected_road, expected_camera):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "fuel"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  source.sm = SimpleNamespace(source_monotonic_offset_ns=5_000_000_000)
+  carrot_man = SimpleNamespace(activeCarrot=3, desiredSpeed=62.0, desiredSource="cam", decelCameraTargetKph=50,
+                               postedSpeedLimitKph=80, postedSpeedLimitMonoTime=source_stamp)
+  source._service_data = lambda service: carrot_man if service == "carrotMan" else None
+  source._service_is_fresh = lambda service, *_: carrot_fresh and service == "carrotMan"
+  source._service_alive = lambda _service: False
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  state = replace(standby_state(), cruise_kph=100, cruise_display_state="engaged", speed_limit_kph=40, speed_limit_source="v")
+
+  decorated = source._with_live_hud_state(state)
+
+  assert decorated.posted_speed_limit_kph == expected_road
+  assert decorated.camera_target_kph == expected_camera
+  assert decorated.cruise_override_kph == 62.0
+  assert decorated.speed_limit_kph == 40
+
+
+@pytest.mark.parametrize("condition, expected", [
+  ("active", 30.0),
+  ("fresh_vehicle_speed_wins", 50.0),
+  ("inactive", None),
+  ("paused", None),
+  ("off", None),
+  ("carState", None),
+  ("carControl", None),
+  ("longitudinalPlan", None),
+  ("carrotMan", 30.0),
+  ("absent_raw_navigation", 30.0),
+  ("mismatch", 42.0),
+  ("driver_set_speed_wins", None),
+  ("above_set", None),
+  ("uninitialized_target", None),
+  ("invalid_target", None),
+  ("other_car", None),
+  ("not_car", None),
+])
+def test_pv5_battery_target_requires_current_planner_application(monkeypatch, condition, expected):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel, source._energy_gauge_label = 3., "battery"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _: None
+  source._live_cluster_alert = lambda *_: None
+  source.sm = SimpleNamespace(steering_warning=0)
+  desired_speed = 50 if condition == "fresh_vehicle_speed_wins" else 30
+  desired_source = "hda" if condition == "fresh_vehicle_speed_wins" else "route"
+  plan_target = {
+    "mismatch": 42.,
+    "driver_set_speed_wins": 80.,
+    "above_set": 90.,
+    "uninitialized_target": 0.,
+    "invalid_target": float("nan"),
+  }.get(condition, desired_speed)
+  messages = {
+    "deviceState": SimpleNamespace(started=True),
+    "carParams": SimpleNamespace(carFingerprint="other" if condition == "other_car" else "KIA_PV5",
+                                 notCar=condition == "not_car"),
+    "carState": SimpleNamespace(),
+    "carControl": SimpleNamespace(longActive=condition != "inactive"),
+    "carrotMan": SimpleNamespace(desiredSpeed=desired_speed, desiredSource=desired_source,
+                                 vehicleNaviSpeed=50, decelCameraTargetKph=20),
+    "longitudinalPlan": SimpleNamespace(cruiseTarget=plan_target, aTarget=0.),
+  }
+  if condition == "absent_raw_navigation":
+    del messages["carrotMan"]
+  source._service_data = messages.get
+  source._service_alive = source._service_valid = messages.__contains__
+  source._service_is_fresh = lambda service, *_: service in messages and service != condition
+  monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_: ())
+  monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_: None)
+  state = replace(standby_state(), cruise_kph=80,
+                  cruise_display_state=condition if condition in ("paused", "off") else "engaged",
+                  pv5_cruise_target_kph=70.)
+
+  result = source._with_live_hud_state(state)
+
+  assert result.pv5_cruise_target_kph == expected
 
 
 def test_live_hud_reads_active_egpu_param(monkeypatch) -> None:
@@ -306,37 +491,70 @@ def test_live_alert_reports_startup_wait_after_five_seconds(monkeypatch) -> None
   )
 
 
-@pytest.mark.parametrize(
-  ("curve_speed", "is_ramp", "jtype", "jside", "jdist", "external", "exp_speed", "exp_ramp", "exp_badge"),
-  (
-    (85.4, False, 1, 2, 220, False, 85.4, False, "FORK -> 220m"),
-    (62.0, True, 2, 1, 0, False, 62.0, True, "<- MERGE NOW"),
-    (250.0, False, 0, 0, 0, False, None, False, ""),
-    (0.0, False, 0, 0, 0, False, None, False, ""),
-    (75.0, True, 1, 2, 150, True, None, False, ""),
-  ),
-)
-def test_live_hud_exposes_conditional_vehicle_curve_ramp_and_junction(
-  curve_speed, is_ramp, jtype, jside, jdist, external, exp_speed, exp_ramp, exp_badge,
-) -> None:
+def test_live_lane_sensor_wait_alert_respects_freshness_and_existing_alert_priority(monkeypatch) -> None:
   source = object.__new__(OpenpilotLiveSource)
-  source._max_lateral_accel = 3.0
-  source._energy_gauge_label = "fuel"
-  source._carrot_navi_media = None
-  source._current_carrot_navi = lambda _now: None
-  carrot_man = SimpleNamespace(
-    remote="192.168.1.2" if external else "",
-    vehicleNaviCurveCurrentSpeed=curve_speed,
-    vehicleNaviCurveIsRamp=is_ramp,
-    vehicleNaviJunctionType=jtype,
-    vehicleNaviJunctionSide=jside,
-    vehicleNaviJunctionDistance=jdist,
+  source.sm = SimpleNamespace(recv_time={"selfdriveState": 100., "modelV2": 100.})
+  source._service_updated = lambda service: service == "selfdriveState"
+  source._service_alive = source._service_valid = lambda service: service in source.sm.recv_time
+  meta = SimpleNamespace(laneChangeState="preLaneChange", laneChangeDirection="left",
+                         laneChangeWaitReason="laneSensorsUnavailable")
+  source._service_data = {"modelV2": SimpleNamespace(meta=meta)}.get
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 100.)
+
+  assert source._live_cluster_alert(None, True) == ClusterAlert(
+    "왼쪽 차선 변경 대기",
+    "사각지대·전방 레이더 수신 확인 중",
+    size=3,
+    status=0,
+    alert_type="clusterLaneChangeWait",
   )
-  source._service_data = lambda service: carrot_man if service == "carrotMan" else None
-  source._service_alive = lambda _service: False
+  critical = ClusterAlert("TAKE CONTROL IMMEDIATELY", "", size=3, status=2)
+  assert source._live_cluster_alert(critical, True) is critical
+  source.sm.recv_time["modelV2"] = 99.49
+  assert source._live_cluster_alert(None, True) is None
 
-  decorated = source._with_live_hud_state(standby_state())
 
-  assert decorated.vehicle_navi_curve_speed_kph == exp_speed
-  assert decorated.vehicle_navi_curve_is_ramp == exp_ramp
-  assert decorated.vehicle_navi_junction_badge == exp_badge
+@pytest.mark.parametrize('receive_age,stamp_age,onroad,real_pv5,active,warning,visible', [
+  (.1, .3, True, True, True, 0, True),
+  (.5, 1.5, True, True, True, 0, True),
+  (.6, .3, True, True, True, 0, False),
+  (.1, 1.51, True, True, True, 0, False),
+  (.1, -.01, True, True, True, 0, False),
+  (.1, .3, False, True, True, 0, False),
+  (.1, .3, True, False, True, 0, False),
+  (.1, .3, True, True, False, 0, False),
+  (.1, .3, True, True, True, 2, False),
+])
+def test_live_lane_change_complete_requires_valid_recent_pv5_alert(
+    monkeypatch, receive_age, stamp_age, onroad, real_pv5, active, warning, visible):
+  from openpilot.common.hud_lane_change_complete import LANE_CHANGE_COMPLETE_ALERT
+
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = SimpleNamespace(recv_time={'selfdriveState': 100. - receive_age}, source_monotonic_offset_ns=21_000_000_000)
+  source._service_updated = lambda service: service == 'selfdriveState'
+  source._service_alive = source._service_valid = lambda service: service in source.sm.recv_time
+  source._service_data = lambda _: SimpleNamespace(active=active, pv5LaneChangeCompleteMonoTime=round((121. - stamp_age) * 1e9))
+  monkeypatch.setattr(cluster_live.time, 'monotonic', lambda: 100.)
+  done = ClusterAlert('자동 차선변경 완료', '추가 차선변경 없음', size=1, status=0, alert_type=LANE_CHANGE_COMPLETE_ALERT)
+  assert source._live_cluster_alert(done, onroad, real_pv5, warning) is (done if visible else None)
+
+
+@pytest.mark.parametrize('age,lat,long,visible', [(.1, True, False, True), (.3, True, False, False),
+                                                 (.1, False, False, False), (.1, True, True, False)])
+def test_lateral_only_completion_uses_local_control_clock(monkeypatch, age, lat, long, visible):
+  from openpilot.common.hud_lane_change_complete import LANE_CHANGE_COMPLETE_ALERT
+
+  class Messages(dict):
+    source_monotonic_offset_ns = 21_000_000_000
+    recv_time = {'selfdriveState': 99.95, 'carControl': 100. - age}
+    logMonoTime = {'carControl': round((100. - age) * 1e9)}
+    valid = alive = updated = dict.fromkeys(recv_time, True)
+
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = Messages(selfdriveState=SimpleNamespace(active=False, enabled=False, state='disabled',
+                                                      pv5LaneChangeCompleteMonoTime=120_900_000_000),
+                       carControl=SimpleNamespace(latActive=lat, longActive=long, enabled=False))
+  monkeypatch.setattr(cluster_live.time, 'monotonic', lambda: 100.)
+  done = ClusterAlert('자동 차선변경 완료', '추가 차선변경 없음', size=1, status=0, alert_type=LANE_CHANGE_COMPLETE_ALERT)
+  assert source._live_cluster_alert(done, True, True, 0) is (done if visible else None)
+  assert source._live_cluster_alert(done, True, True, 3) is None

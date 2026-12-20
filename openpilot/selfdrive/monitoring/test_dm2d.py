@@ -99,7 +99,6 @@ def test_live_reenable_cadence_and_camera_recovery(monkeypatch, experimental):
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: SimpleNamespace(read=lambda **kw: None))
   monkeypatch.setattr(dm2d, 'time', clock)
   monkeypatch.setattr(dm2_cadence, 'time', clock)
   # Keep the real production ratekeeper and dispatcher; earlier policy tests
@@ -291,10 +290,6 @@ def test_disabled_driver_view_keeps_face_preview_without_enforcement(monkeypatch
                 selfdriveState=log.SelfdriveState.new_message(enabled=False),
                 driverStateV2=make_msg(True, distracted=True))
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -314,7 +309,6 @@ def test_disabled_driver_view_keeps_face_preview_without_enforcement(monkeypatch
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -384,10 +378,6 @@ def test_three_physical_cancel_presses_disable_for_current_session_at_any_gear_o
     state['carState'] = sample
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -407,7 +397,6 @@ def test_three_physical_cancel_presses_disable_for_current_session_at_any_gear_o
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -470,10 +459,6 @@ def test_automatic_cancel_echo_racing_between_socket_drains_is_not_counted(monke
     pending_request[0] = pressed
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -493,7 +478,6 @@ def test_automatic_cancel_echo_racing_between_socket_drains_is_not_counted(monke
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -558,10 +542,6 @@ def test_hyundai_openpilot_long_cancel_level_does_not_mask_physical_gesture(monk
       state['selfdriveState'] = log.SelfdriveState.new_message(enabled=False)
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -584,7 +564,6 @@ def test_hyundai_openpilot_long_cancel_level_does_not_mask_physical_gesture(monk
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -650,10 +629,6 @@ def test_replay_route_time_gap_resets_cancel_sequence(monkeypatch):
     sample.buttonEvents = [{'type': 'cancel', 'pressed': pressed}]
     return [SimpleNamespace(valid=True, logMonoTime=int(current_time[0] * 1e9), carState=sample)]
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -674,7 +649,6 @@ def test_replay_route_time_gap_resets_cancel_sequence(monkeypatch):
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'Ratekeeper', lambda *a, **kw: Rate())
   with pytest.raises(Done):
     dm2d.run_dm2(params, experimental=False)
@@ -725,10 +699,6 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
                 selfdriveState=log.SelfdriveState.new_message(enabled=True),
                 radarState=log.RadarState.new_message(), modelV2=log.ModelDataV2.new_message())
 
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
-
   class Done(Exception):
     pass
 
@@ -756,7 +726,6 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'new_driver_monitor', factory)
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
@@ -769,8 +738,7 @@ def test_monitoring_enable_change_reenables_with_fresh_state(monkeypatch, initia
 
 
 @pytest.mark.parametrize('experimental', [False, True])
-@pytest.mark.parametrize('source', ['bt', 'touch'])
-def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, experimental, source):
+def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, experimental):
   clock, packets = [100.0], []
 
   class Params:
@@ -787,9 +755,8 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
     def update(self, _):
       clock[0] += .05
       self.logMonoTime['driverStateV2'] = int(clock[0] * 1e9)
-      if source == 'touch':
-        self['carState'].steeringTouch = {'available': True, 'valid': True, 'touched': clock[0] >= 103,
-                                         'sampleMonoTime': int(clock[0] * 1e9)}
+      self['carState'].steeringTouch = {'available': True, 'valid': True, 'touched': clock[0] >= 103,
+                                       'sampleMonoTime': int(clock[0] * 1e9)}
 
     def all_checks(self, _):
       return True
@@ -804,15 +771,6 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
                 selfdriveState=log.SelfdriveState.new_message(enabled=True), modelV2=model.as_reader(),
                 radarState=log.RadarState.new_message(), liveCalibration=log.LiveCalibrationData.new_message(rpyCalib=[0., 0., 0.]),
                 driverStateV2=make_msg(True, distracted=True))
-
-  class Bluetooth:
-    sent = False
-
-    def read(self, allowed, now):
-      if source == 'bt' and allowed and not self.sent and now >= 103:
-        self.sent = True
-        return 'none'  # an unmapped real BT button still counts
-      return None
 
   class Done(Exception):
     pass
@@ -833,7 +791,6 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda *a, **kw: None, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', lambda *a, **kw: [], raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
@@ -847,14 +804,21 @@ def test_live_camera_response_defers_only_experimental_monitoring(monkeypatch, e
     assert packets[-1][1]['driverMonitoringState']['alertLevel'] == 'three'
 
 
-def test_three_more_cancel_presses_reenable_a_session_disabled_monitor(monkeypatch):
-  # owner 12-13: three presses turn DM off for the drive, three more turn it back on (the setting stays untouched)
+def _run_pv5_session_resume(monkeypatch, *, setting_enabled=True, fingerprint='KIA_PV5', not_car=False,
+                            session_disabled=True, gear='drive', stationary_pause=False, event_gap=0.05,
+                            delay_clear_attempts=0, delay_disable_until_update=0, trios=1,
+                            serialize_param_writes=False, turn_setting_off_after_attempt=0, frames=20):
   clock, packets = [100.0], []
 
   class Params:
     def __init__(self):
-      self.values = {"DriverMonitoringEnabled": True}
+      self.values = {"DriverMonitoringEnabled": setting_enabled, "DriverMonitoringSessionDisabled": session_disabled}
       self.writes = []
+      self.write_observations = []
+      self.commits = []
+      self.pending = []
+      self.clear_attempts = 0
+      self.updates = 0
 
     def get_bool(self, name):
       return self.values.get(name, False)
@@ -864,7 +828,24 @@ def test_three_more_cancel_presses_reenable_a_session_disabled_monitor(monkeypat
 
     def put_bool_nonblocking(self, name, value):
       self.writes.append((name, value))
+      self.write_observations.append((name, value, self.values.get(name, False)))
+      if (serialize_param_writes or
+          (name == "DriverMonitoringSessionDisabled" and value and delay_disable_until_update)):
+        self.pending.append(value)
+        return
+      if name == "DriverMonitoringSessionDisabled" and not value:
+        self.clear_attempts += 1
+        if self.clear_attempts <= delay_clear_attempts:
+          return
       self.values[name] = value
+      self.commits.append((value, self.updates))
+
+    def advance(self):
+      self.updates += 1
+      if self.pending and self.updates >= delay_disable_until_update:
+        value = self.pending.pop(0)
+        self.values["DriverMonitoringSessionDisabled"] = value
+        self.commits.append((value, self.updates))
 
   params = Params()
 
@@ -873,30 +854,37 @@ def test_three_more_cancel_presses_reenable_a_session_disabled_monitor(monkeypat
     logMonoTime = {'driverStateV2': 0}
 
     def update(self, _):
-      clock[0] += .05
+      clock[0] += event_gap
+      params.advance()
+      if turn_setting_off_after_attempt and params.clear_attempts >= turn_setting_off_after_attempt:
+        params.values['DriverMonitoringEnabled'] = False
 
     def all_checks(self, services):
       return 'driverStateV2' not in services
 
-  state = State(carState=car.CarState.new_message(vEgo=10.0, canValid=True, gearShifter='drive'),
+  state = State(carState=car.CarState.new_message(vEgo=10.0, canValid=True, gearShifter=gear),
                 selfdriveState=log.SelfdriveState.new_message(enabled=True),
-                radarState=log.RadarState.new_message(), modelV2=log.ModelDataV2.new_message())
-  edges = iter([True, False] * 6)
+                radarState=log.RadarState.new_message(), modelV2=log.ModelDataV2.new_message(),
+                carControl=car.CarControl.new_message(), longitudinalPlan=log.LongitudinalPlan.new_message())
+  edges = iter([True, False] * 3 * trios)
+  created = []
+  original_factory = dm2d.new_driver_monitor
+
+  def factory(*args):
+    created.append(params.updates)
+    return original_factory(*args)
 
   def drain_sock(sock, **_kwargs):
     if sock != 'carState':
       return []
-    pressed = next(edges, None)
-    if pressed is None:
+    try:
+      pressed = next(edges)
+    except StopIteration:
       return []
-    sample = car.CarState.new_message(vEgo=10.0, canValid=True, gearShifter='drive')
+    sample = car.CarState.new_message(vEgo=10.0, canValid=True, gearShifter=gear)
     sample.buttonEvents = [{'type': 'cancel', 'pressed': pressed}]
     state['carState'] = sample
     return [SimpleNamespace(valid=True, logMonoTime=int(clock[0] * 1e9), carState=sample)]
-
-  class Bluetooth:
-    def read(self, **_kwargs):
-      return None
 
   class Done(Exception):
     pass
@@ -906,26 +894,101 @@ def test_three_more_cancel_presses_reenable_a_session_disabled_monitor(monkeypat
 
     def keep_time(self):
       self.frame += 1
-      if self.frame >= 20:
+      if self.frame >= frames:
         raise Done
 
   class Publisher:
     def send(self, _, packet):
       packets.append(packet.to_dict())
 
+  cp = car.CarParams.new_message(brand='hyundai', carFingerprint=fingerprint, notCar=not_car,
+                                 openpilotLongitudinalControl=True)
+  monkeypatch.delenv('REPLAY', raising=False)
+  monkeypatch.setattr(dm2d.pv5_parked_dashcam, 'supported', lambda _replay: False)
+  monkeypatch.setattr(dm2d, 'stationary_pause_eligible', lambda *_args: stationary_pause)
   monkeypatch.setattr(dm2d.messaging, 'SubMaster', lambda *a, **kw: state)
   monkeypatch.setattr(dm2d.messaging, 'PubMaster', lambda *a: Publisher(), raising=False)
   monkeypatch.setattr(dm2d.messaging, 'sub_sock', lambda service, **kw: service, raising=False)
   monkeypatch.setattr(dm2d.messaging, 'drain_sock', drain_sock, raising=False)
-  monkeypatch.setattr(dm2d, 'CommandReader', lambda *a: Bluetooth())
+  monkeypatch.setattr(dm2d, 'new_driver_monitor', factory)
   monkeypatch.setattr(dm2d, 'DmRatekeeper', lambda *a, **kw: Rate())
   monkeypatch.setattr(dm2d.time, 'monotonic', lambda: clock[0])
   with pytest.raises(Done):
-    dm2d.run_dm2(params, experimental=False)
+    dm2d.run_dm2(params, experimental=False, initial_car_params=cp)
 
-  assert params.writes == [("DriverMonitoringSessionDisabled", True), ("DriverMonitoringSessionDisabled", False)]
+  return params, packets, created
+
+
+def test_pv5_three_more_cancel_edges_resume_session_with_delayed_param_retry(monkeypatch):
+  params, packets, created = _run_pv5_session_resume(monkeypatch, delay_clear_attempts=1, frames=45)
+
+  assert params.writes == [("DriverMonitoringSessionDisabled", False)] * 2
   assert params.values["DriverMonitoringEnabled"] is True
-  disabled = [packet['driverMonitoringState']['dm2Disabled'] for packet in packets]
-  assert disabled[:4] == [False] * 4                                  # before the third press
-  assert any(disabled[5:10])                                          # off after three presses
-  assert not any(disabled[12:])                                       # back on after three more
+  assert params.values["DriverMonitoringSessionDisabled"] is False
+  assert len(created) == 2  # startup plus exactly one fresh DM; clear retries do not reset it
+  assert any(packet['driverMonitoringState']['dm2Disabled'] for packet in packets)
+  assert any(not packet['driverMonitoringState']['dm2Disabled'] for packet in packets)
+
+
+def test_pv5_second_cancel_trio_during_delayed_disable_serializes_late_true_then_clear(monkeypatch):
+  params, packets, created = _run_pv5_session_resume(monkeypatch, session_disabled=False,
+                                                      delay_disable_until_update=45, trios=2,
+                                                      serialize_param_writes=True, frames=52)
+
+  assert params.writes == [
+    ("DriverMonitoringSessionDisabled", True),
+    ("DriverMonitoringSessionDisabled", True),
+    ("DriverMonitoringSessionDisabled", False),
+  ]
+  assert params.write_observations == [
+    ("DriverMonitoringSessionDisabled", True, False),
+    ("DriverMonitoringSessionDisabled", True, False),
+    ("DriverMonitoringSessionDisabled", False, True),
+  ]  # The clear is enqueued only after the pending True is visible.
+  assert params.commits == [(True, 45), (True, 46), (False, 47)]
+  assert params.values["DriverMonitoringSessionDisabled"] is False
+  assert len(created) == 2
+  assert created[1] < params.commits[0][1]  # Resume locally before delayed and retried True writes complete.
+  assert any(not packet['driverMonitoringState']['dm2Disabled'] for packet in packets)
+
+
+def test_pv5_persistent_off_wins_while_session_clear_is_pending(monkeypatch):
+  params, packets, created = _run_pv5_session_resume(monkeypatch, delay_clear_attempts=100,
+                                                     turn_setting_off_after_attempt=1, frames=20)
+
+  assert params.writes == [("DriverMonitoringSessionDisabled", False)]
+  assert params.values["DriverMonitoringEnabled"] is False
+  assert len(created) == 1
+  assert all(packet['driverMonitoringState']['dm2Disabled'] for packet in packets)
+
+
+def test_pv5_persistent_off_stops_monitor_during_delayed_retry(monkeypatch):
+  params, packets, created = _run_pv5_session_resume(monkeypatch, delay_clear_attempts=100,
+                                                     turn_setting_off_after_attempt=2, frames=45)
+
+  assert params.writes == [("DriverMonitoringSessionDisabled", False)] * 2
+  assert params.values["DriverMonitoringEnabled"] is False
+  assert len(created) == 2  # startup and one fresh session monitor; no reset on the retry
+  active = [i for i, packet in enumerate(packets) if not packet['driverMonitoringState']['dm2Disabled']]
+  assert active
+  assert all(packet['driverMonitoringState']['dm2Disabled'] for packet in packets[active[-1] + 1:])
+
+
+@pytest.mark.parametrize(('setting_enabled', 'fingerprint', 'not_car', 'gear', 'stationary_pause', 'event_gap'), [
+  (False, 'KIA_PV5', False, 'drive', False, 0.05),  # persistent OFF
+  (True, 'KIA_EV6', False, 'drive', False, 0.05),  # another Hyundai
+  (True, 'KIA_PV5', True, 'drive', False, 0.05),   # log/replay vehicle
+  (True, 'KIA_PV5', False, 'park', False, 0.05),   # P input is not a resume gesture
+  (True, 'KIA_PV5', False, 'drive', True, 0.05),   # confirmed soft hold / stationary pause
+  (True, 'KIA_PV5', False, 'drive', False, 0.30), # stale input-stream gaps reset the three-press count
+])
+def test_pv5_session_resume_gates_keep_monitoring_off(monkeypatch, setting_enabled, fingerprint, not_car, gear,
+                                                       stationary_pause, event_gap):
+  params, packets, created = _run_pv5_session_resume(monkeypatch, setting_enabled=setting_enabled,
+                                                     fingerprint=fingerprint, not_car=not_car, gear=gear,
+                                                     stationary_pause=stationary_pause, event_gap=event_gap)
+
+  assert params.values["DriverMonitoringSessionDisabled"] is True
+  assert params.writes == []
+  assert len(created) == 1
+  assert packets and all(packet['driverMonitoringState']['dm2Disabled'] for packet in packets)

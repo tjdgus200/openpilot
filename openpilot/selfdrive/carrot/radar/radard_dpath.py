@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 import time
 from typing import Any
 
@@ -14,6 +16,7 @@ from openpilot.selfdrive.carrot.radar_motion.native import BACKEND as MOTION_BAC
 from openpilot.common.swaglog import cloudlog
 from opendbc.car.hyundai.values import HyundaiExtFlags
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
+from openpilot.selfdrive.carrot.radar.pv5_cutin_candidates import pv5_cutin_candidates
 from openpilot.selfdrive.carrot.radar_motion.coordinates import device_yaw_to_radar
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.carrot.radar_motion import (
@@ -103,12 +106,16 @@ class DPathRadarD:
 
   def __init__(self, CP: car.CarParams) -> None:
     params = Params()
+    self.is_pv5 = CP.brand == "hyundai" and CP.carFingerprint == "KIA_PV5"
+    self.candidate_clock = None if "REPLAY" in os.environ else time.monotonic_ns
     enable_radar_tracks = effective_radar_track_mode(
       CP.brand,
       CP.radarUnavailable,
       params.get_int("EnableRadarTracks"),
     )
     self.controller = DPathRadarController(
+      check_lead_pair=(self.is_pv5 and not CP.notCar and not CP.passive and CP.openpilotLongitudinalControl
+                       and params.get_bool("Pv5CutInAccelHold")),
       prefer_corner_radar=corner_radar_enabled(
         CP,
         params.get_int("EnableCornerRadar"),
@@ -117,6 +124,8 @@ class DPathRadarD:
       cut_in_sensitivity=PRODUCTION_CUT_IN_SENSITIVITY,
       front_radar_measurement_delay_s=front_radar_distance_delay_s(CP),
       production_live_tracks=True,
+      pv5_refinements=self.is_pv5,
+      enable_vision_transition=self.is_pv5,
     )
     self.radar_state = log.RadarState.new_message()
     self.radar_state_valid = False
@@ -138,10 +147,12 @@ class DPathRadarD:
       if model_time_s > 0.0
       else 1e-9 * max(sm.logMonoTime.values())
     )
+    radar_points = rr.points
+    car_state = sm["carState"]
     output = self.controller.update(
       time_s=time_s,
-      v_ego=float(sm["carState"].vEgo),
-      radar_points=rr.points,
+      v_ego=float(car_state.vEgo),
+      radar_points=radar_points,
       model=sm["modelV2"],
       yaw_rate_rad_s=_yaw_rate(sm["livePose"]),
       radar_to_model_time_s=model_time_s - radar_time_s,
@@ -157,6 +168,31 @@ class DPathRadarD:
     self.radar_state.leadCutInRisk = output.lead_cutin_risk or empty_lead()
     self.radar_state.leadsLeft2 = output.leads_left2
     self.radar_state.leadsRight2 = output.leads_right2
+    if (self.is_pv5 and self.radar_state_valid
+        and not (rr.errors.canError or rr.errors.radarFault or rr.errors.wrongConfig or rr.errors.radarUnavailableTemporary)):
+      model_ns = sm.logMonoTime["modelV2"]
+      radar_ns = sm.logMonoTime["liveTracks"]
+      car_ns = sm.logMonoTime["carState"]
+      latest_ns = max(model_ns, radar_ns, car_ns)
+      # Current boot time handles queued frames after a process delay. Replay
+      # uses the recorded stream clock instead of the playback machine's clock.
+      decision_ns = latest_ns if self.candidate_clock is None else self.candidate_clock()
+      if 0 < min(model_ns, radar_ns, car_ns) and latest_ns <= decision_ns:
+        if (output.pv5_lead_ambiguous and decision_ns - min(model_ns, radar_ns, car_ns) <= 150_000_000
+            and sm["livePose"].angularVelocityDevice.valid and sm["livePose"].inputsOK and sm["livePose"].sensorsOK
+            and math.isfinite(sm["livePose"].angularVelocityDevice.z)
+            and 0 <= decision_ns - sm.logMonoTime["livePose"] <= 150_000_000):
+          self.radar_state.pv5LeadAmbiguous = True
+        candidates = pv5_cutin_candidates(radar_points, car_state, car_ns, radar_ns, decision_ns, output, rr.pv5FrontScanMonoTime)
+        if candidates:
+          self.radar_state.pv5CutInCandidates = candidates
+    scan_ns = rr.pv5FrontScanMonoTime
+    if (scan_ns and self.radar_state_valid and output.pv5_lane_radar_blocked is not None
+        and 0 < sm["modelV2"].timestampEof and abs(sm["modelV2"].timestampEof - scan_ns) <= 150_000_000
+        and not (rr.errors.canError or rr.errors.radarFault or rr.errors.wrongConfig or rr.errors.radarUnavailableTemporary)):
+      self.radar_state.pv5FrontScanMonoTime = scan_ns
+      self.radar_state.pv5LeftLaneRadarBlocked, self.radar_state.pv5RightLaneRadarBlocked = output.pv5_lane_radar_blocked
+      self.radar_state.pv5LeftLaneRadarOccupied, self.radar_state.pv5RightLaneRadarOccupied = output.pv5_lane_radar_occupied
 
   def publish(self, pm: messaging.PubMaster) -> None:
     radar_msg = messaging.new_message("radarState")

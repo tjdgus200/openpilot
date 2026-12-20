@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 import os
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR, get_tg_input_devices
+from openpilot.selfdrive.modeld.helpers import MODELS_DIR, connect_vision_buffers, get_tg_input_devices, lost_vision_buffers
 from tinygrad.tensor import Tensor
 import time
 import pickle
+import capnp
 import numpy as np
 
-from openpilot.cereal import messaging
+from openpilot.cereal import car, messaging
 from openpilot.cereal.messaging import PubMaster, SubMaster
 from msgq.visionipc import VisionIpcClient, VisionStreamType, VisionBuf
 from openpilot.common.swaglog import cloudlog
+from openpilot.common import pv5_parked_dashcam
+from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.common.transformations.model import dmonitoringmodel_intrinsics
@@ -110,10 +113,23 @@ def get_driverstate_packet(model_output, frame_id: int, location_ts: int, exec_t
 def main():
   config_realtime_process(7, 5)
 
+  parked_supported = pv5_parked_dashcam.supported()
+  recover_camera = None if parked_supported else False
+
+  def recover_pv5_camera():
+    # Resolve identity only on an empty handshake or confirmed invalidation.
+    nonlocal recover_camera
+    if recover_camera is None and (raw := Params().get("CarParams")):
+      try:
+        cp = messaging.log_from_bytes(raw, car.CarParams)
+        recover_camera = pv5_parked_dashcam.supported_for(cp) and cp.brand == 'hyundai'
+      except (capnp.lib.capnp.KjException, ValueError):
+        return None
+    return recover_camera
+
   cloudlog.warning("connecting to driver stream")
   vipc_client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_DRIVER, True)
-  while not vipc_client.connect(False):
-    time.sleep(0.1)
+  connect_vision_buffers(vipc_client, recover_pv5_camera)
   assert vipc_client.is_connected()
   cloudlog.warning(f"connected with buffer size: {vipc_client.buffer_len}")
 
@@ -127,7 +143,8 @@ def main():
   model = ModelState(cam_w, cam_h)
   cloudlog.warning("models loaded, dmonitoringmodeld starting")
 
-  sm = SubMaster(["liveCalibration"])
+  parked_services = ['carState', 'carControl', 'selfdriveState', 'parkedDashcamState'] if parked_supported else []
+  sm = SubMaster(["liveCalibration", *parked_services])
   pm = PubMaster(["driverStateV2"])
 
   calib = np.zeros(model.numpy_inputs['calib'].size, dtype=np.float32)
@@ -144,15 +161,20 @@ def main():
   paused = False
 
   while True:
-    loop_started, cpu_started = time.monotonic(), time.thread_time()
+    if diagnostics.enabled:
+      loop_started, cpu_started = time.monotonic(), time.thread_time()
     if first_buf is not None:
       buf = first_buf
       first_buf = None
     else:
       buf = vipc_client.recv()
     if buf is None:
+      if lost_vision_buffers(vipc_client) and recover_pv5_camera():
+        cloudlog.warning("PV5 driver camera buffer generation changed; restarting dmonitoringmodeld")
+        return
       continue
-    camera_received = time.monotonic()
+    if diagnostics.enabled:
+      camera_received = time.monotonic()
 
     if model_transform is None:
       cam = _os_fisheye if buf.width == _os_fisheye.width else _ar_ox_fisheye
@@ -168,30 +190,40 @@ def main():
     if paused:  # new timing window, so a long pause does not read as one slow second
       diagnostics, paused = RuntimeDiagnostics('dmonitoringmodeld', cloudlog.event), False
 
+    # Drain only this subscriber; camera capture and the encoder still run.
+    if parked_supported and pv5_parked_dashcam.monitoring_pause_allowed(sm, time.monotonic_ns()):
+      continue
+
     t1 = time.perf_counter()
     if phase_gate is not None:
       phase_gate.wait(vipc_client.timestamp_sof)
-    phase_done = time.perf_counter()
-    inference_cpu_started = time.thread_time()
+    if diagnostics.enabled:
+      phase_done = time.perf_counter()
+    if diagnostics.enabled:
+      inference_cpu_started = time.thread_time()
     model_output, gpu_execution_time = model.run(buf, calib, model_transform)
     t2 = time.perf_counter()
-    inference_cpu_ms = (time.thread_time() - inference_cpu_started) * 1000
+    if diagnostics.enabled:
+      inference_cpu_ms = (time.thread_time() - inference_cpu_started) * 1000
     raw_pred = model_output.tobytes() if SEND_RAW_PRED else b''
     model_output = slice_outputs(model_output, model.output_slices)
     model_output = parse_model_output(model_output)
     model_output['raw_pred'] = raw_pred
     msg = get_driverstate_packet(model_output, vipc_client.frame_id, vipc_client.timestamp_sof, t2 - t1, gpu_execution_time)
+    if parked_supported:
+      msg.driverStateV2.cameraFrameMonoTime = vipc_client.timestamp_sof
     pm.send("driverStateV2", msg)
-    diagnostics.record(
-      context={'frame_id': vipc_client.frame_id},
-      camera_wait_ms=(camera_received-loop_started)*1000,
-      phase_wait_ms=(phase_done-t1)*1000,
-      inference_ms=(t2-phase_done)*1000,
-      inference_thread_cpu_ms=inference_cpu_ms,
-      postprocess_ms=(time.perf_counter()-t2)*1000,
-      loop_ms=(time.monotonic()-loop_started)*1000,
-      thread_cpu_ms=(time.thread_time()-cpu_started)*1000,
-    )
+    if diagnostics.enabled:
+      diagnostics.record(
+        context={'frame_id': vipc_client.frame_id},
+        camera_wait_ms=(camera_received-loop_started)*1000,
+        phase_wait_ms=(phase_done-t1)*1000,
+        inference_ms=(t2-phase_done)*1000,
+        inference_thread_cpu_ms=inference_cpu_ms,
+        postprocess_ms=(time.perf_counter()-t2)*1000,
+        loop_ms=(time.monotonic()-loop_started)*1000,
+        thread_cpu_ms=(time.thread_time()-cpu_started)*1000,
+      )
 
 
 if __name__ == "__main__":

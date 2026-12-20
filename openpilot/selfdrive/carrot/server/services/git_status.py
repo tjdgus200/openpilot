@@ -16,6 +16,8 @@ GIT_TIMEOUT = 8.0
 
 _cache: dict[str, Any] | None = None
 _lock: asyncio.Lock | None = None
+_active_read: asyncio.Task | None = None
+_waiting_writers = 0
 
 
 def _now() -> float:
@@ -154,19 +156,51 @@ async def _read_status() -> dict[str, Any]:
   }
 
 
+def _busy_status() -> dict[str, Any]:
+  return {**_error_state("Build or another Git operation is running"), "state": "busy"}
+
+
+async def yield_status_to_update() -> None:
+  """Call immediately before the synchronous repo_lock attempt on this event loop."""
+  global _waiting_writers
+  if _active_read is None:
+    return
+  _waiting_writers += 1
+  try:
+    # Only interrupt our own status read. Its run_process cleanup reaps the Git
+    # group before get_git_status releases the repository and refresh locks.
+    if not _active_read.cancelling():
+      _active_read.cancel()
+    async with _lock_for_loop():
+      pass
+  finally:
+    _waiting_writers -= 1
+
+
 async def get_git_status(force: bool = False) -> dict[str, Any]:
-  global _cache
+  global _cache, _active_read
   if _cache and not force and (_now() - float(_cache.get("checked_at", 0))) < GIT_STATUS_TTL:
     return dict(_cache)
 
   async with _lock_for_loop():
+    if _waiting_writers:
+      return _busy_status()
     if _cache and not force and (_now() - float(_cache.get("checked_at", 0))) < GIT_STATUS_TTL:
       return dict(_cache)
     try:
       with repo_lock():
-        _cache = await _read_status()
+        _active_read = asyncio.create_task(_read_status())
+        try:
+          _cache = await _active_read
+        except asyncio.CancelledError:
+          # Shutdown and cancelled HTTP requests must still propagate.
+          if asyncio.current_task().cancelling():
+            raise
+          return _busy_status()
+        finally:
+          _active_read = None
     except RepoBusyError:
-      return {**_error_state("Build or another Git operation is running"), "state": "busy"}
+      return _busy_status()
     return dict(_cache)
 
 

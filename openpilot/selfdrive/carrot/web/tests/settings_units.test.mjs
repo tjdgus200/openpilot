@@ -20,7 +20,10 @@ test("fixed-unit settings convert, existing selected-unit cruise presets do not 
     assert.equal(settingUnits(item(name), true).format(30), "30km/h", name);
   }
   assert.equal(settingUnits(item("StopDistanceCarrot"), false).format(600), "19.685ft");
-  assert.equal(settingUnits(item("AutoTurnControlRightLaneChange"), false).format(1609), "0.99979mi");
+  const right = item("AutoTurnControlRightLaneChange");
+  assert.equal(right.max, 500);
+  assert.equal(settingUnits(right, false).format(500), "1640.42ft");
+  assert.equal(settingUnits({...right, max: 2000}, false).format(1609), "0.99979mi");
   assert.equal(settingUnits(item("AutoNaviRearCameraHoldDistance"), false).unit, "ft");
   assert.equal(settingUnits(item("AutoRoadSpeedLimitOffset"), false).format(-1), "-1");
 });

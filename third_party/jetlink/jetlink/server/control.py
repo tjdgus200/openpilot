@@ -40,7 +40,7 @@ from pathlib import Path
 
 from jetlink.registry import CATALOG_URL, DEFAULT_BIG_MODEL_REF
 from jetlink.server.cache import LAST_LOADED, _SHA256, EngineCache
-from jetlink.server.session import EngineHost, Request
+from jetlink.server.session import EngineHost, PERF_DIAGNOSTICS, Request
 from jetlink.spec import DEFAULT_FRAME_SKIP
 
 log = logging.getLogger('jetlink.control')
@@ -130,6 +130,7 @@ class ControlServer:
     self._downloads = None
     self._commands = {
       'status': self._cmd_status,
+      'display_stats': self._cmd_display_stats,
       'catalog': self._cmd_catalog,
       'download': self._cmd_download,
       'cancel_download': self._cmd_cancel_download,
@@ -150,7 +151,8 @@ class ControlServer:
     self._downloads = ThreadPoolExecutor(max_workers=1, thread_name_prefix='jetlink-download')
     self.host.subscribe(self._on_host)
     self._spawn('jetlink-control', self._accept_loop)
-    self._spawn('jetlink-stats', self._stats_loop)
+    if PERF_DIAGNOSTICS:
+      self._spawn('jetlink-stats', self._stats_loop)
     log.info("control channel listening on %s", self.address)
 
   def _listen(self) -> socket.socket:
@@ -437,6 +439,37 @@ class ControlServer:
     self.publish('inventory', self._inventory())
     self.publish('catalog', self._catalog_payload())
     return {}
+
+  def _cmd_display_stats(self, client: _Client, msg: dict) -> dict:
+    # Fixed, bounded and read-only: never load an engine or change its state.
+    loaded = self.host.loaded
+    if loaded is None:
+      self._display_engine = None
+      return {'display_stats': None}
+    if getattr(self, '_display_engine', None) is not loaded:
+      self._display_engine = loaded
+      self._display_since = time.perf_counter()
+    include_samples = msg.get('include_samples') is True
+    summary = self.host.frame_stats.display_summary(self._display_since, include_samples=include_samples)
+    if summary:
+      summary = {**summary, 'model_sha256': loaded.sha256}
+      session = getattr(self.host, 'session', None)
+      labels = getattr(session, 'labels', None)
+      measured = getattr(labels, 'last_detection', None)
+      if measured is not None:
+        started, finished = measured
+        if max(self._display_since, labels.timing_since) <= started <= finished:
+          summary['yolo_finished_s'] = finished
+          summary['yolo_ms'] = (finished - started) * 1000.
+      lane = getattr(session, '_lane_review', None)
+      if lane is not None:
+        sample = lane.latest_display_timing(self._display_since)
+        if sample is not None:
+          summary['lane_finished_s'], summary['lane_gpu_ms'] = sample
+      if include_samples:
+        summary['sample_session'] = f'{loaded.sha256}:{self._display_since:.9f}'
+    return {'display_stats': summary}
+
 
   def _cmd_catalog(self, client: _Client, msg: dict) -> dict:
     self._net.submit(self._refresh_catalog, bool(msg.get('refresh', False)))

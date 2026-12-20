@@ -128,49 +128,35 @@ test("ATC add-on lives in the original mode selector's details", async () => {
   assert.equal(child.default, 0);
   assert.equal(child.control, "slider");
   assert.equal(child.min, 0);
-  assert.equal(child.max, 2000);
+  assert.equal(child.max, 500);
   assert.equal(child.unit, 50);
   assert.deepEqual(model.getItemEntriesForGroup("ATC").map((e) => e.item.name), [parent.name]);
   assert.deepEqual(model.getDetailEntries("ATC", parent.name).map((e) => e.item.name), [parent.name, child.name]);
 });
 
-
-test("related settings open a same-group detail, focus visible controls and skip unavailable targets", async () => {
-  const calls = [];
-  const child = { name: "Distance", title: "거리", detail_parent: "ATC" };
-  const entries = {
-    Distance: { group: "Turns", item: child },
-    Signal: { group: "Signals", item: { name: "Signal", title: "깜박이" } },
-  };
-  const element = () => ({
-    children: [],
-    get childElementCount() { return this.children.length; },
-    appendChild(node) { this.children.push(node); },
+test("PV5 simple recovery timing controls stay inside the recovery mode details", async () => {
+  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const names = ["Pv5SteerRecoveryMode", "Pv5SteerReleaseMs", "Pv5SteerRecoveryMs"];
+  const items = names.map((name) => catalog.params.find((item) => item.name === name));
+  const model = createSettingsDerivedModel({
+    catalog: { groups: [], categories: [], items_by_group: { PV5_ASSIST: items } },
+    language: "ko", favorites: [], profiles: [],
   });
-  const context = vm.createContext({
-    document: { createElement: element }, getUIText: () => "세부 설정", screenItems: { style: {} },
-    CURRENT_GROUP: "Turns", CURRENT_SETTING_DETAIL: null, SETTING_INLINE_SEARCH_GROUP: "Search",
-    findSettingItemByName: name => entries[name], getSettingDetailTitle: item => item.title,
-    closeSettingSearchPanel() {}, pendingSettingFocus: null,
-    selectSettingDetail: (group, parent) => calls.push(["details", group, parent]),
-    activateSettingGroup: group => calls.push(["group", group]),
-    focusSettingItem: name => calls.push(["focus", name]),
-  });
-  for (const name of ["appendRelatedSettings", "selectSettingSearchEntry"]) {
-    vm.runInContext(functionSource(settings, name), context);
+  assert.equal(items[0].default, 0);
+  assert.deepEqual(model.getItemEntriesForGroup("PV5_ASSIST").map((e) => e.item.name), [names[0]]);
+  assert.deepEqual(model.getDetailEntries("PV5_ASSIST", names[0]).map((e) => e.item.name), names);
+  for (const [index, expected] of [[1, [100, 500, 50, 200]], [2, [1000, 3000, 100, 1500]]]) {
+    const item = items[index];
+    assert.deepEqual([item.min, item.max, item.unit, item.default], expected);
+    assert.equal(item.control, "slider");
+    assert.equal(item.display_unit, "timeMs");
+    for (const field of ["descr", "edescr", "cdescr"]) assert.ok(item[field].length > 30);
   }
-  const row = element();
-  context.appendRelatedSettings(row, { name: "ATC", related: ["Distance", "Unavailable", "Signal"] });
-  const links = row.children[0].children;
-  assert.deepEqual(links.map(button => button.textContent), ["세부 설정 · 거리", "깜박이"]);
-  await links[0].onclick();
-  assert.equal(context.pendingSettingFocus.name, child.name);
-  context.CURRENT_SETTING_DETAIL = "ATC";
-  await links[0].onclick();
-  await links[1].onclick();
-  assert.deepEqual(calls, [["details", "Turns", "ATC"], ["focus", "Distance"], ["group", "Signals"]]);
-  assert.equal(context.pendingSettingFocus.name, "Signal");
+  const pv5 = catalog.menu.find((category) => category.id === "PV5");
+  assert.ok(names.every((name) => pv5.groups.find((group) => group.id === "PV5_ASSIST").params.includes(name)));
 });
+
 
 test("live geometry is one directly adjustable setting with zero as vehicle default", async () => {
   const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
@@ -185,6 +171,159 @@ test("live geometry is one directly adjustable setting with zero as vehicle defa
   assert.equal(ratio.display_unit, "percent");
   assert.equal(ratio.detail_parent, undefined);
   assert.deepEqual(model.getItemEntriesForGroup("STEER").map((e) => e.item.name), [ratio.name]);
+});
+
+test("PV5 recovery is one three-way selector with Carrot as the default", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const item = catalog.params.find((entry) => entry.name === "Pv5SteerRecoveryMode");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  assert.ok(assist.params.includes(item.name));
+  assert.equal(item.control, "select");
+  assert.equal(item.default, 0);
+  assert.equal(item.min, 0);
+  assert.equal(item.max, 2);
+  assert.equal(item.unit, 1);
+  assert.equal(item.risk, "high");
+  assert.deepEqual(item.options.ko, ["0 캐럿 기본", "1 단순 복귀", "2 적응형 복귀"]);
+  for (const language of ["en", "zh"]) assert.equal(item.options[language].length, 3);
+  assert.ok(keys.includes('{"Pv5SteerRecoveryMode", {PERSISTENT, INT, "0"}}'));
+  for (const name of ["Pv5SimpleSteerRecovery", "Pv5SoftSteerReentry"]) {
+    assert.ok(!assist.params.includes(name));
+    assert.ok(!catalog.params.some((entry) => entry.name === name));
+  }
+});
+
+test("PV5 steering guidance remains an independent default-off switch in Driving Assist", async () => {
+  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  const items = assist.params.map((name) => catalog.params.find((item) => item.name === name));
+  const model = createSettingsDerivedModel({
+    catalog: { groups: [], categories: [], items_by_group: { [assist.id]: items } },
+    language: "ko", favorites: [], profiles: [],
+  });
+  const context = vm.createContext({ SETTING_CONTROL_KINDS: ["toggle", "segmented", "select", "slider"] });
+  vm.runInContext(functionSource(settings, "getSettingControlConfig"), context);
+  const rows = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item);
+  const recoveryDetails = model.getDetailEntries(assist.id, "Pv5SteerRecoveryMode").map((entry) => entry.item.name);
+  const name = "Pv5SteerDirectionGuide";
+  const item = rows.find((row) => row.name === name);
+  assert.ok(item);
+  assert.ok(!recoveryDetails.includes(name));
+  assert.equal(item.title, "같은 방향 조향 가이드");
+  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field].trim());
+  }
+  const control = context.getSettingControlConfig(item);
+  assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
+  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
+});
+
+test("PV5 cut-in acceleration hold is a localized default-off Driving Assist toggle", async () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  const name = "Pv5CutInAccelHold";
+  const item = catalog.params.find((entry) => entry.name === name);
+  assert.ok(assist.params.includes(name));
+  assert.ok(item);
+  assert.equal(item.title, "끼어들기 가속 억제");
+  assert.match(item.descr, /다음 주행 시작/);
+  assert.match(item.descr, /자동 제동 기능은 아닙니다/);
+  for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field].trim());
+  }
+  assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
+  assert.ok(keys.includes('{"' + name + '", {PERSISTENT, BOOL, "0"}}'));
+});
+
+test("PV5 radar modes are children of the default-off longitudinal assist master", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const assist = catalog.menu.find((entry) => entry.id === "PV5").groups.find((entry) => entry.id === "PV5_ASSIST");
+  const parent = catalog.params.find((entry) => entry.name === "Pv5LongitudinalAssist");
+  assert.equal(assist.params.indexOf("Pv5LongitudinalAssist"), assist.params.indexOf("Pv5CutInAccelHold") + 1);
+  assert.deepEqual([parent.control, parent.risk, parent.min, parent.max, parent.default, parent.unit], ["toggle", "high", 0, 1, 0, 1]);
+  for (const name of ["Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5FarRadarApproach"]) {
+    const item = catalog.params.find((entry) => entry.name === name);
+    assert.equal(item.detail_parent, "Pv5LongitudinalAssist");
+    assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
+    assert.match(item.descr, /플래너 시작 시 설정을 읽습니다/);
+    assert.ok(item.descr && item.edescr && item.cdescr);
+    assert.ok(keys.includes(`{"${name}", {PERSISTENT, BOOL, "0"}}`));
+  }
+  assert.match(catalog.params.find((entry) => entry.name === "Pv5RadarDec").descr, /실험 모드도 켜야 동작합니다/);
+  assert.ok(keys.includes('{"Pv5LongitudinalAssist", {PERSISTENT, BOOL, "0"}}'));
+});
+
+
+test("stock ONNX lane settings replace the retired PV5 lane options", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const assist = pv5.groups.find((entry) => entry.id === "PV5_ASSIST");
+  for (const retired of ["Pv5JetsonLaneReview", "Pv5JetsonLaneColorTest", "Pv5VisionLaneChange"]) {
+    assert.ok(!assist.params.includes(retired));
+    assert.ok(!catalog.params.some((entry) => entry.name === retired));
+    assert.ok(!keys.includes('{"' + retired + '"'));
+  }
+
+  const onnx = catalog.params.find((entry) => entry.name === "ShareData");
+  assert.deepEqual([onnx.control, onnx.min, onnx.max, onnx.default], ["toggle", 0, 1, 0]);
+  assert.match(onnx.edescr, /PV5 detects lane color and type on a connected Jetson/);
+  const mode = catalog.params.find((entry) => entry.name === "LaneLineCheck");
+  assert.deepEqual([mode.min, mode.max, mode.default], [0, 2, 0]);
+  assert.ok(keys.includes('{"ShareData", {PERSISTENT, INT, "0"}}'));
+  assert.ok(keys.includes('{"LaneLineCheck", {PERSISTENT, INT, "0"}}'));
+});
+
+
+test("PV5 model navigation map preview is a localized default-off comma display toggle", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const name = "Pv5ModelNavMapPreview";
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const display = pv5.groups.find((entry) => entry.id === "PV5_COMMA_DISPLAY");
+  assert.equal(display.params.filter((param) => param === name).length, 1);
+  const items = catalog.params.filter((entry) => entry.name === name);
+  assert.equal(items.length, 1);
+  const [item] = items;
+  const context = vm.createContext({ SETTING_CONTROL_KINDS: ["toggle", "segmented", "select", "slider"] });
+  vm.runInContext(functionSource(settings, "getSettingControlConfig"), context);
+  const control = context.getSettingControlConfig(item);
+  assert.deepEqual([control.kind, control.min, control.max, control.unit, item.default], ["toggle", 0, 1, 1, 0]);
+  for (const field of ["title", "descr", "etitle", "edescr", "ctitle", "cdescr"]) {
+    assert.ok(item[field]?.trim(), field);
+  }
+  assert.ok(keys.includes('{"Pv5ModelNavMapPreview", {PERSISTENT, BOOL, "0"}}'));
+});
+
+test("PV5 CCNC settings use independent integer defaults and localized choices", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const keys = readFileSync(new URL("../../../common/params_keys.h", root), "utf8");
+  const pv5 = catalog.menu.find((entry) => entry.id === "PV5");
+  const cluster = pv5.groups.find((entry) => entry.id === "PV5_CLUSTER");
+  assert.deepEqual(cluster.params, ["Pv5CcncClusterDisplay", "Pv5CcncTrafficBackground"]);
+
+  const [display, traffic] = cluster.params.map((name) => {
+    assert.ok(keys.includes(`{"${name}", {PERSISTENT, INT, "0"}}`));
+    const item = catalog.params.find((entry) => entry.name === name);
+    assert.equal(item.detail_parent, undefined);
+    assert.equal(item.min, 0);
+    assert.equal(item.default, 0);
+    return item;
+  });
+  assert.equal(display.control, "toggle");
+  assert.equal(display.max, 1);
+  assert.equal(traffic.control, "select");
+  assert.equal(traffic.max, 2);
+  for (const locale of ["ko", "en", "zh"]) assert.equal(traffic.options[locale].length, 3);
+  assert.deepEqual(traffic.options.en, ["Off", "Red only", "Red + green after confirmed red"]);
 });
 
 test("geometry numeric entry and step buttons skip the unsupported gap in both directions", () => {
@@ -205,10 +344,75 @@ test("geometry numeric entry and step buttons skip the unsupported gap in both d
 });
 
 test("geometry zero label shows vehicle default without a misleading percent suffix", () => {
-  const context = vm.createContext({ LANG: "ko", getDeclaredSettingOptionLabel: () => null,
-    getSettingUnits: () => ({ format: (value) => `${value}%` }) });
+  const context = vm.createContext({ LANG: "ko", getDeclaredSettingOptionLabel: () => null, getSettingUnits: () => ({format: value => value + "%"}) });
   vm.runInContext(functionSource(settings, "formatSettingDisplayValue"), context);
   const p = { name: "CenterToFrontRatio", zero_label: { ko: "0 · 차량 기본", en: "0 · Vehicle default" } };
   assert.equal(context.formatSettingDisplayValue(p, 0), "0 · 차량 기본");
   assert.equal(context.formatSettingDisplayValue(p, 60), "60%");
+});
+
+test("related setting links navigate to visible controls and omit vehicle-filtered targets", async () => {
+  const calls = [];
+  const child = { name: "Pv5RoadLaneExposure", title: "차선 중심 측광", detail_parent: null };
+  const entries = {
+    Pv5RoadLaneExposure: { group: "Camera", item: child },
+    Unavailable: null,
+  };
+  const element = () => ({
+    children: [],
+    get childElementCount() { return this.children.length; },
+    appendChild(node) { this.children.push(node); },
+  });
+  const context = vm.createContext({
+    document: { createElement: element }, getUIText: () => "세부 설정", screenItems: { style: {} },
+    CURRENT_GROUP: "Camera", CURRENT_SETTING_DETAIL: null, SETTING_INLINE_SEARCH_GROUP: "Search",
+    findSettingItemByName: name => entries[name], getSettingDetailTitle: item => item.title,
+    closeSettingSearchPanel() {}, pendingSettingFocus: null,
+    selectSettingDetail: (group, parent) => calls.push(["details", group, parent]),
+    activateSettingGroup: group => calls.push(["group", group]),
+    focusSettingItem: name => calls.push(["focus", name]),
+  });
+  for (const name of ["appendRelatedSettings", "selectSettingSearchEntry"]) {
+    vm.runInContext(functionSource(settings, name), context);
+  }
+  const row = element();
+  context.appendRelatedSettings(row, { name: "Pv5RoadExposureAssist", related: ["Pv5RoadLaneExposure", "Unavailable"] });
+  assert.equal(row.children.length, 1);
+  assert.deepEqual(row.children[0].children.map(button => button.textContent), ["차선 중심 측광"]);
+  await row.children[0].children[0].onclick();
+  assert.deepEqual(calls, [["focus", "Pv5RoadLaneExposure"]]);
+});
+
+test("PV5 metering shortcuts link visible sibling settings in both directions", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const byName = new Map(catalog.params.map(p => [p.name, p]));
+  for (const lens of ["Road", "Wide"]) {
+    const assist = byName.get("Pv5" + lens + "ExposureAssist");
+    const lane = byName.get("Pv5" + lens + "LaneExposure");
+    const fov = byName.get("Pv5ModelFovExposure");
+    assert.deepEqual(assist.related, [fov.name, lane.name]);
+    assert.deepEqual(lane.related, [assist.name]);
+    assert.ok(fov.related.includes(assist.name));
+    for (const p of [fov, assist, lane]) {
+      assert.equal(p.group, "PV5");
+      assert.ok(!p.detail_parent && !p.search_only);
+    }
+  }
+});
+
+test("PV5 longitudinal mode rows are visible only in parent details", async () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const parentName = "Pv5LongitudinalAssist";
+  const assist = catalog.menu.find((entry) => entry.id === "PV5").groups.find((entry) => entry.id === "PV5_ASSIST");
+  const items = assist.params.map((name) => catalog.params.find((entry) => entry.name === name));
+  const { createSettingsDerivedModel } = await import("../src/features/settings/derived_model.js");
+  const model = createSettingsDerivedModel({
+    catalog: { groups: [], categories: [], items_by_group: { [assist.id]: items } },
+    language: "ko", favorites: [], profiles: [],
+  });
+  const visible = model.getItemEntriesForGroup(assist.id).map((entry) => entry.item.name);
+  assert.ok(visible.includes(parentName) && visible.includes("Pv5SccDecelAssist") && visible.includes("Pv5CutInAccelHold"));
+  assert.ok(!visible.includes("Pv5RadarDec") && !visible.includes("Pv5ModelRadarAssist") && !visible.includes("Pv5FarRadarApproach"));
+  assert.deepEqual(model.getDetailEntries(assist.id, parentName).map((entry) => entry.item.name),
+                   [parentName, "Pv5RadarDec", "Pv5ModelRadarAssist", "Pv5FarRadarApproach"]);
 });

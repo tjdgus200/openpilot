@@ -60,6 +60,22 @@ def stream_create() -> int:
   return check(_rt.cudaStreamCreate())
 
 
+def priority_stream_create():
+  _, greatest = check(_rt.cudaDeviceGetStreamPriorityRange())
+  return check(_rt.cudaStreamCreateWithPriority(1, greatest))
+
+
+def background_stream_create():
+  least, greatest = check(_rt.cudaDeviceGetStreamPriorityRange())
+  if least == greatest:
+    raise CudaError('Distinct CUDA stream priorities unavailable')
+  return check(_rt.cudaStreamCreateWithPriority(1, least))
+
+
+def current_device():
+  return int(check(_rt.cudaGetDevice()))
+
+
 def stream_destroy(stream: int) -> None:
   check(_rt.cudaStreamDestroy(stream))
 
@@ -87,6 +103,14 @@ def memset_async(ptr: int, nbytes: int, stream: int) -> None:
 def event_create():
   # BlockingSync | DisableTiming: do not spin a CPU while TensorRT runs.
   return check(_rt.cudaEventCreateWithFlags(1 | 2))
+
+
+def timing_event_create():
+  return check(_rt.cudaEventCreateWithFlags(0))
+
+
+def event_elapsed_ms(start, end) -> float:
+  return float(check(_rt.cudaEventElapsedTime(start, end)))
 
 
 def event_record(event, stream: int, *, external=False) -> None:

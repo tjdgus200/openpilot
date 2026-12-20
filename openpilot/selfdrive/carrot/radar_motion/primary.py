@@ -58,7 +58,7 @@ STATIONARY_FRONT_MIN_VISION_SUPPORT_FRAMES = 3
 STATIONARY_CONFIRMATION_S = 0.25
 STATIONARY_RADAR_ONLY_CONFIRMATION_S = 0.50
 STATIONARY_MAX_ABS_VLEAD_MPS = 4.0
-# 11-08 tunnel FCW: the vision lead jumped (24 -> 23 m but 7.3 -> 3.8 m/s, then
+# 11-08 tunnel FCW (02_logs/measurements.md s52, s53): the vision lead jumped (24 -> 23 m but 7.3 -> 3.8 m/s, then
 # 37.5 -> 18.9 m) onto stationary reflectors 12-24 m short of the lead we kept measuring, and _match_moving adopted them
 # as fresh identities at once. Right after such a jump a fresh stationary-class track that sits between us and a central
 # moving front track is left to _match_stationary for a few frames; a track continuous with last frame's lead is not fresh.
@@ -840,7 +840,9 @@ class _RadarPositionEvidence:
 class VisionRadarMatcher:
   """Match vision/radar leads and confirm no-vision moving radar leads."""
 
-  def __init__(self) -> None:
+  def __init__(self, *, enable_fresh_stationary_shield: bool = False, enable_close_xyv_handoff: bool = False) -> None:
+    self.enable_fresh_stationary_shield = bool(enable_fresh_stationary_shield)
+    self.enable_close_xyv_handoff = bool(enable_close_xyv_handoff)
     self._closing_range_history: dict[tuple[str, int], tuple[float, float, RadarPointSnapshot]] = {}
     self.closing_range_match: VisionRadarMatch | None = None
     self.last_identity: tuple[str, int] | None = None
@@ -915,7 +917,15 @@ class VisionRadarMatcher:
     ) = None
     self._rejected_radar_only_moving_last_time_s: float | None = None
 
+  def _reset_refinement_history(self) -> None:
+    self._fresh_stationary_shield_d_rel = -math.inf
+    self._match_time_s = None
+    self._vision_previous = None
+    self._vision_continuous_frames = 0
+    self._moving_selected = None
+
   def reset(self) -> None:
+    self._reset_refinement_history()
     self._closing_range_history.clear()
     self.closing_range_match = None
     self._reset_moving()
@@ -3602,7 +3612,7 @@ class VisionRadarMatcher:
       held_identity = identity == self.last_identity
       if holding_previous and not held_identity:
         continue
-      if not held_identity and self._fresh_stationary_blocked(point):
+      if self.enable_fresh_stationary_shield and not held_identity and self._fresh_stationary_blocked(point):
         continue  # stationary acquisition stays with _match_stationary and its confirmation dwell
       if not 0.5 < point.d_rel < 180.0:
         continue
@@ -3668,7 +3678,7 @@ class VisionRadarMatcher:
     self.low_probability_hold_frames = (
       self.low_probability_hold_frames + 1 if holding_previous else 0
     )
-    if self._match_time_s is not None:
+    if self.enable_fresh_stationary_shield and self._match_time_s is not None:
       self._moving_selected = (self._match_time_s, selected[0])
     return VisionRadarMatch(
       point=selected[0],
@@ -3748,7 +3758,8 @@ class VisionRadarMatcher:
   ) -> bool:
     """Confirm repeated fresh x/y/v matches to a nearby overlapping body in a slow queue."""
     close_xyv = (
-      stationary is not None and moving is not None and vision is not None and time_s is not None and math.isfinite(time_s)
+      self.enable_close_xyv_handoff
+      and stationary is not None and moving is not None and vision is not None and time_s is not None and math.isfinite(time_s)
       and stationary.point.source == moving.point.source == "frontRadar"
       and stationary.point.measured and moving.point.measured
       and stationary.point.track_id != moving.point.track_id
@@ -3947,16 +3958,23 @@ class VisionRadarMatcher:
     vision = vision_lead_from_model(model)
     self._update_vision_fallback(vision)
     point_values = tuple(points)
-    self._match_time_s = time_s
-    v_ego = next((p.v_lead - p.v_rel for p in point_values if p.measured), None)
-    if vision is None or self._vision_jumped(vision, time_s, v_ego):
-      self._vision_continuous_frames = 0
-    elif self._vision_previous is None:
-      # a lead seen for the first time (jam tail, car pulling in from the side) is not a jump
-      self._vision_continuous_frames = FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
-    else:
-      self._vision_continuous_frames += 1
-    self._vision_previous = None if (vision is None or time_s is None) else (time_s, vision)
+    if self.enable_fresh_stationary_shield:
+      # Do not let a reset, reversed/invalid clock or old stream carry a shield into a new sequence.
+      if time_s is None or not math.isfinite(time_s):
+        self._reset_refinement_history()
+      else:
+        if self._match_time_s is not None and not 0.0 < time_s - self._match_time_s <= VISION_LEAD_MAX_GAP_S:
+          self._reset_refinement_history()
+        self._match_time_s = time_s
+        v_ego = next((p.v_lead - p.v_rel for p in point_values if p.measured), None)
+        if vision is None or self._vision_jumped(vision, time_s, v_ego):
+          self._vision_continuous_frames = 0
+        elif self._vision_previous is None:
+          # First sight of a queue tail or cut-in is not a jump from a measured lead.
+          self._vision_continuous_frames = FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
+        else:
+          self._vision_continuous_frames += 1
+        self._vision_previous = None if vision is None else (time_s, vision)
     stationary_values = (
       point_values
       if stationary_points is None
@@ -4061,7 +4079,8 @@ class VisionRadarMatcher:
     )
     self._fresh_stationary_shield_d_rel = (
       self._moving_lead_shield_d_rel(point_values, path, time_s)
-      if self._vision_continuous_frames < FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
+      if self.enable_fresh_stationary_shield and self._match_time_s is not None
+      and self._vision_continuous_frames < FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
       else -math.inf
     )
     moving = self._match_moving(vision, point_values, path)

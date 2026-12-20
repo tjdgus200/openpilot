@@ -8,6 +8,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from openpilot.common import pv5_park_ssh
+
 from ..config import CARROT_SETTING_PROFILES_PATH
 from .params import (
   BACKUP_EXCLUDED_PARAMS,

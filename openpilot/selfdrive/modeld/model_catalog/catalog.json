@@ -1,6 +1,7 @@
 {
   "n16": {
     "name": "N16 Nav",
+    "display_name": "N16 Nav (96244b1f)",
     "manifest_url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/manifest.json",
     "egpu": {
       "model_id": "comma-nav-n16-afbf2e54-52205044",
@@ -28,6 +29,7 @@
   },
   "flip-flop": {
     "name": "Flip Flop",
+    "display_name": "Flip Flop (1365126a)",
     "manifest_url": "https://upload.shind0.synology.me/models/comma4-big-flip-flop-f0667cf6/manifest.json",
     "egpu": {
       "model_id": "comma-flip-flop-85476c4b-f0667cf6",
@@ -50,10 +52,11 @@
       "url": "https://upload.shind0.synology.me/models/comma4-big-light-speed-f22b8b34/big_driving_tinygrad.pkl"
     },
     "jetson_spec": "light-speed.json",
-    "jetson_release": "light-speed-release.json"
+    "display_name": "Light speed (f22b8b34)",
+    "requires_pv5_usb": true
   },
   "light-speed-2": {
-    "name": "Light speed 2",
+    "name": "Light speed v2",
     "manifest_url": "https://upload.shind0.synology.me/models/comma4-big-light-speed-2-b4dead3e/manifest.json",
     "egpu": {
       "model_id": "comma-light-speed-2-b92fc482-b4dead3e",
@@ -63,7 +66,8 @@
       "url": "https://upload.shind0.synology.me/models/comma4-big-light-speed-2-b4dead3e/big_driving_tinygrad.pkl"
     },
     "jetson_spec": "light-speed-2.json",
-    "jetson_release": "light-speed-2-release.json"
+    "display_name": "Light speed v2 (ea2f516f)",
+    "requires_pv5_usb": true
   },
   "springbock": {
     "name": "Springbock",
@@ -76,6 +80,53 @@
       "url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/big_driving_tinygrad.pkl"
     },
     "jetson_spec": "springbock.json",
-    "jetson_release": "springbock-release.json"
+    "jetson_release": "springbock-release.json",
+    "display_name": "Springbock"
+  },
+  "ctv3m": {
+    "name": "CTV3M",
+    "display_name": "CTV3M (bf3e3631b3)",
+    "requires_pv5_usb": true,
+    "source_ref": "bf3e3631b3f91d92a1020a5e0dd4298b93ff4244",
+    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/carrot-nav-pv5/openpilot/selfdrive/modeld/model_catalog/ctv3m-egpu.json",
+    "egpu": {
+      "model_id": "comma-ctv3m-bf3e3631-4937fc6f",
+      "filename": "big_driving_tinygrad.pkl",
+      "size": 773082315,
+      "sha256": "4937fc6f04367b28328fe3bc0d1463a245725d039ddaab29406cc565fd5c8ed4",
+      "url": "https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/4937fc6f04367b28328fe3bc0d1463a245725d039ddaab29406cc565fd5c8ed4"
+    },
+    "jetson_spec": "ctv3m.json"
+  },
+  "fairy-tale-v1-1": {
+    "name": "Fairy Tale v1.1",
+    "display_name": "Fairy Tale v1.1 (3f1a78e6)",
+    "requires_pv5_usb": true,
+    "source_ref": "be5faaedf153f7f1d1303d2b74f20b1b784605aa",
+    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/carrot-nav-pv5/openpilot/selfdrive/modeld/model_catalog/fairy-tale-v1-1-egpu.json",
+    "egpu": {
+      "model_id": "comma-fairy-tale-v1-1-be5faae-e62c2ae9",
+      "filename": "big_driving_tinygrad.pkl",
+      "size": 764592225,
+      "sha256": "e62c2ae933bd6d3e7a4b3c548a8b6b90ebf9aee7420bb9cbafbd2b2e1e9379bc",
+      "url": "https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/e62c2ae933bd6d3e7a4b3c548a8b6b90ebf9aee7420bb9cbafbd2b2e1e9379bc"
+    },
+    "jetson_spec": "fairy-tale-v1-1.json"
+  },
+  "n16-kr-v8": {
+    "name": "N16 KR v8 (Jetson)",
+    "display_name": "N16 KR v8 (82c9330e)",
+    "jetson_spec": "n16-kr-v8.json",
+    "requires_pv5_usb": true,
+    "source_ref": "bin9208/jetlink@af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32",
+    "pv5_only": true
+  },
+  "springbok": {
+    "name": "Springbok",
+    "display_name": "Springbok (96459b27)",
+    "requires_pv5_usb": true,
+    "source_ref": "commaai/openpilot@v1.0",
+    "jetson_spec": "springbok.json",
+    "pv5_only": true
   }
 }

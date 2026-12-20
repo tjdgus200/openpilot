@@ -121,12 +121,11 @@ bash RUNTIME/carrot/tools/jetlink/install_headless.sh RUNTIME USER
 ```
 
 The performance installer selects the installed NVIDIA MAXN_SUPER profile by
-name at boot, then runs `jetson_clocks` before inference and Xorg. The user
-installs the SD and boots normally. Profile IDs come from the active board
-configuration. Missing profiles, rejected mode changes and low firmware clock
-ceilings are recorded in `jetsonPowerSetup` and `jetsonPerformance` and exposed
-through host health. NVIDIA thermal controls remain active. Firmware/QSPI
-incompatibility requires a compatible image/firmware installation.
+name at boot, then verifies the mode and clocks. It orders setup before candidate
+GPU validation, inference and Xorg on new images. Older images may need separate
+early-boot or QSPI repair if NVIDIA rejects a late mode change. Reboot prompts
+are declined and thermal controls remain active. See
+[PV5 startup selection](pv5_jetson_auto_super_20261113.md).
 Headless setup backs up Xorg configuration, saves the previous default target,
 and uses a dedicated NVIDIA X server with an ephemeral authorization cookie.
 SSH and Wi-Fi autoconnection remain available without the desktop. The server

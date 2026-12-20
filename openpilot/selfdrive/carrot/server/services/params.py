@@ -8,7 +8,10 @@ import sys
 import tempfile
 import threading
 import zlib
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
+
+from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
 
 try:
   import brotli
@@ -47,6 +50,7 @@ if HAS_PARAMS:
 
 # In-memory fallback store when Params is unavailable
 _mem_store: Dict[str, str] = {}
+_PV5_CHIME_VOLUME_KEYS = frozenset({"Pv5ManualBsdVolume", "Pv5LaneChangeChimeVolume"})
 
 QR_BACKUP_PREFIX_V1 = "CQR1"
 QR_BACKUP_PREFIX_V2 = "CQR2"
@@ -126,12 +130,21 @@ def _unregistered_param_paths(params: "Params", key: str) -> tuple[str, str]:
 
 def _read_param_value(params: "Params", name: str, default: Any) -> Any:
   try:
+    if name == pv5_parked_dashcam.PARAM:
+      return pv5_parked_dashcam.setting_enabled(params)
+    if name == pv5_steer_recovery_params.PARAM:
+      return pv5_steer_recovery_params.read_recovery_mode(params)
     t = params.get_type(name)
 
     if ParamKeyType is not None and t == ParamKeyType.BOOL:
+      if name == "Pv5N16Noo":
+        return params.get(name, return_default=True) is not False
       return bool(params.get_bool(name))
 
     if ParamKeyType is not None and t == ParamKeyType.INT:
+      if name in _PV5_CHIME_VOLUME_KEYS:
+        # get_int returns 0 for an unset key. These chime settings use 0 to mute.
+        return int(params.get(name, return_default=True))
       return int(params.get_int(name))
 
     if ParamKeyType is not None and t == ParamKeyType.FLOAT:
@@ -241,6 +254,22 @@ def _to_int(value: Any) -> int:
   Matches the rounding features/params.py already applies when it clamps.
   """
   return int(round(float(value)))
+
+
+def _normalize_chime_volume(value: Any) -> int:
+  error = "PV5 chime volume must be a whole percentage from 0 to 200"
+  if type(value) not in (str, int, float):
+    raise ValueError(error)
+  text = str(value)
+  if not text.isascii() or "_" in text:
+    raise ValueError(error)
+  try:
+    percentage = Decimal(text)
+  except InvalidOperation:
+    raise ValueError(error) from None
+  if not percentage.is_finite() or not 0 <= percentage <= 200 or percentage != percentage.to_integral_value():
+    raise ValueError(error)
+  return int(percentage)
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -374,7 +403,7 @@ def put_typed(params: "Params", key: str, value: Any, p: Optional[Dict[str, Any]
 
 
 INTERNAL_SESSION_PARAMS = frozenset({"DriverMonitoringSessionDisabled", "JetsonLegacyUpdatePending"})
-BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled", "ModelVSignalDecel"})
+BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled", "ModelVSignalDecel", pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM})
 
 
 def filter_param_backup_values(values: dict[str, Any]) -> dict[str, Any]:
@@ -393,9 +422,60 @@ def read_param_backup_values(path: str) -> dict[str, Any]:
   return filter_param_backup_values(values)
 
 
+_LEGACY_RECOVERY_KEYS = frozenset({
+  pv5_steer_recovery_params.LEGACY_SIMPLE, pv5_steer_recovery_params.LEGACY_SOFT,
+})
+
+
+def _legacy_recovery_enabled(value: Any) -> bool:
+  if isinstance(value, str):
+    return value.strip().lower() in ("1", "true", "on", "yes")
+  return value is True or (type(value) is int and value == 1)
+
+
+def _migrate_recovery_backup(values: Dict[str, Any]) -> Dict[str, Any]:
+  if not _LEGACY_RECOVERY_KEYS.intersection(values):
+    return values
+  migrated = {key: value for key, value in values.items() if key not in _LEGACY_RECOVERY_KEYS}
+  mode = pv5_steer_recovery_params.PARAM
+  if mode not in migrated:
+    migrated[mode] = pv5_steer_recovery_params.legacy_recovery_mode(
+      simple=_legacy_recovery_enabled(values.get(pv5_steer_recovery_params.LEGACY_SIMPLE)),
+      soft=_legacy_recovery_enabled(values.get(pv5_steer_recovery_params.LEGACY_SOFT)),
+    )
+  return migrated
+
+
 def set_param_value(name: str, value: Any, p: Optional[Dict[str, Any]] = None) -> None:
+  if name == pv5_steer_recovery_params.PARAM:
+    value = pv5_steer_recovery_params.parse_recovery_mode(value)
+    if value is None:
+      raise ValueError("steering recovery mode requires 0, 1, or 2")
+  if name == pv5_park_ssh.PARAM:
+    if type(value) not in (int, bool) or value not in (0, 1):
+      raise ValueError("Park SSH setting requires a boolean")
+    if bool(value) and not pv5_park_ssh.qualified():
+      raise pv5_park_ssh.QualificationRequired
+    if not HAS_PARAMS:
+      raise RuntimeError("Park SSH setting requires device Params")
+    params = Params()
+    params.put_bool(name, bool(value))
+    if params.get(name) is not bool(value):
+      raise OSError("Park SSH setting could not be saved")
+    return
   if name in INTERNAL_SESSION_PARAMS:
     raise ValueError(f"{name} is controlled internally")
+  if name == pv5_parked_dashcam.PARAM:
+    if type(value) not in (int, bool) or value not in (0, 1):
+      raise ValueError("parked dashcam setting requires a boolean")
+    if not HAS_PARAMS:
+      raise RuntimeError("parked dashcam setting requires device Params")
+    enabled = bool(value)
+    params = Params()
+    params.put_bool(name, enabled)
+    if params.get(name) is not enabled:
+      raise OSError("parked dashcam setting could not be saved")
+    return
   if not HAS_PARAMS:
     _mem_store[name] = str(value)
     return
@@ -429,7 +509,7 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     else:
       key = str(k)
 
-    if key in INTERNAL_SESSION_PARAMS or key in BACKUP_EXCLUDED_PARAMS:
+    if key in INTERNAL_SESSION_PARAMS or key in BACKUP_EXCLUDED_PARAMS or key in _LEGACY_RECOVERY_KEYS:
       continue
 
     try:
@@ -449,10 +529,13 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     if dv is None:
       continue
 
-    try:
-      v = params.get(key, block=False, return_default=False)
-    except Exception:
-      v = None
+    if key == pv5_steer_recovery_params.PARAM:
+      v = pv5_steer_recovery_params.read_recovery_mode(params)
+    else:
+      try:
+        v = params.get(key, block=False, return_default=False)
+      except Exception:
+        v = None
 
     if v is None:
       v = dv
@@ -528,7 +611,7 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
   fail_cnt = 0
   fails = []
 
-  for key, value in values.items():
+  for key, value in _migrate_recovery_backup(values).items():
     if key in INTERNAL_SESSION_PARAMS:
       continue
     if source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
@@ -541,10 +624,11 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
         # definition to infer from is left untouched rather than failed.
         continue
 
+      if key in _PV5_CHIME_VOLUME_KEYS:
+        value = _normalize_chime_volume(value)
       previous = _read_param_value(params, key, None)
-      # The single write path: same clamping, inference and unregistered-key
-      # fallback the settings screen uses, so a profile cannot fail on a key a
-      # single write would have saved.
+      # Reuse the single-setting writer for type inference and compatibility
+      # with a stale native key registry.
       set_param_value(key, value, definition)
       ok_cnt += 1
 
@@ -840,6 +924,11 @@ def _is_int_string(value: str) -> bool:
   return value.isdigit() and not value.startswith("0")
 
 
+def _encode_qr_text(text: str) -> bytes:
+  raw = text.encode("utf-8")
+  return b"\x04" + _write_varint(len(raw)) + raw
+
+
 def _encode_qr_value(value: Any, param_type: Any = None) -> bytes:
   if ParamKeyType is not None and param_type == ParamKeyType.BOOL:
     bool_value = value in ("1", "true", "True", "on", "yes") if isinstance(value, str) else bool(value)
@@ -862,8 +951,7 @@ def _encode_qr_value(value: Any, param_type: Any = None) -> bytes:
   if param_type is None and _is_int_string(text):
     return b"\x03" + _write_varint(_zigzag_encode(int(text)))
 
-  raw = text.encode("utf-8")
-  return b"\x04" + _write_varint(len(raw)) + raw
+  return _encode_qr_text(text)
 
 
 def _decode_qr_value(data: bytes, pos: int) -> tuple[str, int]:
@@ -939,7 +1027,16 @@ def _build_params_qr_binary(values: Dict[str, Any], version: int) -> bytes:
 
   for key in sorted(values.keys()):
     key_text = str(key)
-    encoded_value = _encode_qr_value(values[key], type_map.get(key_text))
+    value = values[key]
+    if key_text in _PV5_CHIME_VOLUME_KEYS:
+      try:
+        encoded_value = _encode_qr_value(_normalize_chime_volume(value))
+      except ValueError:
+        # Keep invalid input visible to preview instead of rounding it into a
+        # usable volume through the generic integer encoder.
+        encoded_value = _encode_qr_text(str(value))
+    else:
+      encoded_value = _encode_qr_value(value, type_map.get(key_text))
     code = key_to_code.get(key_text)
     if code:
       pairs.append((code, encoded_value))
@@ -1277,9 +1374,17 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
     raise RuntimeError("Params/ParamKeyType not available")
 
   selected = set(selected_keys or [])
+  if pv5_steer_recovery_params.PARAM not in values and selected.intersection(_LEGACY_RECOVERY_KEYS.intersection(values)):
+    selected.add(pv5_steer_recovery_params.PARAM)
+  values = _migrate_recovery_backup(values)
   params = Params()
   definitions = _catalog_definitions()
-  current_values = get_param_values(list(values.keys()), {})
+  chime_defaults = {
+    key: definitions[key]["default"]
+    for key in _PV5_CHIME_VOLUME_KEYS
+    if key in values and key in definitions and "default" in definitions[key]
+  }
+  current_values = get_param_values(list(values.keys()), chime_defaults)
   entries = []
   summary = {"changed": 0, "same": 0, "skipped": 0, "invalid": 0, "selected": 0}
 
@@ -1315,7 +1420,17 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
             reason = "unsupported type"
             can_apply = False
           else:
-            normalized_value = _normalize_param_value(t, raw_value)
+            if key == pv5_steer_recovery_params.PARAM:
+              normalized_value = pv5_steer_recovery_params.parse_recovery_mode(raw_value)
+              if normalized_value is None:
+                raise ValueError("steering recovery mode requires 0, 1, or 2")
+            elif key in _PV5_CHIME_VOLUME_KEYS:
+              # Invalid inputs are displayed as text, including nonfinite
+              # numbers that cannot be represented in the JSON response.
+              normalized_value = str(raw_value)
+              normalized_value = _normalize_chime_volume(raw_value)
+            else:
+              normalized_value = _normalize_param_value(t, raw_value)
             current_value = current_values.get(key, "")
             if _values_equal(t, current_value, normalized_value):
               status = "same"

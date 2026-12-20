@@ -164,15 +164,27 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     systemReady @127;
     impactDetected @128;
     impactDashcamReboot @129;
-    teslaTrafficStopWarning @130;
-    teslaTrafficStopTakeover @131;
-    pandaCanFault @132;
-    stockSccFault @133;
-    stockSccLeadFrozen @134;
-    stockSccLeadUnavailable @135;
-    stockFcaFault @136;
+    pv5SccDecel @130;
+    pv5CutInCaution @131; # retired; keep ordinal for old logs
+    pv5CutInPredecel @132; # retired; never emitted
+    pv5SccDecelInfo @133;
+    pv5SccDecelSilent @134;
+    pv5CollisionRisk @135;
+    pv5CollisionRiskSilent @136;
+    pv5SteeringZeroChecking @137;
+    pv5OemLaneDeparture @138;
+    pv5OemLaneDepartureBsd @139;
+    pv5LeadDeparted @140;
+    pv5LaneGeometryMismatch @141;
 
     soundsUnavailableDEPRECATED @47;
+    teslaTrafficStopWarning @142;
+    teslaTrafficStopTakeover @143;
+    pandaCanFault @144;
+    stockSccFault @145;
+    stockSccLeadFrozen @146;
+    stockSccLeadUnavailable @147;
+    stockFcaFault @148;
   }
 }
 
@@ -263,6 +275,12 @@ struct FrameData {
   measuredGreyFraction @21 :Float32;
   targetGreyFraction @22 :Float32;
   exposureValPercent @27 :Float32;
+  pv5ExposureFovActive @29 :Bool;
+  pv5ExposureFovPolygon @30 :List(Float32);
+  pv5ExposureBlackFraction @31 :Float32;
+  pv5ExposureWhiteFraction @32 :Float32;
+  pv5ExposureFovStatus @33 :UInt8; # Read-only codes in model_fov_meter.h; 0 means old/unknown telemetry
+  pv5ExposureFovWarmupMs @34 :UInt16; # Current camera's confirmed recovery interval, 0..2000ms
 
   transform @10 :List(Float32);
 
@@ -463,6 +481,9 @@ struct DeviceState @0xa4d8b5af2aa492eb {
 
   started @11 :Bool;
   startedMonoTime @13 :UInt64;
+  pv5ParkOffroad @51 :Bool;  # Ignition live, driving stack off, Park checked by hardwared.
+  pv5ParkWakePending @52 :Bool;  # Leaving Park, waiting for the old control session to stop.
+  pv5ParkDriverView @53 :Bool;  # Fresh private Park View driver-camera lease admitted by hardwared.
 
   # system utilization
   freeSpacePercent @7 :Float32;
@@ -742,6 +763,41 @@ struct RadarState @0x9a185389d6fdd05f {
   leadsRight2 @20 : List(LeadData);
   leadsCutIn @21 : List(LeadData);
   leadCutInRisk @22 : LeadData;
+  leadCutInAssist @23 :LeadData; # retired staged assist; old-log compatibility only
+  pv5CutInAssistStage @24 :UInt8; # retired; stays zero
+  pv5FrontScanMonoTime @25 :UInt64; # source CAN boot ns for the associated front-radar assessment; zero is unknown
+  pv5LeftLaneRadarBlocked @26 :Bool;
+  pv5RightLaneRadarBlocked @27 :Bool;
+  # Display/audio advisory from measured front tracks on the timestamped scan above.
+  pv5LeftLaneRadarOccupied @28 :Bool;
+  pv5RightLaneRadarOccupied @29 :Bool;
+  pv5CutInCandidates @30 :List(Pv5CutInCandidate); # observational, independent of lead selection and warnings
+
+  pv5LeadAmbiguous @31 :Bool; # opt-in positive acceleration cap only, never a braking target
+
+  struct Pv5CutInCandidate {
+    radarTrackId @0 :UInt64;
+    sourceMonoTime @1 :UInt64; # original per-slot CAN boot ns
+    dRel @2 :Float32;
+    yRel @3 :Float32;
+    vRel @4 :Float32;
+    matchesLeadOne @5 :Bool;
+    matchesLeadTwo @6 :Bool;
+    matchesSccTarget @7 :Bool; # unique distance/speed match to a fresh OEM target observation
+    matchesExistingCutIn @8 :Bool; # already in leadsCutIn through the existing classifier
+    evidenceClass @9 :EvidenceClass = unknown; # diagnostic heuristic only, not sensor truth
+    inMyLaneSubstate @10 :UInt8 = 255;
+    inMyLaneMissCount @11 :UInt8 = 255;
+    relatedSlot @12 :UInt8 = 255;
+    relatedTrackId @13 :UInt64;
+    possibleLinkedDuplicate @14 :Bool; # geometry hypothesis; never merges or suppresses candidates
+
+    enum EvidenceClass {
+      unknown @0;
+      measured @1;
+      estimated @2;
+    }
+  }
 
   struct LeadData {
     dRel @0 :Float32;
@@ -836,6 +892,16 @@ struct SelfdriveState {
   atcTurnStartMonoTime @14 :UInt64;
   atcTurnDirection @15 :LaneChangeDirection;
 
+  parkedDashcamRequested @16 :Bool;
+  parkedDashcamBlocking @17 :Bool;  # Recording active or awaiting fresh outputs after exit.
+  pv5ParkedResumeMonoTime @18 :UInt64;  # Latest recovery boundary, retained for this onroad session.
+  pv5OemLaneDepartureEpisode @19 :UInt64;  # First carState boot timestamp of an audible OEM LDW episode, or zero.
+  pv5OemLdwBsdUntil @20 :UInt64;  # Monotonic expiry of validated concurrent OEM warnings, or zero.
+  pv5LaneChangeChimeMonoTime @21 :UInt64;  # Latest PV5 turn/lane-change cue pulse, or zero when silent.
+  pv5LaneChangeCompleteMonoTime @22 :UInt64;  # Model completion timestamp while the PV5 notice is visible.
+
+  pv5SteeringLimitRisk @23 :Bool;  # Advisory only, consumed by the existing PV5 steering popup and tone.
+
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;
     preEnabled @1;
@@ -858,6 +924,10 @@ struct SelfdriveState {
   }
 }
 
+struct ParkedDashcamState {
+  inferencePaused @0 :Bool;
+}
+
 struct ControlsState @0x97ff69c53601abf1 {
   longitudinalPlanMonoTime @28 :UInt64;
   lateralPlanMonoTime @50 :UInt64;
@@ -871,6 +941,38 @@ struct ControlsState @0x97ff69c53601abf1 {
   forceDecel @51 :Bool;
 
   activeLaneLine @67 : Bool;
+  pv5LaneCenterStatus @68 :Pv5LaneCenterStatus;
+  pv5LaneCenterFraction @69 :Float32;  # signed sqrt-scaled lookahead push for display; never a control cap
+  pv5LaneCenterWaitReason @70 :Pv5LaneCenterWaitReason;
+  pv5SteeringZeroWaiting @71 :Bool;
+  longitudinalControlMode @72 :UInt8 = 1;  # 1 Carrot, 2 fusion, 3 native, 4 native plus, 5 PV5 native + enforcement
+  modelLongitudinalActive @73 :Bool;
+  fusionLeadLimited @74 :Bool;
+  lateralControlMode @75 :UInt8 = 1;  # 1 Carrot, 2 native model curvature, 3 PV5 smoothed native curvature
+  modelLateralActive @76 :Bool;  # target selected before shared limits
+
+  enum Pv5LaneCenterStatus {
+    off @0;
+    waiting @1;
+    correcting @2;
+    laneMode @3;
+    blindspot @4;
+  }
+
+  enum Pv5LaneCenterWaitReason {
+    none @0;
+    inactive @1;
+    stopped @2;
+    inputs @3;
+    driver @4;
+    maneuver @5;
+    lead @6;
+    radar @7;
+    laneQuality @8;
+    geometry @9;
+    checking @10;
+    centered @11;
+  }
 
   lateralControlState :union {
     pidState @53 :LateralPIDState;
@@ -1058,7 +1160,29 @@ struct ModelDataV2 {
 
   # e2e lateral planner
   action @26: Action;
-  parallaxHead @27 :Text; # accepted candidate version, empty for history-only or stock
+  pv5LaneCenter @27 :LaneCenterData; # modeld-owned upstream Blendful; display telemetry only
+  frameDropStats @28 :FrameDropStats; # display only, counted at the publisher, not HUD packet loss
+
+  # Fitted Y75 curve of the physical camera used by this inference. Zero for absent
+  # metadata (including older producers); 1 means the crop used its original luma.
+  daylightRoadExponent @29 :Float32;
+  daylightWideRoadExponent @30 :Float32;
+
+  struct FrameDropStats {
+    valid @0 :Bool; # false during startup/reset/unobservable window
+    count @1 :UInt32; # gaps observed in the preceding 1s capture-time window, refreshed at 1Hz
+    windowEndMonoTime @2 :UInt64;
+  }
+
+  struct LaneCenterData {
+    valid @0 :Bool;
+    enabled @1 :Bool;
+    active @2 :Bool; # upstream desire/lane-change activation, not vehicle admission
+    curvature @3 :Float64;
+    modelCurvature @4 :Float64;
+    trust @5 :Float32;
+    goingAround @6 :Bool;
+  }
 
   lateralPlannerSolutionDEPRECATED @25: Deprecated.LateralPlannerSolution;
 
@@ -1125,10 +1249,20 @@ struct ModelDataV2 {
     indicatorJournalMonoTime @32 :UInt64;
     indicatorPrepareDirection @33 :LaneChangeDirection; # Display only; never an actuation request.
     indicatorPrepareSource @34 :Text;
-    assistantLaneSignalId @35 :Text; # Set only after ordinary lane-change admission; direction is laneChangeDirection.
-    assistantLaneSignalRoute @36 :Text; # Empty outside voice maneuvers, otherwise ordinary, native or the selected adapter instance.
-    laneChangeDouble @37 :Bool; # joongyu01: a double one-touch queued a second lane change (until it starts); cluster message
-    atcLaneChange @38 :Bool; # Latched at maneuver start for ATC audio only; never steering/lamp admission.
+    laneChangeWaitReason @35 :Text; # Display only.
+    pv5LaneReview @36 :Text; # Shadow result only; empty when inactive.
+    pv5LaneReviewSide @37 :LaneChangeDirection;
+    pv5LaneReviewClass @38 :UInt8; # Fresh UNetMultiLane author class ID 1..10, 0 unknown/legacy.
+    pv5LaneColorLeft @39 :UInt8;
+    pv5LaneColorRight @40 :UInt8;
+    pv5LaneInferMs @41 :Float32;
+    pv5LaneColorTest @42 :Bool;
+    pv5LaneColorMonoTime @43 :UInt64; # Matching source camera SOF, BOOTTIME ns
+    pv5LaneConfidenceLeft @44 :Float32;
+    pv5LaneConfidenceRight @45 :Float32;
+    pv5AutoLaneChangeDoneMonoTime @46 :UInt64; # CLOCK_MONOTONIC ns, 0 when no fresh completion.
+    pv5AutoLaneChangeDoneDirection @47 :LaneChangeDirection; # Notification only.
+    pv5LaneHeightApplied @48 :Bool; # PV5 camera-relative lanes; apply mount offset only for body distances.
 
 
     deprecated :group {
@@ -1136,6 +1270,10 @@ struct ModelDataV2 {
       gasDisengageProb @3 :Float32;
       steerOverrideProb @4 :Float32;
     }
+    assistantLaneSignalId @49 :Text; # Set only after ordinary lane-change admission; direction is laneChangeDirection.
+    assistantLaneSignalRoute @50 :Text; # Empty outside voice maneuvers, otherwise ordinary, native or the selected adapter instance.
+    laneChangeDouble @51 :Bool; # joongyu01: a double one-touch queued a second lane change (until it starts); cluster message
+    atcLaneChange @52 :Bool; # Latched at maneuver start for ATC audio only; never steering/lamp admission.
   }
 
   enum ConfidenceClass {
@@ -1168,7 +1306,6 @@ struct ModelDataV2 {
     desiredAcceleration @1 :Float32;
     shouldStop @2 :Bool;
     desiredVelocity @3 :Float32;
-    # Optional control candidate. Preserve the stock action for fallback and planners.
     parallaxMode @4 :UInt8;
     parallaxAcceleration @5 :Float32;
     parallaxCurvature @6 :Float32;
@@ -1181,6 +1318,7 @@ struct ModelDataV2 {
     navEnabled @22 :Bool;
     locationMonoTime @24 :UInt64;
   }
+  parallaxHead @31 :Text; # accepted candidate version, empty for history-only or stock
 }
 
 struct EncodeIndex {
@@ -1291,6 +1429,19 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   signalDetectionSuspended @64 :Bool; # fresh vNavi motorway/urban expressway classification
   signalObservationColor @65 :UInt8; # helper current evidence: 0 unknown, 1 red, 2 green, 3 mixed
   signalAssistAction @66 :UInt8; # actual helper action: 0 none, 1 departure veto, 2 preparation, 3 confirmed green transition
+  fusionLeadSourceTime @67 :UInt64;  # oldest source ns, zero means unavailable
+  fusionLeadAccel @68 :Float32;
+  fusionLeadStop @69 :Bool;
+  fusionLeadPresent @70 :Bool;
+  fusionLeadMatched @71 :Bool;  # vision acceleration used by the lead predictor
+
+  longitudinalControlMode @72 :UInt8 = 1;  # startup mode handshake with controlsd
+  modelPlusReady @73 :Bool;  # current solve and radar input usable
+  modelPlusFarLimit @74 :Float32 = -1;  # signed upper bound >= -0.5, -1 inactive
+  modelPlusGoTrack @75 :Int32 = -1;  # confirmed opening from the stopping filter, -1 absent
+  modelPlusGapLimit @76 :Float32 = -1;  # PV5 confirmed fastLeadTrackId only, -1 inactive
+  modelPlusStationaryDistance @77 :Float32;  # PV5 verified lead0 range (m) for this solve only, 0 inactive
+  modelPlusGapVisionDistance @78 :Float64;  # mode 4 weak match at camera EOF (m), 0 for legacy/strong plans
 
   solverExecutionTime @35 :Float32;
 
@@ -2212,6 +2363,7 @@ struct DriverStateV2 {
   wheelOnRightProb @5 :Float32;
   leftDriverData @6 :DriverData;
   rightDriverData @7 :DriverData;
+  cameraFrameMonoTime @9 :UInt64;
 
   struct DriverData {
     faceOrientation @0 :List(Float32);
@@ -2286,6 +2438,7 @@ struct DriverMonitoringState {
   dm2VisionTimeoutFactor @22 :Float32 = 1;
   dm2InteractionGraceRemaining @23 :Float32;
   dm2Disabled @24 :Bool;
+  cameraFrameMonoTime @25 :UInt64;  # frame used for this assessment, zero if none
 
   alwaysOn @3 :Bool;
   alwaysOnLockout @4 :Bool;
@@ -2464,6 +2617,7 @@ struct CameraOdometry {
   wideFromDeviceEulerStd @7 :List(Float32);
   roadTransformTrans @8 :List(Float32);
   roadTransformTransStd @9 :List(Float32);
+  parkedDashcamResumeMonoTime @10 :UInt64; # first PV5 camera capture after a parked inference pause, ns
 }
 
 struct Sentinel {
@@ -2511,6 +2665,7 @@ struct UIDebug {
 struct ManagerState {
   processes @0 :List(ProcessState);
   rebootRequired @1 :Bool; # checkout changed since manager startup
+  pv5ParkTelemetryOnly @2 :Bool; # manager requests the parked low-power process set; false on older senders
 
   struct ProcessState {
     name @0 :Text;
@@ -2551,6 +2706,8 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+  pv5VehicleRouteId @13 :UInt64;  # nonzero only for a selected PV5 stock maneuver
+  pv5VehicleMonoTime @14 :UInt64; # original ECAN sample time converted to comma CLOCK_MONOTONIC, ns
 
   struct Lane {
     directions @0 :List(Direction);
@@ -2582,6 +2739,7 @@ struct NavInstruction {
 struct NavRoute {
   coordinates @0 :List(Coordinate);
   carrotRouteId @1 :UInt64;  # stable across route heartbeats; changes on source/geometry replacement
+  pv5VehicleGuidance @2 :Bool;  # route geometry is synthesized locally from the paired turn
 
   struct Coordinate {
     latitude @0 :Float32;
@@ -2659,6 +2817,7 @@ struct Event {
     can @5 :List(CanData);
     controlsState @7 :ControlsState;
     selfdriveState @130 :SelfdriveState;
+    parkedDashcamState @155 :ParkedDashcamState;
     gyroscope @99 :SensorEventData;
     accelerometer @98 :SensorEventData;
     magnetometer @95 :SensorEventData;

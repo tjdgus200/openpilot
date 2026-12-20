@@ -1,0 +1,237 @@
+"""Admit the PV5 display-only park stage from continuously fresh observations."""
+import time
+
+from openpilot.common import pv5_parked_dashcam as dashcam
+
+PARK_TELEMETRY_STOP = frozenset({
+  'camerad', 'webcamerad', 'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'carrot_webrtcd',
+  'loggerd', 'proclogd', 'journald', 'micd', 'modeld', 'dmonitoringmodeld', 'signalcolord',
+  'locationd', 'plannerd', 'radard', 'radarcan', 'xiaoge_data', 'carrot_cluster',
+  'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'feedbackd', 'cweb_push',
+})
+PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
+_DEVICE_FRESH_NS = 1_500_000_000
+_RECOVERY_STABLE_NS = 5_000_000_000
+
+
+def _parked_panda_ready(sm, boot_ns):
+  # pandad is native: its Event.logMonoTime is CLOCK_BOOTTIME, which
+  # advances during suspend. Python carControl/deviceState use MONOTONIC.
+  if not dashcam.fresh(sm.valid['pandaStates'], sm.logMonoTime['pandaStates'], boot_ns):
+    return False
+  pandas = sm['pandaStates']
+  return (len(pandas) > 0 and any(p.ignitionLine or p.ignitionCan for p in pandas)
+          and all(str(p.pandaType) != 'unknown' and str(p.faultStatus) == 'none'
+                  and not p.controlsAllowed and not p.heartbeatLost and not p.safetyRxChecksInvalid for p in pandas))
+
+
+class ParkTelemetry:
+  def __init__(self):
+    self.active = False
+    self.watching = False
+    self._observing = False
+    self._qualification_started_ns = 0
+    self._pause_after_ns = 0
+    self._recovery_since_ns = None
+    self._leased_in_interval = False
+    self._last_ns = self._last_boot_ns = self._session = 0
+    self._stamps = ()
+    self._park_reentry = False
+
+  def update(self, sm, params, now_ns, boot_ns=None):
+    self.watching = False
+    cp = sm['carParams']
+    device = sm['deviceState']
+    session = device.startedMonoTime
+    device_age = now_ns - sm.logMonoTime['deviceState']
+    device_fresh = (sm.valid['deviceState'] and 0 < sm.logMonoTime['deviceState'] <= now_ns
+                    and 0 <= device_age < _DEVICE_FRESH_NS)
+    supported = (device_fresh and sm.valid['carParams'] and cp.brand == 'hyundai' and dashcam.supported_for(cp))
+    if not supported:
+      return self._reset()
+    telemetry_opt_in = (params.get_bool(dashcam.TELEMETRY_ONLY_PARAM) and dashcam.setting_enabled(params))
+    if not telemetry_opt_in:
+      self._park_reentry = False
+      return self._reset()
+
+    # hardwared derives startedMonoTime from started_ts, resets it offroad,
+    # and assigns a new monotonic epoch on each start. Carry a recovery latch
+    # across its explicit deep-Park/wake markers instead of treating that
+    # epoch change as proof that the parked fault episode ended.
+    deep_park = bool(getattr(device, 'pv5ParkOffroad', False) or getattr(device, 'pv5ParkWakePending', False))
+    if deep_park:
+      self._park_reentry = True
+    started_stamp_ok = ((device.started and 0 < session <= sm.logMonoTime['deviceState'])
+                        or (not device.started and session == 0))
+    if not started_stamp_ok:
+      return self._reset()
+
+    if not device.started:
+      if not deep_park and self._park_reentry:
+        if boot_ns is None:
+          boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+        panda_fresh = dashcam.fresh(sm.valid['pandaStates'], sm.logMonoTime['pandaStates'], boot_ns)
+        ignition_off = (panda_fresh and len(sm['pandaStates']) > 0
+                        and not any(p.ignitionLine or p.ignitionCan for p in sm['pandaStates']))
+        if ignition_off:
+          self._park_reentry = False
+      return self._reset()
+
+    if boot_ns is None:
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+
+    # CarState is inspected only after the vehicle, setting, and DeviceState
+    # admission above. Clear parked-fault evidence on a fresh, valid CAN
+    # observation of a real non-Park gear, never on unknown/stale CAN state.
+    car = sm['carState']
+    gear = str(car.gearShifter)
+    car_fresh = dashcam.fresh(sm.valid['carState'], sm.logMonoTime['carState'], now_ns)
+    valid_nonpark = (car_fresh and sm.logMonoTime['carState'] > session and car.canValid and not car.canTimeout
+                     and gear in ('drive', 'reverse', 'neutral'))
+    if valid_nonpark:
+      self._park_reentry = False
+
+    state = sm['selfdriveState']
+    self.watching = self.active or (state.parkedDashcamRequested
+                                    and dashcam.fresh(sm.valid['selfdriveState'], sm.logMonoTime['selfdriveState'], now_ns))
+    if (not _parked_panda_ready(sm, boot_ns)
+        or any(sm.logMonoTime[k] <= session for k in ('carState', 'carControl', 'selfdriveState'))
+        or not dashcam.recording_allowed(sm, now_ns) or not dashcam.telemetry_stationary(car)
+        or str(state.alertStatus) == 'critical'
+        or params.get_bool('IsDriverViewEnabled') or params.get_bool('CarrotVisionActive')):
+      return self._reset()
+
+    # Qualify alongside selfdrived while the full stack is still running.
+    # Waiting for its pause before observing would add a second Park dwell.
+    self.watching = True
+    continuous = self._continuous(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
+    if not continuous:
+      self.active = False
+      self._observing = True
+      self._qualification_started_ns = now_ns
+      self._pause_after_ns = now_ns
+      self._recovery_since_ns = now_ns
+      self._leased_in_interval = False
+    self._observe(sm, now_ns, boot_ns, session, PARK_TELEMETRY_SERVICES)
+
+    if not (state.parkedDashcamRequested and state.parkedDashcamBlocking):
+      self.active = False
+      self._pause_after_ns = now_ns
+      # Enrollment can wake the stack without interrupting safe Park evidence.
+      # Require the original stable recovery interval after it requests pause again.
+      if self._leased_in_interval:
+        self._recovery_since_ns = None
+      return False
+
+    # In the deep stage modeld is stopped. A live selfdrived request, a live
+    # disabled carControl, live ignition and a fresh parked CAN state retain the lease.
+    if self.active:
+      return True
+
+    if self._recovery_since_ns is None:
+      self._recovery_since_ns = now_ns
+    if (now_ns - self._qualification_started_ns < dashcam.PARK_STANDBY_DELAY_NS
+        or sm.logMonoTime['parkedDashcamState'] <= self._pause_after_ns
+        or not dashcam.monitoring_pause_allowed(sm, now_ns)):
+      return False
+    if self._park_reentry:
+      if now_ns - self._recovery_since_ns < _RECOVERY_STABLE_NS:
+        return False
+    self.active = True
+    self._park_reentry = True
+    self._leased_in_interval = True
+    return self.active
+
+  def _continuous(self, sm, now_ns, boot_ns, session, services):
+    return (self._observing and self._session == session
+            and 0 <= now_ns - self._last_ns < dashcam.FRESH_NS
+            and 0 <= boot_ns - self._last_boot_ns < dashcam.FRESH_NS
+            and len(self._stamps) >= len(services)
+            and all(0 <= sm.logMonoTime[s] - last < dashcam.FRESH_NS
+                    for s, last in zip(services, self._stamps, strict=False)))
+
+  def _observe(self, sm, now_ns, boot_ns, session, services):
+    self._last_ns = now_ns
+    self._last_boot_ns = boot_ns
+    self._session = session
+    self._stamps = tuple(sm.logMonoTime[s] for s in services)
+
+  def _reset(self):
+    self._observing = False
+    self._qualification_started_ns = 0
+    self._pause_after_ns = 0
+    self._recovery_since_ns = None
+    self._leased_in_interval = False
+    self.active = False
+    return False
+
+
+# Only the previously qualified Park lease may initiate a cold restart.
+# dmonitoringd owns the driver lockout state and is deliberately not an inference worker.
+PARK_INFERENCE = ('modeld', 'dmonitoringmodeld', 'signalcolord')
+
+
+class ParkInferenceHandoff:
+  def __init__(self):
+    self.cold = False
+    self._dm_started_ns = None
+    self._outgoing = False
+    self._view_wait_ns = None
+
+  def defer_view(self, processes, parked, qualifying, device_ns, now_ns):
+    """Don't stack a cold viewer on workers still holding the outgoing model or image buffers."""
+    if not (parked or qualifying):
+      self._outgoing = False
+      self._view_wait_ns = None
+      return False
+    if any((p := processes.get(name)) is not None and p.proc is not None and p.proc.exitcode is None
+           for name in PARK_INFERENCE):
+      self._outgoing = True
+      return True
+    if self._outgoing:
+      # Require a pressure sample taken after observing the last exit. The
+      # sample that woke this poll may still describe the pre-exit system.
+      self._outgoing = False
+      self._view_wait_ns = now_ns
+    if self._view_wait_ns is not None:
+      if not self._view_wait_ns < device_ns <= now_ns:
+        return True
+      self._view_wait_ns = None
+    return False
+
+  def supervise(self, processes, parked, started, viewer_retiring, memory_ready, device_ns, now_ns):
+    """Return only-if-running gates. Never wait in manager or stop a live driving stack on pressure."""
+    if parked:
+      self.cold = True
+      self._dm_started_ns = None
+      # Signal these owners before the rest of the Park teardown. The normal
+      # not_run list still reaps them and enforces the existing kill timeout.
+      for name in PARK_INFERENCE:
+        p = processes.get(name)
+        if p is not None and p.proc is not None and not p.shutting_down:
+          p.stop(block=False)
+      return ()
+    if not self.cold:
+      return ()
+    if not started:
+      # Ordinary ignition-off ends the Park handoff.
+      self.cold = False
+      return ()
+
+    camera = processes.get('camerad')
+    old_camera = (camera is not None and camera.proc is not None and camera.proc.exitcode is None
+                  and (camera.shutting_down or camera.cmdline != ['./camerad']))
+    old_inference = any((p := processes.get(name)) is not None and p.shutting_down
+                        and p.proc is not None and p.proc.exitcode is None for name in PARK_INFERENCE)
+    if viewer_retiring or old_camera or old_inference:
+      self._dm_started_ns = None
+      return PARK_INFERENCE
+
+    # Resume driver monitoring first. A newer device sample separates the
+    # two cold allocations. No dependency on a DM frame (DM can be disabled).
+    if self._dm_started_ns is None:
+      self._dm_started_ns = now_ns
+    if not memory_ready or device_ns <= self._dm_started_ns:
+      return ('modeld', 'signalcolord')
+    self.cold = False
+    return ()

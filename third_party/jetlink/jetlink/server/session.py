@@ -44,6 +44,7 @@ from jetlink.spec import (
 from jetlink.transport.base import LinkError, LinkTimeout, Message, Transport
 
 log = logging.getLogger('jetlink.server')
+PERF_DIAGNOSTICS = os.environ.get('CARROT_PERF_DIAGNOSTICS') == '1'
 
 # Server-side turnaround worth a log line. The comma's own line fires at
 # 80 ms end to end; anything past this here is most of that budget.
@@ -111,6 +112,28 @@ class FrameStats:
       'slow': sum(1 for t in totals if t > SLOW_FRAME_US),
       'window_s': round(seconds, 1),
     }
+
+
+  def display_summary(self, since: float = 0.0, *, include_samples: bool = False) -> dict | None:
+    """Read-only ten-second display window; called outside the frame path."""
+    rows = [r for r in self.window(10.0) if r[0] >= since]
+    if not rows:
+      return None
+    def distribution(index):
+      values = sorted(r[index] / 1000.0 for r in rows)
+      at = .99 * (len(values) - 1)
+      low = int(at)
+      p99 = values[low] + (values[min(low + 1, len(values) - 1)] - values[low]) * (at - low)
+      return {'mean': sum(values) / len(values), 'p99': p99, 'max': values[-1]}
+    result = {'window_s': 10.0, 'count': len(rows),
+            'last_frame_age_s': max(0.0, time.perf_counter() - rows[-1][0]),
+            'infer_ms': distribution(2), 'server_ms': distribution(1)}
+    if include_samples:
+      # Optional display diagnostics only. Never add work to record()/inference.
+      # A small overlapping tail is deduplicated by timestamp on the HUD host.
+      result['samples'] = rows[-64:]
+    return result
+
 
 
 @dataclass(frozen=True)
@@ -485,10 +508,9 @@ class EngineHost:
     if spec.stateful and hasattr(engine, 'configure_state_feedback'):
       engine.configure_state_feedback(spec.state_pairs)
     host_inputs = {n: engine.host_input(n) for n in engine.inputs}
-    # Only the reviewed N16 model AND full tensor contract default to the new
+    # Only the reviewed N16 identities AND full tensor contracts default to the new
     # staging paths. Explicit 0 retains the original diagnostic path.
-    from jetlink.output_projection import eligible
-    staging_default = '1' if eligible(spec) else '0'
+    staging_default = '1' if projection.staging_eligible(spec) else '0'
     queues = make_queues(spec, host_inputs, getattr(engine, 'device_state', None),
                          direct_map=os.getenv('CARROT_TRT_DIRECT_MAP', staging_default) == '1'
                          and spec.stateful and 'nav_map' in spec.packed_shapes,
@@ -497,6 +519,22 @@ class EngineHost:
     packed = np.zeros(spec.packed_nelem, np.float32)
     queues.step_into(warped, packed, host_inputs)
     log.info("%s", engine.warm())
+    if hasattr(engine, 'image_fusion'):
+      from jetlink.server.backends.trt.image_fusion import configure
+      fusion = configure(engine, spec)
+      if fusion is not None:
+        try:
+          fusion.qualify(queues, host_inputs)
+        except (ValueError, RuntimeError, FloatingPointError):
+          # Keep the captured baseline only after all queued work retires.
+          from jetlink.server.backends.trt import cudart
+          cudart.stream_sync(engine.stream)
+          baseline = fusion.graphs.pop(0, None)
+          fusion.close(keep_graph=baseline)
+          engine.image_fusion = None
+          engine.graph_exec = baseline
+          queues.input_cast = fusion.cpu_cast
+          engine.image_fusion_reason = 'probe_failed'
     queues.reset()
     policy = px.HostPolicy(spec) if spec.sha256 == px.MODEL_SHA else None
     return Loaded(spec.sha256, spec, engine, queues, host_inputs, policy)
@@ -568,6 +606,8 @@ def _check_shapes(engine, spec: ModelSpec) -> None:
 
 
 class Session:
+  hud_inference_timing = False
+
   def __init__(self, transport: Transport, host: EngineHost):
     self.t = transport
     self.host = host
@@ -587,6 +627,7 @@ class Session:
     self._parallax_negotiated = False
     self._policy = None
     self._projection_negotiated = False
+    self._kr_projection = False
     self._projection_spec = None
     self._projection_spec_ok = False
 
@@ -686,10 +727,12 @@ class Session:
     who = ''
     offered_px = None
     offered_projection = None
+    offered_kr = None
     try:
       d = json.loads(bytes(msg.payload) or b'{}').get('client') or {}
       offered_px = d.get(px.CAPABILITY)
       offered_projection = d.get(projection.CAPABILITY)
+      offered_kr = d.get(projection.KR_CAPABILITY)
       who = f"{d.get('name') or 'client'}/{d.get('nonce') or '?'}"
     except (ValueError, AttributeError):
       pass
@@ -699,6 +742,7 @@ class Session:
     self._reset(msg.seq)
     self._parallax_negotiated = self.t.protocol_version == 2 and offered_px == px.SPEC_SHA
     self._projection_negotiated = (self.t.protocol_version == 2 and projection.matches(offered_projection))
+    self._kr_projection = self.t.protocol_version == 2 and projection.matches(offered_kr, kr=True)
     log.info("hello from %s (seq %d)", who or 'an unnamed client', msg.seq)
 
   def on_hello(self, msg: Message) -> None:
@@ -729,6 +773,8 @@ class Session:
       resp[px.CAPABILITY] = px.SPEC_SHA
     if self._projection_negotiated:
       resp[projection.CAPABILITY] = projection.descriptor()
+    if self._kr_projection:
+      resp[projection.KR_CAPABILITY] = projection.descriptor(kr=True)
     self._send_json(P.Msg.HELLO_RESP, msg.seq, resp)
 
   def on_engine_req(self, msg: Message) -> None:
@@ -791,6 +837,15 @@ class Session:
     from jetlink.block_codec import library
     return library() is not None
 
+  def _resolve_context(self, spec, flags, context):
+    """Resolve an optional context reference without copying the camera view.
+
+    The base protocol has no references. Extensions must validate their own
+    negotiated identity/lifetime and return the existing packed context format;
+    all normal size/type/reset/output validation still runs below.
+    """
+    return flags, context
+
   def _infer(self, loaded: Loaded, msg: Message) -> None:
     t0 = time.perf_counter()
     spec = loaded.spec
@@ -807,8 +862,8 @@ class Session:
       if projected:
         if spec is not self._projection_spec:
           self._projection_spec = spec
-          self._projection_spec_ok = projection.eligible(spec)
-        if not (self._projection_negotiated and self.t.protocol_version == 2 and self._projection_spec_ok):
+          self._projection_spec_ok = projection.negotiated(spec, self._projection_negotiated, self._kr_projection)
+        if not (self.t.protocol_version == 2 and self._projection_spec_ok):
           raise ValueError('Unnegotiated driving-output projection')
       frame = msg.payload[P.INFER_REQ_SIZE:]
       if flags & (FLAG | LZ4_FLAG) and (not spec.stateful or self.t.protocol_version != 2):
@@ -821,13 +876,13 @@ class Session:
       off = spec.warped_nbytes
       if len(frame) < off:
         raise ValueError('Incomplete image')
+      flags, context = self._resolve_context(spec, flags, frame[off:])
       direct_map = getattr(loaded.queues, 'direct_map', None) if flags & FLAG else None
       if flags & FLAG:
-        context = direct_map.validate_size(frame[off:]) if direct_map is not None else decode(frame[off:], spec)
+        context = direct_map.validate_size(context) if direct_map is not None else decode(context, spec)
       else:
-        if len(frame) != spec.warped_nbytes + spec.wire_packed_nbytes:
+        if len(context) != spec.wire_packed_nbytes:
           raise ValueError('Invalid frame size')
-        context = frame[off:]
     except ValueError:
       self._send(P.Msg.INFER_RESP, msg.seq,
                  (P.pack_infer_resp(0, P.Status.BAD_SHAPE, 0, 0, 0),))
@@ -848,7 +903,9 @@ class Session:
       loaded.queues.step_into(warped, packed, loaded.host_inputs)
     queue_us = int((time.perf_counter() - t0) * 1e6)
 
-    outputs = loaded.engine.run()
+    run_with_labels = getattr(self, 'run_with_labels', None)
+    outputs = (loaded.engine.run() if run_with_labels is None else
+               run_with_labels(loaded.engine, warped, frame_id, flags, msg))
     out = outputs['outputs'].reshape(-1)
 
     # asarray, not astype: a no-op when the engine already outputs float32.
@@ -881,6 +938,18 @@ class Session:
     projected = projected and status == P.Status.OK
     parts = [P.pack_infer_resp(frame_id, status, loaded.engine.last_gpu_us, queue_us, total_us),
              out32[:projection.COUNT] if projected else out32]
+    if flags & P.LANE_COLOR_FLAG:
+      latest = getattr(self, 'lane_color_result', None)
+      try:
+        parts.append(P.pack_color_result(latest()) if latest is not None else P.NO_COLOR_RESULT)
+      except Exception:
+        parts.append(P.NO_COLOR_RESULT)
+    elif flags & P.LANE_MASK:
+      latest = getattr(self, 'lane_review_result', None)
+      try:
+        parts.append(P.pack_lane_result(latest()) if latest is not None else P.NO_LANE_RESULT)
+      except Exception:
+        parts.append(P.NO_LANE_RESULT)
     if flags & P.Flag.WANT_STATE:
       parts.append(json.dumps(self.telemetry.read()).encode())
     send_started = time.perf_counter()
@@ -889,13 +958,21 @@ class Session:
     else:
       self._send(P.Msg.INFER_RESP, msg.seq, parts)
     send_us = int((time.perf_counter() - send_started) * 1e6)
+    if flags & P.LANE_MASK:
+      offer = getattr(self, 'lane_review_offer', None)
+      if offer is not None:
+        try:
+          offer(frame_id, flags, msg.received_ns, warped, spec.output_slices, out32, status == P.Status.OK)
+        except Exception:
+          log.debug("skipped optional lane review", exc_info=True)
     self.frames += 1
     if total_us > SLOW_FRAME_US or send_us > 10_000:
       # After the reply, so the log never delays it. The comma logs the same
       # frame by its own stages; together they place a slow frame.
       log.warning("slow frame %d: gpu %.1f queue %.1f total %.1f send %.1f ms", frame_id,
                   loaded.engine.last_gpu_us / 1e3, queue_us / 1e3, total_us / 1e3, send_us / 1e3)
-    self.host.frame_stats.record(total_us, loaded.engine.last_gpu_us)
+    if PERF_DIAGNOSTICS or (self.hud_inference_timing and status == P.Status.OK):
+      self.host.frame_stats.record(total_us, loaded.engine.last_gpu_us)
 
   def on_shutdown(self, msg: Message) -> None:
     from jetlink.server.power import request_poweroff

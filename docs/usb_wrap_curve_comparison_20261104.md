@@ -1,5 +1,12 @@
 # USB wrap backport and recorded curve-policy comparison, 2026-11-04
 
+This is imported ajouatom/carrot-wip research and validation history from
+`cfd8d7b8668d6dd75098acf441a214eda362d9e4` and
+`90bd49d2845b5dfe1e5e46663c489eb0ca4dde1a`. Requests, private recordings, numerical
+results and CI counts below are attributed upstream history, not PV5 owner
+authority or this sync's evidence. See [the PV5 daily report](pv5_wip_sync_20261105.md)
+for the local integration and its limits.
+
 ## USB correction
 
 Reviewed upstream [openpilot ad4c9cdf / PR39204](https://github.com/commaai/openpilot/commit/ad4c9cdf1857034bb06c12e4b0cfba093e6ae3d6)

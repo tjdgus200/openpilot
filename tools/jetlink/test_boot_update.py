@@ -172,6 +172,46 @@ def test_device_badge_describes_update_and_expires(tmp_path, monkeypatch):
   assert '인터넷' not in status.badge()[0]
 
 
+@pytest.mark.parametrize('phase,label', [('checking_files', '파일 검사'), ('downloading', '다운로드'),
+                                        ('connecting_download', '서버 응답 대기')])
+def test_blocking_asset_preparation_has_bounded_status_grace(tmp_path, monkeypatch, phase, label):
+  from openpilot.common import jetlink_status as status
+  path = tmp_path / 'link'
+  monkeypatch.setattr(status, 'LINK_STATUS', path)
+  monkeypatch.setattr(status, 'MODEL_STATUS', tmp_path / 'absent')
+  path.write_text(json.dumps({'updated': 10., 'state': 'updating', 'peer': {'carrot_host': 'jetson'},
+                             'host_update': {'state': phase, 'fraction': .074}}))
+  for now in (14., 44.9):
+    monkeypatch.setattr(status.time, 'monotonic', lambda current=now: current)
+    assert label in status.badge()[0]
+    assert status.diagnostics()['active'] is False
+    assert status.diagnostics()['severity'] == 'warning'
+  monkeypatch.setattr(status.time, 'monotonic', lambda: 45.)
+  assert status.badge()[1] == 'error'  # A stopped preparer cannot remain alive indefinitely.
+
+
+@pytest.mark.parametrize('state,phase', [('ready', 'downloading'), ('updating', 'transferring'),
+                                        ('updating', 'waiting_park')])
+def test_preparation_grace_does_not_hide_stale_runtime_or_transfer(tmp_path, monkeypatch, state, phase):
+  from openpilot.common import jetlink_status as status
+  path = tmp_path / 'link'
+  monkeypatch.setattr(status, 'LINK_STATUS', path)
+  monkeypatch.setattr(status, 'MODEL_STATUS', tmp_path / 'absent')
+  monkeypatch.setattr(status.time, 'monotonic', lambda: 14.)
+  path.write_text(json.dumps({'updated': 10., 'state': state, 'peer': {'carrot_host': 'jetson'},
+                             'host_update': {'state': phase}}))
+  assert status.badge()[1] == 'error'
+
+
+def test_download_badge_distinguishes_waiting_and_subpercent_bytes():
+  from openpilot.common.jetlink_status import update_badge
+  assert '서버 응답 대기' in update_badge({'state': 'connecting_download', 'fraction': 0.})[0]
+  assert '재시도 대기' in update_badge({'state': 'retrying_download'})[0]
+  assert '0.1% 미만' in update_badge({'state': 'downloading', 'fraction': .0001})[0]
+  assert '0.5%' in update_badge({'state': 'downloading', 'fraction': .005})[0]
+  assert '99.9%' in update_badge({'state': 'downloading', 'fraction': .9999})[0]
+
+
 def test_bootstrap_migration_never_writes_immutable_os_and_defers_current_boot(tmp_path, monkeypatch):
   import install_updates
   source = Path(__file__).parent
@@ -211,3 +251,22 @@ def test_vehicle_reconnects_if_gate_hands_usb_to_runtime_before_ready(monkeypatc
                                 lambda: True, lambda *a, **k: pytest.fail('not an update response'),
                                 sleep=lambda _: pytest.fail('must reconnect immediately'))
   assert len(sent) == 1
+
+
+def test_vehicle_keeps_reported_installation_failure_when_usb_disconnects(monkeypatch):
+  from openpilot.selfdrive.modeld.jetlink import startup
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **k: manifest())
+  replies = iter([{'state': 'verifying'}, {'state': 'failed', 'failure_stage': 'installing'}])
+  def state():
+    try:
+      return {'carrot_update': next(replies)}
+    except StopIteration:
+      raise ConnectionError('USB disconnected') from None
+  client = NS(t=NS(send_json=lambda *a: None), _next_seq=lambda: 1, state=state)
+  reports = []
+  with pytest.raises(ConnectionError, match='USB disconnected'):
+    startup.wait_for_boot_update(client, {'carrot_host': 'jetson', startup.CAPABILITY: True}, None,
+                                 lambda: True, lambda *a, **kw: reports.append(kw['host_update']),
+                                 sleep=lambda _: None)
+  assert reports == [{'state': 'verifying'},
+                     {'state': 'failed', 'failure_stage': 'installing', 'failure_reason': 'host_install'}]

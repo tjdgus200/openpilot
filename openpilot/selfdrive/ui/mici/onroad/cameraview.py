@@ -8,9 +8,9 @@ from openpilot.system.hardware import TICI
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.egl import init_egl, create_egl_image, destroy_egl_image, bind_egl_image_to_texture, EGLImage
 from openpilot.system.ui.widgets import Widget
+from openpilot.selfdrive.ui.onroad.camera_client_pool import CameraClientPool
+from openpilot.selfdrive.ui.onroad.camera_daylight import DAYLIGHT75_SHADER, DAYLIGHT75_EGL_SHADER, DAYLIGHT75_Y_SHADER, Daylight75Shader
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-
-CONNECTION_RETRY_INTERVAL = 0.2  # seconds between connection attempts
 
 VERSION = """
 #version 300 es
@@ -49,8 +49,12 @@ if TICI:
     uniform int engaged;
     uniform int enhance_driver;
 
+    """ + DAYLIGHT75_SHADER + DAYLIGHT75_EGL_SHADER + """
     void main() {
       vec4 color = texture(texture0, fragTexCoord);
+#ifdef DAYLIGHT75_ENABLED
+      color.rgb = daylight75RGB(color.rgb);
+#endif
       if (engaged == 1) {
         float gray = dot(color.rgb, vec3(0.299, 0.587, 0.114));  // Luma
         color.rgb = mix(vec3(gray), color.rgb, 0.2);  // 20% saturation
@@ -79,8 +83,12 @@ else:
     uniform int engaged;
     uniform int enhance_driver;
 
+    """ + DAYLIGHT75_SHADER + DAYLIGHT75_Y_SHADER + """
     void main() {
       float y = texture(texture0, fragTexCoord).r;
+#ifdef DAYLIGHT75_ENABLED
+      y = daylight75Y(y);
+#endif
       vec2 uv = texture(texture1, fragTexCoord).ra - 0.5;
       vec3 rgb = vec3(y + 1.402*uv.y, y - 0.344*uv.x - 0.714*uv.y, y + 1.772*uv.x);
       if (engaged == 1) {
@@ -105,11 +113,12 @@ else:
 
 
 class CameraView(Widget):
-  def __init__(self, name: str, stream_type: VisionStreamType):
+  def __init__(self, name: str, stream_type: VisionStreamType, *, model_daylight: bool = False):
     super().__init__()
     self._name = name
     # Primary stream
-    self.client = VisionIpcClient(name, stream_type, conflate=True)
+    self._clients = CameraClientPool(name)
+    self.client = self._clients.select(stream_type)
     self._stream_type = stream_type
     self.available_streams: list[VisionStreamType] = []
 
@@ -119,12 +128,11 @@ class CameraView(Widget):
     self._switching: bool = False
 
     self._texture_needs_update = True
-    self.last_connection_attempt: float = 0.0
     self.shader = rl.load_shader_from_memory(VERTEX_SHADER, FRAME_FRAGMENT_SHADER)
-    self._texture1_loc: int = rl.get_shader_location(self.shader, "texture1") if not TICI else -1
-    self._engaged_loc = rl.get_shader_location(self.shader, "engaged")
+    self._daylight75 = Daylight75Shader(VERTEX_SHADER, FRAME_FRAGMENT_SHADER) if model_daylight else None
+    self._camera_bindings = self._shader_bindings(self.shader)
+    self._daylight_bindings = self._shader_bindings(self._daylight75.shader) if self._daylight75 is not None else None
     self._engaged_val = rl.ffi.new("int[1]", [1])
-    self._enhance_driver_loc = rl.get_shader_location(self.shader, "enhance_driver")
     self._enhance_driver_val = rl.ffi.new("int[1]", [1 if stream_type == VisionStreamType.VISION_STREAM_DRIVER else 0])
 
     self.frame: VisionBuf | None = None
@@ -150,16 +158,15 @@ class CameraView(Widget):
     ui_state.add_offroad_transition_callback(self._offroad_transition)
 
   def _offroad_transition(self):
-    # Reconnect if not first time going onroad
-    if ui_state.is_onroad() and self.frame is not None:
-      # Prevent old frames from showing when going onroad. Qt has a separate thread
-      # which drains the VisionIpcClient SubSocket for us. Re-connecting is not enough
-      # and only clears internal buffers, not the message queue.
-      self.available_streams.clear()
-      if self.client:
-        del self.client
-      self.client = VisionIpcClient(self._name, self._stream_type, conflate=True)
+    # Drop displayed references before any cached client re-imports its buffers.
     self.frame = None
+    self._clear_textures()
+    self._target_client = None
+    self._target_stream_type = None
+    self._switching = False
+    if ui_state.is_onroad():
+      self.available_streams.clear()
+      self._clients.reset()
 
   def _set_placeholder_color(self, color: rl.Color):
     """Set a placeholder color to be drawn when no frame is available."""
@@ -167,6 +174,10 @@ class CameraView(Widget):
 
   def switch_stream(self, stream_type: VisionStreamType) -> None:
     if self._stream_type == stream_type:
+      if self._switching:
+        self._target_client = None
+        self._target_stream_type = None
+        self._switching = False
       return
 
     if self._switching and self._target_stream_type == stream_type:
@@ -174,11 +185,8 @@ class CameraView(Widget):
 
     cloudlog.debug(f'Preparing switch from {self._stream_type} to {stream_type}')
 
-    if self._target_client:
-      del self._target_client
-
     self._target_stream_type = stream_type
-    self._target_client = VisionIpcClient(self._name, stream_type, conflate=True)
+    self._target_client = self._clients.select(stream_type)
     self._switching = True
 
   @property
@@ -197,10 +205,17 @@ class CameraView(Widget):
     if self.shader and self.shader.id:
       rl.unload_shader(self.shader)
       self.shader.id = 0
+    if self._daylight75 is not None:
+      self._daylight75.close()
+      self._daylight75 = None
 
     self.frame = None
     self.available_streams.clear()
     self.client = None
+    self._target_client = None
+    self._target_stream_type = None
+    self._switching = False
+    self._clients.close()
 
   def __del__(self):
     self.close()
@@ -232,7 +247,7 @@ class CameraView(Widget):
       return
 
     # Try to get a new buffer without blocking
-    buffer = self.client.recv(timeout_ms=0)
+    buffer = self._clients.recv(self._stream_type)
     if buffer:
       self._texture_needs_update = True
       self.frame = buffer
@@ -268,10 +283,25 @@ class CameraView(Widget):
       self._render_egl(src_rect, dst_rect)
     else:
       self._render_textures(src_rect, dst_rect)
+    self._draw_frame_overlay(dst_rect)
+
+  def _draw_frame_overlay(self, dst_rect: rl.Rectangle) -> None:
+    pass
 
   def _draw_placeholder(self, rect: rl.Rectangle):
     if self._placeholder_color:
       rl.draw_rectangle_rec(rect, self._placeholder_color)
+
+  @staticmethod
+  def _shader_bindings(shader):
+    return (shader, rl.get_shader_location(shader, "texture1") if not TICI else -1,
+            rl.get_shader_location(shader, "engaged"), rl.get_shader_location(shader, "enhance_driver"))
+
+  def _begin_camera_shader(self):
+    if self._daylight75 is not None and self._daylight75.begin(ui_state, self._stream_type, self.client.timestamp_eof):
+      return self._daylight_bindings
+    rl.begin_shader_mode(self.shader)
+    return self._camera_bindings
 
   def _render_egl(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> None:
     """Render using EGL for direct buffer access"""
@@ -297,8 +327,8 @@ class CameraView(Widget):
     bind_egl_image_to_texture(self.egl_texture.id, egl_image)
 
     # Render with shader
-    rl.begin_shader_mode(self.shader)
-    self._update_texture_color_filtering()
+    shader, _, engaged_loc, enhance_driver_loc = self._begin_camera_shader()
+    self._update_texture_color_filtering(shader, engaged_loc, enhance_driver_loc)
     rl.draw_texture_pro(self.egl_texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
     rl.end_shader_mode()
 
@@ -317,29 +347,24 @@ class CameraView(Widget):
       self._texture_needs_update = False
 
     # Render with shader
-    rl.begin_shader_mode(self.shader)
-    self._update_texture_color_filtering()
-    rl.set_shader_value_texture(self.shader, self._texture1_loc, self.texture_uv)
+    shader, texture1_loc, engaged_loc, enhance_driver_loc = self._begin_camera_shader()
+    self._update_texture_color_filtering(shader, engaged_loc, enhance_driver_loc)
+    rl.set_shader_value_texture(shader, texture1_loc, self.texture_uv)
     rl.draw_texture_pro(self.texture_y, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
     rl.end_shader_mode()
 
-  def _update_texture_color_filtering(self):
+  def _update_texture_color_filtering(self, shader, engaged_loc: int, enhance_driver_loc: int):
     self._engaged_val[0] = 1 if ui_state.status != UIStatus.DISENGAGED else 0
-    rl.set_shader_value(self.shader, self._engaged_loc, self._engaged_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
-    rl.set_shader_value(self.shader, self._enhance_driver_loc, self._enhance_driver_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
+    rl.set_shader_value(shader, engaged_loc, self._engaged_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
+    rl.set_shader_value(shader, enhance_driver_loc, self._enhance_driver_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
 
   def _ensure_connection(self) -> bool:
-    if not self.client.is_connected():
+    if not self._clients.connected(self._stream_type):
       self.frame = None
       self.available_streams.clear()
-
-      # Throttle connection attempts
-      current_time = rl.get_time()
-      if current_time - self.last_connection_attempt < CONNECTION_RETRY_INTERVAL:
-        return False
-      self.last_connection_attempt = current_time
-
-      if not self.client.connect(False) or not self.client.num_buffers:
+      # EGL imports must be released before connect() frees/replaces VIPC buffers.
+      self._clear_textures()
+      if not self._clients.connect(self._stream_type):
         return False
 
       cloudlog.debug(f"Connected to {self._name} stream: {self._stream_type}, buffers: {self.client.num_buffers}")
@@ -354,14 +379,14 @@ class CameraView(Widget):
       return
 
     # Try to connect target if needed
-    if not self._target_client.is_connected():
-      if not self._target_client.connect(False) or not self._target_client.num_buffers:
+    if not self._clients.connected(self._target_stream_type):
+      if not self._clients.connect(self._target_stream_type):
         return
 
       cloudlog.debug(f"Target stream connected: {self._target_stream_type}")
 
     # Check if target has frames ready
-    target_frame = self._target_client.recv(timeout_ms=0)
+    target_frame = self._clients.recv(self._target_stream_type)
     if target_frame:
       self.frame = target_frame  # Update current frame to target frame
       self._complete_switch()
@@ -369,10 +394,7 @@ class CameraView(Widget):
   def _complete_switch(self) -> None:
     """Instantly switch to target stream."""
     cloudlog.debug(f"Switching to {self._target_stream_type}")
-    # Clean up current resources
-    if self.client:
-      del self.client
-
+    # Retain the previous stream subscription for the next display switch.
     # Switch to target
     self.client = self._target_client
     self._stream_type = self._target_stream_type

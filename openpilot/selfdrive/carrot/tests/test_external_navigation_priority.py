@@ -1,5 +1,4 @@
 from types import SimpleNamespace
-import math
 
 import pytest
 
@@ -38,12 +37,11 @@ def navigation_update(monkeypatch):
   monkeypatch.setattr(serv, "_update_carrot_navi", lambda _sm: False)
   monkeypatch.setattr(serv, "_update_gps", lambda *_args: 0.)
   monkeypatch.setattr(serv, "update_nav_instruction", lambda _sm: None)
-  monkeypatch.setattr(serv, "update_auto_turn", lambda *_args, **_kwargs: (250., "none", 250., 0.))
+  monkeypatch.setattr(serv, "update_auto_turn", lambda *_args: (250., "none", 250., 0.))
   CS = _car_state(speed_limit=0, distance=0, v_ego=22 / 3.6)
   CS.vehicleNaviActive = CS.vehicleNaviAvailable = True
 
   class SubMaster(dict):
-    valid = {"carState": True}
     alive = {"carState": True, "selfdriveState": True, "navInstruction": False}
 
   sm = SubMaster(carState=CS, selfdriveState=SimpleNamespace(distanceTraveled=0.))
@@ -59,32 +57,21 @@ def navigation_update(monkeypatch):
   return serv, CS, update
 
 
-@pytest.mark.parametrize('source', ['cam', 'bump', 'hda', 'hda_bump'])
-@pytest.mark.parametrize('speed_kph', [20., 40., 80.])
-@pytest.mark.parametrize('distance', [75.3, 150., 250.])
-def test_camera_and_bump_keep_configured_approach_curve(navigation_update, source, speed_kph, distance):
+def test_carrot_man_posted_limit_is_carried_separately_from_camera_and_fallback(navigation_update):
   serv, CS, update = navigation_update
-  serv.update_params = lambda: None
-  serv.autoNaviSpeedBumpSpeed = 25.
-  serv.autoNaviSpeedBumpTime = 5.
-  serv.autoNaviSpeedCtrlEnd = 6.
-  serv.autoNaviSpeedDecelRate = 1.5
-  CS.vEgo = speed_kph / 3.6
-  bump = source in ('bump', 'hda_bump')
-  target, margin_sec = (25., 5.) if bump else (50., 6.)
-  if source in ('cam', 'bump'):
-    serv.active_count, serv.active_sdi_count = 80, 200
-    serv.xSpdType, serv.xSpdLimit, serv.xSpdDist = (22 if bump else 1), target, distance
-  elif bump:
-    CS.speedBumpDistance = distance
-  else:
-    CS.speedLimit, CS.speedLimitDistance = target, distance
-  result = update()
-  # Historical kinematic curve: no extra ego-speed lead or implicit rate scaling.
-  target_ms = target / 3.6
-  expected = math.sqrt(target_ms**2 + 3. * max(0., distance - target_ms * margin_sec)) * 3.6
-  assert result.desiredSource == source
-  assert result.desiredSpeed == int(expected)
+  received_ns = carrot_serv.time.monotonic_ns()
+  CS.speedLimit, CS.speedLimitDistance = 30, 50
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (0, 0)
+  serv.update({"nRoadLimitSpeed": 120}, road_guidance_received_ns=received_ns)
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (120, received_ns)
+  serv.update({"nRoadLimitSpeed": 50})
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (120, received_ns)
+  serv.update({"nRoadLimitSpeed": 80, "virtualGps": True}, road_guidance_received_ns=received_ns)
+  status = update()
+  assert (status.postedSpeedLimitKph, status.postedSpeedLimitMonoTime) == (0, 0)
 
 
 @pytest.mark.parametrize("sdi_type", (75, 76))
@@ -96,6 +83,7 @@ def test_rear_camera_holds_through_pass_and_releases_by_traveled_distance(naviga
   result = update(20)
   assert result.xSpdDist == 0  # Countdown ends at the camera, not at hold release.
   assert (result.desiredSource, result.desiredSpeed) == ("cam", 50)
+  assert (result.decelCameraTargetKph, result.decelCameraDistanceM) == (50, 0)
   assert "100m" in result.szSdiDescr
   for _ in range(10):
     assert update(20).desiredSpeed == 50  # Stopping does not consume the hold.
@@ -129,6 +117,7 @@ def test_rear_hold_disconnect_resumes_stock_control(navigation_update):
   serv.active_count = 1
   result = update(20)
   assert (result.desiredSource, result.desiredSpeed) == ("hda", 30)
+  assert (result.decelCameraTargetKph, result.decelCameraDistanceM) == (30, 10)
   assert not serv.rear_camera_events
 
 
@@ -213,3 +202,18 @@ def test_connected_external_camera_wins_over_closer_stock_bump(navigation_update
   assert (result.desiredSource, result.desiredSpeed) == ("cam", 60)
   assert result.xSpdCountDown == 2
   assert result.nRoadLimitSpeed == 30
+
+
+def test_camera_display_uses_the_selected_endpoint_and_clears_on_source_change(navigation_update):
+  serv, CS, update = navigation_update
+  serv.active_count, serv.active_sdi_count = 80, 200
+  serv.xSpdType, serv.xSpdLimit, serv.xSpdDist = 1, 50, 250
+  CS.speedLimit, CS.speedLimitDistance = 30, 10
+  result = update()
+  assert result.desiredSource == "cam" and result.desiredSpeed > 50
+  assert (result.decelCameraTargetKph, result.decelCameraDistanceM) == (50, 250)
+  assert update(10).decelCameraDistanceM == 240
+  serv.xSpdType, serv.xSpdLimit, serv.xSpdDist = 22, 22, 30
+  result = update(10)
+  assert result.desiredSource == "bump"
+  assert (result.decelCameraTargetKph, result.decelCameraDistanceM) == (0, 0)

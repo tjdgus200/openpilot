@@ -3,7 +3,6 @@ import fcntl
 import os
 import queue
 import struct
-import subprocess
 import threading
 import time
 from collections import OrderedDict, namedtuple
@@ -23,7 +22,11 @@ from openpilot.system.hardware import HARDWARE, TICI, AGNOS, PC
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.system.statsd import statlog
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.memory_trace import FullGCTrace
+from openpilot.system.hardware.pv5_park_offroad import ParkOffroad
+from openpilot.system.hardware.pv5_park_cpu import (driver_view_active, is_pv5_carparams,
+                                                    park_cpu_hardware_supported, park_cpu_mode_request,
+                                                    park_idle_cpu_candidate, park_idle_cpu_ready,
+                                                    park_view_cpu_eligible)
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.tici.pins import GPIO
@@ -106,7 +109,7 @@ def hw_state_thread(end_event, hw_queue):
   prev_hw_state = None
 
   modem_version = None
-  modem_missing_count = 0
+  params = None
 
   while not end_event.is_set():
     # these are expensive calls. update every 10s
@@ -123,11 +126,6 @@ def hw_state_thread(end_event, hw_queue):
 
           if modem_version is not None:
             cloudlog.event("modem version", version=modem_version)
-          elif TICI and HARDWARE.get_device_type() == "tici":
-            modem_missing_count += 1
-            if modem_missing_count == 4:
-              cloudlog.event("restarting ModemManager")
-              subprocess.run(["sudo", "-n", "systemctl", "restart", "--no-block", "ModemManager"], timeout=5, check=True)
 
         tx, rx = HARDWARE.get_modem_data_usage()
 
@@ -146,6 +144,16 @@ def hw_state_thread(end_event, hw_queue):
           pass
 
         prev_hw_state = hw_state
+
+        # Check storage at the existing hardware poll cadence. A slow Params
+        # write must not stall deviceState publication or Park CPU decisions.
+        try:
+          if params is None:
+            params = Params()
+          if params.get("NetworkMetered") != hw_state.network_metered:
+            params.put_bool("NetworkMetered", hw_state.network_metered)
+        except Exception:
+          cloudlog.exception("Error saving NetworkMetered")
       except Exception:
         cloudlog.exception("Error getting hardware state")
 
@@ -159,6 +167,7 @@ class _CarParamsCache:
     self._last_check = 0.0
     self._last_bytes: bytes | None = None
     self.is_tesla = False
+    self.is_pv5 = False
 
   def update(self, params: Params) -> None:
     now = time.monotonic()
@@ -167,20 +176,27 @@ class _CarParamsCache:
     self._last_check = now
 
     cp_bytes = params.get("CarParams")
-    if not cp_bytes or cp_bytes == self._last_bytes:
+    if not cp_bytes:
+      self._last_bytes = None
+      self.is_tesla = False
+      self.is_pv5 = False
+      return
+    if cp_bytes == self._last_bytes:
       return
     self._last_bytes = cp_bytes
 
     try:
       CP = messaging.log_from_bytes(cp_bytes, car.CarParams)
       self.is_tesla = CP.brand == "tesla"
+      self.is_pv5 = is_pv5_carparams(CP)
     except Exception:
       self.is_tesla = False
+      self.is_pv5 = False
 
 
 def hardware_thread(end_event, hw_queue) -> None:
   pm = messaging.PubMaster(['deviceState'])
-  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates"], poll="pandaStates")
+  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "managerState"], poll="pandaStates")
 
   count = 0
 
@@ -213,11 +229,12 @@ def hardware_thread(end_event, hw_queue) -> None:
   in_car = False
   engaged_prev = False
   pwrsave = False
-  check_metered = True
+  cpu_mode = "normal"
   offroad_cycle_count = 0
 
   params = Params()
   cp_cache = _CarParamsCache()
+  park_offroad = ParkOffroad()
   power_monitor = PowerMonitoring()
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
@@ -255,9 +272,17 @@ def hardware_thread(end_event, hw_queue) -> None:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 
-    # Run at 2Hz, plus either edge of ignition
-    ign_edge = (started_ts is not None) != all(onroad_conditions.values())
-    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge:
+    was_parked_offroad = park_offroad.active
+    now_ns = time.monotonic_ns()
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+    parked_offroad = park_offroad.update(sm, params, started_ts, all(onroad_conditions.values()), now_ns, boot_ns)
+
+    wake_pending = park_offroad.wake_pending(sm, params, onroad_conditions["ignition"], now_ns, boot_ns)
+    park_blocks_start = parked_offroad or wake_pending
+
+    # Run at 2Hz, plus either edge of ignition or the parked-offroad lease
+    ign_edge = (started_ts is not None) != (all(onroad_conditions.values()) and not park_blocks_start)
+    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge and was_parked_offroad == parked_offroad:
       continue
 
     msg = messaging.new_message('deviceState', valid=True)
@@ -266,7 +291,6 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     try:
       last_hw_state = hw_queue.get_nowait()
-      check_metered = True
     except queue.Empty:
       pass
 
@@ -352,7 +376,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       startup_conditions["registered_device"] = True #PC or (params.get("DongleId") != UNREGISTERED_DONGLE_ID)
 
     # Handle offroad/onroad transition
-    should_start = all(onroad_conditions.values())
+    should_start = all(onroad_conditions.values()) and not park_blocks_start
     if started_ts is None:
       should_start = should_start and all(startup_conditions.values())
 
@@ -376,11 +400,71 @@ def hardware_thread(end_event, hw_queue) -> None:
     # without keeping onroad-only processes running after ignition drops.
     cp_cache.update(params)
     tesla_no_sleep = cp_cache.is_tesla
+    pv5_cpu_supported = park_cpu_hardware_supported(TICI, msg.deviceState.deviceType)
 
     should_pwrsave = (not tesla_no_sleep) and not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
+    park_view_eligible = park_view_cpu_eligible(
+      tici=pv5_cpu_supported, pv5=cp_cache.is_pv5, ignition=onroad_conditions["ignition"], started=started_ts is not None,
+      parked_offroad=parked_offroad, wake_pending=wake_pending, thermal_status=thermal_status,
+      red_status=ThermalStatus.red,
+    )
+    park_view_lens = None
+    if park_view_eligible:
+      # The authenticated Park View service renews this private lease. Read only
+      # at hardwared's existing 2 Hz state cadence, and use the lease's clock.
+      from openpilot.system.parkview.camera import camera_lease_lens
+      park_view_lens = camera_lease_lens(time.monotonic_ns())
+    screen_asleep = msg.deviceState.screenBrightnessPercent < 1e-3
+    park_idle_context = park_idle_cpu_candidate(
+      tici=pv5_cpu_supported, pv5=cp_cache.is_pv5, ignition=onroad_conditions["ignition"],
+      started=started_ts is not None, parked_offroad=parked_offroad, wake_pending=wake_pending,
+      thermal_status=thermal_status, red_status=ThermalStatus.red,
+      screen_asleep=screen_asleep, lease_lens=park_view_lens,
+    )
+    park_idle = False
+    if park_idle_context:
+      driver_view_enabled = params.get_bool("IsDriverViewEnabled")
+      taking_snapshot = params.get_bool("IsTakingSnapshot")
+      carrot_vision_active = params.get_bool("CarrotVisionActive")
+      if not (driver_view_enabled or taking_snapshot or carrot_vision_active):
+        manager_stamp = sm.logMonoTime['managerState']
+        manager_fresh = (sm.valid['managerState'] and 0 <= now_ns - manager_stamp < 1_500_000_000)
+        active_camera_or_model = any(
+          p.name in ('camerad', 'modeld', 'dmonitoringmodeld', 'webcamerad', 'encoderd', 'stream_encoderd')
+          and (p.running or p.shouldBeRunning)
+          for p in sm['managerState'].processes
+        ) if manager_fresh else True
+        park_idle = park_idle_cpu_ready(
+          candidate=park_idle_context,
+          driver_view_enabled=driver_view_enabled, taking_snapshot=taking_snapshot,
+          carrot_vision_active=carrot_vision_active, manager_fresh=manager_fresh,
+          active_camera_or_model=active_camera_or_model,
+        )
+
+    # If heat invalidates a live view lease while already idling in deep Park,
+    # remain at ondemand until a real Park exit/wake. This avoids a heat-triggered
+    # promotion to the normal governor; platform thermal controls remain active.
+    hot_deep_park_hold = (cpu_mode == "idle" and pv5_cpu_supported and cp_cache.is_pv5
+                          and onroad_conditions["ignition"] and parked_offroad and started_ts is None
+                          and not wake_pending and screen_asleep and thermal_status >= ThermalStatus.red)
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
-    pwrsave = should_pwrsave
+      pwrsave = should_pwrsave
+      cpu_mode = "save" if should_pwrsave else "normal"
+
+    # Park View uses the exact existing capped normal CPU policy. Deep-Park
+    # idle keeps camera core 6 and system IRQ targets online, using ondemand
+    # only after manager and stock-camera/display activity have gone quiet.
+    requested_cpu_mode = park_cpu_mode_request(
+      cpu_mode, view_active=park_view_lens is not None, idle_eligible=park_idle,
+      hot_deep_park_hold=hot_deep_park_hold, should_pwrsave=should_pwrsave,
+    )
+    if requested_cpu_mode == "idle":
+      if cpu_mode not in ("idle", "idle_fallback"):
+        cpu_mode = "idle" if HARDWARE.set_cpu_park_idle(True) else "idle_fallback"
+    elif requested_cpu_mode == "normal" and cpu_mode != "normal":
+      HARDWARE.set_cpu_power_save(False)
+      cpu_mode = "normal"
 
     if should_start:
       off_ts = None
@@ -420,6 +504,9 @@ def hardware_thread(end_event, hw_queue) -> None:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True)
 
+    msg.deviceState.pv5ParkWakePending = wake_pending
+    msg.deviceState.pv5ParkOffroad = parked_offroad
+    msg.deviceState.pv5ParkDriverView = driver_view_active(park_view_eligible, park_view_lens)
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))
 
@@ -469,11 +556,6 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # Recheck storage on each hardware poll so a failed write or a restored
     # parameter is repaired even if the network itself hasn't changed.
-    if check_metered:
-      if params.get("NetworkMetered") != msg.deviceState.networkMetered:
-        params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
-      check_metered = False
-
     now_ts = time.monotonic()
     if off_ts:
       uptime_offroad += now_ts - max(last_uptime_ts, off_ts)
@@ -490,11 +572,6 @@ def hardware_thread(end_event, hw_queue) -> None:
 
 
 def main():
-  with FullGCTrace('hardwared') as trace:
-    run_hardware(trace)
-
-
-def run_hardware(trace):
   hw_queue = queue.Queue(maxsize=1)
   end_event = threading.Event()
 
@@ -512,9 +589,6 @@ def run_hardware(trace):
   try:
     while True:
       time.sleep(1)
-      now = time.monotonic()
-      if trace.due(now):
-        trace.report(now, hw_queue=hw_queue.qsize())
       if not all(t.is_alive() for t in threads):
         break
   finally:

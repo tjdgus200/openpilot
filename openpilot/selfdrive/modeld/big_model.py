@@ -33,7 +33,7 @@ from openpilot.selfdrive.modeld.big_model_status import BigModelStatusReporter
 from openpilot.common import big_model_catalog
 
 
-DEFAULT_MANIFEST_URL = big_model_catalog.selected()['manifest_url']
+DEFAULT_MANIFEST_URL = big_model_catalog.selected().get('manifest_url', '')
 NAV_MODEL = {
   "model_id": "comma-nav-n16-afbf2e54-52205044",
   "filename": "big_driving_tinygrad.pkl",
@@ -150,8 +150,10 @@ def _write_state(active: BigModelManifest, previous: BigModelManifest | None, ca
 
 def fetch_manifest(manifest_url: str = DEFAULT_MANIFEST_URL, timeout: float = 15.0) -> BigModelManifest:
   # Reviewed catalog pins are resolved without network and stay fixed this boot.
+  if not manifest_url:
+    raise ValueError('Selected model has no eGPU artifact')
   for entry in big_model_catalog.catalog().values():
-    if manifest_url == entry['manifest_url']:
+    if manifest_url == entry.get('manifest_url'):
       return BigModelManifest.from_dict(entry['egpu'], manifest_url)
 
   req = Request(manifest_url, headers={"Accept": "application/json", "User-Agent": "carrot-modeld/1"})
@@ -309,7 +311,7 @@ def active_model_path(cache_dir: Path | None = None) -> Path | None:
 
 def selected_manifest(cache_dir: Path | None = None) -> BigModelManifest | None:
   """Only the current selection may execute; an old download is not a fallback."""
-  if os.getenv('CARROT_BIG_MODEL_STARTUP_FAILED') == '1':
+  if not DEFAULT_MANIFEST_URL or os.getenv('CARROT_BIG_MODEL_STARTUP_FAILED') == '1':
     return None
   active = active_manifest(cache_dir)
   if active is None:
@@ -449,6 +451,8 @@ def main() -> int:
   if args.network_wait_seconds < 0.0:
     parser.error("--network-wait-seconds must be non-negative")
 
+  if not DEFAULT_MANIFEST_URL and (args.prepare_for_startup or args.ensure_if_egpu):
+    return 0  # Jetson-only model. Do not download or activate a stale eGPU model.
   if args.prepare_for_startup:
     from openpilot.common.spinner import Spinner
     with Spinner() as spinner:

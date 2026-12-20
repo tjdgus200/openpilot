@@ -8,8 +8,22 @@ import time
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from boot_display import lines, render, panel_frame
+from boot_display import lines, render, panel_frame, resource_text
 import boot_status
+
+
+@pytest.mark.parametrize(('sha', 'label'), [
+  ('404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4', 'CTV3M'),
+  ('35976b11be3904eb78e32f7dc55a6abf8e9433ac5aa391a1998f1e9ce001b199', 'Flip Flop'),
+  ('01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a', 'N16 Nav'),
+  ('6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21', 'Light speed'),
+  ('909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8', 'Light speed v2'),
+  ('be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7', 'Fairy Tale v1.1'),
+  ('833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432', 'Springbok'),
+  ('404a18cf', '--'), (None, '--'), ({}, '--'),
+])
+def test_boot_model_names_require_exact_known_sha(sha, label):
+  assert boot_status.model_name(sha) == label
 
 
 def test_offline_diagnosis_without_comma_model_or_xorg(tmp_path):
@@ -28,7 +42,154 @@ def test_offline_diagnosis_without_comma_model_or_xorg(tmp_path):
 def test_active_service_does_not_claim_model_ready():
   title, rows, _, _ = lines({'units': {'carrot-jetlink': {'ActiveState': 'active'}}})
   assert 'WAITING' in title[1]
-  assert rows[-1] == ('콤마 USB 서비스', 'COMMA USB SERVICE', 'active')
+  assert rows[5] == ('콤마 USB 서비스', 'COMMA USB SERVICE', 'active')
+
+
+@pytest.mark.parametrize('value', [None, True, '12', float('nan'), float('inf'), -1000, 1001])
+def test_unavailable_or_invalid_resource_metrics_do_not_claim_zero_or_break_diagnosis(value):
+  status = dict.fromkeys(('temp_c', 'cpu_percent', 'memory_percent', 'power_w'), value)
+  assert resource_text(status) == '-- C | CPU --% | MEM --% | PWR -- W'
+  assert render(status).size == (1920, 462)
+
+
+def test_boot_resources_use_local_sampler_and_power_without_model_worker(monkeypatch):
+  from types import SimpleNamespace
+  monkeypatch.setattr(boot_status.subprocess, 'run', lambda *a, **k:
+                      subprocess.CompletedProcess(a, 0, stdout='[]', stderr=''))
+  monkeypatch.setattr(boot_status, 'module_power', lambda: 14.7)
+  status = boot_status.collect(SimpleNamespace(cpu_used_percent=12.3, memory_used_percent=28.4))
+  assert status['cpu_percent'] == 12.3 and status['memory_percent'] == 28.4 and status['power_w'] == 14.7
+  status['temp_c'] = 65.
+  assert resource_text(status) == '65.0 C | CPU 12.3% | MEM 28.4% | PWR 14.7 W'
+
+
+def test_black_detailed_screen_and_telemetry_panel_handoff(monkeypatch):
+  import hud
+  frame = render({'update': {'state': 'waiting_park'}, 'model': 'N16 Nav'})
+  assert frame.getpixel((1919, 461)) == (0, 0, 0)
+  assert 'P단' in lines({'update': {'state': 'waiting_park'}})[1][6][2]
+  for snapshot in (None, (1., {'params': {'IsOnroad': 'MQ=='}}),
+                   (1., {'alive': {'carState': True}, 'valid': {'carState': False}})):
+    monkeypatch.setattr(hud, 'read_snapshot', lambda snapshot=snapshot: snapshot)
+    assert not hud.dashboard_ready()
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: (1., {'alive': {'carState': True},
+      'valid': {'carState': True}, 'events': {'carState': 'a valid event'}}))
+  assert hud.dashboard_ready()
+
+
+def test_installed_update_waits_visibly_for_comma_reboot(monkeypatch):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {
+      'state': 'waiting_comma_reboot', 'updated': 100., 'error': '', 'fraction': None})
+  value = boot_status.update_status(100.1)
+  assert value['state'] == 'waiting_comma_reboot'
+  title, rows, detail, error = lines({'update': value})
+  assert rows[6][2] == '업데이트 완료 · 콤마 재부팅 대기' and not error
+  assert render({'update': value}).getpixel((1919, 461)) == (0, 0, 0)
+  assert not boot_status.update_status(110.)
+
+
+@pytest.mark.parametrize('state', ['checking', 'transferring', 'verifying', 'ready', 'failed'])
+def test_boot_update_phase_progress_and_previous_release_visible(state):
+  title, rows, detail, error = lines({'update': {'state': state, 'fraction': .5,
+      'reason': 'validation_failed' if state == 'failed' else ''}, 'model': 'Flip Flop',
+      'storage_free': '150 / 200 GiB'})
+  assert len(rows) == 9 and '50%' in rows[6][2]
+  assert rows[7][2] == 'Flip Flop' and rows[8][2] == '150 / 200 GiB'
+  assert error == (state == 'failed')
+  if state == 'failed':
+    assert '이전 버전 보존' in detail
+  if state == 'ready':
+    assert '모델 준비 대기' in rows[6][2]  # USB gate readiness is not inference readiness.
+  assert render({'update': {'state': state, 'fraction': .5}, 'model': 'Flip Flop'}).size == (1920, 462)
+
+
+@pytest.mark.parametrize('stamp,expected', [(99., True), (90., False), (101., False), ('now', False)])
+def test_boot_update_status_freshness_and_private_error_filter(monkeypatch, stamp, expected):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {'updated': stamp, 'state': 'failed',
+      'fraction': .4, 'error': 'Candidate validation failed; private-value-must-not-pass'})
+  value = boot_status.update_status(100.)
+  assert bool(value) == expected
+  if expected:
+    assert value == {'state': 'failed', 'fraction': .4, 'reason': 'validation_failed'}
+    assert 'private' not in json.dumps(value)
+
+
+def test_failed_update_details_are_allowlisted_and_displayed_without_raw_text(monkeypatch):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {
+      'updated': 100., 'state': 'failed', 'fraction': None,
+      'failure_stage': 'verifying', 'failure_reason': 'probe_timeout',
+      'probe_step': 'engine', 'probe_exit': -124,
+      'error': 'private path /token=secret'})
+  update = boot_status.update_status(100.1)
+  assert update == {'state': 'failed', 'fraction': None, 'reason': 'update_failed',
+                    'failure_stage': 'verifying', 'failure_reason': 'probe_timeout',
+                    'probe_step': 'engine', 'probe_exit': -124}
+  _, rows, detail, error = lines({'update': update})
+  assert error and rows[6][2] == '업데이트 실패 · 이전 버전 보존'
+  assert detail == '파일 검증 · 실행 검증 시간 초과 · 엔진 준비 · 종료 코드 -124'
+  assert 'secret' not in detail and 'private' not in detail
+
+
+@pytest.mark.parametrize(('state', 'expected'), [
+  ('verifying', '파일 무결성 검증 중'), ('installing', '설치 적용 중'),
+])
+def test_boot_update_verifying_and_installing_are_distinct(state, expected):
+  assert lines({'update': {'state': state}})[1][6][2] == expected
+
+
+def test_invalid_failure_fields_are_omitted_and_legacy_error_stays_sanitized(monkeypatch):
+  monkeypatch.setattr(boot_status, 'read_json', lambda _: {
+      'updated': 100., 'state': 'failed', 'failure_stage': 'raw-secret-stage',
+      'failure_reason': 'raw-secret-reason', 'probe_step': 'raw-secret-step',
+      'probe_exit': True, 'error': 'authentication failed for private-key'})
+  update = boot_status.update_status(100.1)
+  assert update == {'state': 'failed', 'fraction': None, 'reason': 'authentication'}
+  _, _, detail, error = lines({'update': update})
+  assert error and detail == '업데이트 인증 확인 실패'
+  assert 'private' not in detail and 'secret' not in repr(update)
+
+
+@pytest.mark.parametrize(('reason', 'expected'), [
+  ('services_busy', '관련 서비스가 사용 중'), ('probe_failed', '실행 검증 실패'),
+  ('probe_killed', '실행 검증이 종료됨'), ('storage', '저장 공간 또는 보호 상태 문제'),
+  ('authentication', '업데이트 인증 실패'), ('bundle', '업데이트 패키지 확인 실패'),
+  ('runtime', 'Jetson 런타임 호환성 실패'), ('interrupted', '업데이트가 중단됨'),
+  ('rollback', '새 버전 적용 실패, 이전 버전 복구'), ('activation', '새 버전 활성화 실패'),
+  ('unknown', '원인을 확인할 수 없음'),
+])
+def test_failure_reason_codes_have_safe_korean_details(reason, expected):
+  _, _, detail, error = lines({'update': {'state': 'failed', 'failure_reason': reason}})
+  assert error and expected in detail
+
+
+def test_runtime_diagnostic_refreshes_on_release_change_once(tmp_path, monkeypatch):
+  import install_updates as install
+  current = tmp_path / 'current'
+  current.mkdir()
+  (current / 'SOURCE_COMMIT').write_text('a' * 40)
+  target = tmp_path / 'run/runtime.conf'
+  monkeypatch.setattr(install, 'BOOT_DISPLAY_DROPIN', target)
+  calls = []
+  monkeypatch.setattr(install.subprocess, 'run', lambda args, **kw: calls.append(args))
+  install.configure_runtime_boot_display(tmp_path)
+  assert 'CARROT_BOOT_DISPLAY_SOURCE=' + 'a' * 40 in target.read_text()
+  calls.clear()
+  install.migrate_boot_display(tmp_path)
+  assert calls == []
+  (current / 'SOURCE_COMMIT').write_text('b' * 40)
+  install.migrate_boot_display(tmp_path)
+  assert len(calls) == 1 and calls[0][-1] == '--boot-display-runtime'
+
+
+def test_optional_diagnostic_failure_never_blocks_runtime_migration(tmp_path, monkeypatch):
+  import install_updates as install
+  original = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda p:
+      p.name in ('carrot-jetlink-boot-display.service', 'boot_update.py', 'boot-update-required') or original(p))
+  def reject(_):
+    raise subprocess.CalledProcessError(1, 'systemctl')
+  monkeypatch.setattr(install, 'migrate_boot_display', reject)
+  install.migrate_running_release(tmp_path)  # No exception; model server may continue.
 
 
 def test_unreadable_thermal_sensor_does_not_hide_boot_diagnosis(monkeypatch):
@@ -139,7 +300,7 @@ def test_runtime_display_override_preserves_immutable_recovery(tmp_path, monkeyp
   install_updates.configure_runtime_boot_display()
   assert target.read_text() == install_updates.BOOT_DISPLAY_OVERRIDE
   assert not (tmp_path / 'etc').exists()
-  assert calls == [['systemctl', 'daemon-reload'], ['systemctl', 'try-restart', 'carrot-jetlink-boot-display']]
+  assert calls == [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'carrot-jetlink-boot-display']]
   calls.clear()
   install_updates.migrate_boot_display(tmp_path)
   assert calls == []  # Never restart a healthy panel at every server reconnect.

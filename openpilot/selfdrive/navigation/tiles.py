@@ -7,20 +7,21 @@ from pathlib import Path
 
 import requests
 
-from openpilot.common.api import Api, comma_connect_enabled
-from openpilot.system.hardware import PC
-from openpilot.system.hardware.hw import Paths
-from openpilot.common.params import Params
-
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
 HEADER_LENGTH = 127
 
 
+class OfficialTilesAccessDenied(OSError):
+  """The official tile metadata endpoint rejected access."""
+
+
 class RemoteTiles:
   def __init__(self):
-    if not comma_connect_enabled():
-      raise OSError('comma Connect map tiles are disabled')
+    from openpilot.common.api import Api
+    from openpilot.common.params import Params
+    from openpilot.system.hardware import PC
+    from openpilot.system.hardware.hw import Paths
 
     self.cache = Path(Paths.comma_home() if PC else '/data') / 'navigation' / 'tiles'
     self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -46,6 +47,8 @@ class RemoteTiles:
     try:
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
         response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
+        if response.status_code in (401, 403):
+          raise OfficialTilesAccessDenied('Official map tile access denied')
         response.raise_for_status()
         metadata = response.json()
         self.url, self.expires = metadata['url'], metadata['expires']

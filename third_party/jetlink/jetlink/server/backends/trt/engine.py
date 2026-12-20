@@ -69,7 +69,7 @@ def _release_resource(release, resource) -> None:
 
 
 class TrtEngine:
-  def __init__(self, plan_path: str, log_severity=trt.Logger.WARNING, device: int | None = None):
+  def __init__(self, plan_path: str, log_severity=trt.Logger.WARNING, device: int | None = None, *, background=False):
     self.logger = trt.Logger(log_severity)
     # Absent on a TensorRT that dropped the V2 plugin family; the driving
     # models use no plugins either way.
@@ -93,7 +93,19 @@ class TrtEngine:
     self.context = self.engine.create_execution_context()
     # 외부로 엔진을 넘기기 전까지 획득 직후 회수 책임을 등록한다.
     with ExitStack() as cleanup:
-      self.stream = cudart.stream_create()
+      self.label_device = None
+      if background:
+        self.stream = cudart.background_stream_create()
+      elif (os.environ.get('PV5_RADAR_LABELS') == '1' or os.environ.get('PV5_LANE_REVIEW') == '1') and os.path.isfile('/etc/nv_tegra_release'):
+        try:
+          label_device = cudart.current_device()
+          self.stream = cudart.priority_stream_create()
+          self.label_device = label_device
+        except (AttributeError, RuntimeError):
+          # Optional HUD stream priority is unavailable; run driving inference normally.
+          self.stream = cudart.stream_create()
+      else:
+        self.stream = cudart.stream_create()
       cleanup.callback(_release_resource, cudart.stream_destroy, self.stream)
 
       self.bindings: dict[str, Binding] = {}
@@ -119,6 +131,7 @@ class TrtEngine:
       self.graph_exec = None
       self._state_host_sources = {}
       self.device_state = None
+      self.image_fusion = None
       # 정상 반환 뒤의 소유권과 close 계약은 원형 그대로다.
       cleanup.pop_all()
 
@@ -165,7 +178,11 @@ class TrtEngine:
       # overwrites the host outputs only afterwards. Reuse the previous state
       # output's pinned staging memory; keep distinct GPU input/output buffers.
       source = self._state_host_sources.get(b.name, b)
-      cudart.memcpy_h2d_async(b.device_ptr, source.host_ptr, b.nbytes, self.stream)
+      fusion = getattr(self, 'image_fusion', None)
+      if b.name == 'new_img' and fusion is not None and fusion.active:
+        fusion.enqueue()
+      else:
+        cudart.memcpy_h2d_async(b.device_ptr, source.host_ptr, b.nbytes, self.stream)
     if not self.context.execute_async_v3(self.stream):
       raise RuntimeError("execute_async_v3 failed")
     for b in self.outputs.values():
@@ -227,7 +244,7 @@ class TrtEngine:
               if self.device_state is not None else 'cuda graph captured')
     return 'cuda graph unavailable, enqueueing per frame'
 
-  def run(self) -> dict[str, np.ndarray]:
+  def run(self, after_enqueue=None) -> dict[str, np.ndarray]:
     """Run one frame. Returns views over pinned output memory, valid until the next run."""
     t0 = time.perf_counter()
     if self.device_state is not None:
@@ -236,6 +253,8 @@ class TrtEngine:
       cudart.graph_launch(self.graph_exec, self.stream)
     else:
       self._enqueue()
+    if after_enqueue is not None:
+      after_enqueue()
     if self.device_state is not None:
       cudart.event_sync(self.device_state.reply)
     else:
@@ -248,10 +267,29 @@ class TrtEngine:
     self.load_inputs(values)
     return self.run()
 
+  def run_timed_observer(self, start, end):
+    """Independent static observer with GPU timing around execution, excluding transfers."""
+    if self.graph_exec is not None or self.device_state is not None or self.image_fusion is not None:
+      raise RuntimeError('Timed observer requires an independent static engine')
+    for b in self.inputs.values():
+      cudart.memcpy_h2d_async(b.device_ptr, b.host_ptr, b.nbytes, self.stream)
+    cudart.event_record(start, self.stream)
+    if not self.context.execute_async_v3(self.stream):
+      raise RuntimeError('execute_async_v3 failed')
+    cudart.event_record(end, self.stream)
+    for b in self.outputs.values():
+      cudart.memcpy_d2h_async(b.host_ptr, b.device_ptr, b.nbytes, self.stream)
+    cudart.stream_sync(self.stream)
+    return {name: b.host for name, b in self.outputs.items()}, cudart.event_elapsed_ms(start, end)
+
   # No __del__: host_input() hands out views over cudaHostAlloc memory with no
   # reference back here, so a GC-driven close would free pages someone is still
   # writing into. Whoever swaps an engine out closes it.
   def close(self) -> None:
+    fusion = getattr(self, 'image_fusion', None)
+    if fusion is not None:
+      fusion.close()
+      self.image_fusion = None
     # A reply event can finish before the trailing GPU feedback copy.
     if self.device_state is not None:
       cudart.stream_sync(self.stream)

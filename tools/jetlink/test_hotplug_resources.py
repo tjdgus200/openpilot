@@ -144,6 +144,7 @@ def test_preview_worker_follows_display_lifetime(monkeypatch):
   builder = object.__new__(hud_protocol.SnapshotBuilder)
   builder.params = NS(get_int=lambda k: settings[k], get_bool=lambda k: settings[k])
   builder.camera = None
+  builder.camera_preview_requested = True
   assert builder.camera_previews() == {} and not created
   settings['ClusterHud'] = 1
   for _ in range(3):
@@ -172,8 +173,11 @@ def test_jetson_panel_heartbeat_enables_preview_with_vehicle_switch_off(monkeypa
   monkeypatch.setattr(hud_camera, 'CameraPublisher', camera)
   builder = object.__new__(hud_protocol.SnapshotBuilder)
   builder.camera = None
+  builder.camera_preview_requested = False
   settings = {'ClusterHud': 0, 'IsOnroad': True, 'ClusterHudDebug': 0}
   builder.params = NS(get_int=lambda k: settings[k], get_bool=lambda k: settings[k])
+  assert builder.camera_previews() == {} and not created
+  builder.camera_preview_requested = True
   assert builder.camera_previews() == {'road': 'frame'} and len(created) == 1
   record['telemetry_updated'] = 17.
   assert builder.camera_previews() == {} and len(closed) == 1

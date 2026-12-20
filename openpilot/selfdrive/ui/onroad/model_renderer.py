@@ -13,10 +13,12 @@ from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.radar_display import select_radar_display_points
+from openpilot.common.pv5_bsd_display import remaining_ns as bsd_remaining_ns
 from openpilot.selfdrive.ui.vision_status import blindspot_source_packet, blindspot_sources
 from openpilot.selfdrive.ui.road_markings import (
   LANE_DASH_LENGTH_M as LANE_DASH_LENGTH_M, LANE_DASH_GAP_M as LANE_DASH_GAP_M,
-  lane_dash_segments, project_lane_segments, project_blindspot_barrier, blindspot_barrier_quads,
+  UNKNOWN_LANE_COLOR, lane_dash_segments, project_lane_segments, project_blindspot_barrier,
+  blindspot_barrier_quads, pv5_display_lane_codes,
 )
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
@@ -80,6 +82,7 @@ class ModelRenderer(Widget):
     super().__init__()
     self._overlay = OverlayLayer(0)
     self._overlay_state = None
+    self._pv5_lane_codes = None
     self._display_clock = DisplayClock()
     self._model_frame = -1
     self._params_frame = -1
@@ -125,7 +128,9 @@ class ModelRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle):
     state = self._overlay_state
-    self._overlay.draw(rect, self._paint, state.key if state else None,
+    self._pv5_lane_codes = pv5_display_lane_codes(ui_state.CP, ui_state.sm)
+    key = (state.key, self._pv5_lane_codes) if state else None
+    self._overlay.draw(rect, self._paint, key,
                        enabled=state is not None and state.enabled, urgent=state is not None and state.urgent)
 
   def _paint(self, rect: rl.Rectangle):
@@ -887,10 +892,10 @@ class ModelRenderer(Widget):
   def _draw_lane_lines_carrot(self, sm):
     if self._carrot_show_lane_info < 1:
       return
-    if not sm.valid['modelV2'] or not sm.valid['carState']:
+    pv5_lane_codes = self._pv5_lane_codes
+    if not sm.valid['modelV2'] or (pv5_lane_codes is None and not sm.valid['carState']):
       return
 
-    car_state = sm['carState']
     lane_line_probs = self._lane_line_probs
     lane_line_visible = lane_line_probs > 0.3
     road_edge_stds = self._road_edge_stds
@@ -903,8 +908,12 @@ class ModelRenderer(Widget):
 
     max_distance = float(np.clip(lane_zero[-1, 0], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE))
     max_idx = self._get_path_length_idx(lane_zero[:, 0], max_distance)
-    left_lane_line = car_state.leftLaneLine
-    right_lane_line = car_state.rightLaneLine
+    if pv5_lane_codes is None:
+      car_state = sm['carState']
+      left_lane_line, right_lane_line = car_state.leftLaneLine, car_state.rightLaneLine
+    else:
+      left_lane_line, right_lane_line = pv5_lane_codes
+    lane_codes = (-1, left_lane_line, right_lane_line, -1)
     draw_double_left = left_lane_line % 10 == 4
 
     lane_vertices = []
@@ -919,13 +928,11 @@ class ModelRenderer(Widget):
         lane_vertices.append([])
         continue
 
-      lane_code = left_lane_line if i == 1 else right_lane_line if i == 2 else None
+      lane_code = lane_codes[i]
       line_width = 0.025
       if i == 1 and left_lane_line >= 20:
         line_width = 0.05
-      # Negative means the vehicle has no lane-type classification. Keep the
-      # high-confidence model geometry visible and use the legacy solid style.
-      is_dashed = lane_code is not None and lane_code >= 0 and lane_code % 10 == 0
+      is_dashed = lane_code >= 0 and lane_code % 10 == 0
       if is_dashed:
         projected_segments = project_lane_segments(
           lane_dash_segments(lane_line.raw_points, max_distance), line_width, self._car_space_transform, self._clip_region,
@@ -953,7 +960,9 @@ class ModelRenderer(Widget):
         continue
       alpha = 220
       stroke = 0.0
-      if i == 1:
+      if pv5_lane_codes is not None and lane_codes[i] < 0:
+        color = rl.Color(*UNKNOWN_LANE_COLOR, alpha)
+      elif i == 1:
         color = rl.Color(218, 202, 37, alpha) if left_lane_line >= 20 else rl.Color(255, 255, 255, alpha)
         stroke = 1.0 if left_lane_line >= 20 else 0.0
       elif i == 2:
@@ -1014,9 +1023,9 @@ class ModelRenderer(Widget):
 
 
   @staticmethod
-  def _blind_spot_draw_state_carrot(car_state, radar_state, meta) -> tuple[bool, bool, bool, bool]:
-    left_blindspot = bool(car_state.leftBlindspot)
-    right_blindspot = bool(car_state.rightBlindspot)
+  def _blind_spot_draw_state_carrot(car_state, radar_state, meta, early=(0, 0)) -> tuple[bool, bool, bool, bool]:
+    left_blindspot = bool(car_state.leftBlindspot or early[0])
+    right_blindspot = bool(car_state.rightBlindspot or early[1])
 
     lane_change_state = meta.laneChangeState
     lane_change_direction = str(meta.laneChangeDirection).lower()
@@ -1042,13 +1051,19 @@ class ModelRenderer(Widget):
 
     car_state = sm['carState']
     meta = sm['modelV2'].meta
+    now = time.monotonic_ns()
+    early = (0, 0)
+    if sm.valid.get('carParams') and sm.alive.get('carState'):
+      cp = sm['carParams']
+      if cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
+        early = bsd_remaining_ns(car_state, sm.logMonoTime.get('carState', 0), now)
     if sm.valid["radarState"]:
       left_blindspot, right_blindspot, left_assist, right_assist = self._blind_spot_draw_state_carrot(
-        car_state, sm["radarState"], meta,
+        car_state, sm["radarState"], meta, early,
       )
     else:
-      left_blindspot = bool(car_state.leftBlindspot)
-      right_blindspot = bool(car_state.rightBlindspot)
+      left_blindspot = bool(car_state.leftBlindspot or early[0])
+      right_blindspot = bool(car_state.rightBlindspot or early[1])
       left_assist = right_assist = False
     if not (left_blindspot or right_blindspot or left_assist or right_assist):
       return
@@ -1057,7 +1072,7 @@ class ModelRenderer(Widget):
     vision_color = rl.Color(64, 156, 255, 165)
     combined_color = rl.Color(255, 128, 128, 190)
     assist_color = rl.Color(0, 204, 0, 150)
-    source_packet = blindspot_source_packet(sm, time.monotonic_ns())
+    source_packet = blindspot_source_packet(sm, now)
     self._update_blind_spot_barriers_carrot(
       sm,
       update_left=left_blindspot or left_assist,
@@ -1066,6 +1081,7 @@ class ModelRenderer(Widget):
 
     if left_blindspot:
       left_oem, left_vision = blindspot_sources(car_state, "left", source_packet)
+      left_oem |= bool(early[0])
       color = combined_color if left_oem and left_vision else vision_color if left_vision else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[0], color)
     elif left_assist:
@@ -1073,6 +1089,7 @@ class ModelRenderer(Widget):
 
     if right_blindspot:
       right_oem, right_vision = blindspot_sources(car_state, "right", source_packet)
+      right_oem |= bool(early[1])
       color = combined_color if right_oem and right_vision else vision_color if right_vision else oem_color
       self._draw_blind_spot_segments_carrot(self._carrot_lane_barrier_vertices[1], color)
     elif right_assist:

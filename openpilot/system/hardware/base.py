@@ -187,6 +187,16 @@ class HardwareBase(ABC):
   def set_power_save(self, powersave_enabled):
     pass
 
+  def set_cpu_power_save(self, powersave_enabled):
+    """Apply the platform CPU portion of the power-save policy, if supported."""
+    pass
+
+  def set_cpu_park_idle(self, idle_enabled):
+    """Apply the platform's online-core low-load policy for idle deep Park."""
+    if not idle_enabled:
+      self.set_cpu_power_save(False)
+    return False
+
   def get_gpu_usage_percent(self):
     return 0
 

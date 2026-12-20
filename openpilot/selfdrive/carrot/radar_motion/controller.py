@@ -19,6 +19,7 @@ from openpilot.selfdrive.carrot.radar_motion.lead_selection import (
 )
 from openpilot.selfdrive.carrot.radar_motion.predictor import (
   RadarMotionPredictor,
+  NOMINAL_LANE_WIDTH_M,
   _scoped_motion_points,
   _visible_scoped_motion_points,
   project_to_model_path,
@@ -60,6 +61,7 @@ from openpilot.selfdrive.carrot.radar_motion.trajectory_cutin import (
 from openpilot.selfdrive.carrot.radar_motion.trajectory_cutout import TrajectoryCutOutTracker
 from openpilot.selfdrive.carrot.radar_motion.stationary_lane import StoppingLaneCornerTracker
 from openpilot.selfdrive.carrot.radar_motion.in_lane import InLaneCornerTracker
+from openpilot.selfdrive.controls.lib.desire_lib.side_gap import side_lead_unsafe
 
 
 # modelV2 is polled at 20 Hz while liveTracks may arrive just before or after
@@ -100,6 +102,8 @@ MOVING_FRONT_RANGE_MAX_POSITION_ERROR_M = 2.5
 MOVING_FRONT_RANGE_MAX_LATERAL_ERROR_M = 0.75
 MOVING_FRONT_RANGE_MAX_SPEED_JUMP_MPS = 3.0
 VISION_TRANSITION_CONFIRM_S = 0.20
+FARTHER_RADAR_CONFIRM_S = 0.20
+FARTHER_RADAR_RANGE_GAP_M = 2.0
 CORROBORATED_STATIONARY_VISION_RANGE_MISMATCH_HOLD_S = 0.15
 SCC_PRIMARY_DUPLICATE_MAX_VLEAD_DELTA_MPS = 3.0
 SCC_PRIMARY_CLOSER_MARGIN_M = 1.0
@@ -117,6 +121,11 @@ FORCED_SCC_VISION_MIN_PROB = 0.5
 # During a lane change the old lane can still hold a stopped car the path has already left.
 FORCED_SCC_LANE_CHANGE_KEEP_VLEAD_MPS = 5.0
 FORCED_SCC_REJECT_HOLD_S = 1.0
+# The adopted SCC object and the front track of the same body coincide (80-segment replay: |dRel| difference
+# p99 0.95 m, max 1.55 m; |vLead| p99 0.24 m/s). Publishing that front track keeps leadOne's identity through
+# frames where only the vision association failed.
+FORCED_SCC_SAME_BODY_MAX_DREL_M = 2.0
+FORCED_SCC_SAME_BODY_MAX_VLEAD_DELTA_MPS = 1.0
 LANE_CHANGE_ACTIVE_STATES = frozenset(("preLaneChange", "laneChangeStarting", "laneChangeFinishing"))
 
 
@@ -473,6 +482,9 @@ class DPathRadarOutput:
   leads_left2: tuple[dict[str, Any], ...]
   leads_right2: tuple[dict[str, Any], ...]
   lead_cutin_risk: dict[str, Any] | None
+  pv5_lane_radar_blocked: tuple[bool, bool] | None = None
+  pv5_lane_radar_occupied: tuple[bool, bool] = (False, False)
+  pv5_lead_ambiguous: bool = False
 
 
 class RadarLeadDynamics:
@@ -526,8 +538,16 @@ class DPathRadarController:
     front_radar_measurement_delay_s: float = 0.0,
     corner_radar_measurement_delay_s: float = CORNER_RADAR_MEASUREMENT_DELAY_S,
     production_live_tracks: bool = False,
+    pv5_refinements: bool = False,
+    enable_vision_transition: bool = False,
+    check_lead_pair: bool = False,
   ) -> None:
-    self.primary_matcher = VisionRadarMatcher()
+    # Only the verified PV5 live/replay boundaries opt into these development-branch refinements.
+    self.pv5_refinements = bool(pv5_refinements)
+    self.check_lead_pair = self.pv5_refinements and check_lead_pair
+    self.enable_vision_transition = bool(enable_vision_transition)
+    self.primary_matcher = VisionRadarMatcher(enable_fresh_stationary_shield=self.pv5_refinements,
+                                            enable_close_xyv_handoff=self.pv5_refinements)
     self.scc_primary_fallback_matcher = VisionRadarMatcher()
     self.forced_scc_rejected_s: float | None = None  # last frame mode 3 refused a beside-path SCC body
     self._forced_scc_previous: tuple[float, RadarPointSnapshot] | None = None
@@ -545,6 +565,7 @@ class DPathRadarController:
     self.primary_cut_out_predictor = RadarMotionPredictor(cut_out_only=True)
     self.trajectory_cutout = TrajectoryCutOutTracker()
     self.front_kinematic_associator = FrontRadarKinematicAssociator()
+    self._center_pair = None
     self.lead_two_tracker = DPathLeadTwoTracker()
     self.stationary_shadow_tracker = DPathStationaryShadowTracker()
     self.stopping_lane_corner_tracker = StoppingLaneCornerTracker()
@@ -566,6 +587,154 @@ class DPathRadarController:
     self._vision_transition_radar: tuple[float, RadarPointSnapshot] | None = None
     self._vision_transition_previous: tuple[float, dict[str, Any]] | None = None
     self._vision_transition_since_s = 0.0
+    self._nearer_vision_previous: tuple[float, dict[str, Any]] | None = None
+    self._farther_radar_pending: tuple[tuple[str, int], float, float, RadarPointSnapshot] | None = None
+    self._scc_return_previous: tuple[float, RadarPointSnapshot] | None = None
+    self._scc_return_pending: tuple[tuple[str, int], float, float, RadarPointSnapshot] | None = None
+
+  def _confirm_farther_radar(
+    self, match: VisionRadarMatch | None, vision: dict[str, Any] | None, time_s: float,
+  ) -> VisionRadarMatch | None:
+    """Confirm only a nonurgent, farther radar takeover of a current visual lead.
+
+    Never hold a closer radar target, SCC selection or a braking/rapidly closing
+    radar. The independent cut-in/leadTwo pipeline receives unchanged points.
+    A rejected candidate retains fresh vision, not an old radar sample.
+    """
+    previous = self._nearer_vision_previous
+    pending = self._farther_radar_pending
+    self._nearer_vision_previous = None
+    self._farther_radar_pending = None
+    if not self.pv5_refinements or self.enable_radar_tracks <= 0 or vision is None:
+      return match
+    coherent = False
+    if previous is not None:
+      previous_s, lead = previous
+      dt = time_s - previous_s
+      coherent = (
+        0.0 <= dt <= RADAR_MOTION_MAX_TIME_SKEW_S
+        and abs(vision["dRel"] - (lead["dRel"] + lead["vRel"] * dt)) <= MOVING_FRONT_RANGE_MAX_POSITION_ERROR_M
+        and abs(vision["yRel"] - lead["yRel"]) <= MOVING_FRONT_RANGE_MAX_LATERAL_ERROR_M
+        and abs(vision["vLead"] - lead["vLead"]) <= MOVING_FRONT_RANGE_MAX_SPEED_JUMP_MPS
+      )
+    if match is None:
+      self._nearer_vision_previous = (time_s, vision)
+      return None
+    point = match.point
+    closing = max(0.0, -point.v_rel)
+    # These are bypasses, not safety detector thresholds: any urgency or
+    # uncertain geometry keeps the original immediate radar decision.
+    if not (
+      coherent and point.source == "frontRadar" and point.measured
+      and all(math.isfinite(v) for v in (point.d_rel, point.y_rel, point.v_rel, point.v_lead, point.a_lead, point.yv_rel))
+      and vision["modelProb"] >= VISION_LEAD_MIN_PROB
+      and abs(vision["dPath"]) <= RADAR_VISION_FALLBACK_MAX_ABS_DPATH_M
+      and point.d_rel - vision["dRel"] > FARTHER_RADAR_RANGE_GAP_M
+      and point.d_rel > 5.0 * closing
+      and closing * closing < point.d_rel  # required constant decel < 0.5 m/s²
+      and point.a_lead > -1.0
+      and math.isfinite(time_s)
+    ):
+      return match
+    identity = (point.source, point.track_id)
+    since = time_s
+    if pending is not None:
+      old_identity, old_since, old_time, old = pending
+      dt = time_s - old_time
+      if (identity == old_identity and 0.0 <= dt <= RADAR_MOTION_MAX_TIME_SKEW_S
+          and abs(point.d_rel - (old.d_rel + old.v_rel * dt)) <= MOVING_FRONT_RANGE_MAX_POSITION_ERROR_M
+          and abs(point.y_rel - (old.y_rel + old.yv_rel * dt)) <= MOVING_FRONT_RANGE_MAX_LATERAL_ERROR_M
+          and abs(point.v_lead - old.v_lead) <= MOVING_FRONT_RANGE_MAX_SPEED_JUMP_MPS):
+        since = old_since
+    if time_s - since >= FARTHER_RADAR_CONFIRM_S - 1e-6:
+      return match
+    self._nearer_vision_previous = (time_s, vision)
+    self._farther_radar_pending = (identity, since, time_s, point)
+    return None
+
+  def _confirm_farther_after_scc(
+    self,
+    match: VisionRadarMatch | None,
+    forced_scc_body: VisionRadarMatch | None,
+    points: tuple[RadarPointSnapshot, ...],
+    path: tuple[tuple[float, float], ...],
+    vision: VisionLead | None,
+    model: Any,
+    time_s: float,
+    urgent: bool,
+  ) -> VisionRadarMatch | None:
+    """Qualify a nonurgent farther return while the current SCC body is still measured.
+
+    Never replay an old distance or delay a new closer target. This operates only
+    on final leadOne; cut-in/cut-out and auxiliary targets keep their original inputs.
+    """
+    previous, pending = self._scc_return_previous, self._scc_return_pending
+    self._scc_return_previous = None
+    self._scc_return_pending = None
+    if not self.pv5_refinements or self.enable_radar_tracks != 3 or urgent or _lane_change_active(model) or not math.isfinite(time_s):
+      return match
+
+    def usable(point: RadarPointSnapshot) -> bool:
+      return point.measured and 0.0 < point.d_rel < 150.0 and all(math.isfinite(value) for value in (
+        point.d_rel, point.y_rel, point.v_rel, point.v_lead, point.a_lead, point.yv_rel,
+      ))
+
+    if forced_scc_body is not None and match is forced_scc_body:
+      if usable(match.point):
+        self._scc_return_previous = (time_s, match.point)
+      return match
+    if previous is None or match is None or match.point.source != "frontRadar" or not usable(match.point):
+      return match
+    previous_s, previous_point = previous
+    dt = time_s - previous_s
+    if not 0.0 <= dt <= RADAR_MOTION_MAX_TIME_SKEW_S:
+      return match
+    scc = unconditional_scc_match(points)
+    if scc is None or not usable(scc.point):
+      return match
+    current = self._forced_scc_front_body(scc, points, path, vision)
+    if current is None or not usable(current.point):
+      return match
+    point = current.point
+    if not (
+      (point.source, point.track_id) == (previous_point.source, previous_point.track_id)
+      and abs(point.d_rel - (previous_point.d_rel + previous_point.v_rel * dt)) <= MOVING_FRONT_RANGE_MAX_POSITION_ERROR_M
+      and abs(point.y_rel - (previous_point.y_rel + previous_point.yv_rel * dt)) <= MOVING_FRONT_RANGE_MAX_LATERAL_ERROR_M
+      and abs(point.v_lead - previous_point.v_lead) <= MOVING_FRONT_RANGE_MAX_SPEED_JUMP_MPS
+      and math.isfinite(current.d_path)
+    ):
+      return match
+    beside, in_lane = _forced_scc_lateral_evidence(scc.point, points, path, vision, model)
+    if beside and not in_lane:
+      return match
+    candidate = match.point
+    if (candidate.source, candidate.track_id) == (point.source, point.track_id):
+      self._scc_return_previous = (time_s, point)
+      return match
+    closing = max(0.0, -candidate.v_rel)
+    if not (
+      candidate.d_rel > point.d_rel + FARTHER_RADAR_RANGE_GAP_M
+      and candidate.d_rel > 5.0 * closing
+      and closing * closing < candidate.d_rel
+      and candidate.a_lead > -1.0
+    ):
+      return match
+    identity, since = (candidate.source, candidate.track_id), time_s
+    if pending is not None:
+      old_identity, old_since, old_s, old = pending
+      elapsed = time_s - old_s
+      if (
+        identity == old_identity and 0.0 <= elapsed <= RADAR_MOTION_MAX_TIME_SKEW_S
+        and abs(candidate.d_rel - (old.d_rel + old.v_rel * elapsed)) <= MOVING_FRONT_RANGE_MAX_POSITION_ERROR_M
+        and abs(candidate.y_rel - (old.y_rel + old.yv_rel * elapsed)) <= MOVING_FRONT_RANGE_MAX_LATERAL_ERROR_M
+        and abs(candidate.v_lead - old.v_lead) <= MOVING_FRONT_RANGE_MAX_SPEED_JUMP_MPS
+      ):
+        since = old_since
+    if time_s - since >= FARTHER_RADAR_CONFIRM_S - 1e-6:
+      return match
+    self._scc_return_previous = (time_s, point)
+    self._scc_return_pending = (identity, since, time_s, candidate)
+    return current
 
   def _confirm_vision_transition(
     self,
@@ -576,6 +745,11 @@ class DPathRadarController:
     time_s: float,
   ) -> VisionRadarMatch | None:
     """Retain a measured front lead until its visual replacement is coherent."""
+    if not self.enable_vision_transition:
+      self._vision_transition_radar = None
+      self._vision_transition_previous = None
+      self._vision_transition_since_s = 0.0
+      return match
     # Count camera time even while the ordinary matcher still accepts radar.
     # This avoids adding another wait after existing confirmation/hold paths.
     # Use published visual velocity, including the model ego-speed correction.
@@ -692,7 +866,7 @@ class DPathRadarController:
     return limit, anchor_time_s
 
   def _reset_motion_pipeline(self) -> None:
-    self.trajectory_cutin = TrajectoryCutInDetector(self.cut_in_sensitivity)
+    self.trajectory_cutin = TrajectoryCutInDetector(self.cut_in_sensitivity, reuse_calculations=self.pv5_refinements)
     self._same_row_suppressed_until: dict[tuple[str, int, int], float] = {}
 
   def _reset_stationary_vision_range_mismatch(self) -> None:
@@ -830,6 +1004,38 @@ class DPathRadarController:
       and 0.0 <= time_s - self.forced_scc_rejected_s <= FORCED_SCC_REJECT_HOLD_S
     )
 
+  def _forced_scc_front_body(
+    self,
+    scc: VisionRadarMatch,
+    points: tuple[RadarPointSnapshot, ...],
+    path: tuple[tuple[float, float], ...],
+    vision: VisionLead | None,
+  ) -> VisionRadarMatch | None:
+    """Mode 3: the measured front track that is the adopted SCC body, so leadOne keeps one identity."""
+    candidates = []
+    for point in points:
+      d_rel_error = abs(point.d_rel - scc.point.d_rel)
+      v_lead_error = abs(point.v_lead - scc.point.v_lead)
+      if (
+        point.source != "frontRadar" or not point.measured
+        or d_rel_error > FORCED_SCC_SAME_BODY_MAX_DREL_M
+        or v_lead_error > FORCED_SCC_SAME_BODY_MAX_VLEAD_DELTA_MPS
+      ):
+        continue
+      d_path = project_to_model_path(path, point.d_rel, point.y_rel).d_path
+      # Same boundary as the beside-path refusal: never publish a beside-path lateral.
+      if abs(d_path) < FORCED_SCC_BESIDE_PATH_M:
+        candidates.append((d_rel_error, v_lead_error, point, d_path))
+    if not candidates:
+      return None
+    _, _, point, d_path = min(candidates, key=lambda candidate: candidate[:2])
+    probability = (
+      vision.probability
+      if vision is not None and abs(vision.d_rel - point.d_rel) <= VISION_RADAR_MAX_DISTANCE_ERROR_M
+      else 0.0
+    )
+    return VisionRadarMatch(point=point, probability=probability, score=scc.score, d_path=d_path)
+
   def _points_at_model_time(
     self,
     radar_points: Any,
@@ -890,6 +1096,7 @@ class DPathRadarController:
       # frame-by-frame fallback to front radar.
       self.motion_sensor = "corner"
       self._reset_motion_pipeline()
+      self._center_pair = None
       self.lead_two_tracker.reset()
       self.stationary_shadow_tracker.reset()
       self.stopping_lane_corner_tracker.reset()
@@ -1007,6 +1214,7 @@ class DPathRadarController:
       self._forced_scc_previous = None
       self.primary_matcher.reset()
       self.scc_primary_fallback_matcher.reset()
+      self._center_pair = None
       self.lead_two_tracker.reset()
       self.stationary_shadow_tracker.reset()
       self.stationary_primary_handoff_tracker.reset()
@@ -1022,6 +1230,10 @@ class DPathRadarController:
       self._vision_transition_radar = None
       self._vision_transition_previous = None
       self._vision_transition_since_s = 0.0
+      self._nearer_vision_previous = None
+      self._farther_radar_pending = None
+      self._scc_return_previous = None
+      self._scc_return_pending = None
       return DPathRadarOutput(
         None, None, None, None, (), (), (), (), (), (), None,
       )
@@ -1059,13 +1271,18 @@ class DPathRadarController:
     ):
       # A farther permissive match must not hide a strongly visible nearer car.
       primary_match = None
+    forced_scc_body = None
     if primary_match is None and self.enable_radar_tracks == 3:
       # Mode 3 tries front-radar/vision first, then SCC unless physical lateral
       # evidence identifies an adjacent car. Vision remains the final fallback.
       primary_match = unconditional_scc_match(points)
       if primary_match is not None and self._reject_forced_scc(primary_match.point, points, path, vision, model, time_s):
         primary_match = None
-      elif primary_match is None:
+      elif primary_match is not None:
+        if self.pv5_refinements:
+          forced_scc_body = self._forced_scc_front_body(primary_match, points, path, vision)
+          primary_match = forced_scc_body or primary_match
+      else:
         self.forced_scc_rejected_s = None
         self._forced_scc_previous = None
     else:
@@ -1103,6 +1320,9 @@ class DPathRadarController:
         vision, path, v_ego, model_v_ego=_model_ego_speed(model, v_ego),
       )
     primary_match = self._confirm_vision_transition(primary_match, vision_candidate, points, path, time_s)
+    if forced_scc_body is not None:
+      # Still an SCC fallback frame: like the SCC object, it never delays the next frame's switch to vision.
+      self._vision_transition_radar = None
     lead_one = vision_candidate
     if primary_match is not None:
       lead_one = self._lead_from_radar_point(
@@ -1303,6 +1523,25 @@ class DPathRadarController:
       front_scoped_motion_points = _scoped_motion_points(
         front_motion_points, path,
       )
+    pv5_lane_radar_blocked = None
+    pv5_lane_radar_occupied = (False, False)
+    if (self.pv5_refinements and self.enable_radar_tracks > 0 and math.isfinite(v_ego) and v_ego >= 0.
+        and abs(radar_to_model_time_s) <= RADAR_MOTION_MAX_TIME_SKEW_S
+        and len(path) == len(model.position.x) == len(model.position.y)
+        and abs(path[0][0]) <= 5. and path[-1][0] >= max(5., v_ego * 1.5)
+        and all(path[i][0] > path[i - 1][0] for i in range(1, len(path)))):
+      # The existing projection includes measured points within the three-lane span.
+      # A nearer display object must not hide another closing front-radar track.
+      occupied = [False, False]
+      blocked = [False, False]
+      for point, d_rel, projection in front_scoped_motion_points:
+        if d_rel > 0. and abs(projection.d_path) >= NOMINAL_LANE_WIDTH_M * 0.5:
+          side = 0 if projection.d_path > 0. else 1
+          occupied[side] = True
+          if side_lead_unsafe(v_ego, d_rel, point.v_rel):
+            blocked[side] = True
+      pv5_lane_radar_blocked = blocked[0], blocked[1]
+      pv5_lane_radar_occupied = occupied[0], occupied[1]
     primary_track_id = (
       int(lead_one.get("radarTrackId", -1))
       if lead_one is not None and lead_one.get("radar")
@@ -1507,6 +1746,55 @@ class DPathRadarController:
       )
     ):
       lead_two = scc_lead_two
+    # Keep the entire cut-in/cut-out and auxiliary-target pipeline on its
+    # original inputs. Only qualify the final, nonurgent leadOne takeover.
+    # Any detected risk/cut-in/cut-out bypasses this comfort-only confirmation.
+    confirmation_vision = vision_candidate
+    if lead_cutin_risk is not None or confirmed_cutin_leads or cutout.confidence > 0.0:
+      confirmation_vision = None
+    confirmed_primary = self._confirm_farther_radar(primary_match, confirmation_vision, time_s)
+    if primary_match is not None and confirmed_primary is None:
+      lead_one = dict(vision_candidate)
+    scc_return = self._confirm_farther_after_scc(
+      confirmed_primary, forced_scc_body, points, path, vision, model, time_s,
+      urgent=lead_cutin_risk is not None or bool(confirmed_cutin_leads) or cutout.confidence > 0.0,
+    )
+    if scc_return is not confirmed_primary and scc_return is not None:
+      lead_one = self._lead_from_radar_point(
+        scc_return.point, scc_return.d_path, scc_return.probability, scc_return.score,
+      )
+    # Never replace or synthesize an MPC lead when two measured vehicles straddle
+    # the visual hypothesis. A short ambiguity signal can only inhibit acceleration.
+    sample_s = time_s - radar_to_model_time_s
+    previous_pair, self._center_pair = self._center_pair, None
+    ambiguous = False
+    if (self.check_lead_pair and abs(radar_to_model_time_s) <= 0.15 and self.enable_radar_tracks == 3 and lead_two is None
+        and primary_match is not None and scc_return is primary_match and forced_scc_body is None
+        and confirmation_vision is not None and not _lane_change_active(model)
+        and 2.0 < v_ego < 8.0 and abs(yaw_rate_rad_s) < 0.05
+        and vision is not None and vision.probability >= 0.95 and abs(vision.y_rel) < 0.5
+        and 0 < vision.y_std < 0.35 and math.isfinite(sample_s)):
+      near = primary_match.point
+      if (near.source == "frontRadar" and near.measured and 4 < near.d_rel < 18 and near.v_rel > 0.7
+          and 1.2 < abs(primary_match.d_path) < 1.8 and 1.2 < abs(near.y_rel) < 1.9
+          and abs(near.y_rel - vision.y_rel) > max(0.9, 3 * vision.y_std)
+          and abs(near.d_rel - vision.d_rel) < 4 and near.v_lead > vision.velocity + 0.5):
+        candidates = [(q, project_to_model_path(path, q.d_rel, q.y_rel).d_path) for q in points if
+                      q.source == "frontRadar" and q.measured and q.track_id != near.track_id
+                      and 2 < q.d_rel - near.d_rel < 10 and abs(q.y_rel) < 0.45
+                      and abs(q.y_rel - vision.y_rel) < 0.5 and abs(q.v_lead - vision.velocity) < 1.5
+                      and q.v_lead > 2 and -2 < q.v_rel < 0.5]
+        if len(candidates) == 1 and abs(candidates[0][1]) < 0.45:
+          q, _ = candidates[0]
+          key = (near.track_id, q.track_id)
+          since = sample_s
+          if previous_pair is not None:
+            prior, start, last, dist, speed = previous_pair
+            if (prior == key and 0 < sample_s - last <= 0.12
+                and abs(q.d_rel - dist - speed * (sample_s - last)) < 0.5 and abs(q.v_rel - speed) < 0.7):
+              since = start
+          self._center_pair = key, since, sample_s, q.d_rel, q.v_rel
+          ambiguous = 0.2 <= sample_s - since < 0.85
     return DPathRadarOutput(
       lead_one=lead_one,
       lead_two=lead_two,
@@ -1522,4 +1810,7 @@ class DPathRadarController:
       leads_left2=self._pick_two(leads_left),
       leads_right2=self._pick_two(leads_right),
       lead_cutin_risk=lead_cutin_risk,
+      pv5_lane_radar_blocked=pv5_lane_radar_blocked,
+      pv5_lane_radar_occupied=pv5_lane_radar_occupied,
+      pv5_lead_ambiguous=ambiguous,
     )

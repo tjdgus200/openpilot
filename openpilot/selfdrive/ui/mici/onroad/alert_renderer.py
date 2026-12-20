@@ -1,4 +1,9 @@
 import time
+from openpilot.common.pv5_lane_departure_alert import (
+  MODEL_LDW_ALERT, OEM_LDW_ALERT, OEM_LDW_TITLES, oem_ldw_alert_fresh,
+  OEM_LDW_BSD_CRITICAL_ALERT, oem_ldw_bsd_critical_fresh,
+)
+from openpilot.common.hud_scc_popup import draw_scc_info_popup, is_scc_info_popup
 from enum import StrEnum
 from typing import NamedTuple
 import pyray as rl
@@ -10,6 +15,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
 from openpilot.system.hardware import TICI
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
+from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 
@@ -138,12 +144,22 @@ class AlertRenderer(Widget):
             return ALERT_CRITICAL_TIMEOUT
           return ALERT_CRITICAL_REBOOT
 
+    if ss.alertType == OEM_LDW_BSD_CRITICAL_ALERT and not oem_ldw_bsd_critical_fresh(sm, time.monotonic_ns()):
+      return None
+
+    title = ss.alertText1
+    if (ss.alertType == OEM_LDW_ALERT or (ss.alertType == MODEL_LDW_ALERT and title in OEM_LDW_TITLES[1:])):
+      if not oem_ldw_alert_fresh(sm, time.monotonic_ns()):
+        if ss.alertType == OEM_LDW_ALERT:
+          return None
+        title = tr("Lane Departure Detected")
+
     # No alert if size is none
     if ss.alertSize == 0:
       return None
 
     # Return current alert
-    ret = Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+    ret = Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
                 visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
     self._prev_alert = ret
     return ret
@@ -224,6 +240,13 @@ class AlertRenderer(Widget):
   def _render(self, rect: rl.Rectangle) -> bool:
     alert = self.get_alert(ui_state.sm)
 
+    if draw_scc_info_popup(alert, rect, self._draw_scc_popup_text):
+      # Do not retain this information popup in the legacy fade-out buffer.
+      self._prev_alert = None
+      return True
+    if is_scc_info_popup(self._prev_alert):
+      self._prev_alert = None
+
     # Animate fade and slide in/out
     self._alert_y_filter.update(self._rect.y - 50 if alert is None else self._rect.y)
     self._alpha_filter.update(0 if alert is None else 1)
@@ -243,6 +266,15 @@ class AlertRenderer(Widget):
     self._draw_icons(alert_layout)
 
     return True
+
+  def _draw_scc_popup_text(self, box, text):
+    label = self._alert_text1_label
+    label.set_text(text)
+    label.set_text_color(rl.WHITE)
+    label.set_font_size(box.height * 0.36)
+    label.set_alignment(TextAlignment.CENTER)
+    label.render(rl.Rectangle(box.x + box.width * 0.04, box.y + box.height * 0.25,
+                              box.width * 0.92, box.height * 0.60))
 
   def _draw_icons(self, alert_layout: AlertLayout) -> None:
     if alert_layout.icon is None:

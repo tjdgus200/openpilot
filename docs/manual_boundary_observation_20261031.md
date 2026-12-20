@@ -1,5 +1,10 @@
 # Read-only manual boundary approach experiment — 2026-10-31
 
+> Upstream investigation/implementation history imported from ajouatom/openpilot.
+> References to its owner approvals, private captures, installations and test results
+> are upstream reports, not PV5 owner authorization or tests performed by this sync.
+> PV5 package selection and preservation follow [the PV5 sync record](pv5_wip_sync_20261101.md).
+
 The owner approved starting the proposed log-only evaluation before changing lamp
 behavior. A separate BoundaryObserver runs in modeld only for the supported Ioniq5PE
 profile with the existing ManualLaneChangeIndicator option enabled. It has no output

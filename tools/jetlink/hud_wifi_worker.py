@@ -120,7 +120,7 @@ def target_addresses():
 
 
 class Runtime:
-  def __init__(self, role, key, port, control):
+  def __init__(self, role, key, port, control, *, map_demand=False):
     self.role, self.key, self.port, self.control = role, key, port, control
     self.stop = threading.Event()
     self.network = ()
@@ -131,6 +131,7 @@ class Runtime:
     self.slots = threading.BoundedSemaphore(4)
     self.threads = []
     self.publisher = None
+    self.map_demand = map_demand
 
   def start_thread(self, fn, *args):
     thread = threading.Thread(target=fn, args=args, daemon=True)
@@ -141,7 +142,7 @@ class Runtime:
   def run(self):
     if self.role == 'send':
       from hud_protocol import Publisher
-      self.publisher = Publisher(navi=True, nav_map=True)
+      self.publisher = Publisher(navi=True, nav_map=True, map_demand=self.map_demand)
       for channel in LIMITS:
         self.start_thread(self.sender, channel)
     else:
@@ -332,7 +333,7 @@ def main():
   key = bytes.fromhex(config['key'])
   if len(key) != 32 or config['port'] != 7716:
     raise ValueError('HUD worker configuration')
-  runtime = Runtime(role, key, config['port'], control)
+  runtime = Runtime(role, key, config['port'], control, map_demand=config.get('map_demand') is True)
   signal.signal(signal.SIGTERM, lambda *_: runtime.stop.set())
   try:
     runtime.run()

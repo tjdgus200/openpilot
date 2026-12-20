@@ -1,6 +1,12 @@
 # Indicator timing review and TBT wheel return — 2026-11-02
 
-The owner separated two inputs: previous deliberate manual-indication attempts
+> Imported upstream history from ajouatom/openpilot at
+> 08f99d4e412499aed1b8ccb14b2bebc3414a8186 and
+> 03a28b256cc46edf551eda5b3fc9b90d0a01ea14. Owner approval, private logs,
+> deployment and CI results below refer to that upstream work, not PV5 owner
+> authorization or validation performed by this daily integration.
+
+The upstream owner separated two inputs: previous deliberate manual-indication attempts
 for response/cancellation review, and the latest lunch drive only for a long
 turn indication. Only the subsequently requested TBT wheel-return behavior is
 changed in production. Manual prediction/cancellation trials remain offline.

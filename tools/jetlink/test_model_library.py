@@ -10,6 +10,122 @@ from openpilot.selfdrive.modeld import model_library as library
 from tools.jetlink import model_library as wire  # noqa: TID251 -- standalone host protocol
 
 
+@pytest.fixture(autouse=True)
+def official_or_pv5_package(monkeypatch, tmp_path):
+  # Official two-model behavior has no PV5 USB pin. Paired-package cases below
+  # supply one explicitly; all original official selection assertions remain.
+  monkeypatch.setattr(C, 'USB_PIN', tmp_path / 'usb-pv5.json')
+  monkeypatch.setattr(C, 'USB_DIRECTORY', tmp_path)
+
+
+def pv5_manifest(key='n16'):
+  path = C.ROOT / 'openpilot/selfdrive/modeld/jetlink/usb_host_sha256_release.json'
+  value = json.loads(path.read_text())
+  spec = C.model_spec(key)
+  value['model'].update(sha256=spec['sha256'], size=spec['nbytes'])
+  value['profile'] = 'test-' + key
+  value['source_commit'] = {'n16': 'a', 'flip-flop': 'b', 'ctv3m': 'c', 'light-speed': 'd', 'light-speed-2': 'e',
+                            'fairy-tale-v1-1': 'f', 'springbok': '7'}[key] * 40
+  return value
+
+
+def test_pv5_usb_package_exposes_only_matching_models(store):
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  assert set(C.available()) == {'n16', 'springbock'}
+  assert C.freeze_boot() == 'n16'
+  with pytest.raises(ValueError, match='not available'):
+    C.select('flip-flop')
+  assert C.preferences()['selected'] == 'n16'
+
+
+@pytest.mark.parametrize('value', [{}, {'model': {}}, {'model': {'sha256': 'wrong', 'size': 1}}])
+def test_unknown_pv5_package_never_guesses_a_model(value):
+  C.USB_PIN.write_text(json.dumps(value))
+  with pytest.raises(ValueError, match='USB'):
+    C.available()
+
+
+@pytest.mark.parametrize('model', [None, [], 'n16'])
+def test_malformed_pv5_package_model_fails_closed(model):
+  value = pv5_manifest()
+  value['model'] = model
+  C.USB_PIN.write_text(json.dumps(value))
+  with pytest.raises(ValueError, match='USB'):
+    C.available()
+
+
+def test_per_model_pv5_packages_preserve_reboot_selection(store, monkeypatch):
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  for key in ('n16', 'flip-flop'):
+    (C.USB_DIRECTORY / ('pv5-usb-' + key + '.json')).write_text(json.dumps(pv5_manifest(key)))
+  assert set(C.available()) == {'n16', 'flip-flop', 'springbock'}
+  assert C.freeze_boot() == 'n16'
+  C.select('flip-flop')
+  assert C.effective_id() == C.freeze_boot() == 'n16'
+  assert C.usb_release(C.effective_id())['profile'] == 'test-n16'
+  monkeypatch.setattr(C, 'boot_id', lambda: 'boot-two')
+  assert C.freeze_boot() == 'flip-flop'
+  assert C.usb_release(C.effective_id())['model']['sha256'] == C.model_spec('flip-flop')['sha256']
+  C.select('n16')
+  assert C.effective_id() == 'flip-flop'
+
+
+@pytest.mark.parametrize('fault', ['model', 'commit', 'invalid'])
+def test_bad_per_model_package_is_never_offered(store, fault):
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  value = pv5_manifest('flip-flop')
+  if fault == 'model':
+    value['model']['sha256'] = 'c' * 64
+  elif fault == 'commit':
+    value['source_commit'] = pv5_manifest()['source_commit']
+  else:
+    value['integrity'] = 'none'
+  (C.USB_DIRECTORY / 'pv5-usb-flip-flop.json').write_text(json.dumps(value))
+  with pytest.raises(ValueError, match='USB|source commits'):
+    C.available()
+
+
+def test_model_choice_does_not_use_retired_or_arbitrary_paths(store):
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  for key in ('md-v3', '../n16', 'unknown'):
+    with pytest.raises(ValueError, match='unknown or retired'):
+      C.usb_release(key)
+
+
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, monkeypatch, key):
+  assert key not in C.available()  # Require our matching PV5 package, not an official host.
+  with pytest.raises(ValueError, match='not available'):
+    C.select(key)
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'):
+    (C.USB_DIRECTORY / ('pv5-usb-' + model + '.json')).write_text(json.dumps(pv5_manifest(model)))
+  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'springbock'}
+  assert C.freeze_boot() == 'n16'
+  C.select(key)
+  assert C.freeze_boot() == C.effective_id() == 'n16'
+  monkeypatch.setattr(C, 'boot_id', lambda: 'ctv3m-boot')
+  assert C.freeze_boot() == key
+  assert C.usb_release(C.effective_id())['source_commit'] == pv5_manifest(key)['source_commit']
+  assert not C.noo(key)
+  C.select('flip-flop')
+  assert C.effective_id() == key
+
+
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+@pytest.mark.parametrize('fault', ['model', 'source'])
+def test_pv5_model_rejects_other_models_package_and_duplicate_runtime_id(store, fault, key):
+  C.USB_PIN.write_text(json.dumps(pv5_manifest()))
+  value = pv5_manifest(key)
+  if fault == 'model':
+    value['model'] = pv5_manifest('flip-flop')['model']
+  else:
+    value['source_commit'] = pv5_manifest('n16')['source_commit']
+  (C.USB_DIRECTORY / ('pv5-usb-' + key + '.json')).write_text(json.dumps(value))
+  with pytest.raises(ValueError, match='model|source commits'):
+    C.available()
+
+
 @pytest.fixture
 def store(monkeypatch, tmp_path):
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
@@ -37,11 +153,21 @@ def test_only_reviewed_models_selectable(store, key):
   assert not (store / 'selection.json').exists()
 
 
+def test_springbok_is_pv5_jetson_only_and_uses_its_own_spec():
+  entry = C.catalog()['springbok']
+  assert entry['display_name'] == 'Springbok (96459b27)'
+  assert entry['source_ref'] == 'commaai/openpilot@v1.0'
+  assert entry['jetson_spec'] == 'springbok.json'
+  assert C.model_spec('springbok')['sha256'] == '833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432'
+  assert entry['requires_pv5_usb'] is True and entry['pv5_only'] is True
+  assert 'egpu' not in entry and 'jetson_release' not in entry
+
+
 def test_official_inputs_and_retired_legacy_alias():
-  assert set(C.available()) == {'n16', 'flip-flop', 'light-speed', 'light-speed-2', 'springbock'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'springbock'}
   assert C.catalog()['md-v3']['retired']
   assert C.noo('n16')
-  assert not any(C.noo(key) for key in C.catalog() if key != 'n16')
+  assert not C.noo('md-v3') and not C.noo('flip-flop')
   assert C.model_spec('md-v3') == C.model_spec('flip-flop')
   assert C.catalog()['md-v3']['egpu']['sha256'] != C.catalog()['flip-flop']['egpu']['sha256']
   sys.path.insert(0, str(C.ROOT / 'third_party/jetlink'))
@@ -51,13 +177,16 @@ def test_official_inputs_and_retired_legacy_alias():
   for key in C.catalog():
     spec = ModelSpec.from_dict(C.model_spec(key))
     assert validate_model_spec(spec) is spec
-    names = {'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbock (96459b27)',
-             'light-speed-2': 'Light speed 2 (ea2f516f)', 'light-speed': 'Light speed (f22b8b34)',
-             'flip-flop': 'Flip Flop (1365126a)', 'md-v3': 'Flip Flop (1365126a)'}
-    assert model_name(spec) == names[key]
+    # Same tensor metadata, distinct launch and package identities. A bare spec
+    # can only produce the canonical upstream label.
+    if key == 'springbok':
+      assert C.model_spec(key) == C.model_spec('springbock')
+      assert C.catalog()[key]['jetson_spec'] != C.catalog()['springbock']['jetson_spec']
+    label = {'md-v3': 'flip-flop', 'springbok': 'springbock'}.get(key, key)
+    assert model_name(spec) == C.catalog()[label]['display_name']
   from openpilot.selfdrive.modeld.generic_model_runtime import model_metadata
 
-  for key, fixture in [('md-v3', 'md_v3_metadata.json'), ('flip-flop', 'flip_flop_metadata.json'), ('light-speed', 'light_speed_metadata.json'), ('light-speed-2', 'light_speed_2_metadata.json'), ('springbock', 'springbock_metadata.json')]:
+  for key, fixture in [('md-v3', 'md_v3_metadata.json'), ('flip-flop', 'flip_flop_metadata.json'), ('light-speed', 'light_speed_metadata.json'), ('light-speed-2', 'light_speed_2_metadata.json')]:
     raw = json.loads((C.ROOT / 'openpilot/selfdrive/modeld/tests/fixtures' / fixture).read_text())
     checkpoint, slices, states, count = model_metadata(raw)
     expected = C.model_spec(key)
@@ -166,6 +295,9 @@ def test_alias_delete_keeps_shared_selected_jetson_model(store):
 def test_catalog_releases_are_signed_and_match_exact_onnx_contracts():
   from update_host import validate_manifest, verify_signature
   for key, entry in C.catalog().items():
+    if entry.get('requires_pv5_usb'):
+      assert key in ('ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok') and 'jetson_release' not in entry
+      continue  # USB owner policy is separate; never fabricate an official signature.
     release = json.loads((C.DIRECTORY / entry['jetson_release']).read_text())
     validate_manifest(release)
     verify_signature(release)
@@ -173,13 +305,153 @@ def test_catalog_releases_are_signed_and_match_exact_onnx_contracts():
     assert release['model']['size'] == C.model_spec(key)['nbytes']
 
 
-@pytest.mark.parametrize('model', ['flip-flop', 'light-speed', 'light-speed-2', 'springbock'])
-def test_fresh_runtime_import_uses_same_model_for_both_backends(store, model):
+def test_ctv3m_pin_and_existing_queue_contract():
+  import numpy as np
+  from jetlink.spec import ModelSpec
+  from jetlink.queues import StatefulQueues
+  from jetlink.output_projection import eligible
+  from openpilot.selfdrive.modeld.jetlink.contracts import validate_model_spec, parse_outputs, model_name
+  from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+
+  spec = ModelSpec.from_dict(C.model_spec('ctv3m'))
+  validate_model_spec(spec)
+  assert spec.sha256 == '404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4'
+  assert spec.nbytes == 766354845 and not eligible(spec)
+  assert model_name(spec) == 'CTV3M (bf3e3631b3)'
+  assert 'f78ed37d-afad-4dbc-8050-40ea885eedde/12864' in spec.checkpoint
+  reference = C.model_spec('flip-flop')
+  for key in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'):
+    assert spec.to_dict()[key] == reference[key]
+  assert parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))['plan'].shape == (1, 33, 15)
+  dest = {key: np.zeros(shape, np.float16 if key in ('new_img', 'state_img_q') else np.float32)
+          for key, shape in spec.input_shapes.items()}
+  queues = StatefulQueues(spec, dest)
+  image = np.arange(np.prod(spec.warped_shape), dtype=np.uint8).reshape(spec.warped_shape)
+  queues.step_into(image, np.zeros(spec.packed_nelem, np.float32), dest)
+  assert np.array_equal(dest['new_img'], image.astype(np.float16))
+  outputs = {key: np.ones(shape, dest[key.removeprefix('next_')].dtype if key.startswith('next_') else np.float32)
+             for key, shape in spec.output_shapes.items()}
+  queues.feedback(outputs)
+  assert all(np.all(state == 1) for state in queues.state.values())
+  queues.reset()
+  assert all(not np.any(state) for state in queues.state.values())
+  outputs['outputs'][0, 0] = np.nan
+  with pytest.raises(FloatingPointError):
+    queues.feedback(outputs)
+
+
+def test_ctv3m_precompiled_identity_is_pinned_without_network(monkeypatch):
+  from openpilot.selfdrive.modeld import big_model
+  entry = C.catalog()['ctv3m']
+  monkeypatch.setattr(big_model, 'urlopen', lambda *a, **kw: pytest.fail('catalog pin fetched network'))
+  value = big_model.fetch_manifest(entry['manifest_url'])
+  assert json.loads((C.DIRECTORY / 'ctv3m-egpu.json').read_text()) == entry['egpu']
+  assert value.sha256 == '4937fc6f04367b28328fe3bc0d1463a245725d039ddaab29406cc565fd5c8ed4'
+  assert value.size == 773082315
+  assert value.url.startswith('https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/')
+
+
+def test_light_speed_contract_and_parser_use_matching_metadata():
+  import numpy as np
+  from jetlink.spec import ModelSpec
+  from jetlink.output_projection import eligible
+  from openpilot.selfdrive.modeld.jetlink.contracts import validate_model_spec, parse_outputs
+  from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+
+  spec = ModelSpec.from_dict(C.model_spec('light-speed'))
+  assert validate_model_spec(spec) is spec
+  assert spec.sha256 == '6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21'
+  assert spec.nbytes == 792305602 and not eligible(spec)
+  assert spec.checkpoint.endswith('f22b8b34-0983-4185-a453-a87b73798d61/16384')
+  assert not C.noo('light-speed')
+  reference = C.model_spec('flip-flop')
+  for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'):
+    assert spec.to_dict()[field] == reference[field]
+  output = parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))
+  assert output['plan'].shape == (1, 33, 15)
+
+
+def test_light_speed_v2_has_its_own_identity_and_matching_state_contract():
+  import numpy as np
+  from jetlink.spec import ModelSpec
+  from jetlink.queues import StatefulQueues
+  from jetlink.output_projection import eligible
+  from openpilot.selfdrive.modeld.jetlink.contracts import validate_model_spec, parse_outputs, model_name
+  from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+
+  spec = ModelSpec.from_dict(C.model_spec('light-speed-2'))
+  assert validate_model_spec(spec) is spec
+  assert spec.sha256 == '909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8'
+  assert spec.nbytes == 768749892 and not eligible(spec)
+  assert spec.checkpoint.endswith('ea2f516f-f758-42be-a245-913bb818a64f')
+  assert model_name(spec) == 'Light speed v2 (ea2f516f)' and not C.noo('light-speed-2')
+  assert C.DEFAULT == 'n16' and C.model_spec('light-speed')['sha256'] != spec.sha256
+  for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'):
+    assert spec.to_dict()[field] == C.model_spec('light-speed')[field]
+  assert parse_outputs(Parser(), spec, np.zeros(spec.output_nelem, np.float32))['plan'].shape == (1, 33, 15)
+  destination = {name: np.zeros(shape, np.float16 if name in ('new_img', 'state_img_q') else np.float32)
+                 for name, shape in spec.input_shapes.items()}
+  queues = StatefulQueues(spec, destination)
+  image = np.arange(spec.warped_nbytes, dtype=np.uint8).reshape(spec.warped_shape)
+  queues.step_into(image, np.zeros(spec.packed_nelem, np.float32), destination)
+  np.testing.assert_array_equal(destination['new_img'], image.astype(np.float16))
+  queues.feedback({name: np.ones(shape, destination[name.removeprefix('next_')].dtype
+                    if name.startswith('next_') else np.float32) for name, shape in spec.output_shapes.items()})
+  assert all(np.all(value == 1) for value in queues.state.values())
+  queues.reset()
+  assert all(not np.any(value) for value in queues.state.values())
+
+
+def test_fairy_tale_v1_1_uses_its_exact_checkpoint_and_operational_contract():
+  from jetlink.spec import ModelSpec
+  from openpilot.selfdrive.modeld.jetlink.contracts import model_name, validate_model_spec
+
+  key = 'fairy-tale-v1-1'
+  entry = C.catalog()[key]
+  pin = C.model_spec(key)
+  spec = ModelSpec.from_dict(pin)
+  assert validate_model_spec(spec) is spec and not C.noo(key)
+  assert spec.sha256 == 'be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7'
+  assert spec.nbytes == 766137036
+  assert spec.checkpoint.endswith('3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768')
+  assert model_name(spec) == 'Fairy Tale v1.1 (3f1a78e6)'
+  assert json.loads((C.DIRECTORY / (key + '-egpu.json')).read_text()) == entry['egpu']
+  reference = C.model_spec('light-speed-2')
+  assert all(pin[field] == reference[field] for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'))
+
+
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+def test_missing_pv5_pin_does_not_fall_back_to_another_models_signed_host(store, key):
+  import os
+  import subprocess
+  code = '''
+import sys
+from pathlib import Path
+from openpilot.common import big_model_catalog as C
+C.USB_PIN=C.storage()/'absent-usb-pin.json'
+C.atomic_json(C.storage()/'boot-selection.json',{'boot':C.boot_id(),'selected':sys.argv[1]})
+original=Path.is_file
+Path.is_file=lambda p:p.as_posix()=='/TICI' or original(p)
+from openpilot.common.jetson_model import selected_release
+try:
+  selected_release(C.storage()/'host_release.json',required=True)
+except ValueError as e:
+  assert 'matching PV5 USB package' in str(e)
+else:
+  raise AssertionError('another models signed host was selected')
+'''
+  subprocess.run([sys.executable, '-P', '-c', code, key],
+                 env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
+
+
+def test_fresh_runtime_import_uses_same_model_for_both_backends(store):
   import os
   import subprocess
   code = '''
 from pathlib import Path
 from openpilot.common import big_model_catalog as C
+# Exercise official multi-model delivery without the PV5-only package pin.
+C.USB_PIN = C.storage() / 'absent-usb-pin.json'
 C.select('flip-flop'); C.freeze_boot()
 original = Path.is_file
 Path.is_file = lambda path: path.as_posix() == '/TICI' or original(path)
@@ -187,12 +459,65 @@ from openpilot.common.jetson_model import read_spec, selected_release
 from openpilot.selfdrive.modeld.big_model import DEFAULT_MANIFEST_URL, fetch_manifest
 assert fetch_manifest(DEFAULT_MANIFEST_URL).sha256 == C.catalog()['flip-flop']['egpu']['sha256']
 assert read_spec() == C.model_spec('flip-flop')
-assert selected_release(C.DIRECTORY / '../jetlink/host_release.json', required=True)['model']['sha256'] == read_spec()['sha256']
+assert selected_release(C.storage() / 'host_release.json', required=True)['model']['sha256'] == read_spec()['sha256']
 C.select('n16')
 assert read_spec() == C.model_spec('flip-flop')
 assert C.effective_id() == 'flip-flop'
 '''
-  subprocess.run([sys.executable, '-P', '-c', code.replace('flip-flop', model)], env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
+  subprocess.run([sys.executable, '-P', '-c', code], env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
+
+
+def test_fresh_pv5_runtime_matches_preserved_usb_package(store):
+  import os
+  import subprocess
+  code = '''
+from pathlib import Path
+from openpilot.common import big_model_catalog as C
+assert 'n16' in C.available()
+assert C.freeze_boot() == 'n16'
+original = Path.is_file
+Path.is_file = lambda path: path.as_posix() == '/TICI' or original(path)
+from openpilot.common.jetson_model import read_spec, selected_release
+spec = read_spec()
+assert spec == C.model_spec('n16')
+release = selected_release(C.USB_PIN.with_name('host_release.json'), required=True)
+assert release['model']['sha256'] == spec['sha256']
+assert release['model']['size'] == spec['nbytes']
+assert C.effective_id() == 'n16'
+'''
+  subprocess.run([sys.executable, '-P', '-c', code], env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
+
+
+@pytest.mark.parametrize('key', ['n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+def test_published_pv5_selection_uses_frozen_models_own_usb_release(store, key):
+  import os
+  import subprocess
+  code = '''
+import sys
+from pathlib import Path
+from openpilot.common import big_model_catalog as C
+key=sys.argv[1]
+assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok', 'springbock'}
+C.select(key)
+assert C.freeze_boot() == key
+original=Path.is_file
+Path.is_file=lambda path: path.as_posix() == '/TICI' or original(path)
+from openpilot.common.jetson_model import read_spec,selected_release
+from openpilot.selfdrive.modeld.big_model import DEFAULT_MANIFEST_URL,fetch_manifest
+if 'egpu' in C.catalog()[key]:
+  assert fetch_manifest(DEFAULT_MANIFEST_URL).sha256 == C.catalog()[key]['egpu']['sha256']
+else:
+  assert not DEFAULT_MANIFEST_URL
+release=selected_release(C.USB_PIN.with_name('host_release.json'),required=True)
+assert release == C.usb_release(key)
+assert release['model']['sha256'] == read_spec()['sha256'] == C.model_spec(key)['sha256']
+assert release['model']['size'] == read_spec()['nbytes']
+C.select('flip-flop' if key=='n16' else 'n16')
+assert C.effective_id() == key
+assert selected_release(C.USB_PIN.with_name('host_release.json'),required=True)==release
+'''
+  subprocess.run([sys.executable, '-P', '-c', code, key],
+                 env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
 
 
 def retire(monkeypatch, *keys):

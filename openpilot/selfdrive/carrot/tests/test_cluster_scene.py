@@ -70,6 +70,7 @@ def test_road_camera_radar_point_uses_simple_source_colored_square(monkeypatch):
 
 def test_cluster_alert_is_centered_in_swapped_camera_panel(monkeypatch) -> None:
   renderer = object.__new__(ClusterUiRenderer)
+  renderer._attention_icon = cluster_renderer.DriverAttentionIcon()
   renderer.width = cluster_renderer.DESIGN_WIDTH
   renderer.height = cluster_renderer.DESIGN_HEIGHT
   renderer.panel_layout = CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT
@@ -129,6 +130,79 @@ def test_road_camera_radar_point_keeps_optional_text(monkeypatch):
   renderer._draw_camera_overlay_radar_point(point, object(), 0.0, CLUSTER_RADAR_INFO_ALL_SPEED_DISTANCE)
 
   assert labels == ["25 m 50 km/h"]
+
+
+def test_confirmed_class_icons_replace_markers_without_optional_metrics(metric_renderer, monkeypatch):
+  renderer, labels = metric_renderer
+  renderer.language = "ko"
+  renderer.is_metric = True
+  renderer.hud_track_classes = {34: 0, 35: 3}
+  person = SimpleNamespace(half_width_m=0.38, height_m=1.92)
+  motorcycle = object()
+  renderer._track_tiles = {0: (person,) * 16, 3: (motorcycle,) * 16}
+  point = RadarPointMarker(Vec3(1.0, 25.0, 0.2), 0.2, (44, 211, 112), "T34", 25.0, 1.0,
+                           absolute_speed_kph=50.0, front_track_id=34)
+  vehicle = replace(_metric_vehicle("T35", distance=25, primary=False), front_track_id=35)
+  squares, icons = [], []
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle_rec", lambda *_args: squares.append(1))
+  def draw_icon(tile, *_args):
+    icons.append(tile)
+    return 190.0, 220.0
+
+  monkeypatch.setattr(renderer, "_draw_camera_track_icon", draw_icon)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle_rounded_lines_ex", lambda *_args: pytest.fail("classified vehicle still boxed"))
+  projection = SimpleNamespace(dest=cluster_renderer.rl.Rectangle(0.0, 0.0, 1124.0, 480.0))
+
+  for front_id in (34, 99):
+    candidate = replace(point, front_track_id=front_id)
+    renderer._draw_camera_overlay_radar_point(candidate, projection, 0.0, CLUSTER_RADAR_INFO_NONE)
+    renderer._draw_radar_point_labels((candidate,), object(), radar_info_mode=CLUSTER_RADAR_INFO_NONE)
+  renderer._draw_camera_overlay_vehicle_frame(vehicle, projection, 0.0, CLUSTER_RADAR_INFO_NONE)
+  renderer._draw_vehicle_badges((vehicle,), object(), radar_info_mode=CLUSTER_RADAR_INFO_NONE)
+  assert icons == [person, motorcycle] and squares == [1]
+  assert labels == []
+
+
+@pytest.mark.parametrize("fx,fy,ray_x,ray_y,expected_yaw,view", [
+  (0., 1., 0., 20., 0., 0), (1., 0., 0., 20., -90., 12), (-1., 0., 0., 20., 90., 4),
+  (0., -1., 0., 20., -180., 8), (0., 1., 10., 10., 0., 2), (0., 1., -10., 10., 0., 14),
+  (.001, -1., 0., 20., -179.9427, 8), (-.001, -1., 0., 20., 179.9427, 8),
+])
+def test_track_models_use_box_heading_and_camera_bearing(fx, fy, ray_x, ray_y, expected_yaw, view, monkeypatch):
+  ui = object.__new__(ClusterUiRenderer)
+  ui.hud_track_classes = {34: 2}
+  ui._track_tiles = {2: tuple(range(16))}
+  car = replace(_metric_vehicle("T34", distance=25, primary=False), forward_x=fx, forward_y=fy, front_track_id=34)
+  angles = []
+  monkeypatch.setattr(cluster_renderer.rl, "draw_model_ex", lambda _m, _p, _axis, yaw, *_: angles.append(yaw))
+  ui._draw_world_track_model(object(), car, None)
+  assert angles == pytest.approx([expected_yaw], abs=.001)
+  assert ui._track_icon_tile(car, ray_x, ray_y) == view
+
+
+def test_raw_track_heading_uses_radar_box_threshold_and_handles_missing_motion():
+  point = RadarPointMarker(Vec3(0., 20., .2), .2, (255, 255, 255), "T34", 20., 0.)
+  assert cluster_renderer.track_forward(point) == (0., 1.)
+  assert cluster_renderer.track_forward(replace(point, lateral_speed_mps=.01)) == (0., 1.)
+  assert cluster_renderer.track_forward(replace(point, lateral_speed_mps=-8.)) == (-1., 0.)
+  assert cluster_renderer.track_forward(replace(point, absolute_speed_kph=-35.)) == (0., -1.)
+
+
+def test_track_world_footprint_matches_marker_and_is_independent_of_distance(monkeypatch):
+  renderer = object.__new__(ClusterUiRenderer)
+  car = replace(_metric_vehicle("T34", distance=8, primary=False), source="radarState",
+                width_m=cluster_renderer.VEHICLE_WIDTH_M, length_m=cluster_renderer.VEHICLE_LENGTH_M,
+                height_m=cluster_renderer.VEHICLE_HEIGHT_M)
+  boxes, scales = [], []
+  monkeypatch.setattr(renderer, "_draw_vehicle_box", boxes.append)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_model_ex", lambda _m, _p, _axis, _yaw, s, _: scales.append((s.x, s.y)))
+  renderer._draw_vehicle_marker(car)
+  for d in (8., 30., 90.):
+    renderer._draw_world_track_model(object(), replace(car, center=Vec3(0., d, car.center.z)), None)
+  for sx, sy in scales:
+    assert (car.width_m * sx, car.length_m * sy) == pytest.approx((boxes[0].width_m, boxes[0].length_m))
+  full_car = replace(car, primary=True, source="vision")
+  assert cluster_renderer.track_world_scale(full_car) == (1., 1., 1.)
 
 
 def test_road_camera_detected_vehicle_uses_transparent_colored_rounded_frame(monkeypatch):
@@ -405,6 +479,51 @@ def test_road_camera_world_reuses_one_projection_for_background_and_overlay(monk
   assert overlay_calls == [(scene, state, projection)]
 
 
+@pytest.mark.parametrize("screen_mode", [8, 10, 9, 0])
+@pytest.mark.parametrize("camera_mode", [0, CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA, CLUSTER_CAMERA_VIEW_MODE_WIDE_CAMERA])
+def test_screen89_vehicles_only_filters_unclassified_radar_points_live(monkeypatch, screen_mode, camera_mode):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = screen_mode
+  renderer.profile_enabled = False
+  renderer.hud_track_classes = {42: 2, 43: 0}
+  state = _cluster_state(camera_view_mode=camera_mode, onroad=True, gear_text="D", bsd_left=True)
+  point = RadarPointMarker(Vec3(0., 25., .2), .15, (255, 140, 40), "raw", 50., 0.)
+  points = (point, replace(point, label="car", front_track_id=42), replace(point, label="person", front_track_id=43),
+            replace(point, label="followed", followed=True), replace(point, label="cut-in", cut_in_stage="confirmed"),
+            replace(point, label="caution", traffic_caution="critical"))
+  scene = replace(build_cluster_scene(state), radar_points=points)
+  overlay_scenes, world_scenes = [], []
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._highlight_lane_lit = lambda *_: False
+  renderer._scene_for_state = lambda *_: scene
+  renderer._close_live_road_camera = lambda: None
+  renderer._select_camera_overlay_stream = lambda _: False
+  renderer._camera_overlay_projection = lambda _: object()
+  renderer._draw_camera_background = lambda *_: None
+  renderer._draw_camera_projected_overlay = lambda drawn, *_: overlay_scenes.append(drawn)
+  renderer._draw_scene = lambda drawn, *_: world_scenes.append(drawn)
+  monkeypatch.setattr(cluster_renderer.rl, "clear_background", lambda _: None)
+
+  for radar_info in (4, 1, 2, 0, 3, 4, 2):
+    renderer._render_world(replace(state, radar_info_mode=radar_info), (False, False))
+  if camera_mode:
+    assert not world_scenes
+    rendered = overlay_scenes
+  else:
+    assert not overlay_scenes
+    rendered = world_scenes
+  assert len(rendered) == 7
+  assert all(frame.vehicles == scene.vehicles and frame.bsd_vehicle_cues == scene.bsd_vehicle_cues for frame in rendered)
+  if screen_mode in (8, 10):
+    assert [frame.radar_points for frame in rendered] == [points, points[1:], points[1:], points, points, points, points[1:]]
+    renderer.hud_track_classes = None
+    renderer._render_world(replace(state, radar_info_mode=1), (False, False))
+    assert rendered[-1].radar_points == points[3:]
+  else:
+    assert all(frame is scene for frame in rendered)
+  assert scene.radar_points == points
+
+
 def _cluster_state(**changes) -> ClusterUiState:
   state = ClusterUiState(
     speed_kph=60.0,
@@ -437,6 +556,60 @@ def _cluster_state(**changes) -> ClusterUiState:
     lanes=(LaneMarking(-1.8), LaneMarking(1.8)),
   )
   return replace(state, **changes)
+
+
+@pytest.mark.parametrize("relation, expected_vehicle", [
+  ("ego", True), ("left_adjacent", True), ("right_adjacent", True),
+  ("unknown", False), ("outside_road", False), ("held_vehicle", True), ("moving_vehicle", True),
+])
+def test_pv5_projected_front_track_uses_native_vehicle_candidate_gate(relation, expected_vehicle):
+  point = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34,
+                     radar_track_id=34, relative_speed_mps=-2.0, lateral_speed_mps=0.3,
+                     lane_relation=relation)
+  state = _cluster_state(is_real_pv5=True)
+  assert cluster_scene.radar_point_is_vehicle_candidate(point, state, 3.6) is expected_vehicle
+
+
+def test_traffic_projection_replaces_only_fresh_front_layer_and_keeps_native_semantics():
+  front = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34,
+                     radar_track_id=34, relative_speed_mps=-2.0, lateral_speed_mps=0.3,
+                     absolute_speed_kph=75.0)
+  corner = RadarPoint("CR235_01", 28.0, -2.2, "cornerRadar", radar_track_id=235)
+  lead = DetectedVehicle("L1", 22.0, 0.1, source="radarState", primary=True, front_track_id=34)
+  state = _cluster_state(is_real_pv5=True, radar_points=(front, corner), detected_vehicles=(lead,))
+  projection = SimpleNamespace(status="projected", tracks=(SimpleNamespace(
+    track_id=34, forward_m=24.5, lateral_m=2.2, lane_relation="right_adjacent"),))
+
+  updated = cluster_scene.apply_traffic_projection(state, projection)
+  assert len(updated.radar_points) == 2
+  projected, kept_corner = updated.radar_points
+  assert (projected.longitudinal_m, projected.lateral_m, projected.lane_relation) == (24.5, 2.2, "right_adjacent")
+  assert (projected.relative_speed_mps, projected.lateral_speed_mps, projected.source) == (-2.0, 0.3, "liveTracks")
+  assert kept_corner == corner
+  assert updated.detected_vehicles == (lead,)
+
+  expired = cluster_scene.apply_traffic_projection(updated, SimpleNamespace(status="unknown", tracks=()))
+  assert expired.radar_points == (corner,)
+  assert expired.detected_vehicles == (lead,)
+
+
+def test_pv5_projection_clears_only_explicit_unmeasured_front_radar_points():
+  unmeasured_front = RadarPoint("T34", 24.0, 1.0, "liveTracks", radar_track_id=34,
+                                unmeasured_front_radar=True)
+  unmeasured_scc = RadarPoint("T35", 25.0, 0.5, "liveTracks", radar_track_id=35)
+  unmeasured_corner = RadarPoint("CR235_01", 26.0, -2.0, "cornerRadar", radar_track_id=235)
+  state = _cluster_state(is_real_pv5=True, radar_points=(unmeasured_front, unmeasured_scc, unmeasured_corner))
+
+  updated = cluster_scene.apply_traffic_projection(state, SimpleNamespace(status="unknown", tracks=()))
+
+  assert updated.radar_points == (unmeasured_scc, unmeasured_corner)
+
+
+def test_traffic_projection_is_real_pv5_only():
+  front = RadarPoint("T34", 24.0, 2.1, "liveTracks", front_track_id=34)
+  state = _cluster_state(is_real_pv5=False, radar_points=(front,))
+  projection = SimpleNamespace(status="projected", tracks=())
+  assert cluster_scene.apply_traffic_projection(state, projection) is state
 
 
 def _max_scene_forward_m(strips) -> float:
@@ -607,6 +780,55 @@ def test_renderer_reuses_scene_when_only_hud_state_changes(monkeypatch) -> None:
   assert first is hud_only
   assert changed_world is not first
   assert len(scenes) == 2
+
+
+def test_classified_front_points_use_exact_scene_anchors_and_cache():
+  renderer = ClusterUiRenderer()
+  corner = RadarPoint("CR235_01", 27.0, 1.8, "cornerRadar", absolute_speed_kph=20.0)
+  front = RadarPoint("T34", 27.0, 2.0, "liveTracks", front_track_id=34)
+  anchor = DetectedVehicle("L1", 29.0, 2.0, source="radarState", primary=True)
+  state = _cluster_state(radar_points=(corner, front), detected_vehicles=(anchor,))
+  base = renderer._scene_for_state(state, True, LIGHT_CLUSTER_THEME)
+  assert not any(point.front_track_id == 34 for point in base.radar_points)
+
+  renderer.hud_labeled_radar_points = (front,)
+  fallback = renderer._scene_for_state(state, True, LIGHT_CLUSTER_THEME)
+  assert fallback is renderer._scene_for_state(state, True, LIGHT_CLUSTER_THEME)
+  point, = (point for point in fallback.radar_points if point.front_track_id == 34)
+  assert (point.label, point.longitudinal_m, point.lateral_m) == ("T34", 27.0, 2.0)
+  assert all(vehicle.front_track_id is None for vehicle in fallback.vehicles)
+  exact_track = replace(state, detected_vehicles=(replace(anchor, front_track_id=34, radar_track_id=34),))
+  exact = renderer._scene_for_state(exact_track, True, LIGHT_CLUSTER_THEME)
+  assert [vehicle.label for vehicle in exact.vehicles if vehicle.front_track_id == 34] == ["L1"]
+  assert all(point.front_track_id != 34 for point in exact.radar_points)
+
+  renderer.hud_labeled_radar_points = ()
+  assert renderer._scene_for_state(state, True, LIGHT_CLUSTER_THEME) == base
+
+
+def test_pv5_expired_front_point_cannot_be_revived_by_labeled_fallback():
+  renderer = ClusterUiRenderer()
+  front = RadarPoint("T34", 27.0, 2.0, "liveTracks", front_track_id=34)
+  corner = RadarPoint("CR235_01", 27.0, -1.8, "cornerRadar", radar_track_id=235)
+  stale_state = cluster_scene.apply_traffic_projection(
+    _cluster_state(is_real_pv5=True, radar_points=(front, corner)), SimpleNamespace(status="unknown", tracks=()),
+  )
+  renderer.hud_labeled_radar_points = (front,)
+
+  scene = renderer._scene_for_state(stale_state, True, LIGHT_CLUSTER_THEME)
+
+  assert all(point.front_track_id != 34 for point in scene.radar_points)
+
+
+def test_geometry_merge_keeps_front_id_only_on_the_original_anchor():
+  anchor = DetectedVehicle("L1", 25.0, 0.0, source="radarState")
+  nearby = DetectedVehicle("OTHER", 26.0, 0.1, source="liveTracks", radar_track_id=34, front_track_id=34)
+
+  merged = cluster_scene.merge_detected_vehicle_for_display(anchor, nearby)
+  assert merged.longitudinal_m == anchor.longitudinal_m
+  assert merged.radar_track_id == 34
+  assert merged.front_track_id is None
+  assert cluster_scene.merge_detected_vehicle_for_display(nearby, anchor).front_track_id == 34
 
 
 @pytest.mark.parametrize(
@@ -1059,3 +1281,186 @@ def test_corner_radar_detail_mode_still_obeys_display_budget() -> None:
 
   assert len(displayed) == cluster_scene.CORNER_RADAR_DISPLAY_POINT_LIMIT
   assert len({point.label for point in displayed}) == len(displayed)
+
+
+@pytest.mark.parametrize("kind,demand,side", [
+  ("angle", -.35, -1), ("angle", .35, 1), ("torque", .35, -1), ("torque", -.35, 1),
+  ("angle", 0., 0), ("torque", None, None), ("angle", float("nan"), None), (None, .5, None),
+])
+def test_battery_steer_bar_points_towards_commanded_side(monkeypatch, kind, demand, side):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer._measure_text = lambda *_: (40, 20)
+  labels, tracks, fills = [], [], []
+  renderer._draw_text_with_stroke = lambda text, *_a, **_kw: labels.append(text)
+  renderer._rounded_rect = lambda *args: tracks.append(args)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *args: fills.append(args))
+  state = _cluster_state(gear_text="D", cruise_display_state="off",
+                         steering_output_kind=kind, steering_output_normalized=demand)
+  renderer._draw_battery_speed(state, "72")
+  if side is None:
+    assert not tracks and not fills
+    assert not any(text.endswith("%") for text in labels)
+    return
+  x, y, width, height = tracks[0][:4]
+  center = x + width // 2
+  assert fills[-1][0] <= center < fills[-1][0] + fills[-1][2]
+  if side == 0:
+    assert len(fills) == 1
+  else:
+    assert len(fills) == 2
+    left, top, span, h = fills[0][:4]
+    assert span == round(width / 2 * .35) and (top, h) == (y, height)
+    assert (left + span if side < 0 else left) == center
+  label = "조향 요청" if kind == "angle" else "토크 요청"
+  assert labels[-1] == f"{label} {abs(demand):.0%}"
+
+
+@pytest.mark.parametrize("language, source, target, expected", [
+  ("ko", "cam", 100, ["과속 단속", "적용", "105 km/h", "단속 목표", "100 km/h"]),
+  ("en", "waze", None, ["External navigation", "Target", "105 km/h"]),
+  ("en", "waze", 60, ["Speed camera", "Target", "105 km/h", "Camera", "60 km/h"]),
+  ("en", "waze", 100, ["Speed camera", "Target", "105 km/h", "Camera", "100 km/h"]),
+  ("en", "model", None, ["Model path", "Target", "105 km/h"]),
+])
+def test_screen8_distinguishes_active_and_enforcement_targets(language, source, target, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.language = language
+  renderer._measure_text = lambda text, size, *_: (sum(.62 if char.isascii() else 1 for char in text) * size, size)
+  labels = []
+  renderer._draw_text_with_stroke = lambda text, x, y, size, *_a, anchor="left", **_kw: labels.append((text, x, y, size, anchor))
+  state = _cluster_state(cruise_override_label=source, camera_target_kph=target)
+  renderer._draw_battery_cruise_target(state, "105", (255, 255, 255))
+  assert [text for text, *_ in labels] == expected
+  row_right = {}
+  for text, x, y, size, anchor in labels:
+    width, _ = renderer._measure_text(text, size)
+    left, right = (x - width, x) if anchor == "right" else (x, x + width)
+    assert 315 <= left <= right and right + 2 <= 495
+    assert y not in row_right or row_right[y] + 8 <= left + 1e-9
+    row_right[y] = right
+
+
+@pytest.mark.parametrize("posted, navi_limit, legacy_source, camera, expected", [
+  (80, 70, "v", 60, ["단속 안내 60 km/h", "80"]),
+  (None, 70, "v", None, ["차량 안내 60 km/h", "70"]),
+  (None, None, "n", None, ["60"]),
+  (None, None, "v", None, ["차량 안내 60 km/h"]),
+])
+def test_screen8_preserves_separate_road_and_vehicle_guidance(monkeypatch, posted, navi_limit, legacy_source, camera, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = cluster_renderer.CLUSTER_SCREEN_MODE_BATTERY
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._draw_battery_speed = lambda *_: None
+  renderer._draw_driving_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_ev_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_tpms_status = lambda *_: None
+  labels = []
+  renderer._draw_text = lambda text, *_a, **_kw: labels.append(text)
+  renderer._draw_text_with_stroke = renderer._draw_text
+  monkeypatch.setattr(cluster_renderer.rl, "draw_circle_v", lambda *_: None)
+  navi_live = None if navi_limit is None else SimpleNamespace(speed=SimpleNamespace(road_limit_kph=navi_limit))
+  state = _cluster_state(speed_limit_kph=60, speed_limit_source=legacy_source,
+                         posted_speed_limit_kph=posted, navi_live=navi_live, camera_target_kph=camera)
+  renderer._draw_speed_block(state)
+
+  assert labels == expected
+
+
+@pytest.mark.parametrize("language,metric,target,expected", [
+  ("ko", True, 30., ["목표: 30 km/h", "50"]),
+  ("en", False, 30., ["Target: 19 mph", "31"]),
+  ("ko", True, 130., ["목표: 130 km/h", "50"]),
+  ("en", True, 130., ["Target: 130 km/h", "50"]),
+  ("ko", True, None, ["50"]),
+])
+def test_pv5_battery_speed_renders_only_applied_target_and_legal_sign(monkeypatch, language, metric, target, expected):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.screen_mode = cluster_renderer.CLUSTER_SCREEN_MODE_BATTERY
+  renderer.language, renderer.is_metric = language, metric
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._draw_battery_speed = lambda *_: None
+  renderer._text = lambda key: key
+  renderer._draw_ev_mode_indicator = lambda *_a, **_kw: None
+  renderer._draw_tpms_status = lambda *_: None
+  renderer._measure_text = lambda text, size, *_: (len(text) * size * .55, size)
+  labels, circles = [], []
+  renderer._draw_text = lambda *args, **kwargs: labels.append((args, kwargs))
+  renderer._draw_text_with_stroke = renderer._draw_text
+  monkeypatch.setattr(cluster_renderer.rl, "draw_circle_v", lambda *args: circles.append(args))
+  state = _cluster_state(is_real_pv5=True, speed_limit_kph=50, speed_limit_source="v",
+                         posted_speed_limit_kph=50, cruise_kph=max(80., (target or 0.) + 10.),
+                         cruise_display_state="engaged", driving_mode=3,
+                         cruise_override_label="route", cruise_override_kph=30.,
+                         cruise_override_color_mode=4, camera_target_kph=20., pv5_cruise_target_kph=target)
+
+  renderer._draw_speed_block(state)
+
+  (mode_text, mode_x, mode_y, *_), mode_kwargs = labels[0]
+  assert mode_text == "driving_mode_normal" and mode_kwargs["anchor"] == "center"
+  assert [args[0] for args, _ in labels[1:]] == expected
+  if target is None:
+    assert (mode_x, mode_y) == (80, 232)
+  else:
+    assert (mode_x, mode_y) == (270, 224)
+    (_, x, y, font_size, _, _, stroke), kwargs = labels[1]
+    assert (x, y, kwargs.get("anchor", "left")) == (28, 224, "left")
+    assert 160 + 42 < y - font_size / 2 - stroke
+    assert y + font_size / 2 + stroke < 302 - 100 / 2 - 3
+  assert [call[1] for call in circles] == [
+    cluster_renderer.SPEED_LIMIT_SIGN_RADIUS,
+    cluster_renderer.SPEED_LIMIT_SIGN_RADIUS - cluster_renderer.SPEED_LIMIT_SIGN_RING_WIDTH,
+  ]
+
+
+def test_screen8_enlarged_readouts_clear_ip_footer(monkeypatch):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._measure_text = lambda text, size, *_: (len(text) * size * .5, size)
+  renderer._ellipsize_text = lambda text, *_: text
+  renderer._draw_actual_fps = lambda *_: None
+  labels, tracks = {}, []
+  renderer._draw_text_with_stroke = lambda text, x, y, size, _color, _ink, stroke, **_: labels.update({text: (y, size, stroke)})
+  renderer._rounded_rect = lambda *args: tracks.append(args)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *_: None)
+  state = _cluster_state(gear_text="D", cruise_kph=110.0, cruise_display_state="engaged", cruise_gap=4,
+                         steering_output_kind="angle", steering_output_normalized=1.)
+  renderer._draw_battery_speed(state, "105")
+  renderer._draw_git_status(None, "192.0.2.10")
+
+  assert [labels[text][1] for text in ("105", "km/h", "SET", "110", "D")] == [88, 27, 26, 38, 36]
+  assert tracks[0][2:4] == (208, 11)
+  ip_y, ip_size, ip_stroke = labels.pop("192.0.2.10")
+  assert max(y + size / 2 + stroke for y, size, stroke in labels.values()) + 4 <= ip_y - ip_size / 2 - ip_stroke
+
+
+def test_battery_speed_stale_cruise_off_and_imperial(monkeypatch):
+  renderer = object.__new__(ClusterUiRenderer)
+  renderer.is_metric = False
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._measure_text = lambda *_: (40, 20)
+  labels = []
+  renderer._draw_text_with_stroke = lambda text, *_a, **_kw: labels.append(text)
+  monkeypatch.setattr(cluster_renderer.rl, "draw_rectangle", lambda *_: None)
+  state = _cluster_state(gear_text="D", cruise_kph=80., cruise_display_state="engaged",
+                         steering_output_kind=None, steering_output_normalized=None)
+  renderer._draw_battery_speed(state, None)
+  assert labels == ["--"]
+  labels.clear()
+  renderer._draw_battery_speed(replace(state, cruise_display_state="off"), "45")
+  assert labels == ["45", "mph", "D"]
+  labels.clear()
+  renderer._draw_battery_speed(state, "45")
+  assert labels == ["45", "mph", "SET", "50", "D"]
+
+
+def test_pv5_shape_hold_is_measured_and_never_restores_a_missing_track():
+  point = RadarPoint("T17", 25., -1.2, "liveTracks", front_track_id=17, radar_track_id=17, valid=1)
+  state = _cluster_state(is_real_pv5=True, radar_points=(point,))
+  held = SimpleNamespace(track_id=17, lane_relation="held_vehicle", forward_m=25., lateral_m=-1.2)
+  projection = SimpleNamespace(status="projected", tracks=(held,))
+  current = cluster_scene.apply_traffic_projection(state, projection)
+  assert current.radar_points[0].lane_relation == "held_vehicle"
+  assert not current.detected_vehicles
+  assert any(v.front_track_id == 17 for v in build_cluster_scene(current).vehicles)
+  for points in ((), (replace(point, unmeasured_front_radar=True),), (replace(point, front_track_id=19),)):
+    assert not cluster_scene.apply_traffic_projection(replace(state, radar_points=points), projection).radar_points

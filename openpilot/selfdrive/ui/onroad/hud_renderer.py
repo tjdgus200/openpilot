@@ -3,12 +3,23 @@ import time
 import pyray as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
-from openpilot.selfdrive.carrot.deceleration_source import (
-  deceleration_source_presentation,
-  external_navigation_connected,
-  format_vehicle_navi_junction,
-)
+from openpilot.common.hud_driving_feedback import STATIC_CAMERA_ASSET, STATIC_NOTICE_ASSET
+from openpilot.common.jetlink_status import jetson_connection_state
+from openpilot.common.pv5_charge_display import charge_source_now_ns
+from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
+from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_speed_limit_kph
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
+from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
+from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
+from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
+  ACCENT, CAR_STATE_AGE, CONTROL_PAUSED_INK, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
+  CommaControlFeedback, CommaHealth, ControlStatus, DrivingView, bottom_bar_y,
+  comma_control_status, format_pv5_clock, fresh_sample, layout_scale, render_bottom_bar, render_driving_header, render_parked_bar,
+  vehicle_voltage_text,
+)
+from openpilot.common.pv5_nav_advisory import (
+  RoadEdgeEstimateStability, advisory_text, pv5_nav_advisory,
+)
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -20,6 +31,7 @@ from openpilot.system.ui.lib.overlay_cache import OverlayLayer, DisplayClock
 
 # Constants
 SET_SPEED_NA = 255
+JETSON_MODEL_OUTPUT_AGE = .35
 KM_TO_MILE = 0.621371
 CRUISE_DISABLED_CHAR = '–'
 CRUISE_SPEED_ANIMATION_START = 120
@@ -120,29 +132,15 @@ class SetSpeedOverride:
     # 2) apply_speed (desiredSpeed/source)
     desired_speed = None
     desired_source = ""
-    vehicle_navi_using = False
     try:
-      cm = sm['carrotMan']
-      desired_speed = float(cm.desiredSpeed)
-      desired_source = str(cm.desiredSource or "")
-      carrot_navi_connected = False
-      try:
-        carrot_navi_connected = bool(
-          sm.alive['carrotNavi'] and sm.valid['carrotNavi'] and getattr(sm['carrotNavi'], 'connected', False)
-        )
-      except Exception:
-        carrot_navi_connected = False
-      external_nav_active = external_navigation_connected(getattr(cm, 'remote', ''), carrot_navi_connected)
-      vehicle_navi_using = bool(getattr(cm, 'vehicleNaviAvailable', False)) and not external_nav_active
+      desired_speed = float(sm['carrotMan'].desiredSpeed)
+      desired_source = str(sm['carrotMan'].desiredSource or "")
     except Exception:
       desired_speed = None
       desired_source = ""
-      vehicle_navi_using = False
 
     if desired_speed is not None and 0 < desired_speed < 200 and desired_speed < set_speed_kph:
-      label, speed_color_mode = deceleration_source_presentation(
-        desired_source, vehicle_navi_active=vehicle_navi_using,
-      )
+      label, speed_color_mode = deceleration_source_presentation(desired_source)
       return SetSpeedOverrideState(
         active=True,
         speed_kph=desired_speed,
@@ -161,17 +159,50 @@ class SetSpeedOverride:
     )
 
 
-CURVE_SLOT_LABELS = ("curve", "ramp", "vturn")
+@dataclass
+class SetSpeedFeedback:
+  value: int | None = None
+  metric: bool | None = None
+  session: int | None = None
+  stock: bool = False
+  started: float = -math.inf
+  changed: float = -math.inf
+  direction: int = 0
+
+  def update(self, value: int | None, metric: bool, session: int, now: float, visible: bool, *, stock: bool = False) -> tuple[float, int]:
+    previous = self.value
+    self.value = value if visible else None
+    if self.value is None or previous is None or metric != self.metric or session != self.session or stock != self.stock:
+      self.metric, self.session, self.stock = metric, session, stock
+      self.started = self.changed = -math.inf
+      self.direction = 0
+    elif value != previous:
+      # A held cruise button can repeat at half-second intervals.
+      if now - self.changed > .55:
+        self.started = now
+      self.changed = now
+      self.direction = 1 if value > previous else -1
+
+    remaining = max(0., 1. - (now - self.started) / .8)
+    return 1. + .20 * remaining ** 2, self.direction if now - self.changed < .8 else 0
 
 
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
     self._overlay = OverlayLayer(1)
+    self._mounting_angle = MountingAngleDisplay()
+    self._driving_feedback = Pv5DrivingFeedbackOverlay()
+    self._pv5_edge_stability = RoadEdgeEstimateStability()
+    self._clean_layout = None
+    self.clean_layout_visible = False
+    self.layout_selector_visible = False
     self._overlay_state = None
     self._display_clock = DisplayClock()
     self._blink_phase = 0.0
     self._cruise_speed_animation_started = 0.0
+    self._set_speed_feedback = SetSpeedFeedback()
+    self._control_feedback = CommaControlFeedback()
     self.is_cruise_set = False
     self.is_cruise_available = True
     self.set_speed = SET_SPEED_NA
@@ -186,6 +217,8 @@ class HudRenderer(Widget):
     self._exp_button = ExpButton(UI_CONFIG.button_size, UI_CONFIG.wheel_icon_size)
 
     self._txt_speed_bg = gui_app.texture('images/speed_bg.png')
+    self._driving_feedback.camera_texture = gui_app.texture(STATIC_CAMERA_ASSET)
+    self._driving_feedback.notice_texture = gui_app.texture(STATIC_NOTICE_ASSET)
 
     # traffic light icon들 이름은 실제 프로젝트 리소스 이름에 맞춰 수정 가능
     self._traffic_red_icon = gui_app.texture('images/traffic_red.png')
@@ -232,7 +265,9 @@ class HudRenderer(Widget):
 
     self._date_time_minute_key: tuple[int, int, int, int, int] | None = None
     self._date_time_text = ""
+    self._pv5_clock_text = ""
     self._date_text = ""
+    self._comma_health = CommaHealth()
 
   def _refresh_hud_params(self, now: float) -> None:
     if now < self._hud_params_next_refresh_time:
@@ -268,6 +303,7 @@ class HudRenderer(Widget):
     self._blink_timer = int(self._blink_phase) % 16
     self._disp_timer = int(self._blink_phase)
     sm = ui_state.sm
+    self._mounting_angle.update(ui_state)
     device_info_recv_frames = (sm.recv_frame["deviceState"], sm.recv_frame["peripheralState"])
     if not self._device_info_loaded or device_info_recv_frames != self._device_info_recv_frames:
       self._update_device_info()
@@ -303,24 +339,215 @@ class HudRenderer(Widget):
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
 
+  def set_driving_feedback_mode(self, large: bool, warning: bool) -> None:
+    self._driving_feedback.large = large
+    self._driving_feedback.warning = warning
+
+  def set_clean_layout(self, layout) -> None:
+    if (self._clean_layout is None) != (layout is None):
+      self._overlay.release_during_frame()
+      self._set_speed_feedback = SetSpeedFeedback()
+      self._control_feedback = CommaControlFeedback()
+      self._cruise_speed_animation_time = -1
+      if layout is None:
+        self._exp_button.pv5_wheel_color = None
+        self._exp_button.pv5_pressed = False
+        self._exp_button.set_enabled(True)
+    self._clean_layout = layout
+
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
-    self._refresh_hud_params(time.monotonic())
-    self._plot_renderer.update(self._show_plot_mode)
-    state = self._overlay_state
-    key = (state.key if state else None, self._blink_timer <= 8, self._disp_timer < 32, self._show_plot_mode)
-    self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
-                       urgent=state is not None and state.urgent)
-
-    # Input handling and the short speed-change popup remain at camera cadence.
-    button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
-    button_y = rect.y + UI_CONFIG.border_size
-    self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
-    self._draw_cruise_speed_animation(rect)
+    self.clean_layout_visible = self.layout_selector_visible = False
+    info_bar_only = self._clean_layout is not None and self._clean_layout.info_bar_only
+    now = time.monotonic()
+    self._refresh_hud_params(now)
+    self._plot_renderer.update(0 if info_bar_only else self._show_plot_mode)
+    if self._clean_layout is not None:
+      self._draw_clean_layout(rect, now)
+    else:
+      state = self._overlay_state
+      key = (state.key if state else None, self._blink_timer <= 8, self._disp_timer < 32, self._show_plot_mode,
+             self._mounting_angle.visible, self._mounting_angle.valid, self._mounting_angle.value,
+             self._mounting_angle.suppressed)
+      self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
+                         urgent=state is not None and state.urgent)
+      button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
+      button_y = rect.y + UI_CONFIG.border_size
+      suspend_touch = getattr(self, 'pv5_touch_suspended', False)
+      if suspend_touch:
+        self._exp_button.set_enabled(False)
+      self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
+      if suspend_touch:
+        self._exp_button.set_enabled(True)
+      self._driving_feedback.draw(rect, self._font_display, ui_state, right_reserved=280 if self._show_tpms in (2, 3) else 0)
+      self._draw_cruise_speed_animation(rect)
+      self._draw_pv5_nav_advisory(rect, None, now)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
                    badge_width, self._font_display, 26 if rect.width > 1200 else 19)
+    top_reserved = DRIVING_HEADER_HEIGHT * layout_scale(rect) if self.clean_layout_visible and not self._clean_layout.selector_pinned else 0.
+    self._driving_feedback.draw_popup(rect, self._font_display, ui_state,
+                                      self.set_speed if self._engaged and self.is_cruise_set else None, top_reserved=top_reserved)
+
+  def _draw_pv5_nav_advisory(self, rect, car_state, now: float) -> None:
+    cp = getattr(ui_state, "CP", None)
+    if cp is None or cp.notCar or cp.carFingerprint != "KIA_PV5":
+      return
+    is_onroad = getattr(ui_state, "is_onroad", None)
+    if not callable(is_onroad) or not is_onroad() or getattr(self._driving_feedback, "warning", False):
+      return
+    selected_view = getattr(self._clean_layout, "selected", None)
+    if selected_view in (DrivingView.MAP, DrivingView.SUMMARY, DrivingView.PARKED):
+      return
+    if getattr(ui_state, "parked_dashcam_active", False) or getattr(ui_state, "charge_dashcam_active", False):
+      return
+    sm = getattr(ui_state, "sm", None)
+    if sm is None or not hasattr(sm, "seen") or "carState" not in sm.seen or "modelV2" not in sm.seen:
+      return
+    if car_state is None:
+      car_state = fresh_sample(sm, "carState", ui_state.started_frame, now, CAR_STATE_AGE)
+    if (car_state is None or not car_state.canValid or car_state.canTimeout
+        or str(getattr(car_state, "gearShifter", "")).lower() == "park"):
+      return
+    edge_stability = getattr(self, "_pv5_edge_stability", None)
+    if edge_stability is None:
+      self._pv5_edge_stability = edge_stability = RoadEdgeEstimateStability()
+    model = fresh_sample(sm, "modelV2", ui_state.started_frame, now, JETSON_MODEL_OUTPUT_AGE)
+    model_stamp = getattr(sm, "logMonoTime", {})
+    advisory = pv5_nav_advisory(
+      car_state, model, charge_source_now_ns(), is_real_pv5=True, car_fresh=True,
+      model_fresh=model is not None,
+      model_stamp_ns=int(model_stamp.get("modelV2", 0)) if hasattr(model_stamp, "get") else 0,
+      edge_stability=edge_stability,
+    )
+    text = advisory_text(advisory, metric=ui_state.is_metric)
+    if not text:
+      return
+    scale = layout_scale(rect)
+    font_size = 23 * scale
+    padding_x, padding_y = 16 * scale, 10 * scale
+    max_width = max(0.0, rect.width * .68 - 2 * padding_x)
+    text = self._fit_hud_advisory_text(text, self._font_display, font_size, max_width)
+    if not text:
+      return
+    text_width = rl.measure_text_ex(self._font_display, text, font_size, 0).x
+    width = text_width + 2 * padding_x
+    height = 40 * scale
+    x = rect.x + 34 * scale
+    y = rect.y + 110 * scale
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .24, 6, rl.Color(8, 18, 25, 222))
+    draw_text_ui_style(text, x + padding_x, y + padding_y, font_size, rl.WHITE,
+                       font=self._font_display, border_width=0, shadow_offset=0,
+                       align="left_top", y_offset=0)
+
+
+  def _fit_hud_advisory_text(self, text, font, font_size, max_width):
+    if rl.measure_text_ex(font, text, font_size, 0).x <= max_width:
+      return text
+    suffix = "…"
+    low, high = 0, len(text)
+    while low < high:
+      middle = (low + high + 1) // 2
+      candidate = text[:middle].rstrip() + suffix
+      if rl.measure_text_ex(font, candidate, font_size, 0).x <= max_width:
+        low = middle
+      else:
+        high = middle - 1
+    return (text[:low].rstrip() + suffix) if low else ""
+
+  def _draw_clean_layout(self, rect: rl.Rectangle, now: float) -> None:
+    self.clean_layout_visible = True
+    sm, started_frame = ui_state.sm, ui_state.started_frame
+    car_state = fresh_sample(sm, 'carState', started_frame, now, CAR_STATE_AGE)
+    selfdrive_state = fresh_sample(sm, 'selfdriveState', started_frame, now, .5)
+    car_control = fresh_sample(sm, 'carControl', started_frame, now, .3)
+    self._refresh_date_time_text(time.localtime())
+    metric = ui_state.is_metric
+    can_valid = car_state is not None and car_state.canValid and not car_state.canTimeout
+    speed = str(round(self.speed)) if can_valid and math.isfinite(self.speed) else '--'
+    unit = 'km/h' if metric else 'mph'
+    lateral, longitudinal = comma_control_status(car_state, car_control, selfdrive_state, ui_state.CP, now)
+    set_value = None
+    if longitudinal == ControlStatus.STOCK:
+      stock_kph = car_state.cruiseState.speed * CV.MS_TO_KPH
+      if 0 < stock_kph < SET_SPEED_NA:
+        set_value = round(stock_kph * (1.0 if metric else KM_TO_MILE))
+    elif longitudinal != ControlStatus.UNKNOWN and selfdrive_state is not None and selfdrive_state.enabled:
+      set_kph = car_state.vCruiseCluster
+      if set_kph == 0.:
+        controls = fresh_sample(sm, 'controlsState', started_frame, now, .3)
+        set_kph = controls.deprecated.vCruise if controls is not None else 0.
+      if 0 < set_kph < SET_SPEED_NA:
+        set_value = round(set_kph * (1.0 if metric else KM_TO_MILE))
+    set_speed = '--' if set_value is None else str(set_value)
+    parked = self._clean_layout.selector_pinned
+    self.layout_selector_visible = not self._driving_feedback.warning
+    if not self.layout_selector_visible:
+      self._clean_layout.close_selector()
+    feedback_visible = self.layout_selector_visible and not parked and can_valid
+    control_status = (lateral, longitudinal)
+    control_pulse = self._control_feedback.update(control_status, started_frame, now, feedback_visible)
+    speed_scale, speed_direction = self._set_speed_feedback.update(
+      set_value, metric, started_frame, now, feedback_visible, stock=longitudinal == ControlStatus.STOCK,
+    )
+    if parked:
+      steer = self._driving_feedback.sample(ui_state, now).steer
+      render_parked_bar(rect, self._font_display, self._pv5_clock_text, speed, unit, set_speed, steer)
+    else:
+      health = self._comma_health.sample(sm, now)
+      jetlink_snapshot = getattr(ui_state, 'jetlink_status_snapshot', None)
+      model_output_fresh = (jetlink_snapshot is not None
+                            and fresh_sample(sm, 'modelV2', started_frame, now, JETSON_MODEL_OUTPUT_AGE) is not None
+                            and not ui_state.parked_dashcam_active)
+      jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
+      posted_limit = None
+      if can_valid and car_state.gearShifter == 'drive':
+        posted_limit = current_posted_speed_limit_kph(sm, int(now * 1e9))
+        if posted_limit is not None and not metric:
+          posted_limit = round(posted_limit * KM_TO_MILE)
+      voltage = vehicle_voltage_text(car_state, charge_source_now_ns()) if can_valid else '--'
+      render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
+                            getattr(self._clean_layout, 'model_nav_labels', None), vehicle_voltage=voltage)
+      self._draw_pv5_nav_advisory(rect, car_state, now)
+      render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
+                        posted_limit=posted_limit,
+                        control_pulse=control_pulse, set_speed_scale=speed_scale, set_speed_direction=speed_direction)
+    scale = layout_scale(rect)
+    size = (92 if parked else 68) * scale
+    center_x = rect.x + (rect.width - 75 * scale if parked else WHEEL_ANCHOR * rect.width)
+    center_y = bottom_bar_y(rect) if parked else rect.y + 53 * scale
+    wheel_color = ACCENT if lateral == ControlStatus.COMMA else CONTROL_PAUSED_INK if lateral == ControlStatus.PAUSED else MUTED
+    self._exp_button.pv5_wheel_color = None if parked else wheel_color
+    wheel_rect = rl.Rectangle(center_x - size / 2, center_y - size / 2, size, size)
+    route_touch = getattr(self, 'pv5_touch_handler', None)
+    visible = self.layout_selector_visible
+    pressed = tapped = False
+    if route_touch is not None:
+      # The parent owns the primary pointer before the widget can act on raw events.
+      pressed, tapped = route_touch(rect, wheel_rect if visible else None, visible, now)
+    if visible and (self._clean_layout.selector_pinned or self._clean_layout.menu_open(now)):
+      self._clean_layout.draw_selector(rect, self._font_display)
+    self._exp_button.pv5_pressed = pressed
+    self._exp_button.set_enabled(route_touch is None and visible)
+    self._exp_button.render(wheel_rect)
+    if tapped:
+      self._exp_button.activate()
+    if parked and car_control is not None and car_control.latActive:
+      rl.draw_ring(rl.Vector2(center_x, center_y), size / 2 - 3 * scale, size / 2, 0, 360, 40, COLORS.ENGAGED)
+
+    if self._clean_layout.info_bar_only:
+      if not self._driving_feedback.warning:
+        self._draw_egpu_badge(rect, warnings_only=True, compact_jetson=True)
+      return
+
+    self._plot_renderer.paint(rect, self._font_display)
+    self._draw_mounting_angle(rect)
+    self._draw_egpu_badge(rect, compact_jetson=not parked)
+    self._draw_carrot_traffic_light(int(rect.x + 70 * scale), int(rect.y + rect.height - 235 * scale - 270))
+    if car_state is not None and self._show_tpms in (1, 2, 3):
+      tpms = car_state.tpms
+      self._draw_tpms_values(rect.x + rect.width - 115, rect.y + 122, 68, tpms.fl, tpms.fr, tpms.rl, tpms.rr)
 
   def _paint(self, rect: rl.Rectangle) -> None:
 
@@ -342,13 +569,30 @@ class HudRenderer(Widget):
     self._plot_renderer.paint(rect, self._font_display)
 
     self._draw_date_time(rect)
+    self._draw_mounting_angle(rect)
     self._draw_tpms(rect)
     self._draw_egpu_badge(rect)
+
+  def _draw_mounting_angle(self, rect: rl.Rectangle) -> None:
+    display = self._mounting_angle
+    if not display.visible or display.suppressed or rect.width < 1000 or rect.height < 600:
+      return
+    text = f"{tr('Mounting angle')}: {display.value}"
+    font_size = 28
+    size = measure_text_cached(self._font_display, text, font_size)
+    width, height = size.x + 28, size.y + 16
+    # Below the clock/date and clear of the speed/device panel. Shorter views
+    # use the space to its right; existing HUD/driver-warning geometry stays put.
+    left = 30 if rect.height >= 850 else min(520, rect.width - width - 30)
+    badge = rl.Rectangle(rect.x + left, rect.y + 218, width, height)
+    rl.draw_rectangle_rounded(badge, 0.25, 8, rl.Color(0, 0, 0, 180))
+    color = COLORS.WHITE_220 if display.valid else COLORS.GREY
+    rl.draw_text_ex(self._font_display, text, rl.Vector2(badge.x + 14, badge.y + 8), font_size, 0, color)
 
   def user_interacting(self) -> bool:
     return self._exp_button.is_pressed
 
-  def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
+  def _draw_egpu_badge(self, rect: rl.Rectangle, *, warnings_only: bool = False, compact_jetson: bool = False) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
     if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
@@ -367,6 +611,10 @@ class HudRenderer(Widget):
       text, state = ui_state.jetlink_badge
     if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.usbgpu_recovery_badge
+    if warnings_only and state != 'error':
+      return
+    if compact_jetson and state in ('ready', 'active') and text.startswith('jetSON'):
+      return  # The compact header already shows the normal Jetson session.
     color = {
       "active": COLORS.GREEN_210,
       "loading": COLORS.YELLOW_210,
@@ -387,6 +635,12 @@ class HudRenderer(Widget):
       badge_w,
       text_size.y + pad_y * 2,
     )
+    if compact_jetson:
+      scale = layout_scale(rect)
+      layout = getattr(self, '_clean_layout', None)
+      header_width = DRIVING_HEADER_WIDTH if getattr(layout, 'model_nav_labels', None) else DRIVING_HEADER_BASE_WIDTH
+      if badge.x < rect.x + (39 + header_width) * scale:
+        badge.y = rect.y + DRIVING_HEADER_HEIGHT * scale
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3, color)
     rl.draw_text_ex(
@@ -731,11 +985,6 @@ class HudRenderer(Widget):
       align="center_bottom",
     )
 
-    # Curve-family values (vNAVI curve/ramp, vision vturn) always occupy the right-hand curve slot so the number does
-    # not hop between the override slot and the preview slot as the deciding source changes.
-    ov_is_curve = ov.active and ov.label in CURVE_SLOT_LABELS
-    ov_color = rl.GREEN
-    ov_text = ov_label = ""
     if ov.active:
       ov_speed = float(ov.speed_kph)
       if not ui_state.is_metric:
@@ -758,7 +1007,6 @@ class HudRenderer(Widget):
         ov_text = "111"
         ov_label = "vturn"
 
-    if ov.active and not ov_is_curve:
       draw_text_ui_style(
         ov_text, bx + 250, by - 50 + 5, 50, ov_color,
         font=self._font_display,
@@ -772,52 +1020,6 @@ class HudRenderer(Widget):
         font=self._font_display,
         border_width=1.0,
         shadow_offset=5.0,
-        align="center_bottom",
-      )
-
-    try:
-      cm = sm["carrotMan"]
-      curve_speed = float(getattr(cm, "vehicleNaviCurveCurrentSpeed", 0.0))
-      curve_is_ramp = bool(getattr(cm, "vehicleNaviCurveIsRamp", False))
-      junction_badge = format_vehicle_navi_junction(
-        int(getattr(cm, "vehicleNaviJunctionType", 0) or 0),
-        int(getattr(cm, "vehicleNaviJunctionSide", 0) or 0),
-        float(getattr(cm, "vehicleNaviJunctionDistance", 0) or 0),
-      )
-    except Exception:
-      curve_speed = 0.0
-      curve_is_ramp = False
-      junction_badge = ""
-
-    curve_slot = None
-    if ov_is_curve:
-      curve_slot = (ov_text, ov_label, ov_color)
-    elif 0.0 < curve_speed < 250.0:
-      disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
-      curve_slot = (str(int(round(disp_curve))), "ramp" if curve_is_ramp else "curve", COLORS.VEHICLE_NAVI_LAVENDER)
-    if curve_slot is not None:
-      curve_text, curve_label, curve_color = curve_slot
-      draw_text_ui_style(
-        curve_text, bx + 345, by - 50 + 5, 44, curve_color,
-        font=self._font_display,
-        border_width=1.0,
-        shadow_offset=5.0,
-        align="center_bottom",
-      )
-      draw_text_ui_style(
-        curve_label, bx + 345, by - 96, 26, curve_color,
-        font=self._font_display,
-        border_width=1.0,
-        shadow_offset=5.0,
-        align="center_bottom",
-      )
-
-    if junction_badge:
-      draw_text_ui_style(
-        junction_badge, bx + 250, by - 135, 24, COLORS.VEHICLE_NAVI_LAVENDER,
-        font=self._font_display,
-        border_width=1.0,
-        shadow_offset=4.0,
         align="center_bottom",
       )
 
@@ -1153,6 +1355,7 @@ class HudRenderer(Widget):
 
     weekday = WEEKDAYS_KO[(now.tm_wday + 1) % 7]
     self._date_time_text = time.strftime("%H:%M", now)
+    self._pv5_clock_text = format_pv5_clock(now)
     self._date_text = f"{time.strftime('%m-%d', now)}({weekday})"
     self._date_time_minute_key = minute_key
 
@@ -1362,195 +1565,25 @@ class HudRenderer(Widget):
         align="center_bottom",
       )
 
-  def _get_lane_info_hud_data(self) -> dict | None:
-    try:
-      sm = ui_state.sm
-      navi = sm["carrotNavi"]
-      if not bool(navi.connected):
-        return None
-      lane = navi.laneCurrent
-      if not bool(lane.meta.present) or not bool(lane.visible):
-        return None
-      # Item timestamps need not advance for on-change delivery. Check the
-      # publisher heartbeat instead, and honor explicit clears/disconnects.
-      recv_time = float(sm.recv_time["carrotNavi"])
-      age = time.monotonic() - recv_time
-      if not math.isfinite(recv_time) or recv_time <= 0 or not 0 <= age <= 5.0:
-        return None
-      if hasattr(sm, "valid") and not sm.valid.get("carrotNavi", False):
-        return None
-
-      count = int(lane.count)
-      if not 1 <= count <= 16 or any(len(values) > count for values in (lane.turnInfo, lane.available, lane.etcInfo)):
-        return None
-      turn_info = [int(v) for v in lane.turnInfo]
-      available = [int(v) for v in lane.available]
-      etc_info = [int(v) for v in lane.etcInfo]
-    except Exception:
-      return None
-
-    return {
-      "count": count,
-      "turn_info": turn_info,
-      "available": available,
-      "etc_info": etc_info,
-    }
-
-  def _draw_lane_arrow(self, turn_code: int | None, cx: float, cy: float, size: float, color: rl.Color) -> None:
-    # TMAP laneTurnInfo flags, not nTBTTurnType maneuver codes:
-    # https://tmapapi.tmapmobility.com/main.html#androidEDCSDK/docs/androidDoc.RGData_laneInfo
-    half = size * 0.34
-    stroke = max(2.5, size * 0.10)
-    head = max(5.0, size * 0.24)
-    if turn_code is None or not 0 < turn_code <= 0x3f:
-      rl.draw_line_ex(rl.Vector2(cx - half * 0.55, cy), rl.Vector2(cx + half * 0.55, cy), stroke, color)
-      return
-
-    paths = (
-      (0x01, ((.45, 1), (.45, -.45), (-.45, -.45), (-.45, .55))),  # U-turn
-      (0x02, ((0, 1), (0, -.15), (-1, -.15))),  # Left turn
-      (0x04, ((0, 1), (0, 0), (-1, -1))),  # Toward left
-      (0x08, ((0, 1), (0, -1))),  # Straight
-      (0x10, ((0, 1), (0, 0), (1, -1))),  # Toward right
-      (0x20, ((0, 1), (0, -.15), (1, -.15))),  # Right turn
-    )
-    for bit, points in paths:
-      if not turn_code & bit:
-        continue
-      vertices = [rl.Vector2(cx + x * half, cy + y * half) for x, y in points]
-      previous, tip = vertices[-2:]
-      dx, dy = tip.x - previous.x, tip.y - previous.y
-      length = math.hypot(dx, dy)
-      ux, uy = dx / length, dy / length
-      base = rl.Vector2(tip.x - ux * head, tip.y - uy * head)
-      vertices[-1] = base
-      for a, b in zip(vertices, vertices[1:]):
-        rl.draw_line_ex(a, b, stroke, color)
-      # Counter-clockwise in screen coordinates, including the down-facing U-turn.
-      rl.draw_triangle(tip,
-                       rl.Vector2(base.x + uy * head * .55, base.y - ux * head * .55),
-                       rl.Vector2(base.x - uy * head * .55, base.y + ux * head * .55), color)
-
-  def _draw_lane_info_hud(self, rect: rl.Rectangle) -> None:
-    if rect.width < 1200:
-      return
-
-    lane_info = self._get_lane_info_hud_data()
-    if lane_info is None:
-      return
-
-    tbt_info = self._get_turn_info_hud_data()
-    tbt_visible = tbt_info["n_go_pos_dist"] > 0 and tbt_info["n_go_pos_time"] > 0
-
-    panel_w = min(790, rect.width - 515)
-    panel_h = 104
-    panel_x = int(rect.x + rect.width - panel_w - 10)
-    # Reserve the lower HUD/TPMS band even when no TBT card is visible.
-    lower_top = rect.y + rect.height - (310 if tbt_visible else 230)
-    panel_y = int(lower_top - 12 - panel_h)
-    if panel_y < rect.y + UI_CONFIG.header_height:
-      return
-
-    self._draw_round_box(
-      panel_x,
-      panel_y,
-      panel_w,
-      panel_h,
-      rl.Color(0, 0, 0, 120),
-      line_color=rl.WHITE,
-      roundness=20.0 / panel_h,
-      segments=10,
-      line_thickness=2,
-    )
-
-    count = lane_info["count"]
-    turn_info = lane_info["turn_info"]
-    available = lane_info["available"]
-    etc_info = lane_info["etc_info"]
-
-    lanes_area_x = panel_x + 16
-    lanes_area_w = panel_w - 150
-    gap = 8.0
-    cell_w = min(68.0, (lanes_area_w - gap * (count - 1)) / count)
-    cell_h = 78.0
-    total_w = cell_w * count + gap * (count - 1)
-    start_x = lanes_area_x + (lanes_area_w - total_w) * 0.5
-    cell_y = panel_y + (panel_h - cell_h) * 0.5
-
-    for idx in range(count):
-      avail_val = available[idx] if idx < len(available) else 0
-      turn_code = turn_info[idx] if idx < len(turn_info) else None
-      etc_val = etc_info[idx] if idx < len(etc_info) else 0
-      # Availability carries direction bits; recommendation is a separate flag.
-      is_available = (turn_code is not None and 0 < turn_code <= 0x3f and
-                      0 < avail_val <= 0x3f and not avail_val & ~turn_code)
-      if is_available and 0 <= etc_val <= 0xff and etc_val & 0x80:
-        fill = rl.Color(125, 225, 145, 195)  # Recommended lane
-        outline = rl.Color(90, 230, 120, 240)
-        arrow_color = rl.WHITE
-      elif is_available:
-        fill = rl.Color(95, 185, 255, 185)  # Available lane
-        outline = rl.Color(135, 210, 255, 240)
-        arrow_color = rl.WHITE
-      else:
-        fill = rl.Color(105, 112, 125, 165)  # Unavailable or unknown
-        outline = rl.Color(150, 158, 170, 200)
-        arrow_color = rl.Color(210, 215, 225, 180)
-
-      cell_x = start_x + idx * (cell_w + gap)
-      self._draw_round_box(
-        cell_x,
-        cell_y,
-        cell_w,
-        cell_h,
-        fill,
-        line_color=outline,
-        roundness=12.0 / cell_h,
-        segments=8,
-        line_thickness=2,
-      )
-
-      if turn_code is None:
-        arrow_color = rl.Color(arrow_color.r, arrow_color.g, arrow_color.b, min(arrow_color.a, 140))
-      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * 0.5, min(cell_w, cell_h) * 0.65, arrow_color)
-
-    # currentLane is copied without a documented index base. Do not guess an
-    # ego-lane highlight or turn a route recommendation into vehicle localization.
-    lane_num_text = f"-/{count}"
-    draw_text_ui_style(
-      lane_num_text,
-      panel_x + panel_w - 74,
-      panel_y + panel_h * 0.5 + 22,
-      42,
-      rl.WHITE,
-      font=self._font_display,
-      border_width=2.0,
-      shadow_offset=4.0,
-      align="center_bottom",
-    )
-
   def _draw_turn_info_hud(self, rect: rl.Rectangle):
-    if rect.width < 1200:
+    cp = ui_state.CP
+    if rect.width < 1200 or (cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5'):
       return
 
     info = self._get_turn_info_hud_data()
     n_go_pos_dist = info["n_go_pos_dist"]
     n_go_pos_time = info["n_go_pos_time"]
-    x_turn_info = info["x_turn_info"]
-    x_dist_to_turn = info["x_dist_to_turn"]
-    has_goal = n_go_pos_dist > 0 and n_go_pos_time > 0
 
-    if not has_goal and x_turn_info <= 0:
+    if not (n_go_pos_dist > 0 and n_go_pos_time > 0):
       return
 
-    box_w = 790 if has_goal else 360
-    tbt_x = int(rect.x + rect.width - box_w - 10)
+    tbt_x = int(rect.x + rect.width - 800)
     tbt_y = int(rect.y + rect.height - 250)
 
     self._draw_round_box(
       tbt_x,
       tbt_y - 60,
-      box_w,
+      790,
       300,
       rl.Color(0, 0, 0, 120),
       line_color=rl.WHITE,
@@ -1562,17 +1595,18 @@ class HudRenderer(Widget):
     if info["tbt_main_text"]:
       self._draw_text_left_bottom(
         info["tbt_main_text"], tbt_x + 20, tbt_y - 15, 40, rl.WHITE,
-        font=self._font_display, border_width=2.0, shadow_offset=4.0,
+        font=self._font_bold, border_width=2.0, shadow_offset=4.0,
       )
+
+    x_turn_info = info["x_turn_info"]
+    x_dist_to_turn = info["x_dist_to_turn"]
 
     if x_turn_info > 0:
       bx = tbt_x + 100
       by = tbt_y + 85
-      atc_type = info["atc_type"]
-      atc_active_type = bool(atc_type and atc_type not in ("none", "none prepare"))
 
-      if atc_active_type:
-        fill_color = rl.Color(0, 255, 0, 100) if "prepare" in atc_type else rl.GREEN
+      if info["atc_type"]:
+        fill_color = rl.Color(0, 255, 0, 100) if "prepare" in info["atc_type"] else rl.GREEN
         self._draw_round_box(
           bx - 80, by - 90, 160, 230,
           fill_color,
@@ -1595,28 +1629,10 @@ class HudRenderer(Widget):
           align="center_bottom",
         )
 
-      if not has_goal:
-        if atc_active_type:
-          if "canceled" in atc_type:
-            atc_label, atc_color = "ATC 취소", rl.YELLOW
-          elif "prepare" in atc_type:
-            atc_label, atc_color = "ATC 준비", rl.Color(180, 255, 180, 255)
-          else:
-            atc_label, atc_color = "ATC 작동", rl.GREEN
-        else:
-          atc_label, atc_color = "V-NAVI", COLORS.VEHICLE_NAVI_LAVENDER
-        self._draw_text_left_bottom(
-          atc_label, tbt_x + 195, tbt_y + 100, 34, atc_color,
-          font=self._font_bold, border_width=2.0, shadow_offset=4.0,
-        )
-
-    if not has_goal:
-      return
-
     if info["sdi_descr"]:
       label_x = tbt_x + 200
       label_y = tbt_y + 200
-      size = measure_text_cached(self._font_display, info["sdi_descr"], 40)
+      size = measure_text_cached(self._font_bold, info["sdi_descr"], 40)
       box_h = max(48, int(size.y + 13))
       self._draw_round_box(
         label_x - 10,
@@ -1630,12 +1646,12 @@ class HudRenderer(Widget):
       )
       self._draw_text_left_bottom(
         info["sdi_descr"], label_x, label_y, 40, rl.WHITE,
-        font=self._font_display, border_width=1.5, shadow_offset=3.0,
+        font=self._font_bold, border_width=1.5, shadow_offset=3.0,
       )
     elif info["road_name"]:
       self._draw_text_left_bottom(
         info["road_name"], tbt_x + 200, tbt_y + 200, 40, rl.WHITE,
-        font=self._font_display, border_width=1.5, shadow_offset=3.0,
+        font=self._font_bold, border_width=1.5, shadow_offset=3.0,
       )
 
     eta_text = self._format_eta_text(n_go_pos_time)
@@ -1668,7 +1684,6 @@ class HudRenderer(Widget):
     self._draw_carrot_device_state(bx, by)
 
     self._draw_turn_info_hud(rect)
-    self._draw_lane_info_hud(rect)
 
 
 

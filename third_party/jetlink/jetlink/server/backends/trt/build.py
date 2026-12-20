@@ -70,9 +70,22 @@ def device_tag(device: int = 0) -> str:
     return 'unknown'
 
 
+# Only packaged PV5 hosts on Tegra use the new generation. Keep the original
+# plan and timing keys available to older releases during rollback.
+def _pv5_jetson() -> bool:
+  if not Path('/etc/nv_tegra_release').is_file():
+    return False
+  root = Path(__file__).resolve().parents[6]
+  return (root / 'SOURCE_COMMIT').is_file() and (root / 'tools/pv5_radar_labels/runtime/notices/provenance.json').is_file()
+
+
+PV5_JETSON = _pv5_jetson()
+
+
 def version_tag(device: int = 0) -> str:
-  """'trt10.3.0.Orin-sm87': the part of every cache key that is TensorRT's."""
-  return f"trt{sanitize(trt.__version__)}.{device_tag(device)}"
+  """Use one stable key for the installation probe, server and later boots."""
+  tag = f"trt{sanitize(trt.__version__)}.{device_tag(device)}"
+  return tag + '.pv5r1' if PV5_JETSON and trt.__version__ == '10.3.0' else tag
 
 
 def timing_cache_path(engines_dir: str | Path, device: int = 0) -> Path:

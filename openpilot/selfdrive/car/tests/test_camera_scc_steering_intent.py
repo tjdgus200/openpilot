@@ -28,7 +28,6 @@ def setup_driver(monkeypatch):
         return False
 
     monkeypatch.setattr(cruise, "Params", Settings)
-    monkeypatch.setattr(cruise, "CommandReader", lambda *args: SimpleNamespace(read=lambda **kwargs: None))
     cp = car.CarParams(brand="hyundai", flags=int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC),
                        openpilotLongitudinalControl=True, pcmCruise=False)
     state = CarState.__new__(CarState)

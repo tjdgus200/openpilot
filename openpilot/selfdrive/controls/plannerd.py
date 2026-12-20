@@ -8,6 +8,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.longitudinal_mode import read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import (
   FastRadarOverlay,
   RadarStateOverride,
@@ -16,7 +17,6 @@ from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import Stopping
 from openpilot.selfdrive.controls.lib.lateral_planner import LateralPlanner
 import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.carrot.carrot_functions import CarrotPlanner
-from openpilot.selfdrive.carrot.signal_model_shadow import SignalModelShadow
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 
@@ -49,6 +49,22 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP)
   lateral_planner = LateralPlanner(CP, debug=False)
+  longitudinal_planner.control_mode = read_longitudinal_mode(CP, params)
+  if longitudinal_planner.control_mode == 4:
+    from openpilot.selfdrive.controls.lib.pv5_far_radar import create_far_radar
+    # Mode 4 owns this one radar option. Do not inherit saved DEC selectors.
+    longitudinal_planner.longitudinal_assist = None
+    longitudinal_planner.far_radar = create_far_radar(CP, params, plus=True)
+    if longitudinal_planner.far_radar is not None:
+      from openpilot.selfdrive.controls.lib.pv5_gap import GapFollower, load_profile
+      from openpilot.selfdrive.controls.lib.pv5_stationary import StationaryLead
+      longitudinal_planner.stationary_lead = StationaryLead()
+      profile = load_profile()
+      if profile is not None:
+        longitudinal_planner.gap_follower = GapFollower(profile)
+  if longitudinal_planner.control_mode == 2:
+    from openpilot.selfdrive.controls.lib.lead_fusion import LeadLimit
+    longitudinal_planner.lead_fusion = LeadLimit(CP)
   fast_radar = FastRadarOverlay(
     front_radar_delay_s=front_radar_distance_delay_s(CP),
   )
@@ -64,16 +80,23 @@ def main():
     ignore_avg_freq=['radarState'],
   )
   carrot = CarrotPlanner()
-  signal_shadow = SignalModelShadow(cloudlog.event)
   model_frame = 0
   last_longitudinal_trigger_mono_ns = 0
   diagnostics = RuntimeDiagnostics('plannerd', cloudlog.event)
+  if diagnostics.enabled:
+    from openpilot.selfdrive.carrot.signal_model_shadow import for_diagnostics
+    signal_shadow = for_diagnostics(CP, cloudlog.event)
 
   while True:
-    wait_start = time.monotonic()
+    if diagnostics.enabled:
+      wait_start = time.monotonic()
     sm.update()
-    loop_start, cpu_start = time.monotonic(), time.thread_time()
-    timings = {'poll_ms': (loop_start - wait_start) * 1000}
+    if diagnostics.enabled:
+      loop_start, cpu_start = time.monotonic(), time.thread_time()
+      timings = {'poll_ms': (loop_start - wait_start) * 1000}
+
+    if longitudinal_planner.lead_fusion is not None and sm.updated['modelV2']:
+      longitudinal_planner.lead_fusion.remember(sm)
 
     if sm.updated['radarState']:
       fast_radar.observe_radar_state(
@@ -111,6 +134,8 @@ def main():
       # service's normal 20 Hz cadence.
       last_longitudinal_trigger_mono_ns = trigger_mono_ns
       planner_start = time.monotonic()
+      if longitudinal_planner.lead_fusion is not None:
+        longitudinal_planner.lead_fusion.update(sm, time.monotonic_ns())
 
       if use_live_tracks_trigger:
         fast_radar_start = time.monotonic()
@@ -151,6 +176,8 @@ def main():
       )
       planner_sm = RadarStateOverride(planner_sm, stopping_radar_state)
 
+      if longitudinal_planner.control_mode in (4, 5):
+        longitudinal_planner.departed_track = stopping_lead_filter.departed_track
       longitudinal_planner.update(planner_sm, carrot)
       planner_execution_time = time.monotonic() - planner_start
       longitudinal_planner.publish(
@@ -165,12 +192,13 @@ def main():
         fast_radar_execution_time=fast_radar_execution_time,
         fast_lead_reason=(fast_result.lead_one_reason if fast_result is not None else 'inactive'),
       )
-      timings['longitudinal_ms'] = (time.monotonic() - planner_start) * 1000
-      signal_shadow.record(planner_sm, carrot, longitudinal_planner.output_a_target, longitudinal_planner.output_should_stop)
+      if diagnostics.enabled:
+        timings['longitudinal_ms'] = (time.monotonic() - planner_start) * 1000
 
     if sm.updated['modelV2']:
-      lateral_start = time.monotonic()
-      timings['model_age_at_lateral_ms'] = (lateral_start - sm.logMonoTime['modelV2'] * 1e-9) * 1000
+      if diagnostics.enabled:
+        lateral_start = time.monotonic()
+        timings['model_age_at_lateral_ms'] = (lateral_start - sm.logMonoTime['modelV2'] * 1e-9) * 1000
       model_frame += 1
       lateral_planner.update(sm, carrot)
       lateral_planner.publish(sm, pm, carrot)
@@ -181,13 +209,18 @@ def main():
       msg.driverAssistance.leftLaneDeparture = ldw.left
       msg.driverAssistance.rightLaneDeparture = ldw.right
       pm.send('driverAssistance', msg)
-      timings['lateral_and_assistance_ms'] = (time.monotonic() - lateral_start) * 1000
+      if diagnostics.enabled:
+        timings['lateral_and_assistance_ms'] = (time.monotonic() - lateral_start) * 1000
 
-    diagnostics.record(
-      context={'planning_trigger': planning_trigger, 'model_frame_id': int(sm['modelV2'].frameId)},
-      work_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
-      model_updated=int(sm.updated['modelV2']), longitudinal_run=int(run_longitudinal and sm.seen['modelV2']), **timings,
-    )
+    if diagnostics.enabled:
+      # Both plans and the driver-assistance message take priority over diagnostic work.
+      if signal_shadow is not None and run_longitudinal and sm.seen['modelV2']:
+        signal_shadow.record(planner_sm, carrot, longitudinal_planner.output_a_target, longitudinal_planner.output_should_stop)
+      diagnostics.record(
+        context={'planning_trigger': planning_trigger, 'model_frame_id': int(sm['modelV2'].frameId)},
+        work_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
+        model_updated=int(sm.updated['modelV2']), longitudinal_run=int(run_longitudinal and sm.seen['modelV2']), **timings,
+      )
 
 
 if __name__ == "__main__":

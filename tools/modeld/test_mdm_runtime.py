@@ -184,20 +184,9 @@ def test_usb_ring_wrap_cast_zero_uses_usb_fill(monkeypatch):
   cast_zero = zero.cast(dtypes.uint64)
   length = UOp.const(4, dtypes.uint64)  # last dword before wrap
   def memset(value):
-    # 9ae5c0b represents the same USB operation as a NATIVE call.
-    fn = UOp.custom_function if hasattr(UOp, 'custom_function') else UOp.native
-    return fn('memset', dtype=dtypes.uint64).call(destination, value, length)
+    return UOp.custom_function('memset', dtype=dtypes.uint64).call(destination, value, length)
   # The exact pinned matcher misses a cast zero; no device access is needed
   # to reproduce this compiler-rule bug. Native USB ring execution is separate.
-  if os.getenv('MDM_USB_WRAP_UPSTREAM') == '1':
-    from openpilot.selfdrive.modeld.egpu_usb_wait import LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA
-    for sha in (LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA):
-      assert not configure_usb_wrap({'runtime': {'sha256': sha}})
-    assert Compiled.pm_lower is original
-    for value in (zero, cast_zero):
-      assert original.rewrite(memset(value)) is sentinel
-      assert calls[-1] == (destination, zeros.index(0), length, True)
-    return
   assert original.rewrite(memset(cast_zero)) is None
   assert configure_usb_wrap({'runtime': {'sha256': LIGHT_SPEED_RUNTIME_SHA}})
   fixed = Compiled.pm_lower

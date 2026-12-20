@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 
+from cluster_battery import BatteryPanelData, CAN_MAX_AGE_S, PV5_CAN_SOC_FIELD, finite_number, valid_value
 from cluster_models import TripReportState
 
 
@@ -12,6 +13,79 @@ TRIP_HARD_BRAKE_MPS2 = -3.0
 TRIP_HARD_CORNER_MPS2 = 3.0
 TRIP_CORNER_MIN_SPEED_MPS = 5.5
 TRIP_EVENT_MIN_GAP_S = 1.5
+SOC_HISTORY_SAMPLE_S = 1.0
+SOC_HISTORY_GAP_S = 1.5
+SOC_HISTORY_LIMIT = 120
+
+
+class TripSocHistory:
+    """Bounded display history from the validated SOC of one onroad session."""
+
+    def __init__(self) -> None:
+        self._reset(None)
+
+    def _reset(self, trip_start_ns: int | None) -> None:
+        self._trip_start_ns = trip_start_ns
+        self._interval = SOC_HISTORY_SAMPLE_S
+        self._latest: tuple[float, float] | None = None
+        self._points: list[tuple[float, float, float | None]] = []
+        self.snapshot: tuple[tuple[float, float | None], ...] = ()
+        self.elapsed_s = 0.0
+
+    def update(self, trip_start_ns: int, elapsed_s: float, driving: bool, battery: BatteryPanelData) -> None:
+        if type(trip_start_ns) is not int or not 0 < trip_start_ns < 2**64:
+            return
+        if trip_start_ns != self._trip_start_ns:
+            self._reset(trip_start_ns)
+        if not driving or not finite_number(elapsed_s) or elapsed_s < self.elapsed_s:
+            return
+
+        field = next(((value, age) for name, value, age in battery.fields if name == PV5_CAN_SOC_FIELD), None)
+        if field is not None:
+            value, age = field
+            if valid_value(PV5_CAN_SOC_FIELD, value) and finite_number(age) and 0 <= age <= min(CAN_MAX_AGE_S, elapsed_s):
+                sampled = elapsed_s - age
+                if self._latest is None or sampled > self._latest[0] + 1e-6:
+                    self._observe(sampled, value)
+        if self._latest is not None and (
+            not self.snapshot or elapsed_s - self.elapsed_s >= SOC_HISTORY_SAMPLE_S
+        ):
+            self._publish(elapsed_s, self._latest)
+
+    def _observe(self, sampled: float, value: float) -> None:
+        if self._latest is None:
+            self._points.append((sampled, value, None))
+        elif sampled - self._latest[0] > SOC_HISTORY_GAP_S:
+            if self._latest[0] > self._points[-1][0]:
+                self._points.append((*self._latest, None))
+            self._points.append((sampled, value, self._latest[0] + SOC_HISTORY_GAP_S))
+        elif sampled - self._points[-1][0] >= self._interval:
+            self._points.append((sampled, value, None))
+        self._latest = sampled, value
+        if len(self._points) >= SOC_HISTORY_LIMIT:
+            self._compact()
+
+    def _compact(self) -> None:
+        # Keep both endpoints. Carry any gap in a pair forward to its retained point.
+        points = [self._points[0]]
+        for index in range(1, len(self._points) - 1, 2):
+            skipped, kept = self._points[index:index + 2]
+            points.append((kept[0], kept[1], skipped[2] if skipped[2] is not None else kept[2]))
+        if points[-1][0] != self._points[-1][0]:
+            points.append(self._points[-1])
+        self._points = points
+        self._interval *= 2.0
+
+    def _publish(self, elapsed_s: float, latest: tuple[float, float]) -> None:
+        points = []
+        for sampled, value, gap in self._points:
+            if gap is not None:
+                points.append((gap, None))
+            points.append((sampled, value))
+        if latest[0] > points[-1][0]:
+            points.append(latest)
+        self.snapshot = tuple(points)
+        self.elapsed_s = elapsed_s
 
 
 class TripReportTracker:

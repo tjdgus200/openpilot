@@ -4,8 +4,6 @@ from types import SimpleNamespace as N
 import pytest
 
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
-from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import MANUAL_INDICATOR_MIN_SPEED
-from blink_observation import allowed as observation_allowed
 from blink_boundary import BoundaryEvents, vehicle_allowed
 from blink_protocol import wire_record
 
@@ -71,29 +69,13 @@ def test_both_directions_need_real_driver_motion_and_emit_one_edge(direction):
   assert b.filter_lamp(direction) == 0
 
 
-@pytest.mark.parametrize('speed_kph,expected', [(0, False), (4.9, False), (5, True), (10, True), (26.4, True)])
-@pytest.mark.parametrize('direction', [1, 2])
-def test_slow_manual_lane_crossing_reaches_both_indicator_gates(speed_kph, expected, direction):
-  cs, md = scene(direction)
-  cs.vEgo = speed_kph / 3.6
-  observer = BoundaryIndicator(minimum_speed=MANUAL_INDICATOR_MIN_SPEED)
-  assert bool(drive(observer, cs, md, direction)) == expected
-  assert not drive(BoundaryIndicator(), cs, md, direction)  # standard 30 km/h profile
-  side = 'left' if direction == 1 else 'right'
-  md.meta = N(observedIndicator=side, laneChangeState='off')
-  t = cs.laneLineInfoMonoTime / 1e9
-  assert vehicle_allowed(cs, direction) == expected
-  assert observation_allowed(cs, N(latActive=False), md, 'manual', t) == expected
-  assert not observation_allowed(cs, N(latActive=True), md, 'model_path', t)
-
-
 @pytest.mark.parametrize(
   'field,value',
   [
     ('steeringPressed', False),
     ('steeringTorque', -300.0),
     ('steeringTorque', math.nan),
-    ('vEgo', 4.9 / 3.6),
+    ('vEgo', 8.0),
     ('vEgo', math.nan),
     ('gearShifter', 'park'),
     ('canValid', False),
@@ -197,7 +179,6 @@ def test_lamp_and_synthesized_stalk_feedback_cannot_request_steering(monkeypatch
   monkeypatch.setattr(dh, 'Params', lambda: N())
   t = TestDesireHelperDriverIntent()
   t.setup_method()
-  t.helper.bluetooth_commands = N(read=lambda **kw: None)
   t.carrot_man.atcType = 'none'
   t.helper.boundary_indicator.blocked = 1
   from openpilot.selfdrive.controls.tests.test_desire_helper import make_car_state
@@ -217,20 +198,17 @@ def test_lamp_and_synthesized_stalk_feedback_cannot_request_steering(monkeypatch
   assert t.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
 
 
-@pytest.mark.parametrize('transport', ['usb', 'ble', 'kick'])
-@pytest.mark.parametrize('acknowledged', [False, True])
 @pytest.mark.parametrize('atc,state,nav_fresh', [('none', 'off', True), ('atc left', 'preLaneChange', True),
                                                ('fork right', 'preLaneChange', True), ('turn left', 'off', False)])
-@pytest.mark.parametrize('lane_available', [True, False, 'changed_after_observation'])
+@pytest.mark.parametrize('lane_available', [True, False])
 @pytest.mark.parametrize('observed', [False, True])
-def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monkeypatch, atc, state, nav_fresh, lane_available, observed, transport, acknowledged):
+def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monkeypatch, atc, state, nav_fresh, lane_available, observed):
   import sys
   import json
   import types
   from contextlib import nullcontext
   import blink_source as source
   from test_blinker import Vehicle
-  from openpilot.selfdrive.carrot.bluetooth import model
 
   clock, sent, saved = [10.0], [], []
   sm = Vehicle()
@@ -259,7 +237,7 @@ def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monke
     clock[0] = 10.0 + i * 0.05
     sm.recv_time = dict.fromkeys(sm, clock[0])
     prepare_scene(cs, sm['modelV2'], clock[0])
-    cs.leftLaneLine = 10 if lane_available is True else 21
+    cs.leftLaneLine = 10 if lane_available else 21
     cs.steeringPressed = False
     cs.steeringTorque = 0.
     sm['selfdriveState'].atcTurnStartMonoTime = 0
@@ -278,9 +256,7 @@ def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monke
   )
   fake_cereal = types.ModuleType('openpilot.cereal')
   fake_cereal.messaging = N(SubMaster=lambda _: sm)
-  fake_cereal.car = N(CarParams=N(from_bytes=lambda _: nullcontext(N(carFingerprint='PROTOCOL_MATCHED_CAR',
-      brand='hyundai', passive=False, openpilotLongitudinalControl=True, extFlags=1 << 19,
-      safetyConfigs=[N(safetyParam=32768)]))))
+  fake_cereal.car = N(CarParams=N(from_bytes=lambda _: nullcontext(N(carFingerprint='HYUNDAI_IONIQ_5_PE'))))
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', fake_params)
   monkeypatch.setitem(sys.modules, 'openpilot.cereal', fake_cereal)
   fed = [-1]
@@ -289,10 +265,7 @@ def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monke
     if len(sent) >= 8:
       return b''
     fed[0] = len(sent)
-    peer = {'stamp': 10.0 + len(sent) * 0.05, 'state': 'ready'}
-    if acknowledged and sent and sent[-1]['hold']:
-      peer.update(accepted_id=sent[-1]['hold']['id'], first_sent=10.1)
-    return json.dumps(peer).encode()
+    return json.dumps({'stamp': 10.0 + len(sent) * 0.05, 'state': 'ready'}).encode()
 
   def send(raw):
     value = json.loads(raw)
@@ -305,23 +278,18 @@ def test_actual_source_loop_journals_then_taps_legacy_or_holds_observation(monke
   monkeypatch.setattr(source.select, 'select', lambda *a: ([sock] if len(sent) >= 8 or fed[0] != len(sent) else [], [], []))
   monkeypatch.setattr(source.time, 'monotonic', lambda: clock[0])
   monkeypatch.setattr(source.time, 'sleep', lambda _: None)
-  monkeypatch.setattr(model, 'read_json', lambda *a: {})
-  monkeypatch.setattr(model, 'config', dict)
-  monkeypatch.setattr(model, 'atomic_json', lambda path, value: saved.append((path, value)))
-  source.main(0, ble=transport == 'ble', kick=transport == 'kick')
-  assert any(path.name == 'physical-hold.json' for path, _ in saved)
-  starts = [value['native_start'] for path, value in saved if path.name == 'physical-hold.json' and 'native_start' in value]
-  assert bool(starts) == (transport == 'kick' and observed and bool(lane_available) and acknowledged)
-  assert all(value == {'request': 10.1, 'direction': 'left', 'time': 10.1} for value in starts)
+  monkeypatch.setattr(source, 'read_json', lambda *a: {})
+  monkeypatch.setattr(source, 'atomic_json', lambda path, value: saved.append((path, value)))
+  source.main(0)
   events = [e for v in sent for e in v['events']]
   if observed:
     assert not events
     holds=[v['hold'] for v in sent if v['hold']]
-    assert bool(holds) == bool(lane_available)
+    assert bool(holds) == lane_available
     assert not holds or len({h['id'] for h in holds}) == 1
     assert sent[-1]['hold'] is None
   else:
-    assert len(events) == (1 if lane_available is True else 0)
+    assert len(events) == (1 if lane_available else 0)
     assert not events or events[0]['direction'] == 'left'
     assert all(v['hold'] is None for v in sent)
 
@@ -352,8 +320,8 @@ def test_startup_without_owned_request_preserves_existing_lamps(busy, direction)
 
 
 @pytest.mark.parametrize('direction', [1, 2])
-@pytest.mark.parametrize('age,expected', [(0.8, True), (1.1, True)])
-def test_confidence_is_anchored_when_a_continuous_driver_episode_starts(direction, age, expected):
+@pytest.mark.parametrize('age,expected', [(0.8, True), (1.1, False)])
+def test_confidence_loss_only_tracks_a_recently_seen_crossed_boundary(direction, age, expected):
   b = BoundaryIndicator()
   cs, md = scene(direction)
   # First establish stable geometry and a driver direction without approaching.
@@ -366,7 +334,7 @@ def test_confidence_is_anchored_when_a_continuous_driver_episode_starts(directio
   # Approach continuously; the confidence timestamp must never refresh from geometry.
   for i in range(1, int(age/.05)+2):
     md.frameId = 40+i
-    y = 1.8 - .95 * min(i*.05/age, 1)
+    y = 2.1 - .95 * min(i*.05/age, 1)  # Reach the predictive threshold at the tested confidence age.
     md.laneLines[1].y = [-y if direction == 1 else -(3.6-y)]
     md.laneLines[2].y = [3.6-y if direction == 1 else y]
     update(b, last_confident+i*.05, cs, md, enabled=True, valid=True, busy=False)
@@ -395,7 +363,6 @@ def test_desire_helper_observes_manual_motion_during_navigation_preparation(monk
   t.helper.boundary_indicator_supported = True
   t.helper.boundary_indicator_enabled = True
   t.helper._update_params_periodic = lambda: None
-  t.helper.bluetooth_commands = N(read=lambda **kw: None)
   cs, md = scene()
   # The real helper passes the navigation-independent admission to the detector.
   seen = []

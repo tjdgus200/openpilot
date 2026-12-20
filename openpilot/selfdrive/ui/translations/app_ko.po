@@ -1575,3 +1575,35 @@ msgstr "전방 충돌방지 보조(FCA) 이상"
 
 msgid "comma Connect is disabled"
 msgstr "comma Connect가 꺼져 있습니다"
+
+
+#: openpilot/selfdrive/ui/onroad/hud_renderer.py
+msgid "Mounting angle"
+msgstr "설치각"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "SCC BRAKING!"
+msgstr "급감속 경고!"
+
+msgid "Stock deceleration assistance"
+msgstr "순정 감속 보조 작동"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Stock deceleration request"
+msgstr "순정 SCC 감속 요청"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Checking steering zero"
+msgstr "조향 영점 확인 중"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Vehicle cut-in detected"
+msgstr "차량 끼어듦 감지됨"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Collision risk"
+msgstr "충돌 위험"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "Brake if needed"
+msgstr "필요하면 제동하세요"

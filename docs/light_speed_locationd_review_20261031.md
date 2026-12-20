@@ -1,5 +1,10 @@
 # Light speed eGPU / locationd and PR39184 review, 2026-10-31
 
+> Upstream investigation/implementation history imported from ajouatom/openpilot.
+> References to its owner approvals, private captures, installations and test results
+> are upstream reports, not PV5 owner authorization or tests performed by this sync.
+> PV5 package selection and preservation follow [the PV5 sync record](pv5_wip_sync_20261101.md).
+
 The supplied October 30 recording confirms repeated input-invalid locationd
 warnings while **Light speed runs on the USB AMD eGPU**. The complete model loop
 exceeds its 50 ms camera period. Camera publications remain consecutive over

@@ -96,8 +96,9 @@ def test_unused_model_fields_keep_original_lazy_reads():
 
 
 @pytest.mark.parametrize("initial_speed,first_slow_frame", ((0.8, 32), (1.5, 49)))
-def test_slowing_adjacent_target_keeps_confirmed_risk_and_observations(initial_speed, first_slow_frame):
-  controller = DPathRadarController(prefer_corner_radar=True)
+@pytest.mark.parametrize("pv5", (False, True))
+def test_slowing_adjacent_target_keeps_confirmed_risk_and_observations(initial_speed, first_slow_frame, pv5):
+  controller = DPathRadarController(prefer_corner_radar=True, pv5_refinements=pv5)
   distance = 6.
   outputs = []
   for index in range(81):
