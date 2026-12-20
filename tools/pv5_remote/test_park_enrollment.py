@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from tools.pv5_remote import park_enrollment as app
 from tools.pv5_remote import conditional_remote as guard
 from tools.pv5_remote import register_park as reg
-from tools.pv5_remote.test_remote import parked
+from tools.pv5_remote.test_remote import home, parked
 
 
 class Enrollment(unittest.TestCase):
@@ -64,6 +64,21 @@ class Enrollment(unittest.TestCase):
     self.now += dt
 
   def samples(self):
+    if self.mode.startswith('home') and not (self.mode == 'home_to_park' and 'up' in self.events):
+      sample = home(self.now)
+      if self.mode in ('home_no_board', 'home_started_no_board'):
+        sample['pandaStates']['board_count'] = 0
+      if self.mode in ('home_started', 'home_started_no_board'):
+        sample['deviceState']['started'] = True
+      if self.mode == 'home_unknown_harness':
+        sample['pandaStates']['disconnected'] = False
+      if self.mode == 'home_producer_stopped':
+        sample['managerState']['processes']['pandad'] = [False, True]
+      if self.mode == 'home_stale' or (self.mode == 'home_loses_freshness' and 'up' in self.events):
+        sample['pandaStates']['stamp'] -= 1.
+      return sample
+    if self.mode == 'park_to_home' and 'up' in self.events:
+      return home(self.now)
     sample = parked(self.now)
     if self.events and self.mode == 'drive':
       sample['carState']['gear'] = 'drive'
@@ -153,8 +168,44 @@ class Enrollment(unittest.TestCase):
     self.assertFalse(self.events)
     reg.remove_owned_wake.assert_called_once()
 
+  def test_home_offroad_without_panda_registers_park_node(self):
+    self.mode = 'home_no_board'
+    app._run(100_000_000_000)
+    self.assertEqual(self.events, ['daemon', 'up', 'status'])
+    self.assertEqual(self.closed, ['up', 'status', 'daemon'])
+    self.assertIn('--ssh=false', self.calls[1])
+    self.assertEqual((guard.park_state() / 'tailscaled.state').read_bytes(), b'new')
+    self.assertEqual(self.home_data.read_bytes(), b'home')
+
+  def test_started_detached_home_uses_private_socket_with_enrolled_home(self):
+    self.mode = 'home_started'
+    home_files = {
+      self.home_data: b'home',
+      self.home / 'conditional_modes.json': guard.encode({'qualified_modes': ['detached_home'],
+                                                          'resource_policy': guard.HOME_POLICY}),
+      self.home / 'home-active.sock': b'active Home socket fixture',
+    }
+    for path, content in home_files.items():
+      path.write_bytes(content)
+    app._run(100_000_000_000)
+    self.assertEqual(self.events, ['daemon', 'up', 'status'])
+    self.assertEqual(self.closed, ['up', 'status', 'daemon'])
+    socket = next(arg for arg in self.calls[0] if arg.startswith('--socket='))
+    self.assertIn('pv5-enroll-', socket)
+    self.assertTrue(all(socket in argv for argv in self.calls))
+    self.assert_files_unchanged(home_files)
+
+  def test_unqualified_home_never_starts_daemon(self):
+    for mode in ('home_started_no_board', 'home_unknown_harness', 'home_producer_stopped', 'home_stale'):
+      with self.subTest(mode=mode):
+        self.now, self.mode = 10., mode
+        with self.assertRaises(TimeoutError):
+          app._run(14_000_000_000)
+        self.assertFalse(self.events)
+
   def test_park_lost_or_daemon_error_stops_children_without_enable(self):
-    for mode in ('drive', 'engaged', 'stale', 'gap', 'timeout', 'failed', 'dead'):
+    for mode in ('drive', 'engaged', 'stale', 'gap', 'timeout', 'failed', 'dead',
+                 'home_to_park', 'park_to_home', 'home_loses_freshness'):
       with self.subTest(mode=mode):
         self.now, self.mode = 10., mode
         self.events.clear()

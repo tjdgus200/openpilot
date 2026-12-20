@@ -1,4 +1,4 @@
-"""Local first sign-in for Park. No SSH listener, forwarding, qualification or unit.
+"""Local first sign-in for the Park node from qualified Park or detached Home.
 
 Only a fresh, private daemon ever runs here. Never start it on saved state:
 the normal Park service may have persisted a Serve mapping on that node.
@@ -41,7 +41,7 @@ def _child(argv, *, interactive=False, capture=False):
   try:
     yield child
   except BaseException:
-    # Never wait out an interactive login when Park eligibility is lost.
+    # Never wait out an interactive login after losing the admitted mode.
     if child.poll() is None:
       child.kill()
     raise
@@ -68,16 +68,16 @@ class ParkSession:
     registration.remaining(self.deadline)
     samples = self.source.read()
     now = time.monotonic()
-    mode, _ = guard.eligible(samples, now, guard.PARK_MODES, registration=True)
-    if not samples.get('pandaStates', {}).get('board_count'):
-      mode = ''
+    mode, _ = guard.eligible(samples, now, ['detached_home'])
+    if not mode and samples.get('pandaStates', {}).get('board_count'):
+      mode, _ = guard.eligible(samples, now, guard.PARK_MODES, registration=True)
     state = self.gate.tick(mode, now)
     if state == 'close':
       raise RuntimeError('park_condition_lost')
     return state in ('open', 'keep')
 
-  def wait_for_park(self):
-    print('Waiting for PV5 in Park, stopped with driving assistance off.', flush=True)
+  def wait_for_mode(self):
+    print('Waiting for detached Home or PV5 in Park, stopped with driving assistance off.', flush=True)
     while not self.check():
       time.sleep(0.05)
 
@@ -314,7 +314,7 @@ def _run(deadline):
     except ImportError:
       raise RuntimeError('park_vehicle_sources_unavailable') from None
     while True:
-      session.wait_for_park()
+      session.wait_for_mode()
       if _service_idle():
         break
       # Drop the previous admission and require fresh samples after the wait.

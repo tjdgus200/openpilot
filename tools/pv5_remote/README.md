@@ -300,9 +300,9 @@ Use this procedure on a PV5 whose detached-home guard is already qualified. It k
 
 ### Device sign-in only
 
-For a new Park node on a PV5 with qualified Home access, keep the vehicle
-stationary in Park with cruise and driving assistance off. From the local
-CarrotWeb terminal in the updated checkout, run this single command.
+Use the same command from a qualified detached Home setup or with the PV5
+stationary in Park and cruise and driving assistance off. Run it from the
+local CarrotWeb terminal in the updated checkout.
 
 ```sh
 sudo -n python3 -B -m tools.pv5_remote.register_park --register-only
@@ -310,10 +310,15 @@ sudo -n python3 -B -m tools.pv5_remote.register_park --register-only
 
 Complete Tailscale sign-in locally. Keep the terminal open until it reports
 **Park device registered**. No PC verification is needed for this step.
-The tool selects the enrolled Python, checks live Park eligibility and runs
-a fresh temporary userspace daemon with SSH disabled. Loss of eligibility,
-an ordinary cancellation or the 15-minute deadline stops the attempt.
-The node will appear offline after the temporary daemon exits.
+The tool selects the enrolled Python and requires two continuous seconds in
+one eligible mode before starting a fresh temporary userspace daemon with
+SSH disabled. It uses the existing Home guard's live evidence, including
+fresh Panda and producer data. An empty Panda list qualifies only when the
+device is offroad and the other Home checks pass. A mode change, loss of
+eligibility, an ordinary cancellation or the 15-minute deadline stops the
+attempt. The Park node goes offline when the temporary daemon exits.
+The temporary daemon uses its own private socket and state directory, so
+you can sign in while an existing Home connection is already running.
 
 Old service files do not block sign-in. A fresh installation or an inactive,
 unlinked Park trial with empty state can receive its first node directly.
