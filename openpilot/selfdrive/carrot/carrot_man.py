@@ -38,6 +38,8 @@ from openpilot.common.constants import CV
 from openpilot.common.egpu_diagnostics import append_report
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
+from openpilot.selfdrive.carrot.pv5_carrot_serv import CarrotServ as Pv5CarrotServ
+from openpilot.selfdrive.carrot.route_speed import RouteGeometry, route_horizon, route_turn_speed_preview
 from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed
 from openpilot.selfdrive.carrot.server.services.web_settings import read_web_settings
 from openpilot.selfdrive.carrot.web_upload import (
@@ -187,7 +189,7 @@ def closest_point_on_segment(p1, p2, current_position):
 
 
 # Get path after a certain distance from the current position
-def get_path_after_distance(start_index, coordinates, current_position, distance_m, *, clip_first_segment=False):
+def get_path_after_distance(start_index, coordinates, current_position, distance_m):
     total_distance = 0
     path_after_distance = []
     closest_index = -1
@@ -214,22 +216,14 @@ def get_path_after_distance(start_index, coordinates, current_position, distance
     # Start from the closest point and calculate the path after the specified distance
     if closest_index != -1:
         path_after_distance.append(closest_point)
-
-        total_distance = haversine(closest_point[0], closest_point[1], coordinates[closest_index + 1][0],
-                                   coordinates[closest_index + 1][1])
-
-        endpoint = coordinates[closest_index + 1]
-        if clip_first_segment and total_distance > distance_m > 0:
-            # The horizon ends on this segment. Continuing to the next segment
-            # would extrapolate backwards from its start with a negative ratio.
-            ratio = distance_m / total_distance
-            path_after_distance.append(tuple(a + ratio * (b - a) for a, b in zip(closest_point, endpoint)))
+        if distance_m <= 0:
             return path_after_distance, start_index, closest_point
-        path_after_distance.append(endpoint)
 
-        # Traverse the path forward from the next point
-        for i in range(closest_index + 1, len(coordinates) - 1):
-            coord1 = coordinates[i]
+        # The first partial segment can already exceed the requested horizon.
+        # Treat it like every other segment; never extrapolate backwards from
+        # the following one. Keep nearest-segment/U-turn matching unchanged.
+        for i in range(closest_index, len(coordinates) - 1):
+            coord1 = closest_point if i == closest_index else coordinates[i]
             coord2 = coordinates[i + 1]
             segment_distance = haversine(coord1[0], coord1[1], coord2[0], coord2[1])
 
@@ -242,7 +236,8 @@ def get_path_after_distance(start_index, coordinates, current_position, distance
                 break
 
             total_distance += segment_distance
-            path_after_distance.append(coord2)
+            if segment_distance > 0:
+                path_after_distance.append(coord2)
 
     return path_after_distance, start_index, closest_point
 
@@ -425,6 +420,7 @@ class CarrotMan:
     self.pm = messaging.PubMaster(['carrotMan', "navRoute", "navInstructionCarrot"])
 
     self.carrot_serv = CarrotServ()
+    self._pv5_service = False
 
     self.broadcast_ip = self.get_broadcast_address()
     self.broadcast_port = 7705
@@ -498,6 +494,19 @@ class CarrotMan:
           return None
 
 
+  def _select_carrot_service(self, cp):
+    pv5 = cp is not None and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5' and not cp.notCar
+    if pv5 != self._pv5_service:
+      # Never reuse a turn, speed override or route projection across vehicle profiles.
+      service = Pv5CarrotServ() if pv5 else CarrotServ()
+      self.route_source.selected = None
+      self.route_source.external_was_active = False
+      self.last_vehicle_turn = None
+      self._route_geometry = None
+      self.carrot_serv = service
+      self._pv5_service = pv5
+    return pv5
+
   # 브로드캐스트 메시지 전송
   def broadcast_version_info(self):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -514,27 +523,33 @@ class CarrotMan:
         self.sm.update(0)
         if self.sm.updated['navRouteNavd']:
           self.route_source.mapbox = route_coordinates(self.sm['navRouteNavd'].coordinates) if self.sm.valid['navRouteNavd'] else ()
-        carrot_navi = self.carrot_serv.carrot_navi_snapshot(self.sm)
-        now_ns = time.monotonic_ns()
         cp = self.sm['carParams'] if self.sm.alive['carParams'] and self.sm.valid['carParams'] else None
-        pv5 = cp is not None and cp.brand == 'hyundai' and cp.carFingerprint == 'KIA_PV5' and not cp.notCar
-        turn = None
-        if pv5 and self.sm.alive['carState'] and self.sm.valid['carState']:
-          turn = StockTurn.read(self.sm['carState'], boot_time_ns(), now_ns)
-        phone_turn = pv5 and self.carrot_serv.phone_guidance_fresh(carrot_navi, now_ns)
-        mapbox_guidance = self._select_navigation_route(carrot_navi, turn, pv5=pv5, phone_turn=phone_turn, now_ns=now_ns)
+        pv5 = self._select_carrot_service(cp)
+        if pv5:
+          carrot_navi = self.carrot_serv.carrot_navi_snapshot(self.sm)
+          now_ns = time.monotonic_ns()
+          turn = None
+          if self.sm.alive['carState'] and self.sm.valid['carState']:
+            turn = StockTurn.read(self.sm['carState'], boot_time_ns(), now_ns)
+          phone_turn = self.carrot_serv.phone_guidance_fresh(carrot_navi, now_ns)
+          mapbox_guidance = self._select_navigation_route(carrot_navi, turn, pv5=True, phone_turn=phone_turn, now_ns=now_ns)
+        else:
+          carrot_navi = self.carrot_serv.read_carrot_navi(self.sm)
+          self._select_navigation_route(carrot_navi)
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""
         vturn_speed = self.carrot_curve_speed(self.sm)
         coords, distances, route_speed = self.carrot_navi_route(pv5=pv5)
 
-        #print("coords=", coords)
-        #print("curvatures=", curvatures)
-        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service,
-                                     stock_turn=self.last_vehicle_turn, route_id=self.nav_route_id,
-                                     nav_owner=self.route_source.selected[0] if pv5 else None, phone_turn=phone_turn,
-                                     phone_geometry=pv5 and self.route_source.selected[0] == 'external' and bool(self.route_source.selected[1]),
-                                     mapbox_guidance=mapbox_guidance)
+        if pv5:
+          self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                       self.gps_location_service, stock_turn=self.last_vehicle_turn, route_id=self.nav_route_id,
+                                       nav_owner=self.route_source.selected[0], phone_turn=phone_turn,
+                                       phone_geometry=self.route_source.selected[0] == 'external' and bool(self.route_source.selected[1]),
+                                       mapbox_guidance=mapbox_guidance)
+        else:
+          self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                       self.gps_location_service, carrot_navi=carrot_navi)
 
         now = time.monotonic()
         if now >= next_broadcast_time:
@@ -614,17 +629,20 @@ class CarrotMan:
             or (inst.maneuverType not in ('', 'invalid') and math.isfinite(inst.maneuverDistance) and inst.maneuverDistance >= 0.))
 
   def _select_navigation_route(self, carrot_navi, turn=None, *, pv5=False, phone_turn=False, now_ns=0):
-    external = carrot_navi is not None or self.carrot_serv._external_navigation_connected()
     vehicle_key = None
     mapbox_guidance = pv5 and self._mapbox_has_guidance(now_ns)
     if pv5:
       if turn is not None:
         previous = self.route_source.selected
         vehicle_key = previous[2] if previous and previous[0] == 'vehicle' and turn.continues(self.last_vehicle_turn) else turn.source_stamp
+      external = carrot_navi is not None or self.carrot_serv._external_navigation_connected()
       selected = self.route_source.select_automatic(external, carrot_navi, phone_turn, vehicle_key,
                                                     mapbox_guidance, now_ns, self.carrot_serv.legacy_destination_changed_ns)
     else:
-      selected = self.route_source.select(external, carrot_navi)
+      vehicle_active = (getattr(self.carrot_serv, 'vehicle_navi_tbt_active', False) or
+                        getattr(self.carrot_serv, 'vehicle_navi_guidance', None) is not None)
+      selected = self.route_source.select(self.carrot_serv._external_route_connected(), carrot_navi,
+                                          vehicle_navi_active=vehicle_active)
     self.last_vehicle_turn = turn if self.route_source.selected[0] == 'vehicle' else None
     if selected is not None:
       self.navi_points = [(c['longitude'], c['latitude']) for c in selected]
@@ -640,7 +658,46 @@ class CarrotMan:
       self.send_routes([{'latitude': lat, 'longitude': lon} for lat, lon in self.route_source.selected[1]], selected=True)
     return mapbox_guidance
 
+  def _stock_navi_route(self):
+
+    is_onroad = self.params.get_bool("IsOnroad")
+    if not is_onroad or not self.navi_points_active or (self.carrot_serv.active_carrot <= 1 and not self.navd_active):
+      # RouteSource owns geometry lifetime. Pausing computation offroad must not
+      # consume a route received before the car starts.
+      self.active_carrot_last = self.carrot_serv.active_carrot
+      return [],[],300
+
+    current_position = (self.carrot_serv.vpPosPointLon, self.carrot_serv.vpPosPointLat)
+    _, self.navi_points_start_index, start_point = get_path_after_distance(
+      self.navi_points_start_index, self.navi_points, current_position, 0.)
+    if start_point is None:
+      return [], [], 300
+    geometry = getattr(self, '_route_geometry', None)
+    if geometry is None or geometry.coordinates is not self.navi_points:
+      try:
+        geometry = self._route_geometry = RouteGeometry(self.navi_points)
+      except ValueError:
+        return [], [], 300
+    at = geometry.position(self.navi_points_start_index, start_point)
+    v_ego = self.sm['carState'].vEgo
+    deceleration = self.carrot_serv.autoNaviSpeedDecelRate
+    points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), self.carrot_serv.nRoadLimitSpeed)
+    # Plan against the same physical targets that update_navi will select.
+    # Apply the user's factor/floor before braking, not to the braking slope.
+    factor = max(.01, self.carrot_serv.mapTurnSpeedFactor)
+    targets = np.maximum(speeds * factor, self.carrot_serv.autoCurveSpeedLowerLimit)
+    out_speed = route_turn_speed_preview(targets, 10., v_ego, deceleration) / factor
+
+    # Keep the existing display coordinate convention and 300 m display horizon.
+    heading = math.radians(self.carrot_serv.bearing)
+    rotation = np.array([[math.sin(heading), math.cos(heading)], [math.cos(heading), -math.sin(heading)]])
+    visible = distances <= 300.
+    return (points[visible] @ rotation.T).tolist(), distances[visible].tolist(), out_speed
+
+
   def carrot_navi_route(self, *, pv5=False):
+    if not pv5:
+      return self._stock_navi_route()
 
     is_onroad = self.params.get_bool("IsOnroad")
     if not is_onroad or not self.navi_points_active or not SHAPELY_AVAILABLE or (self.carrot_serv.active_carrot <= 1 and not self.navd_active):
@@ -660,7 +717,7 @@ class CarrotMan:
     distance_interval = 10.0
     out_speed = 300
     path, self.navi_points_start_index, start_point = get_path_after_distance(
-      self.navi_points_start_index, self.navi_points, current_position, 300, clip_first_segment=pv5)
+      self.navi_points_start_index, self.navi_points, current_position, 300)
     relative_coords = []
     if path:
         #relative_coords = gps_to_relative_xy(path, current_position, heading_deg)
@@ -1828,7 +1885,11 @@ class CarrotMan:
 
   def handle_carrot_state(self, d: dict, received_ns: int):
     try:
-      self.carrot_serv.update(d, road_guidance_received_ns=received_ns)
+      service = self.carrot_serv
+      if isinstance(service, Pv5CarrotServ):
+        service.update(d, road_guidance_received_ns=received_ns)
+      else:
+        service.update(d)
     except Exception as e:
       print("carrot_state update error:", e)
 

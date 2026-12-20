@@ -4,12 +4,12 @@ from types import SimpleNamespace as NS
 import pytest
 
 from openpilot.cereal import messaging
-from openpilot.selfdrive.carrot import carrot_serv
+from openpilot.selfdrive.carrot import pv5_carrot_serv as carrot_serv
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviReader, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.pv5_stock_guidance import StockTurn
 from openpilot.selfdrive.carrot.tests.test_carrot_navi_route_bridge import _man
-from openpilot.selfdrive.carrot.tests.test_vehicle_speed_camera_control import _car_state
-from openpilot.selfdrive.navigation.helpers import navigation_input
+from openpilot.selfdrive.carrot.tests.test_pv5_vehicle_speed_camera_control import _car_state
+from openpilot.selfdrive.navigation.pv5_commands import navigation_input
 
 
 def _read(raw_stamp=40_000_000_000, boot=40_200_000_000, mono=10_200_000_000, **fields):

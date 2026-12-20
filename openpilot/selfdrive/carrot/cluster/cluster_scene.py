@@ -380,6 +380,11 @@ class ClusterScene:
     bsd_vehicle_cues: tuple[BsdVehicleCue, ...] = ()
 
 
+def clean_ui_enabled() -> bool:
+    """Keep the optional renderer disabled, as on the upstream branch."""
+    return False
+
+
 def vec3_with_x_offset(vec: Vec3, x_offset_m: float) -> Vec3:
     return Vec3(vec.x + x_offset_m, vec.y, vec.z)
 

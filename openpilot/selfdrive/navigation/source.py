@@ -97,7 +97,7 @@ class RouteSource:
       choice = ('mapbox', ())
     return self._update_choice(choice)
 
-  def select(self, external_active, v2=None, *, vehicle_key=None, mapbox_active=False):
+  def select(self, external_active, v2=None, vehicle_navi_active=False, *, vehicle_key=None, mapbox_active=False):
     if v2 is not None:
       route = v2.route.polyline if v2.route.present and not v2.off_route else ()
       choice = ('external', tuple(route))
@@ -109,6 +109,8 @@ class RouteSource:
         self.set_legacy((), 0)
       if vehicle_key is not None and not mapbox_active and not self.mapbox:
         choice = ('vehicle', (), vehicle_key)
+      elif vehicle_navi_active and not self.mapbox:
+        choice = ('vehicle_navi', ())
       else:
         choice = ('mapbox', self.mapbox)
     self.external_was_active = external_active or v2 is not None

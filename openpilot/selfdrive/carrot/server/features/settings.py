@@ -17,7 +17,7 @@ from ..services.popular_values import read_popular_values_memory, schedule_popul
 from ..services.setting_favorites import read_setting_favorites
 from ..services.setting_profiles import read_setting_profiles
 from ..services.setting_unit_index import read_setting_unit_index, update_setting_unit_index
-from ..services.settings import (current_is_pv5_on_c3, current_vehicle_brand, filter_settings_catalog_for_brand,
+from ..services.settings import (current_is_pv5, current_is_pv5_on_c3, current_vehicle_brand, filter_settings_catalog_for_brand,
                                  get_settings_cached, settings_cache)
 from ..services.ssh_keys import get_ssh_key_status
 
@@ -85,7 +85,7 @@ def _settings_catalog_payload(cache_parts: tuple | None = None, vehicle_brand: s
   data, groups, _by_name, groups_list = cache_parts or get_settings_cached()
   brand = current_vehicle_brand() if vehicle_brand is None else vehicle_brand
   groups, groups_list, categories, _hidden_names = filter_settings_catalog_for_brand(
-    groups, groups_list, settings_cache.get("categories"), brand,
+    groups, groups_list, settings_cache.get("categories"), brand, pv5=current_is_pv5(),
   )
   if any(item.get("name") == pv5_park_ssh.PARAM for item in groups.get("PV5", [])):
     ready = pv5_park_ssh.qualified()

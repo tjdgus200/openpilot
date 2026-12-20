@@ -6,7 +6,14 @@ from openpilot.cereal import messaging
 from openpilot.common.pv5_nav_advisory import pv5_position
 from openpilot.selfdrive.navigation import helpers
 from openpilot.selfdrive.carrot import pv5_map_gps as m
-from openpilot.selfdrive.carrot.tests.test_gps_source_integration import context  # noqa: F401
+from openpilot.selfdrive.carrot.tests.test_gps_source_integration import context as gps_context  # noqa: F401
+from openpilot.selfdrive.carrot.tests.test_pv5_carrot_navi_serv import _serv
+
+
+@pytest.fixture
+def context(gps_context):  # noqa: F811
+  _, sm, clock = gps_context
+  return _serv(), sm, clock
 from openpilot.selfdrive.ui.onroad.pv5_navigation_state import NavigationDisplayState
 
 

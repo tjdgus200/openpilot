@@ -75,6 +75,9 @@ SELFDRIVE_STATE_TIMEOUT_SECONDS = 5.0
 SELFDRIVE_UNRESPONSIVE_TIMEOUT_SECONDS = 10.0
 
 
+VEHICLE_NAVI_CURVE_SPEED_MAX_KPH = 250.0
+
+
 def deceleration_source_display_label(source: str | None) -> str:
     return deceleration_source_presentation(source)[0]
 
@@ -509,6 +512,19 @@ class OpenpilotLiveSource:
             else None
         )
         vehicle_navi_available = bool(safe_get(carrot_man, "vehicleNaviAvailable", False))
+        raw_curve_speed = safe_optional_float(carrot_man, "vehicleNaviCurveCurrentSpeed")
+        if raw_curve_speed is None or raw_curve_speed <= 0.0 or raw_curve_speed >= VEHICLE_NAVI_CURVE_SPEED_MAX_KPH or external_nav_active:
+            vehicle_navi_curve_speed_kph = None
+        else:
+            vehicle_navi_curve_speed_kph = min(raw_curve_speed, VEHICLE_NAVI_CURVE_SPEED_MAX_KPH)
+        vehicle_navi_curve_is_ramp = bool(vehicle_navi_curve_speed_kph is not None and safe_get(carrot_man, "vehicleNaviCurveIsRamp", False))
+        vehicle_navi_junction_badge = ""
+        if not external_nav_active:
+            vehicle_navi_junction_badge = format_vehicle_navi_junction(
+                int(safe_get(carrot_man, "vehicleNaviJunctionType", 0) or 0),
+                int(safe_get(carrot_man, "vehicleNaviJunctionSide", 0) or 0),
+                float(safe_get(carrot_man, "vehicleNaviJunctionDistance", 0) or 0),
+            )
         if state.cruise_kph is not None and state.cruise_display_state != "off":
             # Keep this priority and the thresholds in sync with mici's SetSpeedOverride.
             longitudinal_plan = self._service_data("longitudinalPlan")
@@ -672,6 +688,9 @@ class OpenpilotLiveSource:
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
             vehicle_navi_available=vehicle_navi_available,
+            vehicle_navi_curve_speed_kph=vehicle_navi_curve_speed_kph,
+            vehicle_navi_curve_is_ramp=vehicle_navi_curve_is_ramp,
+            vehicle_navi_junction_badge=vehicle_navi_junction_badge,
             road_warning_fallback=road_warning_fallback,
             vehicle_navi_turn=(self._vehicle_navi_turn(now) if is_real_pv5 else None),
             pv5_map_lane_count=nav_advisory.map_lane_count if nav_advisory is not None else None,

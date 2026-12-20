@@ -97,29 +97,40 @@ def test_heartbeat_retains_route_identity_and_offroad_keeps_geometry(monkeypatch
   assert man.navi_points == [(127.1, 37.5), (127.2, 37.6)]
 
 
-def test_pv5_route_horizon_stays_on_first_partial_segment():
-  from openpilot.selfdrive.carrot.carrot_man import get_path_after_distance, haversine
+def test_navigation_service_tracks_real_car_and_resets_route(monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot import carrot_man as module
 
-  current = (0.001, 0.)
-  for vertices in ([(0., 0.), (0.01, 0.)], [(0., 0.), (0.01, 0.), (0.01, 0.01)]):
-    path, index, projected = get_path_after_distance(0, vertices, current, 300., clip_first_segment=True)
-    assert index == 0 and projected == current
-    assert len(path) == 2 and path[1][1] == 0.
-    assert abs(haversine(*path[0], *path[1]) - 300.) < 1e-6
-    legacy, _, _ = get_path_after_distance(0, vertices, current, 300.)
-    assert legacy[1] == vertices[1]
+  class Generic:
+    pass
 
-  # At and just beyond a real turn, retain the original geometry exactly.
-  vertices = [(0., 0.), (.003, 0.), (.003, .003)]
-  turn_distance = haversine(*current, *vertices[1])
-  for distance in (turn_distance, turn_distance + 0.01, 300.):
-    assert get_path_after_distance(0, vertices, current, distance, clip_first_segment=True) == get_path_after_distance(0, vertices, current, distance)
+  class Pv5:
+    pass
+
+  monkeypatch.setattr(module, 'CarrotServ', Generic)
+  monkeypatch.setattr(module, 'Pv5CarrotServ', Pv5)
+  man = _man()
+  man.carrot_serv = Generic()
+  man._pv5_service = False
+  pv5 = SimpleNamespace(brand='hyundai', carFingerprint='KIA_PV5', notCar=False)
+  for cp in (None, SimpleNamespace(brand='hyundai', carFingerprint='KIA_EV4', notCar=False),
+             SimpleNamespace(brand='hyundai', carFingerprint='KIA_PV5', notCar=True),
+             SimpleNamespace(brand='mock', carFingerprint='KIA_PV5', notCar=False)):
+    assert not man._select_carrot_service(cp)
+    assert isinstance(man.carrot_serv, Generic)
+    man.route_source.selected = ('external', ())
+    assert man._select_carrot_service(pv5)
+    assert man.route_source.selected is None
+    active = man.carrot_serv
+    assert isinstance(active, Pv5)
+    assert man._select_carrot_service(pv5) and man.carrot_serv is active
 
 
-def test_onroad_route_clips_sparse_geometry_only_for_pv5():
+def test_sparse_geometry_clips_for_both_profiles():
   from types import SimpleNamespace
   import pytest
   pytest.importorskip('shapely')
+  from openpilot.selfdrive.carrot.carrot_man import get_path_after_distance, haversine
 
   man = _man()
   man.navi_points = [(0., 0.), (.01, 0.), (.01, .01)]
@@ -127,11 +138,15 @@ def test_onroad_route_clips_sparse_geometry_only_for_pv5():
   man.navi_points_active = man.navd_active = True
   man.carrot_serv = SimpleNamespace(active_carrot=2, vpPosPointLon=.001, vpPosPointLat=0.,
                                    bearing=0., nRoadLimitSpeed=40., autoNaviSpeedDecelRate=1.5,
-                                   autoNaviSpeedCtrlEnd=7.)
+                                   mapTurnSpeedFactor=1., autoCurveSpeedLowerLimit=20., autoNaviSpeedCtrlEnd=7.)
   man.sm = {'carState': SimpleNamespace(vEgo=20.)}
-  legacy = man.carrot_navi_route()
-  assert man.carrot_navi_route(pv5=False) == legacy
-  points, distances, speed = man.carrot_navi_route(pv5=True)
-  assert len(points) == len(distances) and 290. <= distances[-1] <= 300.
-  assert legacy[1][-1] > 1000. and all(point[0] == 0. for point in points)
-  assert speed == 300.
+  for vertices in (man.navi_points[:2], man.navi_points):
+    path, idx, start = get_path_after_distance(0, vertices, (.001, 0.), 300.)
+    assert idx == 0 and start == (.001, 0.)
+    assert len(path) == 2 and haversine(*path[0], *path[1]) == pytest.approx(300.)
+  for pv5 in (False, True):
+    points, distances, speed = man.carrot_navi_route(pv5=pv5)
+    assert len(points) == len(distances) and 290. <= distances[-1] <= 300.
+    if pv5:
+      assert all(point[0] == 0. for point in points)
+      assert speed == 300.

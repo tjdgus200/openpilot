@@ -58,6 +58,11 @@ def _current_car_params_identity(params=None) -> tuple[str, str, bool, bool] | N
     return None
 
 
+def current_is_pv5(params=None) -> bool:
+  identity = _current_car_params_identity(params)
+  return identity is not None and identity[:3] == ("hyundai", "KIA_PV5", False)
+
+
 def current_is_pv5_on_c3(params=None) -> bool:
   """Return true only for a real PV5 on C3 hardware; unknown is false."""
   identity = _current_car_params_identity(params)
@@ -212,11 +217,20 @@ def build_menu_categories(data: Dict[str, Any], by_name: Dict[str, Dict[str, Any
   return cats
 
 
+# Stock route controls do not feed PV5's advisory-only OEM guidance.
+STOCK_ROUTE_CONTROLS = frozenset({
+  "VehicleNaviCurveControl", "VehicleNaviCurveMppControl", "VehicleNaviRampCurveControl",
+  "VehicleNaviCurveSpeedFactor", "VehicleNaviCurveCtrlEnd", "VehicleNaviJunctionAssist",
+  "VehicleNaviRouteDrive",
+})
+
+
 def filter_settings_catalog_for_brand(
   groups: Dict[str, list],
   groups_list: List[Dict[str, Any]],
   categories: List[Dict[str, Any]] | None,
   brand: str,
+  *, pv5: bool = False,
 ) -> tuple[Dict[str, list], List[Dict[str, Any]], List[Dict[str, Any]] | None, set[str]]:
   """Return a catalog view with brand-restricted settings removed.
 
@@ -234,6 +248,9 @@ def filter_settings_catalog_for_brand(
       for hidden_brand in item.get("hidden_brands", [])
     }
   }
+  if pv5 and normalized_brand == "hyundai":
+    hidden_names.update(item["name"] for items in groups.values() for item in items
+                        if item.get("name") in STOCK_ROUTE_CONTROLS)
   if not hidden_names:
     return dict(groups), list(groups_list), categories, set()
 

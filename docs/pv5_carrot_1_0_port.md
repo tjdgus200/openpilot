@@ -1,6 +1,6 @@
-# PV5 on Carrot 1.0 — local integration candidate
+# PV5 on Carrot 1.0 — experimental integration branch
 
-**PC review only. Do not install or publish this candidate.** The upstream branch is
+**For PC review only. Do not install, flash, or use on a vehicle.** The upstream branch is
 ajouatom/openpilot carrot-wip at 683732e118dd280a1ee40b8b84d94c2862a55911.
 The donor is tjdgus200/openpilot carrot-nav-pv5 at 0679c6c76986eb22c3927be072059b2ed069ec6c.
 The 2026-12-18 porting inventory predates both revisions.
@@ -10,8 +10,8 @@ The 2026-12-18 porting inventory predates both revisions.
 * Keep upstream AGNOS selection, both tici-family manifests and the updater.
   TICI uses 19.8-carrot-bt1, TIZI and MICI use 20.8-carrot-bt1. Verify the
   inactive slot before dependency work. Retain the PV5 build recovery path.
-  No device, image write or reboot was involved. An image URL check returned
-  HTML where an xz response was expected. Confirm signed downloads before use.
+  The PC manifest checks below supersede the earlier URL probe that returned HTML.
+  No device was accessed and no image was written to a device.
 * Preserve PV5 wire ordinals. Upstream additions with collisions use new tags.
   Legacy log readers, mixed installations, native consumers and generated bindings
   must be checked together before rollout. Existing binaries are donor artifacts.
@@ -29,29 +29,56 @@ The 2026-12-18 porting inventory predates both revisions.
   Verify model ID allocation, firmware signatures, bus behavior, FCA camera
   priority, stop and driver intervention on a bench. No binary was flashed.
 
-## PC evidence and release blockers
+* Select the PV5 navigation service and route synthesizer for an identified
+  PV5. Retain upstream guidance, route and turn-speed preview, command tracking
+  and stock navigation settings on the default path. Filter the settings
+  catalog for PV5. Keep the disabled optional cluster renderer disabled.
+* Include the PV5 safety model in the existing H7 Hyundai CAN handoff condition.
+  This does not demonstrate correct timing or traffic on an actual bus.
 
-The stock and candidate focus suites each passed 468 checks. Candidate safety
-tests passed 522, model and startup tests 420, PV5 behavior tests 992, and
-control tests 2061 with 2 skipped. Fixture-based tests use isolated Params,
-an IPC bootstrap and PC-built native hooks. Subtests are excluded from counts.
-Synthetic steering tests do not measure EPS response or establish road safety.
+## PC checks on 2026-12-20
 
-Two settings assertions remain open. The upstream short-description convention
-conflicts with existing Korean PV5 descriptions. Upstream VehicleNaviCurve
-keys remain despite the PV5 removal assertion. Review the actual navigation
-consumers and visibility for each vehicle. The Windows web run passed 930
-tests. Its unavailable NumPy projection check matched the reference in Linux.
+The review used isolated Params, a PC IPC bootstrap, native safety hooks and
+a compiled CAN extension. There were 5,917 passing cases across the nine
+selected suites below. Counts exclude subtests and repeated runs. The native CAN
+rerun includes both CCNC counter cases skipped by the Python-only environment.
 
-Before deployment complete all 64 feature reviews, including unrelated-car
-parity, the full build and device-specific checks. Replay recorded cases across
-the lead, planning, actuation, Panda and warning chain. Validate the actual
-camera feeds, graphics, storage and paired Jetson packages. Do not infer
-compatibility from source presence or fixture results alone.
+| Selected PC suite | Passed |
+| --- | ---: |
+| AGNOS, Parallax, startup and cruise | 468 |
+| Hyundai safety and cluster | 522 |
+| Model, vehicle fault and startup checks | 420 |
+| PV5 Carrot and Hyundai behavior | 1,098 |
+| Vehicle controls and related integration | 2,073 |
+| System, settings and monitoring | 432 |
+| Upstream navigation and route guidance | 711 |
+| Maps, inputs, GPS, cache and firmware version | 146 |
+| PV5 navigation | 47 |
 
-The separate Hyundai fingerprint suite reported 16 failures on both stock
-and the candidate, with 4 passes, 2 skips and 406 passing subtests per run.
-With a fixed Python hash seed the failure messages match after normalizing
-the generator address. These failures remain unresolved on both revisions.
-The settings-only comparison was 63 passes on stock and 83 passes plus the
-two failures above on the candidate. Suite membership differs.
+The Linux web suite passed 931 cases, including regeneration of the AR
+projection fixture. Windows had passed 930 with the remaining case blocked by
+missing NumPy. The Linux generator output also matched the saved fixture.
+The two previous settings assertion failures were resolved by updating the
+Korean descriptions and checking the vehicle-specific catalog.
+
+The Panda H7 and F4 firmware targets built with development signatures.
+Cap'n Proto C++ generation succeeded for the vehicle and log schemas.
+The two AGNOS manifests reference 14 images. Each download matched its
+expected size after unpacking and both manifest hashes. The compressed size
+and hash were checked where supplied. This does not verify device boot,
+signing trust, on-device checks or a slot transition.
+
+## Open issues
+
+* The separate Hyundai fingerprint suite reported 16 failures, 4 passes and
+  2 skips on both the upstream revision and this candidate. The failing cases
+  and messages matched after normalizing object addresses under a fixed hash
+  seed. This includes a KIA_PV5 platform-code assertion. The underlying
+  database and identification issues remain open.
+* The host SCons build targeting pandad stopped while loading the missing
+  acados dependency. A complete host or target build has not passed.
+* Complete the outstanding feature inventory and other-vehicle parity checks.
+  Replay recorded cases across the lead, planning, actuation, Panda and warning
+  chain. Check real camera feeds, graphics, storage, paired Jetson packages,
+  CAN handoff and physical interventions on suitable hardware before rollout.
+  PC tests do not establish road safety or compatibility with installed devices.

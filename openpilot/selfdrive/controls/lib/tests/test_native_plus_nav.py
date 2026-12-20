@@ -20,7 +20,7 @@ def load_nodes(path, body, **namespace):
 
 
 CARROT = Path(carrot_man_input.__file__).resolve().parent
-producer_path = source('carrot_serv.py', CARROT)
+producer_path = source('pv5_carrot_serv.py', CARROT)
 producer_tree = ast.parse(producer_path.read_text(encoding='utf-8'))
 carrot_serv = next(node for node in producer_tree.body if isinstance(node, ast.ClassDef) and node.name == 'CarrotServ')
 update_navi = next(node for node in carrot_serv.body if isinstance(node, ast.FunctionDef) and node.name == 'update_navi')

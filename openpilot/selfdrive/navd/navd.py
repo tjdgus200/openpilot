@@ -95,11 +95,30 @@ class RouteEngine:
 
   def refresh_token(self):
     raw = raw_mapbox_token(self.params)
-    token = mapbox_access_token(self.params, pv5=bool(raw) and is_pv5(self.params.get('CarParams')), raw=raw)
+    self._pv5_navigation = is_pv5(self.params.get('CarParams'))
+    token = mapbox_access_token(self.params, pv5=self._pv5_navigation, raw=raw)
     if token != self.mapbox_token:
       self.mapbox_token = token
       self.clear_route()
       self.reset_recompute_limits()
+
+  def _external_nav_active(self):
+    if getattr(self, '_pv5_navigation', False):
+      return self.sm.valid['carrotMan'] and self.sm.alive['carrotMan'] and self.sm['carrotMan'].activeCarrot > 0
+    if (self.sm.alive.get('carrotNavi', False) and self.sm.valid.get('carrotNavi', False) and
+        getattr(self.sm['carrotNavi'], 'connected', False)):
+      return True
+    if self.sm.valid.get('carrotMan', False) and self.sm.alive.get('carrotMan', False):
+      cm = self.sm['carrotMan']
+      if hasattr(cm, 'externalRouteActive'):
+        return bool(cm.externalRouteActive)
+      if getattr(cm, 'remote', ''):
+        return True
+      if cm.activeCarrot in (1, 2, 3):
+        return True
+      if cm.activeCarrot > 0 and not getattr(cm, 'vehicleNaviAvailable', False):
+        return True
+    return False
 
   def update(self):
     self.sm.update(0)
@@ -119,7 +138,7 @@ class RouteEngine:
       self.send_route()
       self.resend_at = time.monotonic() + 5.
     self.poll_route()
-    if self.sm.valid['carrotMan'] and self.sm.alive['carrotMan'] and self.sm['carrotMan'].activeCarrot > 0:
+    if self._external_nav_active():
       self.was_external = True
       self.pm.send('navInstruction', messaging.new_message('navInstruction', valid=False))
       return
@@ -435,7 +454,7 @@ class RouteEngine:
 
 def main():
   pm = messaging.PubMaster(['navInstruction', 'navRouteNavd'])
-  sm = messaging.SubMaster(['managerState', 'carrotMan', 'gpsLocation', 'gpsLocationExternal', 'carState'])
+  sm = messaging.SubMaster(['managerState', 'carrotMan', 'carrotNavi', 'gpsLocation', 'gpsLocationExternal', 'carState'])
 
   rk = Ratekeeper(1.0)
   route_engine = RouteEngine(sm, pm)

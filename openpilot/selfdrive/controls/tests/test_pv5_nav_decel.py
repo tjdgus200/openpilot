@@ -21,7 +21,7 @@ def _production_methods(relative_path, names, **namespace):
 REPO = Path(os.environ.get("PV5_NAV_TEST_ROOT", Path(__file__).resolve().parents[4]))
 CARROT = Path("openpilot/selfdrive/carrot")
 _update_sdi, _calculate_current_speed = _production_methods(
-  CARROT / "carrot_serv.py", ("_update_sdi", "calculate_current_speed"), math=math,
+  CARROT / "pv5_carrot_serv.py", ("_update_sdi", "calculate_current_speed"), math=math,
 )
 input_path = REPO / CARROT / "carrot_man_input.py"
 input_namespace = {}

@@ -347,7 +347,7 @@ def test_comma_pedal_toggle_is_default_off_and_under_device_hardware(settings, p
   by_name = {p["name"]: p for p in params}
   pedal = by_name["CommaPedalEnabled"]
   assert pedal["title"] == "Comma Pedal사용"
-  assert pedal["descr"].startswith("ACC 미 장착 차량에서 Comma Pedal 장치를 통한 종방향 제어를 허용합니다.")
+  assert pedal["descr"].startswith("ACC 미장착 차량(CC_ONLY_CAR)에서 Comma Pedal로 가감속을 제어함.")
   for key in ("descr", "edescr", "cdescr"):
     assert "CC_ONLY_CAR" in pedal[key] and "Cruise ready" in pedal[key]
     assert "HardwareC3xLite" not in pedal[key]
@@ -415,7 +415,7 @@ def test_parked_dashcam_trial_uses_default_off_toggle_in_pv5_menu(settings):
   for prefix, duration in (("", "1분"), ("e", "1 minute"), ("c", "1 分钟")):
     for name, key in ((standby, "title"), (standby, "descr"), (PARAM, "descr")):
       assert duration in by_name[name][prefix + key].lower()
-  assert "녹화를 멈춥니다" in by_name[standby]["descr"]
+  assert "녹화를 멈춤" in by_name[standby]["descr"]
   assert f'{{"{standby}", {{PERSISTENT, BOOL, "0"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in ("Pv5ParkedHudBrightness", "Pv5ParkedCommaBrightness"):
     value = by_name[name]
@@ -541,7 +541,7 @@ def test_vehicle_navi_school_zone_control_is_opt_in(settings, params):
   assert (control["min"], control["max"], control["default"]) == (0, 1, 0)
   assert control["control"] == "toggle"
   assert control["risk"] == "high"
-  assert "PV5에서는 아직 동작하지 않습니다" in control["descr"]
+  assert "PV5에서는 아직 동작하지 않음" in control["descr"]
   assert "not yet supported on the PV5" in control["edescr"]
 
   driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
@@ -583,13 +583,57 @@ def test_speedcam_decel_cancel_and_section_average_settings_are_opt_in(settings,
     assert removed not in params_keys
 
 
-def test_vehicle_navi_curve_control_settings_are_removed(settings):
+def test_vehicle_navi_curve_control_settings_present(settings):
   driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
-  curve = next(group for group in speed["groups"] if group["id"] == "SPEED_CURVE")
-  assert not any(name.startswith("VehicleNaviCurve") for name in curve["params"])
+  vnavi = next(group for group in driving["groups"] if group["id"] == "VNAVI")
+  curve = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_CURVE")
+  expected = [
+    "VehicleNaviCurveControl",
+    "VehicleNaviCurveMppControl",
+    "VehicleNaviRampCurveControl",
+    "VehicleNaviCurveSpeedFactor",
+    "VehicleNaviCurveCtrlEnd",
+    "VehicleNaviJunctionAssist",
+  ]
+  for name in expected:
+    assert name in curve["params"]
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
-  assert "VehicleNaviCurve" not in params_keys
+  for name in expected:
+    assert name in params_keys
+
+
+def test_vehicle_navi_route_drive_setting_defaults_off(settings, params):
+  by_name = {p["name"]: p for p in params}
+  atc = by_name["VehicleNaviRouteDrive"]
+  assert (atc["control"], atc["min"], atc["max"], atc["default"]) == ("toggle", 0, 1, 0)
+  category = next(category for category in settings["menu"] if category["id"] == "ATC")
+  vnavi = next(group for group in category["groups"] if group["id"] == "ATC_VNAVI")
+  tbt = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_TBT")
+  assert "VehicleNaviRouteDrive" in tbt["params"]
+  params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert '{"VehicleNaviRouteDrive", {PERSISTENT, BOOL, "0"}}' in params_keys
+  assert params_keys.count('{"VehicleNaviRouteDrive",') == 1
+
+
+def test_pv5_excludes_stock_route_controls_without_polluting_other_cars(settings, monkeypatch):
+  from openpilot.selfdrive.carrot.server.services import settings as service
+  groups, by_name, group_list = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  stock = service.STOCK_ROUTE_CONTROLS
+  assert len(stock) == 7 and stock <= by_name.keys()
+  for identity, hidden in ((("hyundai", "KIA_EV4", False, False), False),
+                           (("hyundai", "KIA_PV5", False, False), True),
+                           (("hyundai", "KIA_PV5", True, False), False),
+                           (None, False), (("hyundai", "KIA_EV4", False, False), False)):
+    monkeypatch.setattr(service, "_current_car_params_identity", lambda params: identity)
+    effective, _, menus, removed = filter_settings_catalog_for_brand(
+      groups, group_list, categories, "hyundai" if identity else "", pv5=service.current_is_pv5())
+    visible = {item["name"] for group in effective.values() for item in group}
+    items = {name for cat in menus for group in cat["groups"] for section in group["sections"] for name in section["items"]}
+    assert (stock & removed) == (stock if hidden else set())
+    assert (stock & visible) == (set() if hidden else stock)
+    assert (stock & items) == (set() if hidden else stock)
+    assert "VehicleNaviCanControl" in visible
 
 
 def test_tpms_position_setting_matches_device_support(params):
@@ -879,7 +923,7 @@ def test_pv5_cutin_accel_hold_toggle_roundtrip(settings, monkeypatch):
           for section in g['sections'] if key in section['items']] == [('PV5', 'PV5_ASSIST')]
   assert (item['control'], item['default'], item['risk']) == ('toggle', 0, 'high')
   assert '다음 주행 시작' in item['descr']
-  assert '자동 제동 기능은 아닙니다' in item['descr']
+  assert '자동 제동 기능은 아님' in item['descr']
   assert '{"Pv5CutInAccelHold", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding='utf-8')
   stored = {}
   native = SimpleNamespace(get_type=lambda name: 'BOOL', put_bool=stored.__setitem__,
@@ -902,10 +946,10 @@ def test_pv5_longitudinal_radar_modes_share_high_risk_default_off_parent(setting
   assert (parent["control"], parent["risk"], parent["default"]) == ("toggle", "high", 0)
   assert model["detail_parent"] == dec["detail_parent"] == "Pv5LongitudinalAssist"
   assert all(item["risk"] == "high" and item["default"] == 0 for item in (model, dec))
-  assert "실험 모드가 필요하지 않습니다" in model["descr"]
+  assert "실험 모드가 필요하지 않음" in model["descr"]
   assert "실험 모드도 켜야" in dec["descr"]
   assert "모델 중심 모드가 레이더 DEC보다 우선" in parent["descr"]
-  assert "하위 기능을 모두 끕니다" in parent["descr"]
+  assert "하위 기능을 모두 끔" in parent["descr"]
   far = names["Pv5FarRadarApproach"]
   assert (far["detail_parent"], far["risk"], far["default"]) == ("Pv5LongitudinalAssist", "high", 0)
   assert '{"Pv5FarRadarApproach", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")

@@ -531,6 +531,9 @@ class ClusterUiState:
     external_compute_label: str = ''
     external_nav_active: bool = False
     vehicle_navi_available: bool = False
+    vehicle_navi_curve_speed_kph: float | None = None
+    vehicle_navi_curve_is_ramp: bool = False
+    vehicle_navi_junction_badge: str = ""
     road_warning_fallback: tuple[int, int, int | None] | None = None  # OEM or legacy phone: SDI code, meters, kph
     vehicle_navi_turn: VehicleNaviTurn | None = None
     # Independent PV5 OEM display advisory. These values never feed control.

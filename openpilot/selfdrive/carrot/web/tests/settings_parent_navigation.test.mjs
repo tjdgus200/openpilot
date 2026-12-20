@@ -234,7 +234,7 @@ test("PV5 cut-in acceleration hold is a localized default-off Driving Assist tog
   assert.ok(item);
   assert.equal(item.title, "끼어들기 가속 억제");
   assert.match(item.descr, /다음 주행 시작/);
-  assert.match(item.descr, /자동 제동 기능은 아닙니다/);
+  assert.match(item.descr, /자동 제동 기능은 아님/);
   for (const field of ["descr", "etitle", "edescr", "ctitle", "cdescr"]) {
     assert.ok(item[field].trim());
   }
@@ -253,11 +253,11 @@ test("PV5 radar modes are children of the default-off longitudinal assist master
     const item = catalog.params.find((entry) => entry.name === name);
     assert.equal(item.detail_parent, "Pv5LongitudinalAssist");
     assert.deepEqual([item.control, item.risk, item.min, item.max, item.default, item.unit], ["toggle", "high", 0, 1, 0, 1]);
-    assert.match(item.descr, /플래너 시작 시 설정을 읽습니다/);
+    assert.match(item.descr, /플래너 시작 시 설정을 읽음/);
     assert.ok(item.descr && item.edescr && item.cdescr);
     assert.ok(keys.includes(`{"${name}", {PERSISTENT, BOOL, "0"}}`));
   }
-  assert.match(catalog.params.find((entry) => entry.name === "Pv5RadarDec").descr, /실험 모드도 켜야 동작합니다/);
+  assert.match(catalog.params.find((entry) => entry.name === "Pv5RadarDec").descr, /실험 모드도 켜야 동작함/);
   assert.ok(keys.includes('{"Pv5LongitudinalAssist", {PERSISTENT, BOOL, "0"}}'));
 });
 

@@ -9,7 +9,7 @@ from openpilot.common.params_watch import ParamsWatch
 
 # Exercise the unchanged production method body without requiring a camera,
 # native Params build or messaging transport in this file-backed unit test.
-SOURCE = Path(__file__).parents[1] / 'carrot_serv.py'
+SOURCE = Path(__file__).parents[1] / 'pv5_carrot_serv.py'
 TREE = ast.parse(SOURCE.read_text())
 METHOD = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'update_params')
 namespace = {}
