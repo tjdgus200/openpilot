@@ -1,6 +1,14 @@
 import pytest
 
+from openpilot.common import runtime_diagnostics
+from openpilot.common.performance_diagnostics import ENABLED
 from openpilot.selfdrive.ui import render_diagnostics as diagnostics
+
+
+def test_ui_startup_uses_the_process_diagnostics_default():
+  timing = diagnostics.RenderDiagnostics('ui')
+  assert timing.enabled is ENABLED
+  assert timing.runtime.enabled is ENABLED
 
 
 def test_elapsed_and_cpu_time_are_separate_and_repeated_sections_accumulate(monkeypatch):
@@ -34,8 +42,11 @@ def test_render_errors_are_not_hidden_by_diagnostics():
 
 
 def test_disabled_render_calls_callbacks_without_timers_or_samples(monkeypatch):
-  def forbidden():
-    pytest.fail('disabled profiler read a clock')
+  def forbidden(*args, **kwargs):
+    pytest.fail('disabled profiler sampled a clock or scheduler state')
+  monkeypatch.setattr(runtime_diagnostics.time, 'monotonic', forbidden)
+  monkeypatch.setattr(runtime_diagnostics.threading, 'get_native_id', forbidden)
+  monkeypatch.setattr(runtime_diagnostics, 'Path', forbidden)
   monkeypatch.setattr(diagnostics.time, 'monotonic_ns', forbidden)
   monkeypatch.setattr(diagnostics.time, 'thread_time_ns', forbidden)
   timing = diagnostics.RenderDiagnostics('ui', enabled=False)

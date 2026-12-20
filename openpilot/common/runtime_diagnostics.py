@@ -7,7 +7,10 @@ import time
 
 
 class RuntimeDiagnostics:
-  def __init__(self, component, emit, interval=1.0, *, peak_metric=None, peak_metrics=()):
+  def __init__(self, component, emit, interval=1.0, *, peak_metric=None, peak_metrics=(), enabled=True):
+    self.enabled = enabled
+    if not self.enabled:
+      return
     self.component, self.emit, self.interval = component, emit, interval
     self.peak_metric, self.peak_sample = peak_metric, None
     self.peak_metrics, self.peak_samples = tuple(peak_metrics), {}
@@ -28,6 +31,9 @@ class RuntimeDiagnostics:
       return ()
 
   def record(self, context=None, **values):
+    if not self.enabled:
+      return
+
     # No growing history or per-frame logging. One aggregate per second includes
     # healthy periods, so an uploaded segment also contains the pre-error baseline.
     self.frames += 1
