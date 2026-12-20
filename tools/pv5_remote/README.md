@@ -313,10 +313,19 @@ Complete Tailscale sign-in locally. Keep the terminal open until it reports
 The tool selects the enrolled Python, checks live Park eligibility and runs
 a fresh temporary userspace daemon with SSH disabled. Loss of eligibility,
 an ordinary cancellation or the 15-minute deadline stops the attempt.
-Only the separate Park node state and its identity receipts are retained
-on success. The node will appear offline after the temporary daemon exits.
-Do not repeat a completed sign-in. If the tool reports an existing or
-unconfirmed registration, preserve that state for review.
+The node will appear offline after the temporary daemon exits.
+
+Old service files do not block sign-in. A fresh installation or an inactive,
+unlinked Park trial with empty state can receive its first node directly.
+If the Park service is running, registration waits within the same deadline
+for it to finish without stopping it. For a loaded service, an uncertain
+installation or conflicting files, the tool saves a separate registration
+under the private Park directory and prints **Park device registered
+separately**. This profile is for registration only.
+Existing services do not consume it. Using it for SSH would require separate
+identity selection and qualification. No old configuration or login is erased.
+A complete local registration is reported without another login. This does
+not verify online access. Preserve any unconfirmed login for recovery.
 
 This command does not install a service, start SSH or enable automatic access.
 The separate access trial below still checks actual CPU and memory support,

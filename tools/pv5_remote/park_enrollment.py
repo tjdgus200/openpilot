@@ -136,14 +136,92 @@ def _sign_in(session, folder):
       return result
 
 
-def _fresh_state():
-  if any(guard.ROOT.glob('.enroll-*')):
-    raise ValueError('park_registration_recovery_required')
-  if (any(os.path.lexists(guard.ROOT / name) for name in
-          ('conditional_modes.json', 'conditional_park_node.json', guard.PARK_UNIT))
-      or os.path.lexists(guard.RUNTIME)
-      or guard.run(['systemctl', 'show', guard.PARK_UNIT, '-p', 'ActiveState', '--value']).strip() != b'inactive'):
-    raise ValueError('park_setup_already_present')
+@contextlib.contextmanager
+def _identity_root(folder):
+  # The pinned guard's receipt validators use ROOT. Scope only local file
+  # operations to this directory, never a running daemon or the Home service.
+  previous = guard.ROOT
+  try:
+    guard.ROOT = folder
+    yield
+  finally:
+    guard.ROOT = previous
+
+
+def _already_saved(root):
+  node = root / 'conditional_park_node.json'
+  if not os.path.lexists(node):
+    return False
+  try:
+    guard.protected(node, private=True)
+    if not 0 < node.stat().st_size <= 256:
+      return False
+    saved = json.loads(node.read_bytes())
+    if not isinstance(saved, dict) or not isinstance(saved.get('ip'), str):
+      return False
+    with _identity_root(root):
+      primary = guard.park_state() / 'tailscaled.state'
+      if not primary.stat().st_size:
+        return False
+      # Reuse the pinned guard's read-only ID, address and receipt checks.
+      local = {'Self': {'ID': saved.get('id'), 'TailscaleIPs': [saved['ip']]}}
+      guard.park_node(local, {'trial': False, 'park_node': saved})
+      return True
+  except (OSError, ValueError):
+    return False
+
+
+def _service_idle():
+  state = guard.run(['systemctl', 'show', guard.PARK_UNIT, '-p', 'ActiveState', '--value'])
+  return state.strip() in (b'inactive', b'failed')
+
+
+def _wait_for_idle(deadline):
+  # An active guard can reject a foreign daemon even on another socket.
+  # Never restart it, and never launch a second login while it is active.
+  if not _service_idle():
+    print('Waiting for the existing Park service to finish.', flush=True)
+    while True:
+      time.sleep(min(1., registration.remaining(deadline)))
+      registration.remaining(deadline)
+      if _service_idle():
+        return
+
+
+def _can_use_park():
+  """An inert trial can receive its first node. Never replace an installation."""
+  if os.path.lexists(guard.RUNTIME) or os.path.lexists(guard.ROOT / 'conditional_park_node.json'):
+    return False
+  try:
+    modes = guard.ROOT / 'conditional_modes.json'
+    unit = guard.ROOT / guard.PARK_UNIT
+    if os.path.lexists(unit):
+      guard.protected(unit)
+    if os.path.lexists(modes):
+      guard.protected(modes, private=True)
+      if modes.stat().st_size > 4096:
+        return False
+      config = json.loads(modes.read_bytes())
+      if (not isinstance(config, dict) or config.get('trial') is not True or config.get('boot_restore')
+          or 'park_node' in config or config.get('park_sidecar') is not True
+          or guard.installed_policy(config) not in (guard.PARK_POLICY, guard.PARK_COMPAT_POLICY)):
+        return False
+    elif os.path.lexists(unit):
+      return False
+    if os.path.lexists(guard.ROOT / 'state') or os.path.lexists(guard.ROOT / 'conditional_state_dir.json'):
+      if next(guard.park_state().iterdir(), None) is not None:
+        return False
+    # A loaded service could be started outside the installer lock. Only
+    # publish into an empty, unlinked destination. Otherwise save separately.
+    if os.path.lexists(guard.RUNTIME_UNITS / guard.PARK_UNIT):
+      return False
+    load = ['systemctl', 'show', guard.PARK_UNIT, '-p', 'LoadState', '--value']
+    return _service_idle() and guard.run(load).strip() == b'not-found'
+  except (OSError, ValueError, subprocess.SubprocessError):
+    return False
+
+
+def _check_binaries():
   guard.protected(guard.BIN, directory=True)
   for name, digest in guard.BINARY_SHA.items():
     binary = guard.BIN / name
@@ -154,10 +232,6 @@ def _fresh_state():
         actual.update(block)
     if actual.hexdigest() != digest:
       raise ValueError('enrolled_binary_identity')
-  state = guard.park_state(create=True)
-  if next(state.iterdir(), None) is not None:
-    raise ValueError('park_state_already_present')
-  return state
 
 
 @contextlib.contextmanager
@@ -174,43 +248,97 @@ def _staging(session):
       raise
 
 
+def _publish(candidate, state, status, use_park):
+  primary = state / 'tailscaled.state'
+  with _identity_root(candidate):
+    if guard.park_state() != state or not primary.stat().st_size:
+      raise ValueError('park_state_unconfirmed')
+    guard.park_node(status, {'trial': True})
+
+  # Do not let installation changes during browser sign-in redirect a login.
+  # The separate profile is never read by systemd, the guard or Home.
+  if not use_park or not _can_use_park():
+    separate = guard.ROOT / 'registration-only'
+    if os.path.lexists(separate):
+      raise ValueError('park_registration_changed')
+    candidate.rename(separate)
+    return 'Park device registered separately. Existing service and SSH settings unchanged.'
+
+  # Keep the inode of the empty trial state directory and its original receipt.
+  # Exclusive hard links fail on conflict instead of replacing an identity.
+  dest = guard.park_state(create=True)
+  if next(dest.iterdir(), None) is not None:
+    raise ValueError('park_state_changed')
+  node = candidate / 'conditional_park_node.json'
+  os.link(node, guard.ROOT / node.name)
+  for item in state.iterdir():
+    if item != primary:
+      if os.path.lexists(dest / item.name):
+        raise ValueError('park_state_changed')
+      item.rename(dest / item.name)
+  os.link(primary, dest / primary.name)
+  primary.unlink()
+  guard.park_state()
+  return 'Park device registered. Access qualification remains separate.'
+
+
+def _has_registration():
+  if any(guard.ROOT.glob('.enroll-*')):
+    raise ValueError('park_registration_recovery_required')
+  separate = guard.ROOT / 'registration-only'
+  if os.path.lexists(separate):
+    guard.protected(separate, directory=True, private=True)
+    if not _already_saved(separate):
+      raise ValueError('park_registration_recovery_required')
+    print('Separate Park registration already saved locally. No new login started.', flush=True)
+    return True
+  if _already_saved(guard.ROOT):
+    print('Park registration already saved locally. No new login started.', flush=True)
+    return True
+  return False
+
+
 def _run(deadline):
-  state = _fresh_state()
+  if _has_registration():
+    return
+  _check_binaries()
   registration.inspect_wake()
+  _wait_for_idle(deadline)
+  if _has_registration():
+    return
+  use_park = _can_use_park()
   _, wake = registration.create_wake(expiry_ns=deadline)
   try:
     try:
       session = ParkSession(deadline)
     except ImportError:
       raise RuntimeError('park_vehicle_sources_unavailable') from None
-    session.wait_for_park()
+    while True:
+      session.wait_for_park()
+      if _service_idle():
+        break
+      # Drop the previous admission and require fresh samples after the wait.
+      _wait_for_idle(deadline)
+      session.gate = guard.Gate()
+    if _has_registration():
+      return
     with _staging(session) as staging, tempfile.TemporaryDirectory(dir=registration.WAKE.parent, prefix='pv5-enroll-') as runtime:
+      with _identity_root(staging):
+        state = guard.park_state(create=True)
       # Use an isolated root-only socket, never a Home or service socket.
       previous = guard.SOCKET
       try:
         guard.SOCKET = str(Path(runtime) / 'tailscaled.sock')
-        status = _sign_in(session, staging)
+        status = _sign_in(session, state)
       finally:
         guard.SOCKET = previous
-      # The daemon has exited. Keep the inode bound by park_state's receipt.
-      primary = staging / 'tailscaled.state'
-      guard.protected(primary, private=True)
-      if not primary.stat().st_size or primary.stat().st_nlink != 1:
-        raise ValueError('park_state_unconfirmed')
-      if guard.park_state() != state or next(state.iterdir(), None) is not None:
-        raise ValueError('park_state_changed')
+      # _sign_in checked the live gate through the final status response.
+      # The daemon is now stopped. Its shutdown may outlast a gate tick.
       registration.remaining(deadline)
-      # Bind the node using the existing first-enrollment validator. This
-      # saves just the node ID/address, never a trial or activation record.
-      guard.park_node(status, {'trial': True})
-      for item in staging.iterdir():
-        if item != primary:
-          item.rename(state / item.name)
-      primary.rename(state / primary.name)
-      guard.park_state()
+      result = _publish(staging, state, status, use_park)
   finally:
     registration.remove_owned_wake(registration.WAKE, wake)
-  print('Park device registered. SSH is off. Access qualification remains separate.', flush=True)
+  print(result, flush=True)
 
 
 def _cancel(_signum, _frame):

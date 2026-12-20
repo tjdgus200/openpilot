@@ -34,10 +34,17 @@ class Enrollment(unittest.TestCase):
     for binary in guard.BINARY_SHA:
       (self.home / binary).write_bytes(b'fixture')
     digest = hashlib.sha256(b'fixture').hexdigest()
+    self.active, self.loaded = b'inactive', b'not-found'
+
+    def service(args):
+      self.assertEqual(args[:4], ['systemctl', 'show', guard.PARK_UNIT, '-p'])
+      self.assertEqual(args[5:], ['--value'])
+      return {'ActiveState': self.active, 'LoadState': self.loaded}[args[4]]
+
     for key, value in {
-      'ENROLLED_ROOT': self.home, 'ROOT': self.root, 'BIN': self.home, 'RUNTIME': self.home / 'runtime',
+      'PARK_SIDECAR': True, 'ENROLLED_ROOT': self.home, 'ROOT': self.root, 'BIN': self.home, 'RUNTIME': self.home / 'runtime',
       'BINARY_SHA': dict.fromkeys(guard.BINARY_SHA, digest), 'SOCKET': 'original',
-      'protected': Mock(), 'run': Mock(return_value=b'inactive'), 'owned_daemon_socket': Mock(),
+      'protected': Mock(), 'run': Mock(side_effect=service), 'RUNTIME_UNITS': self.home / 'units', 'owned_daemon_socket': Mock(),
       'Source': Mock(return_value=Mock(read=self.samples)),
     }.items():
       self.enterContext(patch.object(guard, key, value))
@@ -111,7 +118,7 @@ class Enrollment(unittest.TestCase):
     for args in self.calls:
       self.assertNotIn('serve', args)
       self.assertIn(next(a for a in self.calls[0] if a.startswith('--socket=')), args)
-    guard.run.assert_called_once_with(['systemctl', 'show', guard.PARK_UNIT, '-p', 'ActiveState', '--value'])
+    self.assertEqual([call.args[0][4] for call in guard.run.call_args_list].count('LoadState'), 2)
     guard.owned_daemon_socket.assert_called_with(521)
     state = guard.park_state(create=True)
     self.assertEqual((state / 'tailscaled.state').read_bytes(), b'new')
@@ -119,24 +126,18 @@ class Enrollment(unittest.TestCase):
     self.assertEqual(self.home_data.read_bytes(), b'home')
     self.assertEqual({p.name for p in self.root.iterdir()},
                      {'state', 'conditional_state_dir.json', 'conditional_park_node.json'})
-    with self.assertRaisesRegex(ValueError, 'park_setup_already_present'):
-      app._run(100_000_000_000)
+    app._run(100_000_000_000)
+    self.assertIn('already saved locally', sys.stdout.getvalue())
     self.assertEqual(len(self.calls), 3)
     reg.remove_owned_wake.assert_called_once_with(self.wake, 'owner')
 
   def test_preexisting_state_is_never_booted(self):
     state = guard.park_state(create=True)
     (state / 'tailscaled.state').write_bytes(b'existing serve mapping')
-    with self.assertRaisesRegex(ValueError, 'park_state_already_present'):
-      app._run(100_000_000_000)
+    self.assert_separate_registration()
     self.assertEqual((state / 'tailscaled.state').read_bytes(), b'existing serve mapping')
-    self.assertFalse(self.calls)
 
-  def test_existing_or_interrupted_session_and_bad_binary(self):
-    guard.run.return_value = b'active'
-    with self.assertRaisesRegex(ValueError, 'park_setup_already_present'):
-      app._run(100_000_000_000)
-    guard.run.return_value = b'inactive'
+  def test_interrupted_session_and_bad_binary(self):
     (self.home / 'tailscaled').write_bytes(b'wrong')
     with self.assertRaisesRegex(ValueError, 'enrolled_binary_identity'):
       app._run(100_000_000_000)
@@ -201,7 +202,7 @@ class Enrollment(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, 'identity_unconfirmed'):
       app._run(100_000_000_000)
     self.assertFalse((self.root / 'conditional_park_node.json').exists())
-    self.assertTrue((self.root / '.enroll-unconfirmed/tailscaled.state').exists())
+    self.assertTrue((self.root / '.enroll-unconfirmed/state/tailscaled.state').exists())
     with self.assertRaisesRegex(ValueError, 'recovery_required'):
       app._run(100_000_000_000)
     self.assertEqual(self.events.count('up'), 1)
@@ -224,6 +225,206 @@ class Enrollment(unittest.TestCase):
       self.assertNotIn('SSH_CONNECTION', execute.call_args.args[2])
       with patch.dict(os.environ, {'PV5_REGISTER_EXEC': '1'}), self.assertRaisesRegex(RuntimeError, 'interpreter_mismatch'):
         app.register_only()
+
+  def make_inert_trial(self):
+    modes = {'qualified_modes': guard.PARK_MODES, 'resource_policy': guard.PARK_POLICY,
+             'park_sidecar': True, 'trial': True}
+    setup = {
+      self.root / 'conditional_modes.json': guard.encode(modes),
+      self.root / guard.PARK_UNIT: b'[Unit]\nDescription=Existing park trial\n',
+    }
+    for path, content in setup.items():
+      path.write_bytes(content)
+    return setup
+
+  def assert_files_unchanged(self, files):
+    for path, content in files.items():
+      self.assertEqual(path.read_bytes(), content)
+
+  def test_inactive_trial_files_allow_fresh_registration(self):
+    setup = self.make_inert_trial()
+    state = guard.park_state(create=True)
+    inode = state.stat().st_ino
+    app._run(100_000_000_000)
+    self.assertEqual(self.events, ['daemon', 'up', 'status'])
+    self.assertEqual(self.closed, ['up', 'status', 'daemon'])
+    self.assertEqual(guard.park_state().stat().st_ino, inode)
+    self.assert_files_unchanged({**setup, self.home_data: b'home'})
+    self.assertEqual((guard.park_state() / 'tailscaled.state').read_bytes(), b'new')
+    self.assertEqual(json.loads((self.root / 'conditional_park_node.json').read_bytes()),
+                     {'id': 'node-park', 'ip': '100.102.103.104'})
+    self.assertIn('Park device registered.', sys.stdout.getvalue())
+
+  def test_existing_node_without_state_is_never_replaced(self):
+    setup = self.make_inert_trial()
+    node = self.root / 'conditional_park_node.json'
+    node.write_bytes(b'{"id":"node-park","ip":"100.102.103.104"}\n')
+    self.assert_separate_registration()
+    self.assert_files_unchanged({**setup, node: b'{"id":"node-park","ip":"100.102.103.104"}\n',
+                                 self.home_data: b'home'})
+
+  def assert_registration_race_isolated(self, mutate, expected):
+    original = app._sign_in
+
+    def concurrent_change(session, staging):
+      status = original(session, staging)
+      mutate()
+      return status
+
+    with patch.object(app, '_sign_in', side_effect=concurrent_change):
+      self.assert_separate_registration()
+    self.assertEqual(self.closed, ['up', 'status', 'daemon'])
+    self.assert_files_unchanged({**expected, self.home_data: b'home'})
+    reg.remove_owned_wake.assert_called_once_with(self.wake, 'owner')
+
+  def test_park_activation_during_login_blocks_commit(self):
+    setup = self.make_inert_trial()
+    self.assert_registration_race_isolated(lambda: setattr(self, 'active', b'active'), setup)
+    self.assertFalse((self.root / 'state/tailscaled.state').exists())
+    self.assertFalse((self.root / 'conditional_park_node.json').exists())
+
+  def test_park_state_created_during_login_is_never_overwritten(self):
+    state = guard.park_state(create=True) / 'tailscaled.state'
+    self.assert_registration_race_isolated(lambda: state.write_bytes(b'concurrent state'), {state: b'concurrent state'})
+    self.assertFalse((self.root / 'conditional_park_node.json').exists())
+
+  def test_same_node_receipt_created_during_login_blocks_commit(self):
+    node = self.root / 'conditional_park_node.json'
+    content = b'{"id":"node-park","ip":"100.102.103.104"}\n'
+    self.assert_registration_race_isolated(lambda: node.write_bytes(content), {node: content})
+    self.assertFalse((self.root / 'state/tailscaled.state').exists())
+
+  def assert_separate_registration(self):
+    app._run(100_000_000_000)
+    self.assertEqual(guard.ROOT, self.root)
+    self.assertEqual(self.events, ['daemon', 'up', 'status'])
+    self.assertIn('registered separately', sys.stdout.getvalue())
+    self.assertEqual(self.home_data.read_bytes(), b'home')
+    with app._identity_root(self.root / 'registration-only'):
+      self.assertEqual((guard.park_state() / 'tailscaled.state').read_bytes(), b'new')
+      guard.park_node(self.node, {'trial': False, 'park_node': {'id': 'node-park', 'ip': '100.102.103.104'}})
+    app._run(100_000_000_000)
+    self.assertEqual(len(self.calls), 3)
+    self.assertIn('already saved locally', sys.stdout.getvalue())
+
+  def test_unit_only_is_preserved_without_starting_service(self):
+    unit = self.root / guard.PARK_UNIT
+    unit.write_bytes(b'legacy unit')
+    self.assert_separate_registration()
+    self.assertEqual(unit.read_bytes(), b'legacy unit')
+    self.assertFalse((self.root / 'state').exists())
+
+  def test_waits_for_active_guard_without_touching_it(self):
+    self.active = b'active'
+    def release(dt):
+      if self.active == b'active':
+        self.assertFalse(self.calls)
+        self.assertEqual(dt, 1.)
+        self.active = b'inactive'
+      self.advance(dt)
+    app.time.sleep.side_effect = release
+    app._run(100_000_000_000)
+    self.assertIn('Waiting for the existing Park service', sys.stdout.getvalue())
+    self.assertEqual(self.events.count('up'), 1)
+
+  def test_existing_service_finishing_login_while_waiting_avoids_duplicate(self):
+    self.active = b'active'
+
+    def complete(dt):
+      self.assertFalse(self.events)
+      self.active = b'inactive'
+      (guard.park_state(create=True) / 'tailscaled.state').write_bytes(b'existing')
+      guard.park_node(self.node, {'trial': True})
+      self.advance(dt)
+
+    app.time.sleep.side_effect = complete
+    app._run(100_000_000_000)
+    self.assertFalse(self.calls)
+    reg.create_wake.assert_not_called()
+    self.assertIn('already saved locally', sys.stdout.getvalue())
+
+  def test_failed_unit_does_not_block_sign_in(self):
+    self.active, self.loaded = b'failed', b'loaded'
+    self.assert_separate_registration()
+
+  def test_busy_service_deadline_does_not_start_a_second_daemon(self):
+    self.active = b'activating'
+    with self.assertRaises(TimeoutError):
+      app._run(12_000_000_000)
+    self.assertFalse(self.calls)
+    reg.create_wake.assert_not_called()
+
+  def test_loaded_service_gets_separate_registration(self):
+    setup = self.make_inert_trial()
+    self.loaded = b'loaded'
+    self.assert_separate_registration()
+    self.assert_files_unchanged(setup)
+    self.assertFalse((self.root / 'state').exists())
+
+  def test_unusable_node_receipt_is_not_reported_as_registered(self):
+    node = self.root / 'conditional_park_node.json'
+    node.write_bytes(b'{"id":"other","ip":"invalid"}')
+    state = guard.park_state(create=True) / 'tailscaled.state'
+    state.write_bytes(b'unknown')
+    self.assert_separate_registration()
+    self.assertEqual(node.read_bytes(), b'{"id":"other","ip":"invalid"}')
+    self.assertEqual(state.read_bytes(), b'unknown')
+
+  def test_missing_inode_receipt_preserves_older_installation(self):
+    node = self.root / 'conditional_park_node.json'
+    node.write_bytes(b'{"id":"other","ip":"100.64.0.1"}')
+    state = self.root / 'state'
+    state.mkdir()
+    self.assert_separate_registration()
+    self.assertEqual(list(state.iterdir()), [])
+
+  def test_service_query_failure_leaves_everything_untouched(self):
+    guard.run.side_effect = subprocess.CalledProcessError(1, 'systemctl')
+    with self.assertRaises(subprocess.CalledProcessError):
+      app._run(100_000_000_000)
+    self.assertFalse(self.events)
+    reg.create_wake.assert_not_called()
+
+  def test_existing_runtime_left_alone(self):
+    guard.RUNTIME.mkdir()
+    marker = guard.RUNTIME / 'busy'
+    marker.write_bytes(b'original')
+    self.assert_separate_registration()
+    self.assertEqual(marker.read_bytes(), b'original')
+    self.assertTrue(guard.run.called)
+
+  def test_installed_auto_access_is_not_given_a_new_identity(self):
+    setup = self.make_inert_trial()
+    config = self.root / 'conditional_modes.json'
+    config.write_bytes(guard.encode({**json.loads(setup[config]), 'trial': False, 'boot_restore': True}))
+    setup[config] = config.read_bytes()
+    self.assert_separate_registration()
+    self.assert_files_unchanged(setup)
+    self.assertFalse((self.root / 'conditional_park_node.json').exists())
+
+  def test_malformed_old_config_is_not_modified(self):
+    config = self.root / 'conditional_modes.json'
+    config.write_bytes(b'not a config')
+    self.assert_separate_registration()
+    self.assertEqual(config.read_bytes(), b'not a config')
+
+  def test_separate_conflict_preserves_completed_candidate(self):
+    self.loaded = b'loaded'
+    separate = self.root / 'registration-only'
+    original = app._sign_in
+
+    def conflict(session, state):
+      status = original(session, state)
+      separate.mkdir()
+      (separate / 'existing').write_bytes(b'existing')
+      return status
+
+    with patch.object(app, '_sign_in', side_effect=conflict), self.assertRaisesRegex(ValueError, 'registration_changed'):
+      app._run(100_000_000_000)
+    self.assertEqual((separate / 'existing').read_bytes(), b'existing')
+    self.assertEqual((self.root / '.enroll-unconfirmed/state/tailscaled.state').read_bytes(), b'new')
+    self.assertEqual(guard.ROOT, self.root)
+    self.assertFalse((self.root / 'conditional_park_node.json').exists())
 
 
 class ChildCleanup(unittest.TestCase):
