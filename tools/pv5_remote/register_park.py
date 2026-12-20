@@ -292,8 +292,15 @@ def enroll():
 
 
 def main():
-  argparse.ArgumentParser(description=__doc__).parse_args()
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--register-only', action='store_true',
+                      help='Sign in a new Park device only. No SSH, service installation or automatic access.')
+  args = parser.parse_args()
   try:
+    if args.register_only:
+      reject_remote_invocation()
+      from tools.pv5_remote.park_enrollment import register_only
+      return register_only()
     return enroll()
   except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.TimeoutExpired, EOFError, KeyboardInterrupt) as exc:
     reason = str(exc)

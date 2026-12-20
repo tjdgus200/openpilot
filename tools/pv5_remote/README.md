@@ -298,7 +298,32 @@ The PC client release is recorded separately as `conditional_remote.client_code_
 
 Use this procedure on a PV5 whose detached-home guard is already qualified. It keeps the enrolled SSH host identity and gives Park its own Tailscale node, runtime directory, systemd unit and PC verification receipt. The PC receiver must support the Park bootstrap and qualification endpoints before registration. Keep the existing Home verification pin and configure `conditional_remote.park_code_root` on the PC to point to the matching verified release.
 
-### First registration from deep Park power saving
+### Device sign-in only
+
+For a new Park node on a PV5 with qualified Home access, keep the vehicle
+stationary in Park with cruise and driving assistance off. From the local
+CarrotWeb terminal in the updated checkout, run this single command.
+
+```sh
+sudo -n python3 -B -m tools.pv5_remote.register_park --register-only
+```
+
+Complete Tailscale sign-in locally. Keep the terminal open until it reports
+**Park device registered**. No PC verification is needed for this step.
+The tool selects the enrolled Python, checks live Park eligibility and runs
+a fresh temporary userspace daemon with SSH disabled. Loss of eligibility,
+an ordinary cancellation or the 15-minute deadline stops the attempt.
+Only the separate Park node state and its identity receipts are retained
+on success. The node will appear offline after the temporary daemon exits.
+Do not repeat a completed sign-in. If the tool reports an existing or
+unconfirmed registration, preserve that state for review.
+
+This command does not install a service, start SSH or enable automatic access.
+The separate access trial below still checks actual CPU and memory support,
+vehicle state and PC verification. A device that fails the CPU check can
+register its identity but still cannot use Park SSH.
+
+### Full SSH access trial from deep Park power saving
 
 Keep the PV5 stationary in Park with driving assistance disengaged. On the updated comma, open its local CarrotWeb terminal in the openpilot checkout and run:
 
