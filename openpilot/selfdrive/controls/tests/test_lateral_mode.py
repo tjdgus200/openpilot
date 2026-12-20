@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from openpilot.cereal import car, log
+from openpilot.selfdrive.car.parallax_auto import CROSSING, CURVE, SECTION, STOPPED_LEAD
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -234,3 +235,59 @@ def test_filter_delay_is_sent_only_during_active_smoothed_steering(mode):
   ctrl.sm['carState'].steerFaultTemporary = True
   paused = step()[0]
   assert not paused.latActive and not paused.pv5LateralFilterCs
+
+
+@pytest.mark.parametrize('lateral_mode', [1, 2, 3])
+@pytest.mark.parametrize(('mode', 'section', 'steers'), [
+  (1, 0, False), (2, 0, True), (3, SECTION, True), (3, CROSSING, True),
+  (3, CURVE, False), (3, STOPPED_LEAD, False),
+])
+def test_pv5_parallax_steering_priority_and_fallback(lateral_mode, mode, section, steers):
+  ctrl, step, frame = fixture('angle', native=False)
+  cp = ctrl.CP.as_builder()
+  cp.carFingerprint, cp.steerControlType, cp.openpilotLongitudinalControl = 'KIA_PV5', 'angle', True
+  cp.lateralTuning.init('pid')
+  ctrl.CP = cp.as_reader()
+  ctrl.LaC = LatControlAngle(ctrl.CP, ctrl.CI)
+  ctrl.is_real_pv5 = True
+  ctrl.model_lat = ModelLateral(lateral_mode) if lateral_mode != 1 else None
+  ctrl.params.get = lambda key: 13
+  ctrl.params.get_int = lambda key: mode if key == 'CarrotCruiseMode' else 0
+  sm = ctrl.sm
+  cs = sm['carState']
+  cs.steeringAngleDeg = 0.
+  sm['longitudinalPlan'] = log.LongitudinalPlan.new_message()
+  sm.valid['longitudinalPlan'] = sm.alive['longitudinalPlan'] = True
+  # The fixture stubs the longitudinal PID. A deceleration-only section has no steering authority.
+  ctrl.LoC.parallax_trim = 0.
+  frame(0.)
+  assert frame(0.).latActive
+  sm.logMonoTime['longitudinalPlan'] = sm.logMonoTime['carState']
+  cs.carrotCruise, cs.parallaxAutoState = int(mode != 3), section
+  action = sm['modelV2'].action
+  action.parallaxMode, action.parallaxSection = mode, section
+  action.parallaxAcceleration = -.6
+  action.parallaxCurvature = .01 if steers else 0.
+
+  # Opposite targets expose both a missing PX takeover and a spurious one.
+  cc = frame(-.001)
+  assert cc.latActive and cc.longActive
+  assert cc.actuators.parallaxActive == (section not in (CURVE, STOPPED_LEAD))
+  if steers:
+    limited, _ = clip_curvature(cs.vEgo, 0., .01, 0.)
+    assert cc.actuators.curvature == pytest.approx(limited)
+    assert cc.actuators.steeringAngleDeg < 0
+  else:
+    assert cc.actuators.curvature < 0 and cc.actuators.steeringAngleDeg > 0
+  assert cc.pv5LateralFilterCs == (13 if lateral_mode == 3 and not steers else 0)
+
+  sm.logMonoTime['longitudinalPlan'] -= 300_000_000
+  fallback = step()[0]
+  assert fallback.latActive and not fallback.actuators.parallaxActive
+  assert fallback.actuators.curvature < cc.actuators.curvature
+  assert fallback.pv5LateralFilterCs == (13 if lateral_mode == 3 else 0)
+
+  sm.logMonoTime['longitudinalPlan'] = sm.logMonoTime['carState']
+  cs.steerFaultTemporary = True
+  blocked = step()[0]
+  assert not blocked.latActive and blocked.actuators.steeringAngleDeg == cs.steeringAngleDeg

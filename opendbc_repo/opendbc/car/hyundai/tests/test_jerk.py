@@ -3,12 +3,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car import DT_CTRL
+from opendbc.can import CANPacker
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.hyundai.carcontroller import CANFD_JERK_ERROR_DELAY, CANFD_JERK_ERROR_FILTER_TIME, CarController, HyundaiJerk, LongCtrlState, \
                                                    calculate_canfd_jerk_limits
 from opendbc.car.hyundai.carstate import is_canfd_avh_active, is_canfd_parking_brake_active
 from opendbc.car.hyundai.hyundaicanfd import apply_accel_jerk_limit, create_acc_control, create_acc_control_scc2, create_tcs_messages, \
                                                  longitudinal_interlock_active
+from opendbc.car.hyundai.pv5_carcontroller import HyundaiJerk as Pv5HyundaiJerk
+from opendbc.car.hyundai.pv5_hyundaicanfd import create_acc_control_scc2 as create_pv5_acc_control_scc2
+from opendbc.car.hyundai.stopping import CanfdStopping
+from opendbc.car.hyundai.tests.test_scc_decel import decoded_packet, packet_fixture
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.filter_simple import MyMovingAverage
 
@@ -385,15 +390,75 @@ def test_classic_can_jerk_limits_are_unchanged():
   assert controller.jerk_l == pytest.approx(1.0)
 
 
-def test_carrot_cruise_fixed_decel_only_yields_to_active_parallax():
-  jerk = HyundaiJerk.__new__(HyundaiJerk)
+@pytest.mark.parametrize("jerk_type", [HyundaiJerk, Pv5HyundaiJerk], ids=["hyundai", "pv5"])
+def test_carrot_cruise_fixed_decel_only_yields_to_active_parallax(jerk_type):
+  jerk = jerk_type.__new__(jerk_type)
   jerk.params = SimpleNamespace(get_float=lambda key: 50.)
   jerk.carrot_cruise_accel = 0.
   cs = SimpleNamespace(out=SimpleNamespace(carrotCruise=1, vEgo=15., aEgo=0.), softHoldActive=0)
-  cc = SimpleNamespace(cruiseControl=SimpleNamespace(override=False), longActive=True,
-                       actuators=SimpleNamespace(parallaxActive=False))
+  cc = structs.CarControl.new_message()
   for active, long_active, expected in [(False, True, 2), (True, True, 0), (True, False, 2), (False, True, 2)]:
     cc.actuators.parallaxActive = active
     cc.longActive = long_active
-    jerk.check_carrot_cruise(cc, cs, SimpleNamespace(atcDistance=0), False, .3, .3)
+    jerk.check_carrot_cruise(cc, cs, cc.hudControl, False, .3, .3)
     assert jerk.carrot_cruise == expected
+
+
+@pytest.mark.parametrize(("decel", "atc_distance", "legacy_mode", "legacy_accel"), [
+  (-1, 0, 4, 0.0),
+  (30, 0, 1, -0.30),
+  (-1, 100, 1, -0.30),
+], ids=["default", "fixed-decel", "atc-decel"])
+def test_pv5_parallax_keeps_camera_scc_requests(decel, atc_distance, legacy_mode, legacy_accel):
+  cs, _, _ = packet_fixture()
+  cs.out.carrotCruise = 1
+  cc = structs.CarControl.new_message()
+  cc.enabled = True
+  cc.hudControl.leadDistanceBars = 2
+  cc.hudControl.atcDistance = atc_distance
+
+  jerk = Pv5HyundaiJerk.__new__(Pv5HyundaiJerk)
+  params = {"CarrotCruiseDecel": decel, "CarrotCruiseAtcDecel": 30}
+  jerk.params = SimpleNamespace(get_float=params.__getitem__)
+  jerk.carrot_cruise_accel = cs.out.aEgo
+  jerk.jerk_u, jerk.jerk_l = 1.0, 5.0
+
+  packer = CANPacker("hyundai_canfd_generated")
+  bus = SimpleNamespace(ECAN=0)
+  stopping = CanfdStopping()
+  previous = 0.0
+
+  def send(accel, *, admitted=True, gas_override_allowed=False):
+    nonlocal previous
+    jerk.check_carrot_cruise(cc, cs, cc.hudControl, False, accel, accel)
+    msg, previous = create_pv5_acc_control_scc2(
+      packer, bus, cc.enabled, previous, accel, False, cc.cruiseControl.override,
+      40.0, cc.hudControl, jerk, cs, stopping, longitudinal_allowed=admitted,
+      gas_override_allowed=gas_override_allowed,
+    )
+    signals = decoded_packet(packer, msg)
+    assert signals["StopReq"] == 0
+    assert signals["aReqValue"] == pytest.approx(previous, abs=0.005)
+    return signals["ACCMode"], signals["aReqRaw"], signals["aReqValue"]
+
+  # A stale Parallax bit without longitudinal control leaves the existing path active.
+  cc.actuators.parallaxActive = True
+  for _ in range(32):
+    legacy_request = send(0.3)
+  assert legacy_request == pytest.approx((legacy_mode, legacy_accel, legacy_accel))
+
+  cc.longActive = True
+  assert send(0.3) == pytest.approx((1, 0.3, legacy_accel + 0.02))
+  assert send(-0.6) == pytest.approx((1, -0.6, legacy_accel - 0.08))
+
+  cs.out.brakePressed = True
+  assert send(0.3, admitted=False) == pytest.approx((0, 0, 0))
+  cs.out.brakePressed = False
+  cs.out.gasPressed = cc.cruiseControl.override = True
+  assert send(0.3, admitted=False, gas_override_allowed=True) == pytest.approx((2, 0, 0))
+  cs.out.gasPressed = cc.cruiseControl.override = False
+  assert send(0.3) == pytest.approx((1, 0.3, 0.02))
+
+  cc.actuators.parallaxActive = False
+  after_exit = 0.0 if legacy_mode == 4 else -DT_CTRL
+  assert send(0.3) == pytest.approx((legacy_mode, after_exit, after_exit))

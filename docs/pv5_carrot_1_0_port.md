@@ -2,6 +2,52 @@
 
 **For PC review only. Do not install, flash, or use on a vehicle.**
 
+## Parallax 4.1.2 update
+
+Based on b29789bd8c, this update incorporates all three carrot-wip
+commits from be96b293a3 through 7df9db863f2e1fd9f448a0ceb8684194e6a5e661.
+Both standard Springbock and NOO v8 now use the 4.1.2 head and their
+respective signed Jetson release manifests. The 4.1.1 peer capabilities
+are rejected for these profiles. Keep the separate PV5 USB pins, model
+selection, warm-up cancellation and existing steering limits.
+
+The head uses new weights with the same input and output shapes. Training
+included more takeovers and corrections to side-image brightness and
+blinker inputs. The model card warns about long waits for crossing traffic,
+missed lane changes and excessive steering at launch. Neither the training
+changes nor the PC checks establish an improvement in driving behavior.
+
+A separate CPU bench fed both heads the same 12 synthetic inputs across
+base, side video, audio and past-grid cases. Both matched their own
+reference outputs. All 12 forecasts changed, with a maximum absolute
+difference of 0.145 m/s² in the raw acceleration prediction. This
+comparison precedes planning, command limits and vehicle response.
+
+## Parallax handoff to PV5 camera SCC
+
+The PV5 controller kept applying the old Carrot Cruise coasting or fixed
+deceleration after manual Parallax took over. Match carrot-wip be96b293a3
+by bypassing that calculation only while longitudinal control and Parallax
+are both active. Preserve the original path on exit, stale flags without
+longitudinal control, pedal overrides, jerk limits and user settings.
+
+At 15 m/s, six fixed-input PC cases compared ACCMode, aReqRaw, aReqValue
+and StopReq before packing. Against the same upstream inputs, mismatches
+fell from 150 of 300 frames to zero. A separate CAN pack/decode regression
+covers default coasting, fixed deceleration, ATC, overrides and handoff.
+Eighteen steering cases exercise the three PV5 lateral modes, manual and
+automatic sections, stale plans and a temporary steering fault. The
+steering fixture uses the angle controller with a stub longitudinal PID.
+No steering logic changed. These checks do not measure vehicle response.
+
+The targeted Linux PC run passed 6,288 tests and 519 subtests. The web
+suite passed 933 tests. The isolated control fixture now loads the production fault inhibitor, fixing
+66 name errors. Baseline and candidate have the same five other failures
+(one Ray pedal tuning expectation and four outdated lateral controller
+constructor calls), one torque-buffer test import error and one skipped
+JetLink reference comparison. This run did not include road-log replay
+or a full device build.
+
 ## 2026-12-21 update
 
 The PV5 base is d607e14921de2ce57bbdf5ffb750b5048a09dfbf. This update

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.cereal import car
+from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 
 
 def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, min_speed=0.0,
@@ -27,6 +28,7 @@ def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, 
   ast.fix_missing_locations(tree)
   namespace = {
     "math": math, "time": time, "car": car, "MIN_LATERAL_CONTROL_SPEED": 0.3,
+    "inhibit_faulted_controls": inhibit_faulted_controls,
     "resolve_vehicle_model_steer_ratio": lambda *_args: 15.0,
     "lateral_vehicle_parameters": lambda sm, _cp: sm["liveParameters"],
   }
