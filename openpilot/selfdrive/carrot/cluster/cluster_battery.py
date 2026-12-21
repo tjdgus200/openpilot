@@ -16,6 +16,10 @@ CAN_SOC_FIELDS = (('can_soc_2fa_percent', '0x2FA'), (PV5_CAN_SOC_FIELD, '0x235')
 CAN_POWER_SOC_ESTIMATES = frozenset(('can_pack_power_kw', *(name for name, _ in CAN_SOC_FIELDS)))
 # Legacy wire names for the raw compressor count and confirmed pack heater kW.
 CAN_THERMAL_ESTIMATES = frozenset(('compressor_rpm_est', 'pack_heater_kw_est'))
+PV5_COMPRESSOR_KW_FIELD = 'compressor_kw_est'
+PV5_CABIN_PTC_KW_FIELD = 'cabin_ptc_kw_est'
+PV5_CAN_CLIMATE_POWER_KEY = 'can_climate_power_estimates'
+PV5_CAN_CLIMATE_POWER_FIELDS = frozenset((PV5_COMPRESSOR_KW_FIELD, PV5_CABIN_PTC_KW_FIELD))
 # An older HUD bounds can_estimates to the original three power/SOC fields.
 COOLANT_TEMP_B_FIELD = 'coolant_temp_b_c'
 DRIVE_COOLING_TEMP_FIELD = 'drive_cooling_temp_c_est'
@@ -23,6 +27,8 @@ CAN_WIRE_GROUPS = {
     'can_estimates': CAN_POWER_SOC_ESTIMATES,
     PV5_CAN_REGEN_LIMIT_KEY: frozenset((PV5_CAN_REGEN_LIMIT_FIELD,)),
     'can_thermal_estimates': CAN_THERMAL_ESTIMATES,
+    # Older v1 HUDs bound the legacy thermal bucket to its original two fields.
+    PV5_CAN_CLIMATE_POWER_KEY: PV5_CAN_CLIMATE_POWER_FIELDS,
     'can_coolant_estimates': frozenset((COOLANT_TEMP_B_FIELD,)),
     # Keep the existing one-field A/B-era bucket readable by older HUDs.
     'can_drive_cooling_estimates': frozenset((DRIVE_COOLING_TEMP_FIELD,)),
@@ -50,6 +56,8 @@ LIMITS = {
     # Raw unsigned encodings, with the all-ones value withheld.
     'compressor_rpm_est': (0, 65534),
     'pack_heater_kw_est': (0.0, 25.4),
+    PV5_COMPRESSOR_KW_FIELD: (0.0, 5.08),
+    PV5_CABIN_PTC_KW_FIELD: (0.0, 2.52),
     'dc_charge_80_min': (0.0, 3600.0),
     'temp_change_5min_c': (-180.0, 180.0),
     'pack_voltage_v': (150.0, 550.0),
@@ -135,6 +143,22 @@ class BatteryPanelData:
 
     def value(self, name):
         return next((value for key, value, _ in self.fields if key == name), None)
+
+    def climate_power_kw(self):
+        """Estimated compressor, cabin PTC and their sum, never pack or battery heater."""
+        compressor = ptc = compressor_age = ptc_age = None
+        for name, value, age in self.fields:
+            if name not in PV5_CAN_CLIMATE_POWER_FIELDS:
+                continue
+            if not (finite_number(age) and 0 <= age <= CAN_MAX_AGE_S and valid_value(name, value)):
+                continue
+            if name == PV5_COMPRESSOR_KW_FIELD:
+                compressor, compressor_age = value, age
+            else:
+                ptc, ptc_age = value, age
+        # A common age is guaranteed by the producer for two valid readings from one frame.
+        total = compressor + ptc if compressor_age is not None and compressor_age == ptc_age else None
+        return compressor, ptc, total
 
     @property
     def oldest_age_s(self):
