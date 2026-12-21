@@ -16,7 +16,7 @@ from openpilot.common.pv5_charge_display import (
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
     ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, CAN_WIRE_KEY,
     COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD, METRICS, PASSIVE_CAN_SCALARS,
-    PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY,
+    PV5_CABIN_PTC_KW_FIELD, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY, PV5_COMPRESSOR_KW_FIELD,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
 
@@ -33,6 +33,7 @@ HUD_RECEIPT_CACHE_S = 0.5
 CELL_ADDRESS = 0x215
 PACK_VOLTAGE_SOC_ADDRESS = 0x235
 COMPRESSOR_ADDRESS = 0x145
+CLIMATE_POWER_ADDRESS = 0x090
 CLIMATE_DISPLAY_ADDRESS = 0x31A
 CLIMATE_STATUS_ADDRESS = 0x382
 CABIN_CLIMATE_ADDRESS = 0x1B0
@@ -41,7 +42,9 @@ PACK_HEATER_ADDRESS = 0x25A
 DRIVE_COOLING_ADDRESS = 0x15D
 DRIVE_COOLING_CRC_ADDRESS = DRIVE_COOLING_ADDRESS.to_bytes(2, 'little')
 POWER_BROADCASTS = frozenset((PACK_VOLTAGE_SOC_ADDRESS, CURRENT_SOC_ADDRESS))
-BATTERY_BROADCASTS = POWER_BROADCASTS | {CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_COOLING_ADDRESS}
+BATTERY_BROADCASTS = POWER_BROADCASTS | {
+    CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_COOLING_ADDRESS, CLIMATE_POWER_ADDRESS,
+}
 CAN_COOLANT_MAX_AGE_S = 1.2
 CLIMATE_SAMPLE_MAX_AGE_S = 1.0
 # Actual wire order interleaves even and odd pages. Place by index, not arrival.
@@ -305,6 +308,9 @@ class BatterySweeps:
     def _feed_scalar_frame(self, address, data, stamp):
         if self.climate_enabled and address in CLIMATE_BROADCASTS:
             self._feed_climate_frame(address, data, stamp)
+        if address == CLIMATE_POWER_ADDRESS:
+            self._feed_climate_power(data, stamp)
+            return
         if address == DRIVE_COOLING_ADDRESS:
             # Bus 0, 10 Hz, unsigned little-endian. Reject unexpected bits
             # outside @24+9 and leave the unverified endpoint codes blank.
@@ -382,6 +388,21 @@ class BatterySweeps:
                 decivolts * deciamps / 100000, min(voltage_stamp, current_stamp),
             )
             self.current_sample = None
+
+    def _feed_climate_power(self, data, stamp):
+        # Observed bus 0 layout. Keep high bits in each word so any extension
+        # beyond the observed field invalidates the estimate it would truncate.
+        if self._valid_atlas_crc(CLIMATE_POWER_ADDRESS, data):
+            compressor = int.from_bytes(data[8:10], 'little') & 0xFFF  # @64 + 8
+            cabin_ptc = int.from_bytes(data[9:11], 'little') >> 4  # @76 + 7
+        else:
+            compressor = cabin_ptc = None
+        for name, raw, sentinel in ((PV5_COMPRESSOR_KW_FIELD, compressor, 0xFF),
+                                    (PV5_CABIN_PTC_KW_FIELD, cabin_ptc, 0x7F)):
+            if raw is not None and raw < sentinel:
+                self.scalar_samples[name] = raw * 0.02, stamp
+            else:
+                self.scalar_samples.pop(name, None)
 
     @staticmethod
     def _valid_atlas_crc(address, data):

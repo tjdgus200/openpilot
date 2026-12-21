@@ -829,19 +829,27 @@ def age_warning_packet(body, now):
     # Use actual send time so the existing receiver can account for producer wait.
     # Source receipt times are already in the same clock domain.
     record['sent'] = now
-  elif isinstance(battery := record.get('battery_hud'), dict) and 'can_regen_limits' in battery:
+  elif isinstance(battery := record.get('battery_hud'), dict):
     from openpilot.selfdrive.carrot.cluster.cluster_battery import (
-      CAN_MAX_AGE_S, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY,
+      CAN_MAX_AGE_S, PV5_CAN_CLIMATE_POWER_KEY, PV5_CAN_REGEN_LIMIT_KEY,
     )
-    # The normal path preserves record['sent'] for older HUD consumers.
-    # Include model-first USB queue time in the new limit's independent age.
-    if age_ns >= 0:
-      item = battery[PV5_CAN_REGEN_LIMIT_KEY][PV5_CAN_REGEN_LIMIT_FIELD]
-      item['age_s'] += age_ns / 1e9
-      if item['age_s'] + (record['sent'] - battery['sampled_at']) > CAN_MAX_AGE_S:
-        battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
-    else:
-      battery.pop(PV5_CAN_REGEN_LIMIT_KEY)
+    # Keep legacy ages and sent time. Include the USB queue wait for newer fields.
+    for key in (PV5_CAN_REGEN_LIMIT_KEY, PV5_CAN_CLIMATE_POWER_KEY):
+      if key not in battery:
+        continue
+      if age_ns < 0:
+        battery.pop(key)
+        continue
+      elapsed = record['sent'] - battery['sampled_at']
+      fresh = {}
+      for name, item in battery[key].items():
+        age = item['age_s'] + age_ns / 1e9
+        if age + elapsed <= CAN_MAX_AGE_S:
+          fresh[name] = {**item, 'age_s': age}
+      if fresh:
+        battery[key] = fresh
+      else:
+        battery.pop(key)
   return encode_snapshot(record) if 'hud_role_wait_ns' in record else json.dumps(record, separators=(',', ':')).encode()
 
 
@@ -850,6 +858,10 @@ def encode_snapshot(record):
   size = len(data)
   if size <= HUD_SNAPSHOT_LIMIT:
     return data
+  from openpilot.selfdrive.carrot.cluster.cluster_battery import PV5_CAN_CLIMATE_POWER_KEY
+  if isinstance(battery := record.get('battery_hud'), dict) and PV5_CAN_CLIMATE_POWER_KEY in battery:
+    record['battery_hud'] = {key: item for key, item in battery.items() if key != PV5_CAN_CLIMATE_POWER_KEY}
+    return encode_snapshot(record)
   if 'pv5_side_object' in record:
     record.pop('pv5_side_object')
     return encode_snapshot(record)
