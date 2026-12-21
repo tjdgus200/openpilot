@@ -236,7 +236,16 @@ def test_live_tracks_only_wake_does_not_touch_radar_state(monkeypatch) -> None:
   assert radar.publishes == 0
 
 
-def test_model_wake_updates_and_publishes_exactly_once(monkeypatch) -> None:
+@pytest.mark.parametrize("diagnostics_enabled", (False, True))
+def test_model_wake_updates_and_publishes_exactly_once(monkeypatch, diagnostics_enabled) -> None:
+  from functools import partial
+  from unittest.mock import Mock
+
+  wall_clock = Mock(return_value=1.)
+  cpu_clock = Mock(return_value=0.)
+  monkeypatch.setattr(radard_dpath, "time", SimpleNamespace(monotonic=wall_clock, thread_time=cpu_clock))
+  monkeypatch.setattr(radard_dpath, "RuntimeDiagnostics",
+                      partial(radard_dpath.RuntimeDiagnostics, enabled=diagnostics_enabled))
   script = [
     {"modelV2": True, "liveTracks": True},
     {"modelV2": False, "liveTracks": True},
@@ -246,6 +255,8 @@ def test_model_wake_updates_and_publishes_exactly_once(monkeypatch) -> None:
   _, radar = _run_main(monkeypatch, _cp(), 1, script)
   assert radar.updates == 2
   assert radar.publishes == 2
+  expected_clock_reads = 4 if diagnostics_enabled else 0
+  assert wall_clock.call_count == cpu_clock.call_count == expected_clock_reads
 
 
 @pytest.mark.parametrize("flags", (VOLKSWAGEN_MEB_FLAG, VOLKSWAGEN_MEB_FLAG | 128, 16496))

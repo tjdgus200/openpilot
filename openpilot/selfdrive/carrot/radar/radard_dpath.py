@@ -238,13 +238,15 @@ def main() -> None:
   while True:
     sm.update()
     if sm.updated["modelV2"]:
-      start, cpu_start = time.monotonic(), time.thread_time()
+      if diagnostics.enabled:
+        start, cpu_start = time.monotonic(), time.thread_time()
       radar.update(sm, sm["liveTracks"])
       radar.publish(pm)
-      diagnostics.record(context={'motion_backend': MOTION_BACKEND}, work_ms=(time.monotonic() - start) * 1000,
-                         thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
-                         model_age_ms=(start - sm.logMonoTime['modelV2'] * 1e-9) * 1000,
-                         tracks_age_ms=(start - sm.logMonoTime['liveTracks'] * 1e-9) * 1000)
+      if diagnostics.enabled:
+        diagnostics.record(context={'motion_backend': MOTION_BACKEND}, work_ms=(time.monotonic() - start) * 1000,
+                           thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
+                           model_age_ms=(start - sm.logMonoTime['modelV2'] * 1e-9) * 1000,
+                           tracks_age_ms=(start - sm.logMonoTime['liveTracks'] * 1e-9) * 1000)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,27 @@
 """Consume a fresh, single speed intent; no engagement or pedal commands."""
 from collections import deque
 from pathlib import Path
+import sys
 import time
 
+from openpilot.common.params_watch import ParamsWatch
 from openpilot.selfdrive.carrot.bluetooth.model import atomic_json, read_json
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import ROOT, IDENTITY
 
 
 class AssistantSpeed:
-  def __init__(self, root=ROOT / 'speed', clock=time.monotonic):
+  def __init__(self, root=ROOT / 'speed', clock=time.monotonic, *, watch_requests=False):
     self.root, self.clock = Path(root), clock
     self.request_path = self.root / 'request.json'
     self.started = clock()
+    self.request_watch = None
+    self.initial_read = True
+    if watch_requests and sys.platform.startswith('linux'):
+      try:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.request_watch = ParamsWatch(self.root, [self.request_path.name], watch_parent=True)
+      except OSError:
+        pass  # The original direct lookup remains available without a watch.
     self.seen = deque(maxlen=128)
     self.active = None
 
@@ -32,6 +42,13 @@ class AssistantSpeed:
   def read(self, *, allowed, current, minimum, maximum, gap_state=None):
     if self.active is not None:
       return None
+    # Never cache a command or an authorization decision. Check for a new
+    # atomic publication every control tick, including while disallowed so
+    # a rejected request cannot turn into a delayed action after a pedal lift.
+    if self.request_watch is not None:
+      if not self.request_watch.changed() and not self.initial_read:
+        return None
+      self.initial_read = False
     command = read_json(self.request_path, {})
     if not isinstance(command, dict) or not IDENTITY.fullmatch(str(command.get('id', ''))) or command['id'] in self.seen:
       return None

@@ -627,9 +627,10 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             client.map_sender.retain_pixels = True
         send(connection, json.dumps(hello).encode())
         while host_attached():
+          if diagnostics.enabled:
+            loop_started = time.monotonic()
+            cpu_started = time.thread_time()
           park_update.tick(client)
-          loop_started = time.monotonic()
-          cpu_started = time.thread_time() if diagnostics.enabled else 0.
           if time.monotonic() - last_status >= 1:
             update_affinity()
             if publisher is not None:
@@ -641,7 +642,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
                     telemetry=client.last_state, telemetry_updated=telemetry_updated,
                     navigation_tail=getattr(publisher, 'tail_stats', {}))
             last_status = time.monotonic()
-          receive_started = time.monotonic()
+          if diagnostics.enabled:
+            receive_started = time.monotonic()
           try:
             target_fps = getattr(publisher, 'target_fps', 10)
             if usb_display and not request_ready(connection, 1. / (2 * target_fps)):
@@ -685,7 +687,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
             send(connection, shared.nonce)
             continue
           first_request = False
-          wire_request_bytes = 4 + len(request)
+          if diagnostics.enabled:
+            wire_request_bytes = 4 + len(request)
           nav_meta = None
           base_sizes = [REQUEST.size + spec.warped_nbytes + spec.wire_packed_nbytes]
           if shared is not None:
@@ -734,22 +737,23 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           sent = time.monotonic()
           if peer.get('carrot_host') == 'jetson':
             phase.sent(source_sof)
-          phase_done = time.monotonic()
+          if diagnostics.enabled:
+            phase_done = time.monotonic()
           # flush_map may replace the selected reference with the next frame's
           # image. Keep the immutable original cache entry for this sample.
           deferred_sample = sample_nav and client.last_map_used
           sent_map = client.map_sender.cached if deferred_sample else None
           map_bytes = client.flush_map() if nav_meta is not None else 0
-          map_done = time.monotonic()
-          display_metrics = {}
+          if diagnostics.enabled:
+            map_done = time.monotonic()
           # Nothing display-only may run between submit and reply to modeld.
           # A faster GPU must never wait behind a slow HUD snapshot/media write.
-          hud_done = time.monotonic()
           previous_state = client.last_state
           output = client.infer_end(seq)
-          receive = getattr(getattr(client, 't', None), 'last_receive', None) or {}
-          receive_metrics = {f'response_reader_{key}_max_ms': receive[key] * 1000
-                             for key in ('prepare', 'read_wait', 'handoff') if key in receive}
+          if diagnostics.enabled:
+            receive = getattr(getattr(client, 't', None), 'last_receive', None) or {}
+            receive_metrics = {f'response_reader_{key}_max_ms': receive[key] * 1000
+                               for key in ('prepare', 'read_wait', 'handoff') if key in receive}
           check_loaded(client, client.last_state)
           if client.last_state is not previous_state:
             telemetry_updated = time.monotonic()
@@ -795,13 +799,14 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           # Reply first. If the next model request is already queued, or this
           # exchange used its budget, skip display work altogether.
           display_metrics = display_idle(connection)
-          tail_done = time.monotonic()
+          if diagnostics.enabled:
+            tail_done = time.monotonic()
           if wifi is not None:
             wifi.send(client)
-          finished = time.monotonic()
           # Record in rlog as well as stderr. Receive time includes normal idle
           # waiting; the reply tail may delay admission of the NEXT request.
           if diagnostics.enabled:
+            finished = time.monotonic()
             diagnostics.record(
               context={'frame_id': frame, 'usb_seq': seq},
               housekeeping_ms=(receive_started-loop_started)*1000,
@@ -815,8 +820,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
               map_stage_ms=(map_done-phase_done)*1000,
               map_stage_bytes=map_bytes,
               map_deferred_used=int(nav_meta is not None and getattr(client, 'last_map_used', False)),
-              hud_ms=(hud_done-phase_done)*1000,
-              usb_response_ms=(completed-hud_done)*1000,
+              hud_ms=(map_done-phase_done)*1000,  # Legacy metric includes map staging.
+              usb_response_ms=(completed-map_done)*1000,
               # Display runs only after this frame's IPC reply. Its idle tail
               # must not be attributed to this frame's inference exchange.
               usb_exchange_ms=(completed-started)*1000,

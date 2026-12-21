@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -6,11 +9,40 @@ from openpilot.common import runtime_diagnostics as diagnostics
 from openpilot.common.utils import MovingAverage
 
 
+@pytest.mark.parametrize(('value', 'enabled'), [(None, False), ('0', False), ('true', False), ('1', True)])
+def test_runtime_diagnostics_startup_configuration(value, enabled):
+  env = os.environ.copy()
+  if value is None:
+    env.pop('CARROT_PERF_DIAGNOSTICS', None)
+  else:
+    env['CARROT_PERF_DIAGNOSTICS'] = value
+  script = f'''
+from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
+
+events = []
+diagnostics = RuntimeDiagnostics('default', lambda *a, **kw: events.append(a), interval=0)
+diagnostics.record(work_ms=5)
+assert diagnostics.enabled is {enabled!r}
+assert hasattr(diagnostics, 'sched_path') is {enabled!r}
+assert events == ([('runtimeTiming',)] if {enabled!r} else [])
+
+events.clear()
+forced = RuntimeDiagnostics('forced', lambda *a, **kw: events.append(a), interval=0, enabled=True)
+disabled = RuntimeDiagnostics('disabled', lambda *a, **kw: events.append(a), interval=0, enabled=False)
+forced.record(work_ms=5)
+disabled.record(work_ms=5)
+assert events == [('runtimeTiming',)]
+assert not hasattr(disabled, 'sched_path')
+'''
+  result = subprocess.run([sys.executable, '-B', '-c', script], env=env, capture_output=True, text=True, check=False)
+  assert result.returncode == 0, result.stderr
+
+
 def test_aggregation_is_bounded_and_logs_pre_error_baseline(monkeypatch, tmp_path):
   now = [0.0]
   monkeypatch.setattr(diagnostics.time, 'monotonic', lambda: now[0])
   events = []
-  timing = diagnostics.RuntimeDiagnostics('modeld', lambda *a, **kw: events.append(kw))
+  timing = diagnostics.RuntimeDiagnostics('modeld', lambda *a, **kw: events.append(kw), enabled=True)
   timing.sched_path = tmp_path / 'schedstat'
   timing.sched_prev = (1000000, 2000000, 3)
   timing.sched_path.write_text('6000000 11000000 7')
@@ -34,7 +66,7 @@ def test_missing_schedstat_and_logging_failure_do_not_stop_inference(monkeypatch
   def fail(*args, **kwargs):
     assert kwargs['scheduler'] == {}
     raise OSError('log transport unavailable')
-  timing = diagnostics.RuntimeDiagnostics('worker', fail)
+  timing = diagnostics.RuntimeDiagnostics('worker', fail, enabled=True)
   timing.sched_path = tmp_path / 'missing'
   now[0] = 1.0
   timing.record(work_ms=40)
@@ -46,7 +78,7 @@ def test_peak_keeps_one_actual_frame_not_unrelated_phase_maxima(monkeypatch):
   now = [0.]
   monkeypatch.setattr(diagnostics.time, 'monotonic', lambda: now[0])
   events = []
-  timing = diagnostics.RuntimeDiagnostics('jetlinkd', lambda *a, **kw: events.append(kw), peak_metric='exchange')
+  timing = diagnostics.RuntimeDiagnostics('jetlinkd', lambda *a, **kw: events.append(kw), peak_metric='exchange', enabled=True)
   context = {'frame_id': 1}
   timing.record(context, exchange=45., send=5., server=25.)
   context['frame_id'] = 2
@@ -93,7 +125,7 @@ def test_apply_peak_is_not_lost_when_another_frame_has_the_slowest_state_tail(mo
   monkeypatch.setattr(diagnostics.time, 'monotonic', lambda: now[0])
   events = []
   timing = diagnostics.RuntimeDiagnostics('card', lambda *a, **kw: events.append(kw),
-                                           peak_metric='state_tail_ms', peak_metrics=('apply_ms',))
+                                           peak_metric='state_tail_ms', peak_metrics=('apply_ms',), enabled=True)
   timing.record({'frame': 1}, state_tail_ms=70., apply_ms=2., apply_ci_ms=1.)
   timing.record({'frame': 2}, state_tail_ms=1., apply_ms=100., apply_ci_ms=99., apply_ci_cpu_ms=2.)
   now[0] = 1.

@@ -1,4 +1,5 @@
 """Voice requests through the full production cruise helper, with no vehicle IO."""
+import sys
 import time
 
 import pytest
@@ -8,9 +9,9 @@ from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.carrot.bluetooth.model import atomic_json, read_json
 
 
-@pytest.fixture
-def voice(full_helper, tmp_path):  # noqa: F811 - imported pytest fixture
-  full_helper.assistant_speed = AssistantSpeed(tmp_path)
+@pytest.fixture(params=[False, True], ids=['direct', 'watched'])
+def voice(full_helper, tmp_path, request):  # noqa: F811 - imported pytest fixture
+  full_helper.assistant_speed = AssistantSpeed(tmp_path, watch_requests=request.param)
   full_helper._cruise_speed_min = 30
   full_helper._cruise_speed_max = 160
   return full_helper, tmp_path
@@ -18,6 +19,62 @@ def voice(full_helper, tmp_path):  # noqa: F811 - imported pytest fixture
 
 def request(root, action, value=None):
   atomic_json(root / 'request.json', {'id': 'a' * 43, 'time': time.monotonic(), 'action': action, 'value': value})
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux notification path')
+@pytest.mark.parametrize('watched', [False, True])
+def test_idle_reads_and_immediate_publication(tmp_path, monkeypatch, watched):
+  root = tmp_path / 'lane' / 'speed'
+  reader = AssistantSpeed(root, watch_requests=watched)
+  reads = []
+
+  def counted(path, default=None):
+    if path == reader.request_path:
+      reads.append(path)
+    return read_json(path, default)
+
+  def tick(allowed=True):
+    return reader.read(allowed=allowed, current=83, minimum=30, maximum=160)
+
+  monkeypatch.setattr('openpilot.selfdrive.carrot.assistant_speed.read_json', counted)
+  for _ in range(1000):
+    assert tick() is None
+  assert len(reads) == (1 if watched else 1000)
+  atomic_json(root / 'result.json', {})
+  assert tick() is None
+  assert len(reads) == (1 if watched else 1001)
+  request(root, 'speed_set', 95)
+  assert tick(allowed=False) is None
+  assert read_json(root / 'result.json')['status'] == 'rejected'
+  assert tick() is None
+  atomic_json(reader.request_path, {'id': 'b' * 43, 'time': time.monotonic(), 'action': 'speed_set', 'value': 97})
+  assert tick()['target'] == 97
+  reader.finish(97)
+  assert read_json(root / 'result.json')['status'] == 'applied'
+  assert tick() is None
+  atomic_json(root / 'cancel.json', {'id': 'c' * 43})
+  atomic_json(reader.request_path, {'id': 'c' * 43, 'time': time.monotonic(), 'action': 'speed_up'})
+  assert tick() is None
+  assert read_json(root / 'result.json')['status'] == 'cancelled'
+  root.parent.rename(tmp_path / 'old_lane')
+  atomic_json(reader.request_path, {'id': 'd' * 43, 'time': time.monotonic(), 'action': 'speed_set', 'value': 99})
+  assert tick()['target'] == 99
+  if watched:
+    assert reader.request_watch.fd == -1
+  reader.finish(99)
+  assert tick() is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux notification path')
+def test_speed_watcher_falls_back_for_a_symlinked_parent(tmp_path):
+  (tmp_path / 'real').mkdir()
+  (tmp_path / 'lane').symlink_to(tmp_path / 'real')
+  root = tmp_path / 'lane' / 'speed'
+  reader = AssistantSpeed(root, watch_requests=True)
+  assert reader.request_watch.fd == -1
+  assert reader.read(allowed=True, current=83, minimum=30, maximum=160) is None
+  request(root, 'speed_set', 95)
+  assert reader.read(allowed=True, current=83, minimum=30, maximum=160)['target'] == 95
 
 
 def state(cs):
@@ -72,7 +129,7 @@ def test_gap_max_uses_reduced_button_cycle_and_out_of_range_is_rejected(voice):
   assert helper.params.get_int('LongitudinalPersonality') == 1
 
 
-def test_speed_up_uses_remote_res_behavior_without_lateral_enable(voice):
+def test_speed_up_uses_remote_res_behavior_without_lateral_enable(voice, monkeypatch):
   helper, root = voice
   cs = make_cs()
   helper._lat_enabled = False
@@ -81,7 +138,9 @@ def test_speed_up_uses_remote_res_behavior_without_lateral_enable(voice):
   assert not helper._lat_enabled
   result = read_json(root / 'result.json')
   helper.v_cruise_kph = helper.v_cruise_cluster_kph = 83
-  helper.bluetooth_commands.action = 'accelCruise'
+  # The port uses the real CommandReader; assigning an action attribute
+  # would leave the comparison frame with no RES input at all.
+  monkeypatch.setattr(helper.bluetooth_commands, 'read', lambda *, allowed: 'accelCruise' if allowed else None)
   remote = step(helper, cs, state(cs))
   assert actual == remote and actual > 83
   assert result['current'] == actual and result['status'] == 'applied'

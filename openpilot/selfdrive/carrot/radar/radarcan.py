@@ -35,8 +35,7 @@ def _rebuild_radar_interface(radar_interface, CP, previous=None):
 
 
 def main():
-  # Share core4/FIFO51 with planner. Card/radard use core5; short control/state
-  # work shares core6 with camera; model/DM remain on core7.
+  # Share core 4 with the dPath radar and planner loops. Keep card on core 5.
   config_realtime_process(4, Priority.CTRL_LOW)
   poller = messaging.Poller()
   can_sock = messaging.sub_sock('can', poller=poller, conflate=False)
@@ -78,8 +77,9 @@ def main():
 
   while True:
     poller.poll(20)
-    start = time.monotonic()
-    cpu_start = time.thread_time()
+    if diagnostics.enabled:
+      start = time.monotonic()
+      cpu_start = time.thread_time()
     raw_can = messaging.drain_sock_raw(can_sock)
     batches.add_can(can_capnp_to_list(raw_can))
     for raw_state in messaging.drain_sock_raw(state_sock):
@@ -90,9 +90,10 @@ def main():
         replay_ns = ego.receive_ns
     if bosch_context_sm is not None:
       bosch_context_sm.update(0)
-    decode_done = time.monotonic()
-    processed = 0
-    max_input_age_ms = 0.0
+    if diagnostics.enabled:
+      decode_done = time.monotonic()
+      processed = 0
+      max_input_age_ms = 0.0
     while (batch := batches.take(now())) is not None:
       ego, packets, error = batch
       now_ns = now()
@@ -109,14 +110,16 @@ def main():
         radar = _rebuild_radar_interface(radar_interface, CP, radar)
         needs_reset = False
       last_input_ns = ego.receive_ns
-      max_input_age_ms = max(max_input_age_ms, (now_ns - ego.receive_ns) / 1e6)
+      if diagnostics.enabled:
+        max_input_age_ms = max(max_input_age_ms, (now_ns - ego.receive_ns) / 1e6)
       if bosch_context_sm is not None:
         if replay and packets:
           bosch_replay_ns = max(bosch_replay_ns, ego.last_can_ns)
         context_ns = bosch_replay_ns if replay else ego.receive_ns
         _set_bosch_context(radar, bosch_context_sm, context_ns)
       result = radar.update_carrot(ego.v_ego, ego.a_ego, ego.receive_ns * 1e-9, packets)
-      processed += 1
+      if diagnostics.enabled:
+        processed += 1
       if now() - ego.receive_ns > MAX_INPUT_AGE_NS:
         publish_error('processingTimeout', now())
         continue
@@ -130,13 +133,14 @@ def main():
     now_ns = now()
     if now_ns - min(last_input_ns, last_can_input_ns) > MAX_INPUT_AGE_NS:
       publish_error('inputTimeout', now_ns)
-    diagnostics.record(work_ms=(time.monotonic() - start) * 1000,
-                       thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
-                       decode_ms=(decode_done - start) * 1000,
-                       radar_ms=(time.monotonic() - decode_done) * 1000,
-                       input_age_ms=max_input_age_ms, processed_batches=processed,
-                       invalid=int(needs_reset), pending_states=len(batches.states),
-                       pending_can=len(batches.can))
+    if diagnostics.enabled:
+      diagnostics.record(work_ms=(time.monotonic() - start) * 1000,
+                         thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
+                         decode_ms=(decode_done - start) * 1000,
+                         radar_ms=(time.monotonic() - decode_done) * 1000,
+                         input_age_ms=max_input_age_ms, processed_batches=processed,
+                         invalid=int(needs_reset), pending_states=len(batches.states),
+                         pending_can=len(batches.can))
 
 
 if __name__ == '__main__':

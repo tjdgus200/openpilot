@@ -5,9 +5,11 @@ from pathlib import Path
 import threading
 import time
 
+from openpilot.common.performance_diagnostics import ENABLED
+
 
 class RuntimeDiagnostics:
-  def __init__(self, component, emit, interval=1.0, *, peak_metric=None, peak_metrics=(), enabled=True):
+  def __init__(self, component, emit, interval=1.0, *, peak_metric=None, peak_metrics=(), enabled=ENABLED):
     self.enabled = enabled
     if not self.enabled:
       return

@@ -1,5 +1,25 @@
 # Production performance instrumentation
 
+## Carrot 1.0 port review, 2026-12-21
+
+The port enabled runtime timing by default and collected cruise timings even
+when card discarded them. Restore startup opt-in for the shared collector and
+guard cruise, radar, map and inference timing work. When enabled, card records
+the cruise phases with the state-tail peak. Jetlink housekeeping now includes
+the Park update check. Preserve the clocks used for input expiry, CAN error
+reporting, model scheduling and the display budget.
+
+For PV5 openpilot longitudinal control, check Linux file notifications on each
+cruise tick and read the voice speed file on startup and publication. Consume
+rejected requests immediately. If a watch fails or the directory moves, resume
+direct reads. No command or permission is cached across ticks.
+
+The PC regressions cover idle reads, rejection, repeated commands and timing
+on and off. They do not establish which service first missed its deadline on
+the vehicle. CPU affinity, alert thresholds and actuator limits are unchanged.
+
+## Original instrumentation policy
+
 The owner requested removal of performance-measurement/display overhead on
 2026-11-02. Normal launches now leave `CARROT_PERF_DIAGNOSTICS` unset.
 Only the exact value `1`, set before starting the relevant private test processes,

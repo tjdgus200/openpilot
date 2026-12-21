@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from openpilot.selfdrive.car.tests.test_toyota_pcm_mode0 import full_helper, mak
 @pytest.mark.parametrize('phase', ['params', 'bluetooth', 'assistant', 'finish'])
 @pytest.mark.parametrize('brand', ['hyundai', 'toyota'])
 def test_full_cruise_localizes_wait_and_clears_previous_frame(full_helper, monkeypatch, tmp_path, phase, brand):  # noqa: F811
+  monkeypatch.setattr(cruise, 'PERF_DIAGNOSTICS', True)
   helper = full_helper
   helper.assistant_speed = cruise.AssistantSpeed(tmp_path / 'assistant')
   helper.CP.brand = brand
@@ -48,7 +50,37 @@ def test_full_cruise_localizes_wait_and_clears_previous_frame(full_helper, monke
   assert measured[f'cruise_{phase}_ms'] == 71.  # Earlier frame has its own values.
 
 
-@pytest.mark.parametrize('frame,refreshed', [(1, True), (2, False), (11, True)])
+@pytest.mark.parametrize('brand', ['hyundai', 'toyota'])
+def test_disabled_cruise_keeps_command_path_without_timing(full_helper, monkeypatch, tmp_path, brand):  # noqa: F811
+  helper = full_helper
+  helper.assistant_speed = cruise.AssistantSpeed(tmp_path / 'assistant')
+  helper.CP.brand = brand
+  helper.CP.pcmCruise = brand == 'toyota'
+  monkeypatch.setattr(cruise, 'PERF_DIAGNOSTICS', False)
+  monkeypatch.setattr(cruise, 'time', SimpleNamespace(monotonic=time.monotonic))
+  timing, command_timing = helper.runtime_timing, helper.command_timing
+  calls = []
+
+  def observed(method, name):
+    def invoke(*args, **kwargs):
+      calls.append(name)
+      return method(*args, **kwargs)
+    return invoke
+
+  for owner, method, phase in ((helper, 'update_params', 'params'),
+                               (helper.bluetooth_commands, 'read', 'bluetooth'),
+                               (helper.assistant_speed, 'read', 'assistant'),
+                               (helper.assistant_speed, 'finish', 'finish')):
+    monkeypatch.setattr(owner, method, observed(getattr(owner, method), phase))
+
+  assert step(helper, make_cs()) == 83.
+  assert helper._activate_cruise == 0
+  assert calls == ['params', 'bluetooth', 'assistant', 'finish']
+  assert helper.runtime_timing is timing and not timing
+  assert helper.command_timing is command_timing and not command_timing
+
+
+@pytest.mark.parametrize('frame,refreshed', [(None, False), (1, True), (2, False), (11, True)])
 def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
   # Execute the complete production step, isolating its platform-specific imports
   # and IPC. Its call to RuntimeDiagnostics and the logger are exercised together.
@@ -56,11 +88,13 @@ def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
   tree = ast.parse(path.read_text(encoding='utf8'))
   cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Car')
   method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == 'step')
-  namespace = {'time': SimpleNamespace(thread_time=lambda: 0., monotonic_ns=lambda: 1_000_000_000),
-               'CAN_BACKEND': 'test'}
+  enabled = frame is not None
+  clock = SimpleNamespace(thread_time=lambda: 0., monotonic_ns=lambda: 1_000_000_000) if enabled else SimpleNamespace()
+  namespace = {'time': clock, 'CAN_BACKEND': 'test', 'PERF_DIAGNOSTICS': enabled}
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), namespace)
   events = []
-  timing = RuntimeDiagnostics('card', lambda *a, **kw: events.append(kw), interval=0, peak_metric='state_tail_ms')
+  timing = RuntimeDiagnostics('card', lambda *a, **kw: events.append(kw), interval=0,
+                              peak_metric='state_tail_ms', enabled=enabled)
   state = SimpleNamespace(buttonEvents=[])
 
   class Inputs(dict):
@@ -75,6 +109,10 @@ def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
     runtime_diagnostics=timing,
   )
   namespace['step'](car)
+  assert car.initialized_prev and car.CS_prev is state
+  if not enabled:
+    assert not events
+    return
   peak = events[0]['peak_sample']
   assert peak['context'] == {'can_backend': 'test', 'cruise_frame': frame,
                              'cruise_params_refreshed': refreshed, 'state_receive_mono_ns': 923_000_000}

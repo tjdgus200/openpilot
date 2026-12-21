@@ -271,10 +271,11 @@ def _stock_main():
         if finished >= next_preview:
           write_preview(image, reason=reason)
           next_preview = finished + .5
-        diagnostics.record(render_ms=(finished - started) * 1000, cpu_ms=cpu * 1000,
-                           context={'map_valid': valid, 'route_points': rendered_route_points, 'interval': render_interval(cpu),
-                                    'parked_position_hold': position.held, 'stock_navi_route': stock_navi_mode,
-                                    'synth_failure': synthesizer.last_failure if stock_navi_mode else None})
+        if diagnostics.enabled:
+          diagnostics.record(render_ms=(finished - started) * 1000, cpu_ms=cpu * 1000,
+                             context={'map_valid': valid, 'route_points': rendered_route_points, 'interval': render_interval(cpu),
+                                      'parked_position_hold': position.held, 'stock_navi_route': stock_navi_mode,
+                                      'synth_failure': synthesizer.last_failure if stock_navi_mode else None})
       turn_status = synthesizer.turn_status if stock_navi_mode else None
       if turn_status != last_turn_status:
         write_turn_status(turn_status)

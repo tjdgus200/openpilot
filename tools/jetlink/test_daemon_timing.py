@@ -1,3 +1,5 @@
+from functools import partial
+from importlib import import_module
 import sys
 from types import SimpleNamespace as NS
 
@@ -5,17 +7,19 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize('measure', [True, False], ids=['diagnostics-on', 'diagnostics-off'])
 @pytest.mark.parametrize('map_staging', [None, 0, 65560])
 @pytest.mark.parametrize('navigation', [False, True])
 @pytest.mark.parametrize('fast_receiver', [False, True])
 @pytest.mark.parametrize('usb', [False, True])
 @pytest.mark.parametrize('projection_request', [False, True])
 @pytest.mark.parametrize('response_s', [.008, .080])
-def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, navigation, fast_receiver, usb, projection_request, map_staging, response_s):
+def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, navigation, fast_receiver, usb, projection_request, map_staging, response_s, measure):
   if sys.platform == 'win32':
     monkeypatch.setitem(sys.modules, 'fcntl', NS())
   from openpilot.selfdrive.modeld.jetlink import daemon, link
-  from openpilot.common import runtime_diagnostics
+  # Match the daemon's import even after another test replaces the sys.modules entry.
+  runtime_diagnostics = import_module('openpilot.common.runtime_diagnostics')
 
   now = [10.]
   calls, events, replies = [], [], []
@@ -26,10 +30,13 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
     now[0] += duration
 
   monkeypatch.setattr(daemon.time, 'monotonic', lambda: now[0])
-  monkeypatch.setattr(daemon.time, 'thread_time', lambda: 0.)
-  monkeypatch.setattr(runtime_diagnostics.RuntimeDiagnostics, '_schedstat', lambda _: ())
-  from functools import partial
-  monkeypatch.setattr(runtime_diagnostics, 'RuntimeDiagnostics', partial(runtime_diagnostics.RuntimeDiagnostics, enabled=True))
+
+  def forbidden(*args):
+    pytest.fail('diagnostic-only clock or scheduler sampling used while disabled')
+
+  monkeypatch.setattr(daemon.time, 'thread_time', (lambda: 0.) if measure else forbidden)
+  monkeypatch.setattr(runtime_diagnostics.RuntimeDiagnostics, '_schedstat', (lambda _: ()) if measure else forbidden)
+  monkeypatch.setattr(runtime_diagnostics, 'RuntimeDiagnostics', partial(runtime_diagnostics.RuntimeDiagnostics, enabled=measure))
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: NS(put_bool_nonblocking=lambda *a: None)))
   monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', NS(cloudlog=NS(event=lambda *a, **kw: events.append(kw))))
   attached = iter([True, True, False, False])
@@ -116,6 +123,9 @@ def test_timing_records_usb_and_display_tail_after_unchanged_reply(monkeypatch, 
   # Slow inference suppresses display. A slow display cannot postpone the reply.
   assert calls == ['receive', 'usb_send', 'phase', *(['map_stage'] if map_staging is not None else []), 'usb_response', 'reply',
                    *(['sample_nav', 'publish_nav'] if preview_enabled else []), *tail, 'wifi']
+  if not measure:
+    assert not events
+    return
   assert len(events) == 1 and events[0]['component'] == 'jetlinkd'
   assert events[0]['frame_id'] == 42 and events[0]['usb_seq'] == 99
   metrics = events[0]['metrics']

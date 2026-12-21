@@ -743,8 +743,8 @@ def main(demo=False):
         if sample is not None:
           model.parallax_input = partial(px_sensors.prepare, sample, buf_extra, dc.ecam.intrinsics, device_from_calib_euler, audio)
     mt1 = time.perf_counter()
-    camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
     if diagnostics.enabled:
+      camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
       inference_cpu_start = time.thread_time()
     if live_handoff is not None:
       live_handoff.calibrated = (live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
