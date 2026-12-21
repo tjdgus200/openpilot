@@ -701,6 +701,17 @@ function launch {
     ) </dev/null >/dev/null 2>&1 &
   fi
 
+  # CarrotWeb may save the Park preference before a guard has qualified.
+  # Refresh the non-secret receipt once for prior enrollments, off the boot path.
+  if [ -f /TICI ] && [ -d /data/pv5-remote-access ]; then
+    (
+      exec 9>&-
+      unset CARROT_BOOT_LOCK_FD
+      cd "$DIR" || exit 1
+      timeout 5s sudo -n nice -n 19 python3 -E -S -B -m tools.pv5_remote.park_enrollment --refresh-web-marker
+    ) </dev/null >/dev/null 2>&1 &
+  fi
+
   # hardware specific init
   if [ -f /AGNOS ]; then
     if ! agnos_init; then

@@ -332,6 +332,15 @@ identity selection and qualification. No old configuration or login is erased.
 A complete local registration is reported without another login. This does
 not verify online access. Preserve any unconfirmed login for recovery.
 
+After either kind of local registration, CarrotWeb can save the
+Automatic Park SSH preference. Successful registration, including a repeated
+command for an existing identity, validates private state and publishes an empty
+root-owned marker in /run. A one-shot boot check restores the marker for valid
+older registrations. The web server can report registration and qualification
+without reading the node identity. Turning the preference off requires no
+registration. A separate profile still requires selection and qualification
+before it can provide access.
+
 This command does not install a service, start SSH or enable automatic access.
 The separate access trial below still checks actual CPU and memory support,
 vehicle state and PC verification. A device that fails the CPU check can

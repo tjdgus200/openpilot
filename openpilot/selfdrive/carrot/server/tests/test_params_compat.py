@@ -351,17 +351,28 @@ def test_park_ssh_toggle_checks_qualification_and_persists_only_explicit_request
       assert name == pv5_park_ssh.PARAM
       return self.value
 
+    def get_type(self, name):
+      assert name == pv5_park_ssh.PARAM
+      return bool
+
+    def get_bool(self, name):
+      return bool(self.get(name))
+
     def put_bool(self, name, value):
       assert name == pv5_park_ssh.PARAM
       self.value = value
 
   params = NativeParams()
   ready = [False]
+  enrolled = [False]
   monkeypatch.setattr(params_service, "HAS_PARAMS", True)
   monkeypatch.setattr(params_service, "Params", lambda: params)
+  monkeypatch.setattr(params_service, "ParamKeyType", type("ParamKeyType", (), {"BOOL": bool}))
   monkeypatch.setattr(pv5_park_ssh, "qualified", lambda: ready[0])
+  monkeypatch.setattr(pv5_park_ssh, "registered", lambda: enrolled[0], raising=False)
   monkeypatch.setattr(feature, "get_settings_cached", lambda: ({}, {}, {}, []))
   monkeypatch.setattr(feature, "append_param_change", lambda *args, **kwargs: None)
+  monkeypatch.setattr(feature, "observe_param_values", lambda *args, **kwargs: None)
   monkeypatch.setattr(feature, "is_drive_engaged", lambda request: False)
 
   async def run():
@@ -369,6 +380,7 @@ def test_park_ssh_toggle_checks_qualification_and_persists_only_explicit_request
     feature.register(app)
     async with TestClient(TestServer(app)) as client:
       url = "/api/param_set"
+      readback = f"/api/params_bulk?names={pv5_park_ssh.PARAM}"
       on = {"name": pv5_park_ssh.PARAM, "value": 1}
       assert (await client.post(url, json=on, headers={"Origin": "https://other.test"})).status == 403
       assert (await client.post(url, json=on | {"value": "1"})).status == 400
@@ -381,6 +393,24 @@ def test_park_ssh_toggle_checks_qualification_and_persists_only_explicit_request
       ready[0] = False
       assert (await client.post(url, json=on | {"value": 0})).status == 200
       assert params.value is False
+
+      enrolled[0] = True
+      response = await client.post(url, json=on)
+      assert response.status == 200
+      assert (await response.json())["value"] == 1
+      response = await client.get(readback)
+      assert response.status == 200
+      data = await response.json()
+      assert data["ok"] is True
+      assert data["values"][pv5_park_ssh.PARAM] is True
+
+      enrolled[0] = False
+      assert (await client.post(url, json=on | {"value": 0})).status == 200
+      response = await client.get(readback)
+      assert response.status == 200
+      data = await response.json()
+      assert data["ok"] is True
+      assert data["values"][pv5_park_ssh.PARAM] is False
 
   asyncio.run(run())
 

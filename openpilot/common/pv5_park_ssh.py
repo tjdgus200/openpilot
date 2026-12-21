@@ -9,10 +9,13 @@ PREFERENCE = Path('/data/params/d') / PARAM
 MARKER_NAME = 'park-auto-qualified'
 MARKER = Path('/run/pv5-conditional-remote') / MARKER_NAME
 PARK_MARKER = Path('/run/pv5-park-remote') / MARKER_NAME
+# This boot-local receipt is only for saving the preference. The SSH guard
+# creates its own qualification marker and never consumes this one.
+REGISTRATION_MARKER = Path('/run/pv5-park-registered')
 
 
 class QualificationRequired(ValueError):
-  """The root-owned Park guard must be qualified before enabling the setting."""
+  """No verified local Park enrollment is available for the preference."""
 
 
 def requested(path=PREFERENCE):
@@ -30,12 +33,20 @@ def requested(path=PREFERENCE):
 
 def qualified(marker=None):
   if marker is None:
-    return qualified(MARKER) or qualified(PARK_MARKER)
+    return _trusted_marker(MARKER) or _trusted_marker(PARK_MARKER)
+  return _trusted_marker(marker)
+
+
+def registered():
+  return _trusted_marker(REGISTRATION_MARKER)
+
+
+def _trusted_marker(marker):
   try:
     root = marker.parent.lstat()
     entry = marker.lstat()
     return (stat.S_ISDIR(root.st_mode) and stat.S_ISREG(entry.st_mode)
-            and root.st_uid == entry.st_uid == 0
+            and root.st_uid == entry.st_uid == 0 and entry.st_nlink == 1
             and not (root.st_mode | entry.st_mode) & 0o022 and entry.st_size == 0)
   except OSError:
     return False

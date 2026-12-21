@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+from openpilot.common import pv5_park_ssh as menu
 from tools.pv5_remote import conditional_remote as guard
 from tools.pv5_remote import register_park as registration
 from tools.pv5_remote.restore_supervisor import qualified_interpreter
@@ -282,7 +283,7 @@ def _publish(candidate, state, status, use_park):
   return 'Park device registered. Access qualification remains separate.'
 
 
-def _has_registration():
+def _has_registration(*, announce=True):
   if any(guard.ROOT.glob('.enroll-*')):
     raise ValueError('park_registration_recovery_required')
   separate = guard.ROOT / 'registration-only'
@@ -290,12 +291,42 @@ def _has_registration():
     guard.protected(separate, directory=True, private=True)
     if not _already_saved(separate):
       raise ValueError('park_registration_recovery_required')
-    print('Separate Park registration already saved locally. No new login started.', flush=True)
+    if announce:
+      print('Separate Park registration already saved locally. No new login started.', flush=True)
     return True
   if _already_saved(guard.ROOT):
-    print('Park registration already saved locally. No new login started.', flush=True)
+    if announce:
+      print('Park registration already saved locally. No new login started.', flush=True)
     return True
   return False
+
+
+def _refresh_web_marker():
+  # Called only under the registration lock. Never expose a node ID, address
+  # or state directory to the web user, or manufacture a qualification marker.
+  marker = menu.REGISTRATION_MARKER
+  try:
+    saved = _has_registration(announce=False)
+  except (OSError, ValueError):
+    marker.unlink(missing_ok=True)
+    raise
+  if saved:
+    guard.atomic(marker, b'', 0o644)
+  else:
+    marker.unlink(missing_ok=True)
+
+
+def refresh_after_boot():
+  """Recognize registrations saved by older versions without logging in."""
+  guard.check_platform()
+  guard.select_park_sidecar()
+  guard.protected(guard.ENROLLED_ROOT, directory=True)
+  if not os.path.lexists(guard.ROOT):
+    menu.REGISTRATION_MARKER.unlink(missing_ok=True)
+    return
+  with registration.registration_lock():
+    guard.protected(guard.ROOT, directory=True, private=True)
+    _refresh_web_marker()
 
 
 def _run(deadline):
@@ -369,4 +400,14 @@ def register_only():
       stack.callback(signal.signal, sig, signal.signal(sig, _cancel))
     with registration.registration_lock(), registration.registration_lock(guard.ROOT / 'conditional_install.lock'):
       _run(deadline)
+      _refresh_web_marker()
   return 0
+
+
+if __name__ == '__main__':
+  if sys.argv[1:] != ['--refresh-web-marker']:
+    raise SystemExit(2)
+  try:
+    refresh_after_boot()
+  except (OSError, ValueError, RuntimeError):
+    raise SystemExit(1) from None

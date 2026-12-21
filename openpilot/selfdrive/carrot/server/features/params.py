@@ -154,7 +154,7 @@ async def api_param_set(request: web.Request) -> web.Response:
   try:
     set_param_value(name, value, p)
   except pv5_park_ssh.QualificationRequired:
-    return web.json_response({"ok": False, "error": "P단 자동 SSH 최초 등록과 검증이 필요합니다."}, status=409)
+    return web.json_response({"ok": False, "error": "P단 자동 SSH를 켜려면 먼저 기기를 등록해야 합니다."}, status=409)
   except Exception as e:
     return web.json_response({"ok": False, "error": str(e)}, status=500)
 

@@ -1,5 +1,5 @@
 """Offline registration-only tests. No device, network or service dependencies."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
@@ -25,6 +25,10 @@ class Enrollment(unittest.TestCase):
     (self.home / 'state').mkdir()
     self.home_data = self.home / 'state/tailscaled.state'
     self.home_data.write_bytes(b'home')
+    self.marker = self.home / 'registered'
+    self.enterContext(patch.object(app.menu, 'REGISTRATION_MARKER', self.marker))
+    self.enterContext(patch.object(app.menu, 'MARKER', self.home / 'home-qualified'))
+    self.enterContext(patch.object(app.menu, 'PARK_MARKER', self.home / 'park-qualified'))
     self.wake = self.home / 'wake'
     self.node = {'BackendState': 'Running', 'Self': {'ID': 'node-park', 'TailscaleIPs': ['100.102.103.104']}}
     self.events, self.closed = [], []
@@ -142,6 +146,9 @@ class Enrollment(unittest.TestCase):
     self.assertEqual({p.name for p in self.root.iterdir()},
                      {'state', 'conditional_state_dir.json', 'conditional_park_node.json'})
     app._run(100_000_000_000)
+    app._refresh_web_marker()
+    self.assertEqual(self.marker.read_bytes(), b'')
+    self.assertFalse(app.menu.qualified())
     self.assertIn('already saved locally', sys.stdout.getvalue())
     self.assertEqual(len(self.calls), 3)
     reg.remove_owned_wake.assert_called_once_with(self.wake, 'owner')
@@ -220,6 +227,62 @@ class Enrollment(unittest.TestCase):
         reg.remove_owned_wake.assert_called_once()
         reg.remove_owned_wake.reset_mock()
 
+  @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root-owned marker')
+  def test_boot_recovers_old_enrollment_without_ssh_or_login(self):
+    app._run(100_000_000_000)
+    self.assertFalse(self.marker.exists())
+    self.events.clear()
+    guard.run.reset_mock()
+    with (patch.object(guard, 'check_platform'), patch.object(guard, 'select_park_sidecar'),
+          patch.object(reg, 'registration_lock', return_value=nullcontext())):
+      app.refresh_after_boot()
+      self.assertTrue(app.menu.registered())
+      self.assertFalse(app.menu.qualified())
+      self.assertEqual(self.marker.read_bytes(), b'')
+      (self.root / 'conditional_state_dir.json').write_bytes(b'[]')
+      app.refresh_after_boot()
+      self.assertFalse(app.menu.registered())
+    self.assertFalse(self.events)
+    guard.run.assert_not_called()
+
+  def test_boot_does_not_create_missing_park_profile(self):
+    self.root.rmdir()
+    self.marker.touch()
+    with (patch.object(guard, 'check_platform'), patch.object(guard, 'select_park_sidecar'),
+          patch.object(reg, 'registration_lock', side_effect=AssertionError('unexpected lock'))):
+      app.refresh_after_boot()
+    self.assertFalse(self.marker.exists())
+    self.assertFalse(self.root.exists())
+    self.assertFalse(self.events)
+
+  def test_separate_profile_publishes_only_the_web_receipt(self):
+    (self.root / guard.PARK_UNIT).write_bytes(b'legacy unit')
+    self.assert_separate_registration()
+    app._refresh_web_marker()
+    self.assertEqual(self.marker.read_bytes(), b'')
+    self.assertFalse(app.menu.qualified())
+    (self.root / 'registration-only/state/tailscaled.state').write_bytes(b'')
+    with self.assertRaisesRegex(ValueError, 'recovery_required'):
+      app._refresh_web_marker()
+    self.assertFalse(self.marker.exists())
+
+  @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root-owned marker')
+  def test_untrusted_or_ambiguous_registration_marker_is_rejected(self):
+    self.marker.touch(mode=0o644)
+    self.assertTrue(app.menu.registered())
+    self.marker.chmod(0o666)
+    self.assertFalse(app.menu.registered())
+    self.marker.chmod(0o644)
+    self.marker.write_bytes(b'not-empty')
+    self.assertFalse(app.menu.registered())
+    self.marker.write_bytes(b'')
+    other = self.home / 'other'
+    os.link(self.marker, other)
+    self.assertFalse(app.menu.registered())
+    self.marker.unlink()
+    self.marker.symlink_to(other)
+    self.assertFalse(app.menu.registered())
+
   def test_verified_interpreter_uses_both_locks(self):
     locks = []
 
@@ -234,10 +297,14 @@ class Enrollment(unittest.TestCase):
     with (patch.dict(os.environ, {'PV5_REGISTER_EXEC': '1'}, clear=True),
           patch.object(guard, 'check_platform'), patch.object(app, 'qualified_interpreter', return_value=sys.executable),
           patch.object(guard, 'select_park_sidecar'), patch.object(guard, 'sidecar_directory'),
-          patch.object(reg, 'registration_lock', lock), patch.object(app, '_run') as run):
-      run.side_effect = lambda end: self.assertEqual(locks, [reg.LOCK, self.root / 'conditional_install.lock'])
+          patch.object(reg, 'registration_lock', lock), patch.object(app, '_run') as run,
+          patch.object(app, '_refresh_web_marker') as refresh):
+      expected_locks = [reg.LOCK, self.root / 'conditional_install.lock']
+      run.side_effect = lambda end: self.assertEqual(locks, expected_locks)
+      refresh.side_effect = lambda: self.assertEqual(locks, expected_locks)
       self.assertEqual(app.register_only(), 0)
       run.assert_called_once()
+      refresh.assert_called_once()
       self.assertFalse(locks)
 
   def test_replay_and_simulation_cannot_enter(self):

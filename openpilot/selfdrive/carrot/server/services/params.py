@@ -454,7 +454,9 @@ def set_param_value(name: str, value: Any, p: Optional[Dict[str, Any]] = None) -
   if name == pv5_park_ssh.PARAM:
     if type(value) not in (int, bool) or value not in (0, 1):
       raise ValueError("Park SSH setting requires a boolean")
-    if bool(value) and not pv5_park_ssh.qualified():
+    # Only the preference is written here. The independently qualified
+    # guard still owns SSH admission and revocation.
+    if bool(value) and not (pv5_park_ssh.qualified() or pv5_park_ssh.registered()):
       raise pv5_park_ssh.QualificationRequired
     if not HAS_PARAMS:
       raise RuntimeError("Park SSH setting requires device Params")

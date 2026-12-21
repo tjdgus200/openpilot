@@ -438,15 +438,30 @@ def test_park_ssh_toggle_appears_in_incident_reports_with_registration_status(se
   incident = next(group for group in pv5["groups"] if group["id"] == "PV5_MAINTENANCE")
   assert any(pv5_park_ssh.PARAM in section["items"] for section in incident["sections"])
   assert "Pv5IncidentReporting" in [name for section in incident["sections"] for name in section["items"]]
-  original = item["descr"]
+  keys = ("descr", "edescr", "cdescr")
+  original = {key: item[key] for key in keys}
   monkeypatch.setitem(settings_cache, "categories", categories)
   monkeypatch.setattr(feature, "HAS_PARAMS", False)
-  for ready, expected in [(False, "최초 등록"), (True, "기기 등록 완료")]:
+  pending = (
+    "기기 등록 완료. SSH 검증 대기 중. ",
+    "Device enrolled. SSH verification pending. ",
+    "设备已登记。等待 SSH 验证。 ",
+  )
+  for enrolled, ready, expected in (
+    (False, False, ("최초 등록", "Device enrollment", "需要先登记设备")),
+    (False, True, ("기기 등록 완료", "Device enrolled", "设备已登记")),
+    (True, False, pending),
+  ):
+    monkeypatch.setattr(pv5_park_ssh, "registered", lambda: enrolled, raising=False)
     monkeypatch.setattr(pv5_park_ssh, "qualified", lambda: ready)
     data = feature._settings_catalog_payload((settings, groups, by_name, groups_list), vehicle_brand="hyundai")
     entry = next(row for row in data["items_by_group"]["PV5"] if row["name"] == pv5_park_ssh.PARAM)
-    assert entry["descr"].startswith(expected)
-  assert item["descr"] == original
+    for key, prefix in zip(keys, expected, strict=True):
+      assert entry[key].startswith(prefix)
+      assert entry[key].endswith(original[key])
+    if ready:
+      assert all(not entry[key].startswith(prefix) for key, prefix in zip(keys, pending, strict=True))
+  assert {key: item[key] for key in keys} == original
 
 
 def test_model_input_brightness_controls_are_independent_and_default_off(settings):

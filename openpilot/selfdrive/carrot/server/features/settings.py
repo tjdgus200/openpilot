@@ -88,12 +88,24 @@ def _settings_catalog_payload(cache_parts: tuple | None = None, vehicle_brand: s
     groups, groups_list, settings_cache.get("categories"), brand, pv5=current_is_pv5(),
   )
   if any(item.get("name") == pv5_park_ssh.PARAM for item in groups.get("PV5", [])):
-    ready = pv5_park_ssh.qualified()
-    status = {
-      "descr": "기기 등록 완료. " if ready else "최초 등록 및 PC 검증 필요. ",
-      "edescr": "Device enrolled. " if ready else "Device enrollment and PC verification required. ",
-      "cdescr": "设备已登记。 " if ready else "需要先登记设备并完成电脑验证。 ",
-    }
+    if pv5_park_ssh.qualified():
+      status = {
+        "descr": "기기 등록 완료. SSH 검증 완료. ",
+        "edescr": "Device enrolled. SSH verification complete. ",
+        "cdescr": "设备已登记。SSH 验证已完成。 ",
+      }
+    elif pv5_park_ssh.registered():
+      status = {
+        "descr": "기기 등록 완료. SSH 검증 대기 중. ",
+        "edescr": "Device enrolled. SSH verification pending. ",
+        "cdescr": "设备已登记。等待 SSH 验证。 ",
+      }
+    else:
+      status = {
+        "descr": "최초 등록 필요. ",
+        "edescr": "Device enrollment required. ",
+        "cdescr": "需要先登记设备。 ",
+      }
     groups = dict(groups)
     groups["PV5"] = [
       {**item, **{key: prefix + item.get(key, "") for key, prefix in status.items()}}
