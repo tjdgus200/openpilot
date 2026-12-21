@@ -219,6 +219,7 @@ class JoiningModel:
   priming = None
   primed_noo = None
   camera_frame = None
+  live_handoff = None
 
   def __init__(self, small, width, height):
     from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -268,6 +269,8 @@ class JoiningModel:
     self.camera_frame = getattr(metadata, 'frame_id', None)
     self.source_sof = metadata.timestamp_sof if self.phase_enabled else 0
     now = time.monotonic()
+    if self.live_handoff is not None:
+      self.live_handoff.update(metadata, now)
     self.join_allowed = may_join(now, {k: sm[k] for k in ('carState', 'selfdriveState', 'carControl')},
                                 {k: sm.valid[k] and sm.alive[k] for k in ('carState', 'selfdriveState', 'carControl')}, sm.recv_time)
     cs, cc, sd = sm['carState'], sm['carControl'], sm['selfdriveState']
@@ -286,6 +289,8 @@ class JoiningModel:
                               'daylight75_available': apply_daylight75_with_exponents is not None,
                               'daylight75_requested_crops': self.daylight75,
                               'compact_reply': self.spec.sha256 == PARALLAX_SHA or bool(getattr(self.client, 'project_output', False))}}
+      if self.live_model_id is not None:
+        record['live_model'] = self.live_model_id
       tmp = MODEL_STATUS.with_suffix('.tmp')
       tmp.write_text(json.dumps(record))
       os.replace(tmp, MODEL_STATUS)
@@ -296,6 +301,10 @@ class JoiningModel:
       from openpilot.common.swaglog import cloudlog
       cloudlog.warning('Jetlink daylight Y75 unavailable: native module missing')
     self.daylight75 = crops
+
+  @property
+  def live_model_id(self):
+    return getattr(self.client, 'pv5_live_model', None)
 
   def set_nav_metadata(self, value):
     self.nav_metadata = value
@@ -318,10 +327,102 @@ class JoiningModel:
     self.packed.fill(0)
     self.prev_desire.fill(0)
 
+  def live_output_admissible(self, valid):
+    handoff = self.live_handoff
+    if handoff.publication is None:
+      return True
+    request, backend = handoff.publication
+    if backend == 'internal' and not self.active:
+      return True  # Renewal of native ownership, not a backend change.
+    stages = ('requested',) if backend == 'internal' else ('ready', 'active')
+    if valid and handoff.after_inference(request, stages):
+      return True
+    handoff.publication = None
+    if backend == 'external':
+      self.client.close()
+      self.client = None
+      self.next_status = 0.
+    return False
+
+  def live_output_published(self, valid):
+    handoff = self.live_handoff
+    if handoff is None:
+      return
+    publication, handoff.publication = handoff.publication, None
+    if not valid:
+      return
+    if publication is None:
+      if self.active and handoff.active_ack is not None:
+        handoff.ack(handoff.active_ack, 'active')
+      return
+    request, backend = publication
+    if backend == 'internal':
+      if self.active:
+        self.client.close()
+        self.client = None
+        self.active = False
+        self.next_join = self.next_status = 0.
+        self.small_runs += 1
+      if handoff.after_inference(request, ('requested', 'loading')):
+        handoff.ack(request, 'internal')
+      elif (handoff.request is not None and handoff.request['token'] == request['token']
+            and handoff.request['state'] in ('requested', 'loading')):
+        handoff.ack(request, 'waiting_control')
+    else:
+      self.active = True
+      self.error = ''
+      self.next_status = 0.
+      handoff.ack(request, 'active')
+
+  def _try_live_internal(self, handoff, request, bufs, transforms, inputs):
+    from openpilot.selfdrive.modeld.output_validation import validate_parsed_outputs
+    from openpilot.common.swaglog import cloudlog
+
+    try:
+      self._reset_small()
+      result = self.small.run(bufs, transforms, inputs, False)
+      if result is None or 'plan' not in result:
+        raise ValueError('missing internal driving output')
+      validate_parsed_outputs({name: value for name, value in result.items() if not name.startswith('_')})
+    except Exception:
+      cloudlog.exception('Jetlink live switch could not prove the internal model')
+      handoff.ack(request, 'failed')
+      return None
+    if handoff.after_inference(request, ('requested',)):
+      handoff.publication = (request, 'internal')
+      return result
+    return None
+
   def run(self, bufs, transforms, inputs, prepare_only):
     from openpilot.common.swaglog import cloudlog
     maintenance = getattr(self, 'maintenance', None)
     held = maintenance is not None and maintenance.held(external=self.client is not None or self.active)
+    handoff = self.live_handoff
+    request = handoff.request if handoff is not None else None
+    live_candidate = False
+    join_ready, join_allowed = self.ready, self.join_allowed
+    if request is not None:
+      from openpilot.common import pv5_live_switch as live
+      from openpilot.selfdrive.modeld.jetlink.live_handoff import ready_for
+
+      stage, token = request['state'], request['token']
+      changing = token != handoff.failed and stage != 'failed'
+      if not self.active:
+        # A request owns join admission even across restart and failure.
+        join_ready = changing and stage in ('ready', 'active') and ready_for(state(), request, request['sha256'])
+        join_allowed = (join_ready and not prepare_only and (stage != 'active' or self.join_allowed)
+                        and handoff.can_switch(require_legacy=stage == 'active'))
+        live_candidate = join_allowed and not held
+        if self.client is not None and (not join_allowed or not live.matches(request, self.client.spec)):
+          self.client.close()
+          self.client = None
+      elif changing and stage == 'requested' and not held and not prepare_only:
+        if handoff.can_switch() and ready_for(state(), request, self.spec.sha256):
+          result = self._try_live_internal(handoff, request, bufs, transforms, inputs)
+          if result is not None:
+            return result
+        else:
+          handoff.ack(request, 'waiting_control')
     if held:
       if self.connection is not None:
         self.connection.close()
@@ -363,8 +464,8 @@ class JoiningModel:
         self.next_join = time.monotonic() + 30
         cloudlog.exception('Jetlink warp prime failed; retaining internal model')
       self.priming = None
-    if (not held and self.warp is None and self.priming is None and self.small_runs >= 3 and self.ready and
-        self.join_allowed and time.monotonic() >= self.next_join):
+    if (not held and self.warp is None and self.priming is None and self.small_runs >= 3 and join_ready and
+        join_allowed and time.monotonic() >= self.next_join):
       try:
         if self.preparation is None:
           cloudlog.warning('Jetlink warp preparation starting after %d internal outputs', self.small_runs)
@@ -394,17 +495,20 @@ class JoiningModel:
           self.preparation = None
         self.error = str(exc)
         self.next_join = time.monotonic() + 30
-    if self.connection is not None and not (self.ready and self.join_allowed):
+    if self.connection is not None and not (join_ready and join_allowed):
       self.connection.close()
       self.connection = None
+    defer_candidate = False
     if (not held and self.warp is not None and self.client is None and self.small_runs >= 3 and
-        self.ready and self.join_allowed and time.monotonic() >= self.next_join):
+        join_ready and join_allowed and time.monotonic() >= self.next_join):
       try:
         if self.connection is None:
           self.connection = ClientConnection()
         if self.connection.future.done():
           self.client = self.connection.future.result()
           self.connection = None
+          if request is not None and not live.matches(request, self.client.spec):
+            raise ValueError('Jetlink live switch received an unexpected model spec')
           self.spec = self.client.spec
           self.packed = np.zeros(self.spec.wire_packed_nelem, np.float32)
           fields = np.split(self.packed[:self.spec.packed_nelem], np.cumsum(self.spec.packed_sizes[:-1]))
@@ -415,6 +519,12 @@ class JoiningModel:
             self.views.update(self.noo.views)
           self.prev_desire[:] = 0
           self.reset = True
+          # Refresh navigation/parallax inputs from the installed contract before
+          # issuing the first candidate inference.
+          defer_candidate = live_candidate
+          if request is not None:
+            self.client.pv5_live_model = request['target']
+            self.next_status = 0.
       except Exception as exc:
         if self.client is not None:
           self.client.close()
@@ -422,7 +532,9 @@ class JoiningModel:
         self.connection = None
         self.error = str(exc)
         self.next_join = time.monotonic() + 5
-    if self.client is not None:
+        if live_candidate and stage == 'ready':
+          handoff.ack(request, 'failed')
+    if self.client is not None and not defer_candidate:
       try:
         self.frame = (self.frame + 1) & 0xFFFFFFFF
         started = time.monotonic()
@@ -470,7 +582,7 @@ class JoiningModel:
         self.reset = False
         if 'prev_feat' in self.views:
           self.views['prev_feat'][:] = result[self.spec.output_slices['hidden_state']]
-        if not self.active:
+        if not self.active and not live_candidate:
           timings = getattr(self.warp, 'timings', (0., 0., 0.))
           cloudlog.warning('Jetlink active: %s %s camera=%s prepare/submit/read/roundtrip ms %.2f/%.2f/%.2f/%.2f',
                            model_name(self.spec), self.spec.sha256, self.camera_frame, *(v*1000 for v in timings), (replied-warped)*1000)
@@ -503,10 +615,20 @@ class JoiningModel:
                            + 'roundtrip %.2f, parse %.2f ms; server gpu/queue/total %.2f/%.2f/%.2f ms',
                            self.frame, (warped-started)*1000, *(v*1000 for v in self.warp.timings),
                            (replied-warped)*1000, (finished-replied)*1000, *(v/1000 for v in self.client.timings))
-        return parsed
+        if not live_candidate:
+          return parsed
+        if (handoff.after_inference(request, ('ready', 'active'))
+            and ready_for(state(), request, request['sha256'])):
+          handoff.publication = (request, 'external')
+          return parsed
+        # A candidate result from an expired admission must never be published.
+        self.client.close()
+        self.client = None
       except Exception as exc:
         cloudlog.exception('Jetlink failed; restoring local model')
         self.error = str(exc)
+        if live_candidate and stage == 'ready':
+          handoff.ack(request, 'failed')
         self.client.close()
         self.client = None
         if self.active:
@@ -524,4 +646,18 @@ class JoiningModel:
       self.small_runs += 1
       if held:
         maintenance.completed()
+      if (request is not None and token != handoff.failed and stage in ('requested', 'loading')
+          and not self.active and self.client is None and not prepare_only):
+        from openpilot.selfdrive.modeld.output_validation import validate_parsed_outputs
+        try:
+          if 'plan' not in result:
+            raise ValueError('missing internal driving output')
+          validate_parsed_outputs({name: value for name, value in result.items() if not name.startswith('_')})
+        except ValueError:
+          handoff.ack(request, 'failed')
+          return None
+        if handoff.can_switch():
+          handoff.publication = (request, 'internal')
+        else:
+          handoff.ack(request, 'waiting_control')
     return result

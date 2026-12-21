@@ -2,6 +2,35 @@
 
 **For PC review only. Do not install, flash, or use on a vehicle.**
 
+## PV5 USB model changes within a boot
+
+On a supported PV5 with a ready USB Jetson, select an installed model in
+the model library. The eight matching common-host releases in
+`openpilot/common/pv5_live_switch.py` support this path. The two Springbock
+Parallax variants and changes to the host software use the existing boot
+procedure. The selection is also saved for the next boot. A boot-local
+request never rewrites a signed host pin or the active boot manifest.
+
+A model change has no speed or standstill requirement. It waits for fresh
+camera and vehicle data, a valid calibration, inactive SCC and AEB, and
+disengaged lateral and longitudinal controls. The comma must publish valid
+internal predictions before the USB owner can ask the Jetson for the
+selected graph. The Jetson reuses the cached plan or rebuilds from the
+SSD copy of the graph. A rebuild can delay USB display and blinker updates.
+The active plan cache is bounded. A missing graph requires the usual
+provisioning procedure. A failed load leaves inference on the comma.
+
+The USB owner compares the full model specification, runs ten reset
+inferences and checks the resident engine status. The comma checks the
+new contract and control state again before publishing a live candidate.
+Until the first valid publication the UI distinguishes the pending target
+from the running model. KR v8 switches reject maps rendered for the old
+heading. Fault recovery keeps the existing rejoin gate.
+
+The PC tests exercise real release pins and simulate camera, control,
+storage and USB transitions. They do not verify real-time deadlines,
+vehicle readiness, physical storage contents or device behavior.
+
 ## Parallax 4.1.2 update
 
 Based on b29789bd8c, this update incorporates all three carrot-wip

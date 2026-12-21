@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { renderLibrary } from '../src/features/tools/model_library.js';
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.events = {}; }
@@ -10,7 +11,11 @@ class Element {
   showModal() { this.open = true; }
   close() { this.open = false; }
   addEventListener(name, callback) { this.events[name] = callback; }
-  querySelector(tag) { return this.children.find(e => e.tag === tag) || this.children.map(e => e.querySelector?.(tag)).find(Boolean); }
+  querySelector(selector) {
+    return this.children.find(e => selector.startsWith('.')
+      ? e.className?.split(' ').includes(selector.slice(1)) : e.tag === selector)
+      || this.children.map(e => e.querySelector?.(selector)).find(Boolean);
+  }
 }
 function setupDocument() {
   const elements = new Map();
@@ -193,4 +198,92 @@ test('show the card for standard Springbock only inside the model editor and cle
   assert.equal(root.querySelector('details'), undefined);
   renderLibrary({ ...data, models });
   assert.equal(editor.querySelector('details'), undefined);
+});
+
+const liveData = {
+  ...data, reboot_required: false, live_switch_models: ['n16', 'flip-flop'],
+  internal_models: { cd210: 'CD210' }, internal: 'CD210', internal_selected: 'cd210',
+};
+
+test('live status tracks the running model through external, internal, validation and external handoff', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { root, editor } = setupDocument();
+  function poll(state, active, backend, reason) {
+    renderLibrary({ ...liveData, live_switch: { target: 'flip-flop', state, active, backend, reason } });
+    return editor.querySelector('.model-library__live-status').textContent;
+  }
+  assert.match(poll('requested', 'n16', 'jetson'), /Switch requested.*In use · Jetson N16 Nav/);
+  assert.equal(root.querySelector('strong').textContent, 'Selected · Flip Flop');
+  assert.match(editor.querySelector('select').children[1].textContent, /Live switch/);
+  const select = editor.querySelector('select');
+  assert.match(poll('waiting_control', 'n16', 'jetson'), /confirmed disengaged.*In use · Jetson N16 Nav/);
+  assert.match(poll('internal', 'cd210', 'internal'), /Switched to.*In use · Internal model CD210/);
+  assert.match(poll('loading', 'cd210', 'internal'), /preparing.*In use · Internal model CD210/);
+  assert.match(poll('ready', 'cd210', 'internal'), /checks passed.*In use · Internal model CD210/);
+  assert.match(poll('active', 'flip-flop', 'jetson'), /switch complete.*In use · Jetson Flip Flop/);
+  assert.equal(editor.querySelector('select'), select);
+  assert.doesNotMatch(root.querySelector('p').textContent, /restart|reboot/i);
+});
+
+test('live POST reports its state and retry submits the same selected model', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { root, editor } = setupDocument();
+  const requests = [];
+  const toasts = [];
+  globalThis.showAppToast = message => toasts.push(message);
+  globalThis.postJson = async (_, body) => {
+    requests.push(body);
+    return { library: { ...liveData, live_switch: { target: body.model, state: 'requested' } } };
+  };
+  renderLibrary({ ...liveData, selected: 'n16' });
+  const select = editor.querySelector('select');
+  select.value = 'flip-flop';
+  await select.events.change();
+  assert.equal(toasts[0], 'Switch requested');
+  assert.doesNotMatch(root.querySelector('p').textContent, /In use/);
+  renderLibrary({ ...liveData, live_switch: {
+    target: 'flip-flop', state: 'failed', reason: 'validation', active: 'cd210', backend: 'internal',
+  } });
+  const retry = editor.querySelector('.model-library__live-retry');
+  assert.equal(retry.hidden, false);
+  assert.match(root.querySelector('p').textContent, /inference checks failed.*In use · Internal model CD210/);
+  await retry.events.click();
+  assert.deepEqual(requests, [{ action: 'select', model: 'flip-flop' }, { action: 'select', model: 'flip-flop' }]);
+  assert.equal(editor.querySelector('.model-library__live-retry').hidden, true);
+});
+
+test('not cached and unsupported paths retain reboot guidance without guessing the running model', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { root, editor } = setupDocument();
+  renderLibrary({ ...liveData, live_switch: { target: 'flip-flop', state: 'failed', reason: 'not_cached' } });
+  assert.match(root.querySelector('p').textContent, /missing from the SSD.*Reboot/);
+  assert.doesNotMatch(root.querySelector('p').textContent, /In use/);
+  assert.equal(editor.querySelector('.model-library__live-retry').hidden, true);
+  renderLibrary({ ...data, live_switch: { target: 'flip-flop', state: 'unsupported' } });
+  assert.match(root.querySelector('p').textContent, /Live switching unavailable.*Apply after restart/);
+  renderLibrary({ ...data, live_switch: { target: 'n16', state: 'active', active: 'n16', backend: 'jetson' } });
+  assert.doesNotMatch(root.querySelector('p').textContent, /switch complete|In use/);
+  assert.match(root.querySelector('p').textContent, /Apply after restart/);
+});
+
+test('Korean translations display live status, confirmed model and failure reason', t => {
+  const old = { document: globalThis.document, getUIText: globalThis.getUIText };
+  t.after(() => Object.assign(globalThis, old));
+  let strings;
+  const translation = readFileSync(new URL('../js/translations/ko.js', import.meta.url), 'utf8');
+  runInNewContext(translation, { window: { CarrotTranslations: { register(lang, pack) {
+    assert.equal(lang, 'ko');
+    strings = pack.strings;
+  } } } });
+  globalThis.getUIText = (key, fallback) => strings[key] ?? fallback;
+  const { root, editor } = setupDocument();
+  renderLibrary({ ...liveData, live_switch: {
+    target: 'flip-flop', state: 'failed', reason: 'load_failed', active: 'cd210', backend: 'internal',
+  } });
+  assert.match(root.querySelector('strong').textContent, /선택 모델.*Flip Flop/);
+  assert.match(root.querySelector('p').textContent, /전환 실패.*Jetson에서 모델을 불러오지 못했습니다.*사용 중 · 내부 모델 CD210/);
+  assert.match(editor.querySelector('select').children[1].textContent, /재부팅 없이 전환/);
 });

@@ -132,7 +132,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
   # Run the production loop body with bounded synthetic transports/clock. No
   # source pattern assertion substitutes for checking actual frame publication.
   tree = ast.parse(Path(mapsd.__file__).read_text())
-  main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+  main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_pv5_main')
   main.body = [n for n in main.body if not isinstance(n, ast.Import | ast.ImportFrom)]
   clock, sent, rendered, encoded, reasons = [10.], [], [], [], []
   opened, warnings, param_reads = [], [], []
@@ -236,13 +236,13 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     PMTiles=lambda _: NS(close=lambda: None), RemoteTiles=open_remote, MapboxTiles=open_mapbox,
     OfficialTilesAccessDenied=OfficialTilesAccessDenied,
     MapRenderer=renderer.MapRenderer if provider in ('local', 'blank_local', 'corrupt', 'replaced') else Renderer,
-    VehicleNaviRouteSynthesizer=lambda: NS(reset=lambda: None, synthesize=lambda *args: (np.zeros((2, 2)), (0., 0., 0.))),
+    Pv5RouteSynthesizer=lambda: NS(reset=lambda: None, synthesize=lambda *args: (np.zeros((2, 2)), (0., 0., 0.))),
     PV5_BASEMAP_PATH=basemap, open_local_basemap=open_local,
     write_preview=write_preview,
   )
   exec(compile(ast.Module(body=[main], type_ignores=[]), str(mapsd.__file__), 'exec'), namespace)
   with pytest.raises(Finished):
-    namespace['main']()
+    namespace['_pv5_main']()
   if vehicle:
     assert ('CarParams' in param_reads)
     if provider == 'vehicle':

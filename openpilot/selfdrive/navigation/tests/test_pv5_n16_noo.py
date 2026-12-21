@@ -175,6 +175,71 @@ class TestPv5KrV8Navigation(unittest.TestCase):
     with model_spec_patch, effective_patch:
       client = self.make_client(pv5=False)
       model = self.make_model(self.v8_sha)
-      result = client.update(model, self.sm, 0.)
+      self.queue_map(client, 11)
+      result = client.update(model, self.sm, 0., live_model_id='n16-kr-v8')
     self.assertTrue(result['navigation'].any())
     self.assertIs(result['nav_map'], client.image)
+
+  def queue_map(self, client, frame_id):
+    client.client.frame_id = frame_id
+    client.client.timestamp_sof = 123
+    client.client.timestamp_eof = 9_990_000_000
+    client.client.recv.return_value = NS(width=256, height=256, data=bytes([1]) * 65536)
+
+  def test_live_switch_to_kr_v8_discards_old_heading_before_accepting_new_map(self):
+    model_spec_patch, effective_patch = self.patches(effective='n16')
+    with model_spec_patch, effective_patch:
+      client = self.make_client()
+      self.assertTrue(client.update(self.make_model('a' * 64), self.sm, 0.)['nav_map'].any())
+      model = self.make_model(self.v8_sha)
+      for frame in (27, map_client.live_map_frame_id(28, False)):
+        self.queue_map(client, frame)
+        result = client.update(model, self.sm, 0., live_model_id='n16-kr-v8')
+        self.assertNotIn('nav_map', result)
+        self.assertFalse(result['navigation'].any())
+      self.queue_map(client, map_client.live_map_frame_id(29, True))
+      result = client.update(model, self.sm, 0., live_model_id='n16-kr-v8')
+      self.assertTrue(result['nav_map'].any())
+      self.assertFalse(result['navigation'].any())
+
+  def test_live_switch_away_from_boot_kr_v8_rejects_queued_kr_map(self):
+    model_spec_patch, effective_patch = self.patches()
+    with model_spec_patch, effective_patch:
+      client = self.make_client()
+      model = self.make_model('a' * 64)
+      self.queue_map(client, map_client.live_map_frame_id(21, True))
+      result = client.update(model, self.sm, 0., live_model_id='n16')
+      self.assertNotIn('nav_map', result)
+      self.assertTrue(result['navigation'].any())
+      self.queue_map(client, map_client.live_map_frame_id(22, False))
+      result = client.update(model, self.sm, 0., live_model_id='n16')
+      self.assertTrue(result['nav_map'].any())
+      self.assertTrue(result['navigation'].any())
+      # A captured conventional live map cannot feed the boot KR model after reentry.
+      kr = self.make_model(self.v8_sha)
+      self.assertNotIn('nav_map', client.update(kr, self.sm, 0.))
+      self.queue_map(client, 23)
+      self.assertTrue(client.update(kr, self.sm, 0.)['nav_map'].any())
+
+  def test_explicit_kr_target_still_checks_runtime_hash(self):
+    model_spec_patch, effective_patch = self.patches(effective='n16')
+    with model_spec_patch, effective_patch:
+      client = self.make_client()
+      model = self.make_model('a' * 64)
+      self.queue_map(client, map_client.live_map_frame_id(21, True))
+      self.assertEqual(client.update(model, self.sm, 0., live_model_id='n16-kr-v8'), {})
+      self.assertIsNone(client.image)
+
+  def test_renderer_selects_only_fresh_pinned_runtime_identity(self):
+    from openpilot.common import pv5_live_switch as live
+    from openpilot.selfdrive.navigation import mapsd
+
+    status = {'live_model': 'n16-kr-v8', 'sha256': self.v8_sha, 'nav_model': True, 'updated': self.now - .1}
+    with patch.object(live, 'read', return_value=status), patch.object(live, 'pins', return_value={'n16-kr-v8': ('commit', self.v8_sha)}):
+      self.assertEqual(mapsd.pv5_live_map_model(), ('n16-kr-v8', True))
+      status['nav_model'] = False
+      self.assertEqual(mapsd.pv5_live_map_model(), ('n16-kr-v8', False))
+      status['sha256'] = 'c' * 64
+      self.assertEqual(mapsd.pv5_live_map_model(), (None, False))
+      status.update(sha256=self.v8_sha, updated=self.now - 3.)
+      self.assertEqual(mapsd.pv5_live_map_model(), (None, False))

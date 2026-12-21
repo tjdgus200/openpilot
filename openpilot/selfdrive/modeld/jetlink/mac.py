@@ -114,7 +114,7 @@ class PreparationTransport:
         pass
 
 
-def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb'):
+def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb', *, jetson_spec=None):
   """Retain the legacy Jetson path; phones require their explicit cable mode."""
   if is_jetson(peer):
     if mode not in ('usb', 'auto'):
@@ -127,11 +127,12 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb')
 
     if not connected():
       raise PreparationDeferred('Jetson disconnected')
-    if peer.get('loaded') != JETSON_SPEC.sha256:
+    expected = JETSON_SPEC if jetson_spec is None else jetson_spec
+    if peer.get('loaded') != expected.sha256:
       require_setup(offroad, connected)
     try:
-      result = client.ensure_engine(JETSON_SPEC.sha256, JETSON_SPEC.nbytes,
-                                    frame_skip=JETSON_SPEC.frame_skip, build_timeout=30, should_stop=stopped)
+      result = client.ensure_engine(expected.sha256, expected.nbytes,
+                                    frame_skip=expected.frame_skip, build_timeout=30, should_stop=stopped)
     except EngineMissing as exc:
       if legacy_usb_receiver_required(peer):
         raise BootReceiverRequired('The selected Jetson model needs the USB update receiver') from exc
@@ -139,7 +140,7 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb')
     finally:
       client.progress_cb = None
       client._should_stop = lambda: False
-    validate_spec(result, JETSON_SPEC)
+    validate_spec(result, expected)
     return result
   protocol = peer.get('protocol') if isinstance(peer, dict) else None
   app_capable = protocol == 3 and may_provision(peer, mode)

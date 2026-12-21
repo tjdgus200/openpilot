@@ -496,6 +496,11 @@ def main(demo=False):
     from openpilot.common.big_model_catalog import catalog, effective_id
     if catalog()[effective_id()].get('pv5_only') and (demo or SIMULATION or CP.notCar or CP.brand != 'hyundai' or CP.carFingerprint != 'KIA_PV5'):
       model = model.small
+  live_handoff = None
+  if (hasattr(model, 'live_handoff') and not demo and pv5_parked_dashcam.supported_for(CP, SIMULATION)
+      and CP.brand == 'hyundai'):
+    from openpilot.selfdrive.modeld.jetlink.live_handoff import LiveHandoff
+    live_handoff = model.live_handoff = LiveHandoff()
   reset_parked_history = None
   if not demo and not USBGPU and pv5_parked_dashcam.supported_for(CP, SIMULATION):
     if hasattr(model, 'pv5_warp_cache_enabled'):
@@ -714,7 +719,8 @@ def main(demo=False):
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
-    inputs.update(nav_input.update(model, sm, v_ego, camera_frame=meta_main.frame_id))
+    live_model_id = model.live_model_id if live_handoff is not None else None
+    inputs.update(nav_input.update(model, sm, v_ego, camera_frame=meta_main.frame_id, live_model_id=live_model_id))
 
     inference_started = time.monotonic()
     if lane_observer is not None:
@@ -740,6 +746,9 @@ def main(demo=False):
     camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
     if diagnostics.enabled:
       inference_cpu_start = time.thread_time()
+    if live_handoff is not None:
+      live_handoff.calibrated = (live_calib_seen and sm.valid['liveCalibration'] and sm.alive['liveCalibration']
+                                 and sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated)
     try:
       model_output = model.run(bufs, transforms, inputs, prepare_only)
     except Exception as exc:
@@ -753,6 +762,7 @@ def main(demo=False):
       params.put_bool("UsbGpuLoading", False)
       usbgpu_startup_pending = False
       model = small_model
+      live_handoff = None
       if internal_needs_reset:
         model.reset()
         internal_needs_reset = False
@@ -813,7 +823,6 @@ def main(demo=False):
             publish_scene(modelv2_send.modelV2, scene)
         else:
           model_output.pop('_parallax_scene', None)
-      prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
@@ -912,9 +921,16 @@ def main(demo=False):
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, pose_timestamp_eof, live_calib_seen)
       if parked_resume_capture_ns:
         posenet_send.cameraOdometry.parkedDashcamResumeMonoTime = parked_resume_capture_ns
+      live_publication_valid = modelv2_send.valid and drivingdata_send.valid and posenet_send.valid
+      if live_handoff is not None and not model.live_output_admissible(live_publication_valid):
+        last_vipc_frame_id = meta_main.frame_id
+        continue
+      prev_action = action
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
+      if live_handoff is not None:
+        model.live_output_published(live_publication_valid)
       if (radar_label_marker is not None and model.wide_yolo_enabled
           and getattr(model, 'radar_label_marker', None) is radar_label_marker and model.active and modelv2_send.valid):
         radar_label_marker.publish(model.frame, (meta_extra.timestamp_sof + meta_extra.timestamp_eof) // 2)

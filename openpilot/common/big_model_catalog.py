@@ -232,9 +232,14 @@ def selected():
 def select(key):
   if key not in available():
     raise ValueError('model is not available')
+  # Normal boot remains authoritative for the paired host, mobile and eGPU.
+  from openpilot.common import pv5_live_switch as live
+  pending = live.selection(key)
   value = preferences()
   value['selected'] = key
   atomic_json(storage() / 'selection.json', value)
+  if pending is not None:
+    atomic_json(live.ROOT / live.REQUEST, pending)
 
 
 def model_spec(key):

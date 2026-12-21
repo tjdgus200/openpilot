@@ -163,4 +163,6 @@ def status():
       result['internal_effective'] = internal['effective']
       result['internal'] = choices.get(internal['effective'], 'CD210')
       result['internal_failed'] |= internal['state'] == 'fallback'
+  from openpilot.common import pv5_live_switch
+  pv5_live_switch.describe(result)
   return result

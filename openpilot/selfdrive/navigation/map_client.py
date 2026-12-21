@@ -18,6 +18,21 @@ N16_NOO_POLL_INTERVAL = .25
 KR_V8_ID = 'n16-kr-v8'
 N16_MAP_FRAMES = 4  # 20 Hz camera, 5 Hz map selection
 N16_MAP_PERIOD_NS = 200_000_000
+# Only the PV5 live renderer uses the two high bits in the map stream's frame
+# sequence. Route and render timestamp keep their existing VisionIPC fields.
+LIVE_MAP_TAG = 1 << 31
+KR_MAP_HEADING = 1 << 30
+MAP_MODE_MASK = LIVE_MAP_TAG | KR_MAP_HEADING
+
+
+def live_map_frame_id(frame, kr_v8):
+  return frame & ~MAP_MODE_MASK | LIVE_MAP_TAG | (KR_MAP_HEADING if kr_v8 else 0)
+
+
+def map_heading_matches(frame, kr_v8, require_live):
+  if frame is None or not frame & LIVE_MAP_TAG:
+    return not require_live
+  return bool(frame & KR_MAP_HEADING) == kr_v8
 
 
 class _MapSlot(NamedTuple):
@@ -140,6 +155,7 @@ class MapInput(_StockMapInput):
     self.image_time_ns = 0
     self.route_time = 0
     self._n16_slot = None
+    self.live_model_id = None
     self.kr_v8_sha256 = None
     self.kr_v8_selected = False
     self.kr_v8_invalid_logged = False
@@ -150,13 +166,16 @@ class MapInput(_StockMapInput):
       except (OSError, ValueError, KeyError, TypeError) as exc:
         logging.getLogger(__name__).error('Unable to resolve boot model identity (%s)', type(exc).__name__)
     if self.kr_v8_selected:
-      try:
-        sha = model_spec(KR_V8_ID)['sha256']
-        if not isinstance(sha, str) or re.fullmatch('[0-9a-f]{64}', sha) is None:
-          raise ValueError('invalid KR v8 model identity')
-        self.kr_v8_sha256 = sha
-      except (OSError, ValueError, KeyError, TypeError) as exc:
-        logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
+      self._load_kr_v8_identity()
+
+  def _load_kr_v8_identity(self):
+    try:
+      sha = model_spec(KR_V8_ID)['sha256']
+      if not isinstance(sha, str) or re.fullmatch('[0-9a-f]{64}', sha) is None:
+        raise ValueError('invalid KR v8 model identity')
+      self.kr_v8_sha256 = sha
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+      logging.getLogger(__name__).error('KR v8 catalog identity unavailable (%s)', type(exc).__name__)
 
   def _select_n16_map(self, previous, link, frame, now_ns):
     # The latest received image stays in self.image. Only the selected map
@@ -172,10 +191,16 @@ class MapInput(_StockMapInput):
         return previous
     return _MapSlot(self.image, self.route_time, self.image_time_ns, now_ns, frame, link)
 
-  def update(self, model, sm, speed, *, camera_frame=None):
+  def update(self, model, sm, speed, *, camera_frame=None, live_model_id=None):
     if not self.pv5:
       return super().update(model, sm, speed)
     previous, self._n16_slot = self._n16_slot, None
+    live_selected = live_model_id is not None
+    if live_model_id != self.live_model_id:
+      self.live_model_id = live_model_id
+      previous, self.image = None, None
+      if live_model_id == KR_V8_ID and self.kr_v8_sha256 is None:
+        self._load_kr_v8_identity()
     if 'nav_map' not in getattr(model, 'views', {}):
       self.image = None
       return {}
@@ -188,13 +213,14 @@ class MapInput(_StockMapInput):
       getattr(getattr(model, 'spec', None), 'sha256', None) == self.n16_onnx_sha
       or getattr(model, 'checkpoint', None) == self.n16_egpu_checkpoint)
     kr_v8_model = bool(self.kr_v8_sha256) and getattr(getattr(model, 'spec', None), 'sha256', None) == self.kr_v8_sha256
-    if self.kr_v8_selected and (not kr_v8_model or not self.pv5):
+    kr_v8_selected = live_model_id == KR_V8_ID if live_selected else self.kr_v8_selected
+    if kr_v8_selected and not kr_v8_model:
       if not self.kr_v8_invalid_logged:
         logging.getLogger(__name__).error('KR v8 navigation input identity mismatch; refusing navigation inputs')
         self.kr_v8_invalid_logged = True
       self.image = None
       return {}
-    kr_v8 = self.pv5 and self.kr_v8_selected and kr_v8_model
+    kr_v8 = kr_v8_selected and kr_v8_model
     link = getattr(model, 'client', None)
     # Only the pinned JetLink N16 supports exact in-band seeds. An eGPU
     # checkpoint match or legacy one-frame staging must not enable pacing.
@@ -227,7 +253,8 @@ class MapInput(_StockMapInput):
       buf = self.client.recv(0)
       if buf is not None:
         self.image = None
-        if (buf.width, buf.height) == (256, 256) and len(buf.data) >= 65536:
+        valid_heading = map_heading_matches(getattr(self.client, 'frame_id', None), kr_v8, live_selected)
+        if valid_heading and (buf.width, buf.height) == (256, 256) and len(buf.data) >= 65536:
           self.image = np.frombuffer(buf.data, np.uint8, count=65536).reshape(256, 256).copy()
           self.image_time_ns = int(self.client.timestamp_eof)
           self.image_time = self.image_time_ns * 1e-9

@@ -195,7 +195,7 @@ def publish(status, spec=None, **extra):
   event = dict(state=status, stage=preparation.get('stage'), detail=str(extra.get('error') or '')[:300],
                message=str(preparation.get('message') or '')[:300], transport=record['transport'],
                host=peer.get('carrot_host'), source_commit=peer.get('carrot_source_commit'),
-               loaded_sha256=peer.get('loaded'), requested_sha256=JETSON_SPEC.sha256 if is_jetson(peer) else record['sha256'])
+               loaded_sha256=peer.get('loaded'), requested_sha256=JETSON_SPEC.sha256 if is_jetson(peer) and spec is None else record['sha256'])
   if update_failure_state is not None:
     event['update_failure_state'] = update_failure_state
     event.update(update_failure_fields)
@@ -504,6 +504,13 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
   follows_app = peer.get('protocol') == 3 and may_provision(peer, session_mode())
   idle_budget = IdleBudget()
   was_parked = None
+  live_usb = (peer.get('carrot_host') == 'jetson' and session_mode() == 'usb'
+              and peer.get('carrot_internal_update_v1') is True and Path('/TICI').is_file())
+  if live_usb:
+    from openpilot.selfdrive.modeld.jetlink import live_engine
+    # HELLO predates ensure_engine and ten successful reset inferences.
+    peer = dict(peer, loaded=spec.sha256)
+  next_live_check = 0.
 
   def display_idle(connection, parked=False):
     if not usb_display:
@@ -530,6 +537,15 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         check_loaded(client, client.last_state)
         telemetry_updated = last_ping = time.monotonic()
       park_update.tick(client)
+      if live_usb and time.monotonic() >= next_live_check:
+        next_live_check = time.monotonic() + .1
+        updated = live_engine.switch(client, peer, host_attached, publish)
+        if updated is not None:
+          spec = updated
+          peer = dict(peer, loaded=spec.sha256)
+          telemetry_updated = last_ping = time.monotonic()
+          last_status = 0.
+          requested = True
     was_parked = parked
     if not parked and follows_app and requested and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad'):
       # The App's Use Model must not compete with our old ENGINE_REQ.
@@ -1052,7 +1068,9 @@ def main():
         setup_permission = Permission(params, allow_parked=(peer.get('engine_state') == 'none'
                                                            and 'loaded' in peer and peer['loaded'] is None),
                                       allow_internal=peer.get('carrot_internal_update_v1') is True) if is_jetson(peer) else None
-        needs_setup = setup_permission is not None and peer.get('loaded') != JETSON_SPEC.sha256
+        from openpilot.selfdrive.modeld.jetlink.live_engine import resume_spec
+        expected_spec = resume_spec(peer, JETSON_SPEC) if setup_permission is not None else JETSON_SPEC
+        needs_setup = setup_permission is not None and peer.get('loaded') != expected_spec.sha256
         def setup_allowed(permission=setup_permission, current=params):
           return not peer_parked() and (permission.allowed() if permission is not None else (
             current.get_bool('IsOffroad') and not current.get_bool('IsOnroad')))
@@ -1079,7 +1097,7 @@ def main():
           wait_for_permission(setup_permission, host_attached, waiting_for_park)
         wait_for_park_exit()
         prepare(client, peer, setup_allowed,
-                host_attached, progress, mode=session_mode())
+                host_attached, progress, mode=session_mode(), jetson_spec=expected_spec)
         spec = client.spec
         if spec is None:
           raise ValueError('Jetlink preparation completed without a model spec')

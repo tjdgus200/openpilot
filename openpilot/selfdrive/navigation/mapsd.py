@@ -8,6 +8,7 @@ import numpy as np
 from openpilot.selfdrive.navigation.helpers import ParkedPosition
 from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
 from openpilot.selfdrive.navigation.local_tiles import PV5_BASEMAP_PATH, is_pv5, local_revision, open_local_basemap
+from openpilot.selfdrive.navigation.map_client import KR_V8_ID, live_map_frame_id
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
@@ -90,6 +91,19 @@ def map_demand(params, *, now):
   local = params.get_bool('UsbGpuActive') and params.get('UsbGpuNavModel') is not False
   preview = params.get_int('ClusterHudScreenMode') == 7 or preview_fresh(WEB_DEMAND_PATH)
   return bool(local or jetlink_map_demand(now=now) or preview), preview
+
+
+def pv5_live_map_model():
+  from openpilot.common import pv5_live_switch as live
+
+  status = live.read('carrot-jetlink-model.json')
+  model = status.get('live_model')
+  if not isinstance(model, str) or not live.fresh(status, 2.5):
+    return None, False
+  pin = live.pins().get(model)
+  if pin is None or status.get('sha256') != pin[1]:
+    return None, False
+  return model, status.get('nav_model') is True
 
 
 def main():
@@ -302,6 +316,7 @@ def _pv5_main():
   params = Params()
   demand_checked, demand, preview_demand = 0., False, False
   kr_v8_map_heading = False
+  live_map_model = None
   try:
     from openpilot.common.big_model_catalog import effective_id
     kr_v8_boot_model = effective_id() == 'n16-kr-v8'
@@ -338,6 +353,8 @@ def _pv5_main():
       # Navigation without usable position/instruction immediately publishes black.
       if now >= demand_checked:
         demand, preview_demand = map_demand(params, now=now)
+        candidate_model, candidate_nav = pv5_live_map_model()
+        demand = demand or candidate_nav
         token, revision, current_pv5 = map_provider_settings(params, demand, vehicle_claimed)
         if (token != mapbox_token or revision != basemap_revision or (token and current_pv5 != pv5) or
             (archive is not None and now - archive_created >= 3600)):
@@ -350,9 +367,11 @@ def _pv5_main():
           basemap_revision = revision
           tile_reason = 'tiles' if revision is None else 'local_tiles'
         pv5 = current_pv5
-        # KR v8 boot selection is immutable for this process; do not poll or
-        # read unregistered map-heading parameters in the render loop.
-        kr_v8_map_heading = kr_v8_boot_model and demand and (pv5 or is_pv5(params.get('CarParams')))
+        kr_v8_selected = candidate_model == KR_V8_ID if candidate_model is not None else kr_v8_boot_model
+        heading = kr_v8_selected and demand and (pv5 or is_pv5(params.get('CarParams')))
+        if candidate_model != live_map_model or heading != kr_v8_map_heading:
+          next_render = 0.
+        live_map_model, kr_v8_map_heading = candidate_model, heading
         demand_checked = now + 1.
       use_vehicle_route = vehicle_paired and pv5 and not position.held and sm.valid['navRoute']
       if vehicle_claimed:
@@ -434,7 +453,8 @@ def _pv5_main():
         cpu = time.process_time() - cpu_started
         next_render = finished + (render_interval(cpu) if valid else max(1., render_interval(cpu)))
         # Timestamp at render START prevents a slow tile request looking fresh.
-        server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame,
+        map_frame = live_map_frame_id(rk.frame, kr_v8_map_heading) if live_map_model is not None else rk.frame
+        server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), map_frame,
                     0 if vehicle_claimed and not valid else route_id, int(started * 1e9))
         if preview_demand and finished >= next_preview:
           write_preview(image, reason=reason)
