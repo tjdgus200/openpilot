@@ -94,14 +94,21 @@ def test_direct_daemon_start_exits_before_loading_queues_or_connecting(api, path
   assert module["main"]() is None
 
 
-def test_manager_does_not_start_athena(api):
+@pytest.mark.parametrize(("value", "enabled"), [(None, False), ("0", False), ("yes", False), ("1", True)])
+def test_manager_does_not_start_athena(api, monkeypatch, value, enabled):
+  if value is not None:
+    monkeypatch.setenv("COMMA_CONNECT_ENABLED", value)
   path = ROOT / "openpilot/system/manager/process_config.py"
   tree = ast.parse(path.read_text(encoding="utf-8"))
   daemon = next(node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == "DaemonProcess" and node.args[0].value == "manage_athenad")
-  process = eval(compile(ast.Expression(daemon), str(path), "eval"),
-                 {"DaemonProcess": lambda *args, **kwargs: kwargs, "comma_connect_enabled": api["comma_connect_enabled"]})
-  assert process["enabled"] is False
+  # Preserve the production constructor's enabled default when evaluating the declaration.
+  def daemon_process(name, module, param_name, enabled=True):
+    return enabled
+
+  process_enabled = eval(compile(ast.Expression(daemon), str(path), "eval"),
+                         {"DaemonProcess": daemon_process, "comma_connect_enabled": api["comma_connect_enabled"]})
+  assert process_enabled is enabled
 
 
 def test_error_reporting_does_not_initialize_sentry(api):
