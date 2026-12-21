@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import suppress
 from typing import Any
 
 from aiohttp import web
+from openpilot.common import pv5_parked_dashcam
 from openpilot.common.jetlink_status import diagnostics as jetlink_diagnostics
 from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery
 
@@ -130,6 +132,46 @@ async def api_diagnostics(_request: web.Request) -> web.Response:
                                     'Content-Disposition': 'attachment; filename="egpu-diagnostics.json"'})
 
 
+def _compile_restart_vehicle_safe(params: Any) -> bool:
+  try:
+    road_state = params.get('IsOnroad'), params.get('IsOffroad')
+    if road_state == (False, True):
+      return True
+    if road_state != (True, False):
+      return False
+
+    from openpilot.cereal import car, messaging
+
+    encoded = params.get('CarParams')
+    if not encoded:
+      return False
+    cp = messaging.log_from_bytes(encoded, car.CarParams)
+    if not cp.brand or not cp.carFingerprint or cp.notCar:
+      return False
+    if cp.carFingerprint != 'KIA_PV5':
+      return True
+    if cp.brand != 'hyundai':
+      return False
+
+    # The web broker omits carState and carControl. Subscribe for this explicit
+    # request only and give the three streams time to publish a fresh sample.
+    services = ['carState', 'carControl', 'selfdriveState']
+    sm = messaging.SubMaster(services)
+    deadline = time.monotonic_ns() + 100_000_000
+    while not all(sm.seen[s] for s in services):
+      remaining_ms = (deadline - time.monotonic_ns()) // 1_000_000
+      if remaining_ms <= 0:
+        return False
+      sm.update(min(20, remaining_ms))
+
+    now = time.monotonic_ns()
+    if not pv5_parked_dashcam.recording_allowed(sm, now):
+      return False
+    return pv5_parked_dashcam.telemetry_stationary(sm['carState'])
+  except Exception:
+    return False
+
+
 async def api_compile_restart(_request: web.Request) -> web.Response:
   if not HAS_PARAMS or Params is None:
     return web.json_response({"ok": False, "error": "params unavailable"}, status=500)
@@ -151,6 +193,8 @@ async def api_compile_restart(_request: web.Request) -> web.Response:
   manifest = active_manifest()
   if manifest is None or active_model_path() is None:
     return web.json_response({"ok": False, "error": "verified model is unavailable"}, status=409)
+  if not await asyncio.to_thread(_compile_restart_vehicle_safe, params):
+    return web.json_response({"ok": False, "error": "disengage openpilot and park before restarting"}, status=409)
   write_big_model_status(model_cache_dir(), "waiting_for_ignition", model_id=manifest.model_id,
                          sha256=manifest.sha256, downloaded_bytes=manifest.size, total_bytes=manifest.size,
                          detail="restart requested; compilation will begin during boot")

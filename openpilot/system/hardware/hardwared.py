@@ -168,6 +168,7 @@ class _CarParamsCache:
     self._last_bytes: bytes | None = None
     self.is_tesla = False
     self.is_pv5 = False
+    self.last_confirmed_pv5 = False
 
   def update(self, params: Params) -> None:
     now = time.monotonic()
@@ -189,6 +190,7 @@ class _CarParamsCache:
       CP = messaging.log_from_bytes(cp_bytes, car.CarParams)
       self.is_tesla = CP.brand == "tesla"
       self.is_pv5 = is_pv5_carparams(CP)
+      self.last_confirmed_pv5 = self.is_pv5
     except Exception:
       self.is_tesla = False
       self.is_pv5 = False
@@ -380,25 +382,31 @@ def hardware_thread(end_event, hw_queue) -> None:
     if started_ts is None:
       should_start = should_start and all(startup_conditions.values())
 
+    cp_cache.update(params)
+    # CarParams can be cleared at ignition off. Keep the PV5 reset in the
+    # same Params queue as the earlier engagement write.
+    pv5_engagement_io = cp_cache.last_confirmed_pv5
+    put_engaged = params.put_bool_nonblocking if pv5_engagement_io else params.put_bool
+    engaged_before_reset = engaged_prev
     if should_start != should_start_prev or (count == 0):
-      params.put_bool("IsEngaged", False)
+      put_engaged("IsEngaged", False)
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
       engaged = sm['selfdriveState'].enabled
       if engaged != engaged_prev:
-        params.put_bool("IsEngaged", engaged)
+        put_engaged("IsEngaged", engaged)
         engaged_prev = engaged
 
-      try:
-        with open('/dev/kmsg', 'w') as kmsg:
-          kmsg.write(f"<3>[hardware] engaged: {engaged}\n")
-      except Exception:
-        pass
+      if not pv5_engagement_io or engaged != engaged_before_reset:
+        try:
+          with open('/dev/kmsg', 'w') as kmsg:
+            kmsg.write(f"<3>[hardware] engaged: {engaged}\n")
+        except Exception:
+          pass
 
     # Tesla vehicles can keep CAN powered while parked, so keep the device awake
     # without keeping onroad-only processes running after ignition drops.
-    cp_cache.update(params)
     tesla_no_sleep = cp_cache.is_tesla
     pv5_cpu_supported = park_cpu_hardware_supported(TICI, msg.deviceState.deviceType)
 

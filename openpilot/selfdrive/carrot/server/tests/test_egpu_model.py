@@ -185,6 +185,84 @@ def test_compile_restart_rejects_blocked_model_without_reboot(feature, monkeypat
   assert not writes
 
 
+@pytest.mark.parametrize('condition,allowed', [
+  ('park', True), ('offroad', True), ('other_vehicle', True),
+  ('missing_identity', False), ('unknown_identity', False), ('inconsistent_road', False),
+  ('missing_data', False), ('stale_data', False), ('invalid_data', False),
+  ('future_data', False), ('active', False), ('long_active', False), ('drive', False),
+  ('moving_raw', False), ('moving_raw_negative', False), ('nonfinite_raw', False), ('not_standstill', False),
+  ('filtered_boundary', True), ('filtered_negative_boundary', True),
+  ('moving_filtered', False), ('moving_filtered_negative', False),
+  ('nonfinite_filtered_nan', False), ('nonfinite_filtered_inf', False),
+])
+def test_compile_restart_requires_fresh_park_for_pv5(feature, monkeypatch, tmp_path, condition, allowed):
+  from openpilot.cereal import messaging
+  from openpilot.selfdrive.modeld import helpers
+
+  writes = []
+  flags = {'IsOnroad': condition != 'offroad', 'IsOffroad': condition in ('offroad', 'inconsistent_road')}
+  values = flags | {'CarParams': None if condition == 'missing_identity' else b'current'}
+  params = SimpleNamespace(get=values.get, get_bool=lambda key: key == 'UsbGpuHardwareSeen',
+                           put_bool=lambda *args: writes.append(args))
+  monkeypatch.setattr(feature, 'HAS_PARAMS', True)
+  monkeypatch.setattr(feature, 'Params', lambda: params)
+  monkeypatch.setattr(feature, 'active_model_compiled', lambda: False)
+  monkeypatch.setattr(feature, 'active_model_path', lambda: tmp_path / 'model')
+  monkeypatch.setattr(feature, 'read_egpu_recovery', lambda: {})
+  monkeypatch.setattr(helpers, 'usbgpu_present', lambda: True)
+
+  fingerprint = {'other_vehicle': 'KIA_EV9', 'unknown_identity': ''}.get(condition, 'KIA_PV5')
+  monkeypatch.setattr(messaging, 'log_from_bytes',
+                      lambda *_: SimpleNamespace(brand='hyundai', carFingerprint=fingerprint, notCar=False))
+  filtered_speed = {
+    'filtered_boundary': .01, 'filtered_negative_boundary': -.01,
+    'moving_filtered': .010001, 'moving_filtered_negative': -.010001,
+    'nonfinite_filtered_nan': float('nan'), 'nonfinite_filtered_inf': float('inf'),
+  }.get(condition, 0.)
+  raw_speed = {'moving_raw': .001, 'moving_raw_negative': -.001, 'nonfinite_raw': float('nan')}.get(condition, 0.)
+  states = {
+    'carState': SimpleNamespace(
+      gearShifter='drive' if condition == 'drive' else 'park',
+      standstill=condition != 'not_standstill',
+      vEgo=filtered_speed, vEgoRaw=raw_speed,
+      canValid=True, canTimeout=False, gasPressed=False, stockAeb=False,
+      cruiseState=SimpleNamespace(enabled=False)),
+    'carControl': SimpleNamespace(enabled=False, latActive=False, longActive=condition == 'long_active'),
+    'selfdriveState': SimpleNamespace(enabled=condition == 'active', active=condition == 'active', state='disabled'),
+  }
+  calls = []
+
+  class Snapshot(dict):
+    def __init__(self, services):
+      super().__init__(states)
+      calls.append(tuple(services))
+      self.seen = dict.fromkeys(services, True)
+      self.valid = dict.fromkeys(services, True)
+      self.logMonoTime = dict.fromkeys(services, time.monotonic_ns())
+      if condition == 'missing_data':
+        self.seen['carControl'] = False
+        self.logMonoTime['carControl'] = 0
+      elif condition == 'stale_data':
+        self.logMonoTime['carState'] -= 1_000_000_000
+      elif condition == 'invalid_data':
+        self.valid['selfdriveState'] = False
+      elif condition == 'future_data':
+        self.logMonoTime['carState'] += 1_000_000_000
+
+    def update(self, timeout):
+      time.sleep(timeout / 1000)
+
+  monkeypatch.setattr(messaging, 'SubMaster', Snapshot)
+  response = asyncio.run(feature.api_compile_restart(None))
+
+  assert response.status == (200 if allowed else 409)
+  assert writes == ([('DoReboot', True)] if allowed else [])
+  if condition in ('offroad', 'other_vehicle', 'missing_identity', 'unknown_identity', 'inconsistent_road'):
+    assert calls == []
+  else:
+    assert calls == [('carState', 'carControl', 'selfdriveState')]
+
+
 def test_diagnostic_download_preserves_original_failure_after_reboot(feature, tmp_path):
   folder = tmp_path / 'precompiled' / ('a' * 64)
   folder.mkdir(parents=True)
