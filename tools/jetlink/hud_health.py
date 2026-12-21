@@ -14,7 +14,7 @@ from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
 from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
-                             PASSIVE_CAN_SCALARS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
+                             PASSIVE_CAN_SCALARS, PV5_CAN_CLIMATE_POWER_FIELDS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
                              StationaryBatteryView, finite_number, format_pack_power_kw, remote_panel, valid_value)
 from cluster_config import (MAX_SPEED_KPH, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
                             CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
@@ -65,7 +65,9 @@ class CanBatteryDisplayHold:
     fields = wire.get('fields')
     fields = fields if isinstance(fields, dict) else {}
     current = {key: (value, age) for key, value, age in panel.fields}
-    eligible = current.keys() & PASSIVE_CAN_SCALARS
+    # The two climate loads must always refer to the same 0x090 frame.
+    # Never fill a missing component from the preceding packet.
+    eligible = current.keys() & (PASSIVE_CAN_SCALARS - PV5_CAN_CLIMATE_POWER_FIELDS)
     if panel.coolant_inlet_from_can:
       eligible.add('coolant_inlet_c')
     if new_packet:
