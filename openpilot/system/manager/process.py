@@ -146,7 +146,11 @@ class ManagerProcess(ABC):
       return
 
     cloudlog.info(f"sending signal {sig} to {self.name}")
-    os.kill(self.proc.pid, sig)
+    try:
+      os.kill(self.proc.pid, sig)
+    except ProcessLookupError:
+      # The child can exit after the exitcode check. Let the next reap handle it.
+      pass
 
   def get_process_state_msg(self):
     state = log.ManagerState.ProcessState.new_message()

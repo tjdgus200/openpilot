@@ -67,6 +67,10 @@ A_CHANGE_FACTORS = tuple(np.interp(t, [0.0, 1.0, 2.0], [1.0, 1.0, 0.0]) for t in
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
 
+# PC trial parameters for the ACC prediction horizon, not vehicle jerk limits.
+PV5_COAST_ACCEL_HEADROOM = 0.1  # m/s^2
+PV5_COAST_ACCEL_SLOPE = 1.0  # m/s^3
+
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.moreRelaxed:
     return 1.0
@@ -419,7 +423,7 @@ class LongitudinalMpc:
              lead_track_frames=(0, 0),
              measured_a_ego=0.0,
              cutout_relief_enabled=False,
-             tesla_stop_distance=None):
+             tesla_stop_distance=None, *, pv5_coast_accel=None):
     tesla_stop_active = (tesla_stop_distance is not None and not reset_state
                          and math.isfinite(tesla_stop_distance) and 0 <= tesla_stop_distance < 255)
     if tesla_stop_active:
@@ -444,6 +448,7 @@ class LongitudinalMpc:
     if mode == 'blended':
       stop_x = 1000.0
     else:
+      requested_stop = v_cruise == 0
       v_cruise, stop_x = carrot.v_cruise, carrot.stop_dist
       mode = 'acc' if tesla_stop_active else carrot.mode
 
@@ -493,6 +498,21 @@ class LongitudinalMpc:
       # Only currently selected leadOne/leadTwo may constrain braking.
       # Entry snapshots and lane-change credit guards never add obstacles.
       self.source = SOURCES[np.argmin(x_obstacles[0])]
+
+      # ACC normally replaces the planner's forceDecel target with Carrot's speed.
+      # Only adjust an already-selected cruise target. The t=0 speed is unchanged,
+      # so the original lead/traffic selection and stop adjustment remain valid.
+      # If still accelerating, taper only the positive MPC ceiling. Keep brake,
+      # stop and lead constraints intact and rebuild the bounds on every solve.
+      if (pv5_coast_accel is not None and self.source == 'cruise' and requested_stop and not reset_state and not tesla_stop_active
+          and math.isfinite(pv5_coast_accel) and pv5_coast_accel < 0 and 0 < v_cruise < math.inf):
+        if a_ego > 0. and v_cruise >= v_ego:
+          ceiling = np.maximum(0., a_ego + PV5_COAST_ACCEL_HEADROOM - T_IDXS * PV5_COAST_ACCEL_SLOPE)
+          self.params[:, 1] = np.minimum(self.params[:, 1], ceiling)
+        coast = np.maximum(0., v_ego + T_IDXS * pv5_coast_accel)
+        v_cruise_clipped = np.minimum(v_cruise_clipped, np.maximum(v_lower, coast))
+        x_obstacles[:, 2] = (np.cumsum(T_DIFFS * v_cruise_clipped)
+                             + get_safe_obstacle_distance(v_cruise_clipped, t_follow, comfort_brake, stop_distance))
 
       if v_cruise == 0 and self.source == 'cruise':
         self.params[:,0] = - carrot.autoNaviSpeedDecelRate

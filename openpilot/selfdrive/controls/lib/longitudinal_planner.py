@@ -52,6 +52,26 @@ def get_coast_accel(pitch):
   return np.sin(pitch) * -5.65 - 0.3  # fitted from data using xx/projects/allow_throttle/compute_coast_accel.py
 
 
+def pv5_force_decel(cp, sm, now_ns):
+  # Only retain an existing request from an active PV5 longitudinal session.
+  if (getattr(cp, 'carFingerprint', None) != 'KIA_PV5' or getattr(cp, 'brand', None) != 'hyundai'
+      or getattr(cp, 'notCar', True) or getattr(cp, 'passive', True)
+      or not getattr(cp, 'openpilotLongitudinalControl', False)):
+    return False
+  try:
+    if not all(sm.valid[k] and sm.alive[k] and 0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000
+               for k in ('controlsState', 'carState', 'carControl', 'selfdriveState')):
+      return False
+    cs = sm['carState']
+    return (sm['controlsState'].forceDecel and sm['carControl'].longActive
+            and sm['selfdriveState'].active and sm['selfdriveState'].enabled
+            and cs.canValid and not cs.canTimeout and cs.gearShifter == 'drive'
+            and np.isfinite(cs.vEgo) and cs.vEgo >= 0.
+            and not (cs.gasPressed or cs.brakePressed or cs.parkingBrake or cs.brakeHoldActive or cs.softHoldActive))
+  except (AttributeError, KeyError, TypeError, ValueError):
+    return False
+
+
 class LongitudinalPlanner:
   control_mode = 1
   departed_track = -1
@@ -295,6 +315,8 @@ class LongitudinalPlanner:
       ),
       lead_track_frames=lead_track_frames,
       measured_a_ego=sm['carState'].aEgo,
+      pv5_coast_accel=(get_coast_accel(0.) if force_slow_decel and not reset_state and self.mpc.mode == 'acc'
+                       and pv5_force_decel(self.CP, sm, time.monotonic_ns()) else None),
     )
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)

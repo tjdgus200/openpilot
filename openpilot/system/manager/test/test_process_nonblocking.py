@@ -231,3 +231,36 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
     ns['manager_thread'](SimpleNamespace(update=lambda *_: False))
   assert [m.valid for m in messages] == ([True, False, True] if wanted else [True, True, True])
   assert all(m.managerState.processes[0].pid == 123 and m.managerState.processes[0].running for m in messages)
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_child_disappears_before_signal(lifecycle, late):
+  ns, p, child, clock, signals = lifecycle
+  if late:
+    p.stop(block=False)
+    clock.now += 5
+  del p.signal
+
+  def disappeared(pid, sig):
+    assert pid == child.pid
+    signals.append(sig)
+    child.exitcode = 0
+    raise ProcessLookupError
+
+  ns['os'] = SimpleNamespace(kill=disappeared)
+  p.stop(block=False)
+  assert signals == ([signal.SIGINT, signal.SIGKILL] if late else [signal.SIGINT])
+  assert p.stop(block=False) == 0
+  assert p.proc is None and not p.shutting_down and not ns['reports']
+
+
+def test_signal_permission_error_is_not_ignored(lifecycle):
+  ns, p, _, _, _ = lifecycle
+  del p.signal
+
+  def denied(pid, sig):
+    raise PermissionError
+
+  ns['os'] = SimpleNamespace(kill=denied)
+  with pytest.raises(PermissionError):
+    p.stop(block=False)

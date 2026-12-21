@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from openpilot.selfdrive.controls.lib.carrot_cruise import decel_only
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan
 from openpilot.selfdrive.controls.lib.cruise_coasting import CruiseCoastingPlan
 from openpilot.selfdrive.carrot.signal_stop_prepare import PrepareAccel
@@ -77,7 +78,8 @@ def test_controlsd_publishes_new_longitudinal_state_in_same_cycle():
   control.update = update
   actuators = SimpleNamespace(longControlState='pid')
   ns = {'self': SimpleNamespace(LoC=control, model_selected=False, pv5_accel_guard=None, sm={'radarState': None}), 'CC': SimpleNamespace(longActive=True),
-        'CS': None, 'long_plan': None, 'pid_accel_limits': None, 't_since_plan': 0., 'actuators': actuators}
+        'CS': None, 'long_plan': None, 'pid_accel_limits': None, 't_since_plan': 0., 'actuators': actuators,
+        'parallax': None, 'decel_only': decel_only}
   exec(compile(ast.Module(body=method.body[start:end+1], type_ignores=[]), str(path), 'exec'), ns)
   assert actuators.longControlState == 'stopping'
   assert actuators.accel == -.5

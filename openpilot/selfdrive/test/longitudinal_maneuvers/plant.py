@@ -1,14 +1,49 @@
 #!/usr/bin/env python3
 import time
+from types import SimpleNamespace
 import numpy as np
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
+from openpilot.common.constants import CV
 from openpilot.common.realtime import Ratekeeper, DT_MDL
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, get_max_accel
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (
+  A_CHANGE_COST_STARTING, COMFORT_BRAKE, STOP_DISTANCE, get_T_FOLLOW, get_jerk_factor,
+)
 from openpilot.selfdrive.controls.radar_constants import LEAD_ACCEL_TAU
+
+
+class _PlantCarrot:
+  # The simulated road supplies no navigation, signal or lane-change requests.
+  comfort_brake = COMFORT_BRAKE
+  stop_distance = STOP_DISTANCE
+  stop_dist = 1000.0
+  trafficStopDistanceAdjust = 0.0
+  autoNaviSpeedDecelRate = 1.5
+  aChangeCostStarting = A_CHANGE_COST_STARTING
+  leadAccelResponse = 0
+  lane_change_active = False
+  soft_hold_active = False
+  atc_active = False
+  eco_target_speed = 0.0
+  xState = SimpleNamespace(name='cruise')
+  prepare_control_active = False
+  prepare_decision = None
+  start_decision = None
+  myDrivingMode = 0
+  get_carrot_accel = staticmethod(get_max_accel)
+
+  def update(self, sm, v_cruise_kph, mode):
+    self.mode = mode
+    self.v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    self.jerk_factor = get_jerk_factor(sm['selfdriveState'].personality)
+    return v_cruise_kph
+
+  def get_T_FOLLOW(self, personality, _v_ego, _a_ego):
+    return get_T_FOLLOW(personality)
 
 
 class Plant:
@@ -51,6 +86,7 @@ class Plant:
     from opendbc.car.honda.values import CAR
     from opendbc.car.honda.interface import CarInterface
 
+    self.carrot = _PlantCarrot()
     self.planner = LongitudinalPlanner(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC), init_v=self.speed)
 
   @property
@@ -118,6 +154,7 @@ class Plant:
     model.modelV2.meta.disengagePredictions.gasPressProbs = [float(prob_throttle) for _ in range(6)]
 
     control.controlsState.longControlState = LongCtrlState.pid if self.enabled else LongCtrlState.off
+    ss.selfdriveState.enabled = self.enabled
     ss.selfdriveState.experimentalMode = self.e2e
     ss.selfdriveState.personality = self.personality
     control.controlsState.forceDecel = self.force_decel
@@ -134,7 +171,7 @@ class Plant:
           'selfdriveState': ss.selfdriveState,
           'liveParameters': lp.liveParameters,
           'modelV2': model.modelV2}
-    self.planner.update(sm)
+    self.planner.update(sm, self.carrot)
     self.acceleration = self.planner.output_a_target
     self.speed = self.speed + self.acceleration * self.ts
     self.should_stop = self.planner.output_should_stop
