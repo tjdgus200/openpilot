@@ -1,6 +1,8 @@
 """Exercise the HTTP boundary, session transitions and real TLS with local fixtures."""
 import asyncio
 import base64
+import hashlib
+import json
 import ipaddress
 import secrets
 import socket
@@ -589,7 +591,8 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
     port = probe.getsockname()[1]
     probe.close()
     origin = f"https://127.0.0.1:{port}"
-    runner = web.AppRunner(server.app_for(owner, Source().make_viewer(), "127.0.0.1", hotspot_port=port))
+    source = Source()
+    runner = web.AppRunner(server.app_for(owner, source.make_viewer(), "127.0.0.1", hotspot_port=port))
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port, ssl_context=context)
     await site.start()
@@ -599,6 +602,8 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
         base = origin
         status = await phone.get(base + "/api/status", ssl=trust)
         assert status.status == 401
+        for path in ("/api/mobile/update", "/api/mobile/update.apk"):
+          assert (await phone.get(base + path, ssl=trust)).status == 401
         denied = await phone.post(base + "/api/mobile/enroll", json={"key": pair["key"], "refresh": refresh},
                                   headers={"Origin": "https://192.168.1.99:8443"}, ssl=trust)
         assert denied.status == 403
@@ -622,7 +627,21 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
         assert logged_in.status == 200
         assert logged_in.cookies[server.COOKIE]["secure"] and logged_in.cookies[server.COOKIE]["httponly"]
         assert (await phone.get(base + "/api/status", ssl=trust)).status == 200
+        release = await phone.get(base + "/api/mobile/update", ssl=trust)
+        assert release.status == 200 and release.headers["Cache-Control"] == "no-store"
+        metadata = await release.json()
+        assert set(metadata) == {"versionCode", "versionName", "sha256", "size"}
+        apk = await phone.get(base + "/api/mobile/update.apk", ssl=trust)
+        assert apk.status == 200 and apk.content_type == "application/vnd.android.package-archive"
+        content = await apk.read()
+        assert len(content) == metadata["size"] and hashlib.sha256(content).hexdigest() == metadata["sha256"]
+        assert (await phone.get(base + "/parkview.apk", ssl=trust)).status == 404
+        source.parked = False
+        for path in ("/api/mobile/update", "/api/mobile/update.apk"):
+          assert (await phone.get(base + path, ssl=trust)).status == 409
+        source.parked = True
         owner.rotate_pairing()
+        assert (await phone.get(base + "/api/mobile/update.apk", ssl=trust)).status == 401
         assert (await phone.get(base + "/api/status", ssl=trust)).status == 401
         stale = await phone.post(base + "/api/mobile/session", json={"refresh": refresh},
                                  headers={"Origin": origin}, ssl=trust)
@@ -869,3 +888,20 @@ def test_hotspot_rebinds_tls_on_dhcp_change_and_clears_lease(tmp_path, monkeypat
         await task
 
   asyncio.run(run())
+
+def test_mobile_release_rejects_tampering_and_malformed_metadata(tmp_path, monkeypatch):
+  monkeypatch.setattr(server, "MOBILE", tmp_path)
+  path = tmp_path / "release.json"
+  apk = tmp_path / "parkview.apk"
+  apk.write_bytes(b"fixture")
+  meta = {"versionCode": 6, "versionName": "1.5", "sha256": hashlib.sha256(b"fixture").hexdigest(), "size": 7}
+  path.write_text(json.dumps(meta))
+  assert server._mobile_release(True) == b"fixture"
+  apk.write_bytes(b"changed")
+  with pytest.raises(web.HTTPServiceUnavailable):
+    server._mobile_release(True)
+  for change in ({"size": 8}, {"size": True}, {"versionName": "/bad"}, {"versionCode": 0},
+                 {"sha256": "x"*64}, {"source": "elsewhere"}):
+    path.write_text(json.dumps({**meta, **change}))
+    with pytest.raises(web.HTTPServiceUnavailable):
+      server._mobile_release(False)

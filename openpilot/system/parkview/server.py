@@ -2,6 +2,8 @@
 import asyncio
 import contextlib
 import errno
+import hashlib
+import json
 import ipaddress
 import re
 from pathlib import Path
@@ -18,6 +20,8 @@ from openpilot.system.parkview.admission import park_view_connection_allowed
 from openpilot.system.parkview.status import StatusReader
 
 STATIC = Path(__file__).with_name("static")
+MOBILE = Path(__file__).with_name("mobile")
+MAX_UPDATE_BYTES = 2 * 1024 * 1024
 COOKIE = "__Host-pv5park"
 ASSETS = {"": ("index.html", "text/html"), "app.js": ("app.js", "text/javascript"),
           "app.css": ("app.css", "text/css"), "icon.svg": ("icon.svg", "image/svg+xml"),
@@ -341,6 +345,34 @@ class Viewer:
       self.timer = asyncio.create_task(self.supervise(store))
 
 
+def _mobile_release(with_apk):
+  """Read only the packaged Android release, never any request-supplied path."""
+  try:
+    with (MOBILE / "release.json").open("rb") as stream:
+      raw = stream.read(1025)
+    if len(raw) > 1024:
+      raise ValueError
+    release = json.loads(raw)
+    if (not isinstance(release, dict) or set(release) != {"versionCode", "versionName", "size", "sha256"}
+        or type(release["versionCode"]) is not int or not 0 < release["versionCode"] < 2**31
+        or not isinstance(release["versionName"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,39}", release["versionName"])
+        or type(release["size"]) is not int or not 0 < release["size"] <= MAX_UPDATE_BYTES
+        or not isinstance(release["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", release["sha256"])):
+      raise ValueError
+    path = MOBILE / "parkview.apk"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != release["size"]:
+      raise ValueError
+    if not with_apk:
+      return release
+    with path.open("rb") as stream:
+      body = stream.read(release["size"] + 1)
+    if len(body) != release["size"] or hashlib.sha256(body).hexdigest() != release["sha256"]:
+      raise ValueError
+    return body
+  except (OSError, ValueError, RecursionError):
+    raise web.HTTPServiceUnavailable() from None
+
+
 def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port=config.PUBLIC_PORT):
   hotspot = isinstance(store, config.HotspotStore)
   def current_state():
@@ -489,6 +521,17 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       viewer.stop()
       raise web.HTTPUnauthorized()
 
+  async def mobile_update(req):
+    if not hotspot:
+      raise web.HTTPNotFound()
+    with_apk = req.path == "/api/mobile/update.apk"
+    data = await asyncio.to_thread(_mobile_release, with_apk)
+    viewer.require_parked()
+    require_current_media_session(req)
+    if not with_apk:
+      return web.json_response(data)
+    return web.Response(body=data, content_type="application/vnd.android.package-archive")
+
   async def audio_chunk(req):
     data = await viewer.audio(req.query.get("view"), req["state"]["session"])
     require_current_media_session(req)
@@ -524,6 +567,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
   app.add_routes([web.get("/", asset), web.get("/{name}", asset), web.post("/api/pair", pair),
                   web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/claim", mobile_claim),
                   web.post("/api/mobile/session", mobile_session),
+                  web.get("/api/mobile/update", mobile_update), web.get("/api/mobile/update.apk", mobile_update),
                   web.get("/api/status", status), web.post("/api/view", start), web.get("/api/frame", frame),
                   web.get("/api/audio", audio_chunk),
                   web.post("/api/stop", stop)])

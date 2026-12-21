@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from openpilot.selfdrive.carrot.cluster.cluster_battery import finite_number, panel_from_wire
+
 DEVICE_MAX_AGE_NS = 1_500_000_000
 CAR_MAX_AGE_NS = 300_000_000
 STATE_MAX_AGE_NS = 1_500_000_000
@@ -129,15 +131,18 @@ class StatusReader:
           self._pause_battery()
           return {"parked": bool(parked), "mode": mode}
         groups = _groups(device, peripheral, self._vehicle_display_cache, now, self._input_power_cache)
+        battery_packet = None
         if details and parked:
-          groups.append(self._battery_group(raw, None))
+          battery, battery_packet = self._read_battery_group(raw, None)
+          groups.append(battery)
         else:
           self._pause_battery()
           if details:
             groups.append(_battery_group(None, None, boot_ns, cache=self._can_display_cache,
                                          vehicle_cache=self._vehicle_display_cache))
         if details:
-          groups.append(_climate_group(self._can_display_cache, boot_ns if self._provider else _boot_time_ns()))
+          climate_now = boot_ns if self._provider else _boot_time_ns()
+          groups.append(_climate_group(self._can_display_cache, climate_now, battery_packet))
         return {"parked": bool(parked), "mode": mode, "groups": groups}
       except Exception:
         return self._unavailable()
@@ -176,7 +181,7 @@ class StatusReader:
     cp = self._identity
     return {"now_ns": time.monotonic_ns(), "boot_ns": _boot_time_ns(), "services": services, "car_params": cp}
 
-  def _battery_group(self, raw, car):
+  def _read_battery_group(self, raw, car):
     # Never open a CAN subscriber unless the authenticated status endpoint
     # explicitly requested details and current Park admission succeeded.
     try:
@@ -190,7 +195,7 @@ class StatusReader:
           self._can_display_cache[key] = sample
       if not isinstance(packet, dict):
         return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()), cache=self._can_display_cache,
-                              vehicle_cache=self._vehicle_display_cache)
+                              vehicle_cache=self._vehicle_display_cache), None
       sweeps = getattr(self._battery, "sweeps", None)
       def fresh_reading(name):
         sample = getattr(sweeps, name, None)
@@ -202,11 +207,11 @@ class StatusReader:
         return None, None
       return _battery_group(packet, car, raw.get("boot_ns", _boot_time_ns()),
                             *fresh_reading("voltage_sample"), *fresh_reading("current_sample"),
-                            cache=self._can_display_cache, vehicle_cache=self._vehicle_display_cache)
+                            cache=self._can_display_cache, vehicle_cache=self._vehicle_display_cache), packet
     except Exception:
       self._pause_battery()
       return _battery_group(None, car, raw.get("boot_ns", _boot_time_ns()), cache=self._can_display_cache,
-                            vehicle_cache=self._vehicle_display_cache)
+                            vehicle_cache=self._vehicle_display_cache), None
 
   def _pause_battery(self):
     # Keep at most one passive CAN subscription per StatusReader. Drop decoder
@@ -536,7 +541,20 @@ def _battery_group(packet, car, now_boot_ns, voltage_v=None, voltage_age=None, c
   return {"title": "배터리·충전", "items": entries}
 
 
-def _climate_group(cache, now_boot_ns):
+def _climate_power_items(packet, now_s):
+  # These estimates describe the latest parked snapshot. The historical CAN
+  # cache can outlive source expiry or a malformed update, so do not use it here.
+  sampled_at = _get(packet, "sampled_at")
+  elapsed = now_s - sampled_at if finite_number(sampled_at) else -1
+  compressor, ptc, total = panel_from_wire(packet, elapsed).climate_power_kw()
+  return [
+    {"label": "압축기 전력 추정", "value": _fmt(compressor, " kW", 2)},
+    {"label": "실내 PTC 히터 전력 추정", "value": _fmt(ptc, " kW", 2)},
+    {"label": "압축기·PTC 합계 추정", "value": _fmt(total, " kW", 2)},
+  ]
+
+
+def _climate_group(cache, now_boot_ns, packet=None):
   """Show independently aged, receive-only PV5 thermal/CAN values."""
   now_s = now_boot_ns / 1e9
   fields = (
@@ -555,7 +573,7 @@ def _climate_group(cache, now_boot_ns):
     ("배터리 냉각수 Out", "coolant_temp_b_c", " °C", 0),
     ("컴프레서 원시 카운트", "compressor_rpm_est", "", 0),
   )
-  items = []
+  items = _climate_power_items(packet, now_s)
   for label, key, suffix, digits in fields:
     entry = cache.get(key)
     age = now_s - entry[1] if entry else -1
@@ -573,5 +591,4 @@ def _climate_group(cache, now_boot_ns):
     else:
       label += " (수신 대기)"
     items.append({"label": label, "value": value})
-  items.append({"label": "실내 공조 소비전력", "value": "PV5 신호 미확인"})
   return {"title": "공조·열관리", "items": items}

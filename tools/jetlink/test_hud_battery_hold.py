@@ -183,3 +183,13 @@ def test_present_expired_slow_soc_sample_clears_cache_immediately():
   expired[1]['battery_hud']['can_estimates']['can_soc_235_percent']['age_s'] = .501
   assert panel(expired).value('can_soc_235_percent') is None
   assert hold.update(panel(expired), expired, 100.1).value('can_soc_235_percent') is None
+
+
+def test_missing_climate_component_is_not_held_or_summed_across_packets():
+  hold = CanBatteryDisplayHold()
+  snap = packet(12., {'compressor_kw_est': (.28, 12.), 'cabin_ptc_kw_est': (.22, 12.)})
+  assert hold.update(panel(snap), snap, 12.).climate_power_kw() == (.28, .22, .50)
+  snap = packet(12.1, {'compressor_kw_est': (0., 12.1)})
+  assert hold.update(panel(snap), snap, 12.1).climate_power_kw() == (0., None, None)
+  snap = packet(12.2)
+  assert hold.update(panel(snap), snap, 12.2).climate_power_kw() == (None, None, None)

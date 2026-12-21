@@ -147,7 +147,7 @@ class FakeBatteryPublisher:
                             "pv5_cabin_temp_primary_c": (21.5, now - 0.1),
                             "pv5_recirc_code": (1, now - 0.1)}
     self.calls += 1
-    return {"sampled_at": now,
+    return {"version": 1, "sampled_at": now,
             "can_estimates": {"can_soc_235_percent": {"value": 72.5, "age_s": 0.2},
                               "can_soc_2fa_percent": {"value": 71.0, "age_s": 0.3},
                               "can_pack_power_kw": {"value": -3.0, "age_s": 0.2}},
@@ -157,6 +157,8 @@ class FakeBatteryPublisher:
                        "cell_voltages_v": {"value": (3.8,) * 107 + (3.9,), "age_s": 0.2}},
             "can_thermal_estimates": {"pack_heater_kw_est": {"value": 0.0, "age_s": 0.2},
                                       "compressor_rpm_est": {"value": 4007, "age_s": 0.2}},
+            "can_climate_power_estimates": {"compressor_kw_est": {"value": 1.234, "age_s": 0.2},
+                                            "cabin_ptc_kw_est": {"value": 0.0, "age_s": 0.2}},
             "can_coolant_estimates": {"coolant_temp_b_c": {"value": 20, "age_s": 0.2}},
             "can_regen_limits": {"can_regen_limit_kw": {"value": 40, "age_s": 0.2}}}
 
@@ -188,6 +190,9 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   assert values["BMS 회생 한도"] == "40.00 kW"
   climate = next(group for group in result["groups"] if group["title"] == "공조·열관리")
   thermal = {item["label"].split(" (", 1)[0]: item["value"] for item in climate["items"]}
+  assert list(thermal.items())[:3] == [("압축기 전력 추정", "1.23 kW"),
+                                      ("실내 PTC 히터 전력 추정", "0.00 kW"),
+                                      ("압축기·PTC 합계 추정", "1.23 kW")]
   assert thermal["배터리 냉각수 In"] == "25 °C"
   assert thermal["배터리 냉각수 Out"] == "20 °C"
   assert thermal["배터리 히터 전력"] == "0.00 kW"
@@ -202,7 +207,6 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   assert thermal["압축기 운전 상태 추정"] == "정지"
   assert thermal["실내 온도 추정"] == "21.5 °C"
   assert thermal["공기 유입 모드 추정"] == "내기 순환"
-  assert thermal["실내 공조 소비전력"] == "PV5 신호 미확인"
   assert instances[0].calls == 1
   data["services"]["carState"] = event(SimpleNamespace(gearShifter="drive", vEgo=1.0, vEgoRaw=1.0,
                                                         canValid=True, canTimeout=False, standstill=False,
@@ -213,6 +217,56 @@ def test_details_lazily_reuse_passive_ev_decoder_and_p_exit_hides_values():
   climate = next(group for group in exited["groups"] if group["title"] == "공조·열관리")
   thermal = {item["label"].split(" (", 1)[0]: item["value"] for item in climate["items"]}
   assert thermal["배터리 히터 전력"] == "0.00 kW"  # cached detail; no new CAN read while onroad
+  assert thermal["압축기 전력 추정"] is None
+  assert thermal["실내 PTC 히터 전력 추정"] is None
+  assert thermal["압축기·PTC 합계 추정"] is None
+  status.close()
+
+
+def test_climate_power_uses_only_current_snapshot_and_ages_each_source():
+  data = base()
+  battery = FakeBatteryPublisher()
+  status = StatusReader(lambda: data, battery_factory=lambda: battery)
+  original_read = battery.parked_can
+  compressor = {"value": 0.0, "age_s": 0.0}
+  ptc = {"value": 2.456, "age_s": 0.0}
+  candidates = {"compressor_kw_est": compressor, "cabin_ptc_kw_est": ptc}
+  elapsed = 0.0
+  def read(now, **kwargs):
+    packet = original_read(now, **kwargs)
+    packet["sampled_at"] = now - elapsed
+    packet["can_climate_power_estimates"] = candidates
+    packet["can_thermal_estimates"]["pack_heater_kw_est"]["value"] = 4.3
+    return packet
+  battery.parked_can = read
+
+  def power_rows():
+    climate = next(group for group in status.snapshot(details=True)["groups"] if group["title"] == "공조·열관리")
+    return [item["value"] for item in climate["items"][:3]]
+
+  assert power_rows() == ["0.00 kW", "2.46 kW", "2.46 kW"]
+  ptc["age_s"] = 0.5
+  assert power_rows() == ["0.00 kW", "2.46 kW", None]  # different source times
+  elapsed = 0.01
+  assert power_rows() == ["0.00 kW", None, None]
+  del candidates["compressor_kw_est"]
+  ptc["age_s"] = 0.1
+  assert power_rows() == [None, "2.46 kW", None]
+
+  candidates["compressor_kw_est"] = compressor
+  for bad_value in (True, "1.0", -0.1, 5.09, float("nan"), float("inf"), None):
+    compressor["value"] = bad_value
+    assert power_rows() == [None, "2.46 kW", None]
+  compressor["value"] = 0.125
+  for bad_age in (True, "0.1", -0.1, float("nan"), float("inf"), None):
+    compressor["age_s"] = bad_age
+    assert power_rows() == [None, "2.46 kW", None]
+  compressor["age_s"] = 0.1
+  assert power_rows() == ["0.12 kW", "2.46 kW", "2.58 kW"]
+  elapsed = 0.51
+  assert power_rows() == [None, None, None]
+  elapsed = -0.01
+  assert power_rows() == [None, None, None]
   status.close()
 
 

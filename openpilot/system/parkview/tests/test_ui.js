@@ -247,6 +247,9 @@ async function testStatusRowsRetainedAsHistoricalOnNetworkError() {
 async function testThermalTelemetryPresentation() {
   const env = makeEnv((url) => url === '/api/status' ? json({ parked: true, mode: 'low_power', groups: [
     { title: '공조·열관리', items: [
+      { label: '압축기 전력 추정', value: '0.00 kW' },
+      { label: '실내 PTC 히터 전력 추정', value: null },
+      { label: '압축기·PTC 합계 추정', value: null },
       { label: '배터리 냉각수 In', value: '0.0 °C' },
       { label: '배터리 냉각수 Out', value: null },
       { label: '실내 공조 상태 추정', value: '꺼짐' },
@@ -255,14 +258,16 @@ async function testThermalTelemetryPresentation() {
       { label: '송풍 목표 원시 카운트', value: '512' },
       { label: '송풍 실제 원시 카운트', value: '508' },
       { label: '공조 제어기 전압 추정', value: '12.4 V' },
-      { label: '압축기 운전 상태 추정', value: '가동' },
-      { label: '실내 공조 소비전력', value: 'PV5 신호 미확인' }
+      { label: '압축기 운전 상태 추정', value: '가동' }
     ] }
   ] }) : Promise.reject(new Error(`unexpected ${url}`)));
   await until(() => env.get('statusUpdated').textContent === '방금 확인', 'thermal telemetry status');
   const group = env.get('statusGroups').children[0];
   const rendered = group.children.slice(1).map((row) => row.children.map((cell) => cell.textContent));
   assert.deepEqual(rendered, [
+    ['압축기 전력 추정', '0.00 kW'],
+    ['실내 PTC 히터 전력 추정', '알 수 없음'],
+    ['압축기·PTC 합계 추정', '알 수 없음'],
     ['배터리 냉각수 In', '0.0 °C'],
     ['배터리 냉각수 Out', '알 수 없음'],
     ['실내 공조 상태 추정', '꺼짐'],
@@ -271,8 +276,7 @@ async function testThermalTelemetryPresentation() {
     ['송풍 목표 원시 카운트', '512'],
     ['송풍 실제 원시 카운트', '508'],
     ['공조 제어기 전압 추정', '12.4 V'],
-    ['압축기 운전 상태 추정', '가동'],
-    ['실내 공조 소비전력', 'PV5 신호 미확인']
+    ['압축기 운전 상태 추정', '가동']
   ], 'zero remains distinct from unavailable telemetry');
 }
 async function testFullscreenLensSwitchAndExit() {

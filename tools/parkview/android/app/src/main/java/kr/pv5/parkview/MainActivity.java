@@ -2,6 +2,12 @@ package kr.pv5.parkview;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.provider.Settings;
 import android.graphics.BitmapFactory;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -26,7 +32,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.io.File;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,6 +42,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends Activity {
   private static final int BG = Color.rgb(10, 16, 19), CARD = Color.rgb(20, 29, 33), CARD_ALT = Color.rgb(27, 39, 43);
   private static final int TEXT = Color.rgb(241, 247, 245), MUTED = Color.rgb(162, 180, 176), MINT = Color.rgb(91, 213, 189), RED = Color.rgb(255, 112, 112);
+  private static final int UPDATE_PERMISSION = 40, UPDATE_READY = 41, UPDATE_INSTALLER = 42;
+  private Button updateButton;
+  private TextView updateStatus;
+  private LinearLayout statusRows;
+  private File stagedUpdate;
+  private long updateBaseVersion;
+  private int updateStep;
+  private boolean updateChecking;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService io = Executors.newSingleThreadExecutor();
   private final ExecutorService audioIo = Executors.newSingleThreadExecutor();
@@ -159,16 +175,38 @@ public final class MainActivity extends Activity {
     if (android.os.Build.VERSION.SDK_INT >= 29) { w.setNavigationBarContrastEnforced(false); w.setStatusBarContrastEnforced(false); }
     client = new HotspotClient(getApplicationContext());
     buildUi();
+    if (state != null) {
+      int step = state.getInt("updateStep");
+      File saved = UpdateApkProvider.file(this, state.getString("updateFile"));
+      if (saved != null && saved.isFile() &&
+          (step == UPDATE_PERMISSION || step == UPDATE_READY || step == UPDATE_INSTALLER)) {
+        stagedUpdate = saved;
+        updateStep = step;
+        updateBaseVersion = state.getLong("updateBaseVersion");
+        chooseTab("status");
+      }
+    }
+  }
+
+  @Override protected void onSaveInstanceState(Bundle state) {
+    super.onSaveInstanceState(state);
+    if (stagedUpdate != null) {
+      state.putString("updateFile", stagedUpdate.getName());
+      state.putLong("updateBaseVersion", updateBaseVersion);
+      state.putInt("updateStep", updateStep);
+    }
   }
 
   @Override protected void onResume() {
     super.onResume(); resumed = true; lifecycle++;
     main.removeCallbacks(statusPoll); main.removeCallbacks(framePoll);
+    updateControls();
     checkRegistrationAndConnect();
   }
 
   @Override protected void onPause() {
     resumed = false; lifecycle++;
+    if (stagedUpdate == null && updateChecking) updateStatus.setText("업데이트 확인을 중단했습니다.");
     if (registrationDialog != null) { registrationDialog.setOnDismissListener(null); registrationDialog.dismiss(); registrationDialog = null; registrationDialogShowing = false; }
     statusRequestInFlight = false;
     statusDue = false;
@@ -217,6 +255,14 @@ public final class MainActivity extends Activity {
     content = column(); content.setPadding(0, dp(12), 0, dp(10));
     videoPanel = column(); buildVideoPanel(); content.addView(videoPanel, params(-1, -2));
     statusPanel = column(); statusPanel.setVisibility(View.GONE); content.addView(statusPanel, params(-1, -2));
+    updateButton = smallButton("앱 업데이트", false);
+    updateButton.setOnClickListener(v -> checkAppUpdate());
+    statusPanel.addView(updateButton, params(-1, -2));
+    updateStatus = label("", 13, MUTED, false);
+    updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+    statusPanel.addView(updateStatus, params(-1, -2));
+    statusRows = column();
+    statusPanel.addView(statusRows, params(-1, -2));
     scroll.addView(content); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
     footer = row(); footer.setGravity(Gravity.CENTER_VERTICAL);
@@ -521,11 +567,14 @@ public final class MainActivity extends Activity {
   private void chooseTab(String tab) {
     if (tab.equals(activeTab) && videoPanel != null && ("video".equals(tab) ? videoPanel.getVisibility() == View.VISIBLE : statusPanel.getVisibility() == View.VISIBLE)) return;
     activeTab = tab;
+    if (!"status".equals(tab) && updateStep == UPDATE_READY)
+      finishUpdate("앱 업데이트를 취소했습니다.");
     if (!"video".equals(tab)) cancelPendingStart("화면이 바뀌어 영상 시작을 취소했습니다.");
     if (videoPanel != null) { videoPanel.setVisibility("video".equals(tab) ? View.VISIBLE : View.GONE); statusPanel.setVisibility("status".equals(tab) ? View.VISIBLE : View.GONE); }
     styleTab(liveTab, "video".equals(tab)); styleTab(carTab, "status".equals(tab));
     if (!"video".equals(tab)) stopStream("차량 상태 화면으로 이동해 영상을 종료했습니다.", true);
     if (statusPanel != null) renderGroups(latestStatus);
+    updateControls();
     if (resumed) { main.removeCallbacks(statusPoll); main.post(statusPoll); }
   }
 
@@ -548,11 +597,11 @@ public final class MainActivity extends Activity {
 
   private void renderGroups(JSONObject data) {
     if (statusPanel == null) return;
-    statusPanel.removeAllViews();
-    if (showingLastStatusReceipt) statusPanel.addView(infoCard("마지막 수신값", "연결이 복구될 때까지 보존한 이전 표시입니다. 현재 주차 상태 확인에는 사용하지 않습니다."));
-    if (data == null) { statusPanel.addView(infoCard("차량 상태", "연결 중입니다.")); return; }
+    statusRows.removeAllViews();
+    if (showingLastStatusReceipt) statusRows.addView(infoCard("마지막 수신값", "연결이 복구될 때까지 보존한 이전 표시입니다. 현재 주차 상태 확인에는 사용하지 않습니다."));
+    if (data == null) { statusRows.addView(infoCard("차량 상태", "연결 중입니다.")); return; }
     JSONArray groups = data.optJSONArray("groups");
-    if (groups == null || groups.length() == 0) { statusPanel.addView(infoCard("차량 상태", "표시할 최신 정보가 없습니다.")); return; }
+    if (groups == null || groups.length() == 0) { statusRows.addView(infoCard("차량 상태", "표시할 최신 정보가 없습니다.")); return; }
     for (int i = 0; i < groups.length(); i++) {
       JSONObject group = groups.optJSONObject(i); if (group == null) continue;
       LinearLayout card = column(); card.setPadding(dp(15), dp(13), dp(15), dp(9)); card.setBackground(round(CARD, 16));
@@ -566,7 +615,7 @@ public final class MainActivity extends Activity {
         card.addView(line);
         View divider = new View(this); divider.setBackgroundColor(Color.rgb(43, 57, 61)); card.addView(divider, params(-1, dp(1)));
       }
-      LinearLayout.LayoutParams cp = params(-1, -2); cp.topMargin = dp(i == 0 ? 0 : 10); statusPanel.addView(card, cp);
+      LinearLayout.LayoutParams cp = params(-1, -2); cp.topMargin = dp(i == 0 ? 0 : 10); statusRows.addView(card, cp);
     }
   }
 
@@ -580,7 +629,146 @@ public final class MainActivity extends Activity {
     return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
   }
 
+  private boolean canCheckUpdate() {
+    return resumed && connected && statusParked && "status".equals(activeTab) &&
+        !streaming && !streamWanted && !streamOpenInFlight && !pendingStart && pendingCameraSwitch == null;
+  }
+
+  private void updateControls() {
+    if (updateButton == null) return;
+    boolean enabled = canCheckUpdate() && !updateChecking && updateStep == 0;
+    updateButton.setEnabled(enabled);
+    updateButton.setAlpha(enabled ? 1f : 0.5f);
+    if (updateStatus.length() == 0 && !enabled && !updateChecking && updateStep == 0)
+      updateStatus.setHint("차량에 연결한 뒤 주차 상태에서 사용할 수 있습니다.");
+    else
+      updateStatus.setHint("");
+  }
+
+  private void checkAppUpdate() {
+    if (!canCheckUpdate() || updateChecking || updateStep != 0) return;
+    updateChecking = true;
+    updateStatus.setText("차량에서 앱 업데이트를 확인하는 중…");
+    updateControls();
+    runUpdateCheck(lifecycle);
+  }
+
+  private void runUpdateCheck(long epoch) {
+    if (epoch != lifecycle || !canCheckUpdate()) {
+      updateChecking = false;
+      finishUpdate("앱 업데이트 확인을 취소했습니다.");
+      return;
+    }
+    if (!busy.compareAndSet(false, true)) {
+      main.postDelayed(() -> runUpdateCheck(epoch), 100);
+      return;
+    }
+    io.execute(() -> {
+      File file = null;
+      String error = null;
+      long baseVersion = 0;
+      try {
+        baseVersion = AppUpdate.installedVersion(getApplicationContext());
+        file = client.downloadUpdate();
+      } catch (IOException e) {
+        error = e.getMessage();
+      } catch (RuntimeException e) {
+        error = "앱 업데이트를 확인하지 못했습니다.";
+      }
+      final File result = file;
+      final String failure = error;
+      final long installed = baseVersion;
+      // Delivery also cleans up the staging file if the Activity was stopped or destroyed.
+      new Handler(Looper.getMainLooper()).post(() -> {
+        busy.set(false);
+        updateChecking = false;
+        if (isDestroyed() || isFinishing() || epoch != lifecycle || !canCheckUpdate()) {
+          if (result != null) result.delete();
+          if (!isDestroyed() && !isFinishing()) finishUpdate("앱 업데이트 확인을 취소했습니다.");
+          return;
+        }
+        if (result == null) {
+          finishUpdate(failure == null ? "설치할 새 앱 버전이 없습니다." : failure);
+          return;
+        }
+        stagedUpdate = result;
+        updateBaseVersion = installed;
+        openUpdateInstaller();
+      });
+    });
+  }
+
+  @SuppressWarnings("deprecation")
+  private void openUpdateInstaller() {
+    if (stagedUpdate == null || !stagedUpdate.isFile()) {
+      finishUpdate("검증한 업데이트 파일을 찾을 수 없습니다. 다시 확인해 주세요.");
+      return;
+    }
+    try {
+      if (AppUpdate.installedVersion(this) != updateBaseVersion) {
+        finishUpdate("설치된 앱 버전이 바뀌었습니다. 업데이트를 다시 확인해 주세요.");
+        return;
+      }
+      if (!getPackageManager().canRequestPackageInstalls()) {
+        if (updateStep == UPDATE_READY) {
+          finishUpdate("이 앱의 설치 권한이 허용되지 않았습니다.");
+          return;
+        }
+        updateStep = UPDATE_PERMISSION;
+        updateStatus.setText("설정에서 이 앱의 설치 허용을 켜고 돌아오세요.");
+        Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.fromParts("package", getPackageName(), null));
+        startActivityForResult(settings, UPDATE_PERMISSION);
+      } else {
+        Intent install = new Intent(Intent.ACTION_INSTALL_PACKAGE)
+            .setDataAndType(UpdateApkProvider.uri(this, stagedUpdate), UpdateApkProvider.MIME)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true);
+        List<ResolveInfo> installers = getPackageManager().queryIntentActivities(install,
+            PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_SYSTEM_ONLY);
+        if (installers.isEmpty()) {
+          finishUpdate("Android 앱 설치 화면을 찾을 수 없습니다.");
+          return;
+        }
+        ResolveInfo installer = installers.get(0);
+        install.setComponent(new ComponentName(installer.activityInfo.packageName, installer.activityInfo.name));
+        updateStep = UPDATE_INSTALLER;
+        updateStatus.setText("Android 설치 화면에서 업데이트를 확인해 주세요.");
+        startActivityForResult(install, UPDATE_INSTALLER);
+      }
+      updateControls();
+    } catch (IOException | RuntimeException e) {
+      finishUpdate("Android 앱 설치 화면을 열지 못했습니다.");
+    }
+  }
+
+  @Override protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    if (request == UPDATE_PERMISSION && updateStep == UPDATE_PERMISSION) {
+      if (getPackageManager().canRequestPackageInstalls()) {
+        updateStep = UPDATE_READY;
+        updateStatus.setText("차량 주차 상태를 확인한 뒤 설치를 계속합니다.");
+      } else {
+        finishUpdate("이 앱의 설치 권한이 허용되지 않았습니다.");
+      }
+    } else if (request == UPDATE_INSTALLER && updateStep == UPDATE_INSTALLER) {
+      finishUpdate(result == RESULT_OK ? "앱 업데이트를 완료했습니다." : "앱 설치가 취소되었거나 완료되지 않았습니다.");
+    }
+  }
+
+  private void finishUpdate(String message) {
+    if (stagedUpdate != null) {
+      revokeUriPermission(UpdateApkProvider.uri(this, stagedUpdate), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      stagedUpdate.delete();
+      stagedUpdate = null;
+    }
+    updateStep = 0;
+    updateStatus.setText(message);
+    updateControls();
+  }
+
   private void renderRegistration() {
+    if (updateStep == UPDATE_READY) finishUpdate("차량 연결 후 다시 업데이트해 주세요.");
     connected = false; statusParked = false; latestStatus = null; showingLastStatusReceipt = false; stopStream("휴대폰을 등록한 뒤 차량에 연결하세요.", true);
     setConnection("휴대폰 등록 필요", false); modeTitle.setText("안전한 연결 준비"); modeDescription.setText("휴대폰을 차량 핫스팟에 연결한 뒤 등록을 시작하세요.");
     videoMessage.setText("차량 핫스팟에 연결한 뒤 휴대폰을 등록해 주세요."); videoStatus.setText("차량을 찾을 준비가 되었습니다.");
@@ -691,6 +879,10 @@ public final class MainActivity extends Activity {
     showingLastStatusReceipt = latestStatus != null && (!hasRows || "unavailable".equals(data.optString("mode")));
     renderStatus(data);
     setConnection("차량에 연결됨", true);
+    if (updateStep == UPDATE_READY) {
+      if (canCheckUpdate()) openUpdateInstaller();
+      else finishUpdate("주차 상태에서 다시 업데이트해 주세요.");
+    }
   }
 
   private void confirmForget() {
@@ -718,6 +910,7 @@ public final class MainActivity extends Activity {
     if (expired) { latestStatus = null; showingLastStatusReceipt = false; registrationKnown = false; client.forget(); renderGroups(null); }
     else if (latestStatus != null) showingLastStatusReceipt = true;
     modeTitle.setText(expired ? "등록 확인 필요" : (latestStatus == null ? "차량 연결 대기" : "상태 재확인 중")); modeDescription.setText(expired ? "차량 등록이 만료되었습니다. 다시 등록해 주세요." : "연결을 복구하는 동안 마지막 상태 표시를 유지합니다. 영상은 사용할 수 없습니다.");
+    if (updateStep == UPDATE_READY) finishUpdate("차량 연결이 끊겼습니다. 다시 업데이트해 주세요.");
     setConnection("연결 끊김", false); videoStatus.setText("자동 연결을 다시 시도합니다. 차량이 휴대폰 핫스팟에 연결되어 있는지 확인해 주세요.");
     if (registerButton != null) registerButton.setVisibility(View.GONE);
     if (retryButton != null) retryButton.setEnabled(true);
@@ -833,7 +1026,13 @@ public final class MainActivity extends Activity {
   }
   @Override public void onBackPressed() { if (fullscreen) setFullscreen(false); else super.onBackPressed(); }
   private void styleTab(TextView view, boolean selected) { if (view != null) { view.setBackground(round(selected ? CARD : Color.TRANSPARENT, 13)); view.setTextColor(selected ? MINT : MUTED); } }
-  private void setConnection(String text, boolean online) { if (connectionLabel != null) { connectionLabel.setText((online ? "●  " : "○  ") + text); connectionLabel.setTextColor(online ? MINT : MUTED); } }
+  private void setConnection(String text, boolean online) {
+    if (connectionLabel != null) {
+      connectionLabel.setText((online ? "●  " : "○  ") + text);
+      connectionLabel.setTextColor(online ? MINT : MUTED);
+    }
+    updateControls();
+  }
   private TextView label(String text, int size, int color, boolean bold) { TextView v = new TextView(this); v.setText(text); v.setTextSize(size); v.setTextColor(color); if (bold) v.setTypeface(Typeface.DEFAULT, Typeface.BOLD); v.setIncludeFontPadding(true); return v; }
   private Button smallButton(String text, boolean primary) { Button b = new Button(this); b.setText(text); b.setAllCaps(false); b.setTextSize(14); b.setMinHeight(dp(48)); b.setTextColor(primary ? Color.rgb(5, 31, 27) : TEXT); b.setBackground(round(primary ? MINT : CARD_ALT, 15)); b.setPadding(dp(14), 0, dp(14), 0); return b; }
   private LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); return l; }

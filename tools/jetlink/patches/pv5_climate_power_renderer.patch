@@ -1,0 +1,69 @@
+--- a/openpilot/selfdrive/carrot/cluster/cluster_renderer.py
++++ b/openpilot/selfdrive/carrot/cluster/cluster_renderer.py
+@@ -5074,5 +5074,8 @@
+                 self._draw_text(label, card_x + 4, row_y + 20, 21, theme.muted)
+                 self._draw_text(value, card_x + 4, row_y + 51, 31, color)
+-        self._draw_thermal_readings(data, panel_labels(data, self.language), left, right, 445, 13)
++        if getattr(state, 'is_real_pv5', False) or getattr(self, '_offroad_park_display', False):
++            self._draw_pv5_climate_power(data if history.park_confirmed else BatteryPanelData(), left, right, 445, 13)
++        else:
++            self._draw_thermal_readings(data, panel_labels(data, self.language), left, right, 445, 13)
+
+     def _draw_charging_detail(self, state: ClusterUiState) -> None:
+@@ -5336,10 +5339,54 @@
+             self._draw_text(self._ellipsize_text(value, 26, width * 0.4), right, y, 26, color, anchor='right')
+
+-        self._draw_thermal_readings(data, labels, left, right, 327 if stationary else 261, divider,
+-                                     include_legacy=True)
++        if getattr(state, 'is_real_pv5', False) or getattr(self, '_offroad_park_display', False):
++            self._draw_pv5_climate_power(data, left, right, 327 if stationary else 261, divider, labels)
++        else:
++            self._draw_thermal_readings(data, labels, left, right, 327 if stationary else 261, divider,
++                                         include_legacy=True)
+         if not stationary:
+             self._draw_trip_soc_chart(state, data, left, right)
+         if data.status != 'held':
+             self._draw_text(self._ellipsize_text(labels[data.status], 16, width * 0.49 - 24), left, 55, 16, theme.muted)
++
++    def _draw_pv5_climate_power(self, data, left, right, y, divider, legacy_labels=None):
++        theme = self._current_theme()
++        compressor, ptc, total = data.climate_power_kw()
++        heater = data.value('pack_heater_kw_est')
++        ko = self.language == 'ko'
++        labels = (('공조 합계 추정', '압축기', 'PTC', '팩 히터') if ko else
++                  ('Est. HVAC', 'Compressor', 'PTC', 'Pack heater'))
++        readings = (total, compressor, ptc, heater)
++        widths = (.31, .25, .195, .245)
++        # Preserve an optional, separate OBD reading. Never add it to the sum.
++        if legacy_labels is not None:
++            mode, power = data.value('thermal_mode'), data.value('thermal_power_kw')
++            if mode is not None or power is not None:
++                if not ko:
++                    labels = ('Est. HVAC', 'Comp.', 'PTC', 'Heater')
++                labels += (legacy_labels.get(mode) or legacy_labels['thermal'],)
++                readings += (power,)
++                widths = (.25, .205, .16, .19, .195)
++        compact = len(readings) == 5
++        rl.draw_line_ex(rl.Vector2(left, y - divider), rl.Vector2(right, y - divider), 1, rl_color(theme.faint))
++        start = left
++        for index, (label, value, fraction) in enumerate(zip(labels, readings, widths, strict=True)):
++            end = start + (right - left) * fraction
++            if index:
++                rl.draw_line_ex(rl.Vector2(start, y - 10), rl.Vector2(start, y + 10), 1, rl_color(theme.faint))
++            x = start + (8 if index else 0)
++            edge = end - (8 if index + 1 < len(readings) else 0)
++            size = (19 if compact else 23) if not index else (16 if compact else 19)
++            label_size = 14 if compact else 17
++            if not ko and index == 1:
++                label_size = 13
++            text = '-- kW' if value is None else (f'{value:.2f} kW' if index < 3 else f'{value:.1f} kW')
++            room = edge - x - self._measure_text(text, size)[0] - 5
++            while label_size > 12 and self._measure_text(label, label_size)[0] > room:
++                label_size -= 1
++            accent = (90, 226, 208) if theme.is_dark else (0, 104, 90)
++            color = theme.muted if value is None else (accent if index == 0 else theme.text)
++            self._draw_text(self._ellipsize_text(label, label_size, room), x, y, label_size, theme.muted)
++            self._draw_text(text, edge, y, size, color, anchor='right')
++            start = end
+
+     def _draw_thermal_readings(self, data, labels, left, right, y, divider, *, include_legacy=False):

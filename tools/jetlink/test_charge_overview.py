@@ -132,3 +132,28 @@ def test_pv5_stationary_and_charging_put_regen_limit_above_pack_power(
     bottom = actual[1] + actual[2] / 2
     top = ceiling[1] - ceiling[2] / 2
     assert all(not (x1 < actual[0] <= x2 and top <= y1 == y2 <= bottom) for x1, y1, x2, y2 in lines)
+
+
+@pytest.mark.parametrize('mode,y', [('charge', 445), ('park', 327), ('drive', 261)])
+def test_pv5_climate_row_includes_only_compressor_and_cabin_ptc_in_total(monkeypatch, mode, y):
+  ui = r.ClusterUiRenderer(language='ko', screen_mode=8)
+  ui._charging_dashboard_active = mode != 'drive'
+  ui._offroad_park_display = mode == 'park'
+  fields = (('compressor_kw_est', .28, .1), ('cabin_ptc_kw_est', .22, .1), ('pack_heater_kw_est', 2., .1))
+  state = replace(standby_state(), battery=BatteryPanelData(fields=fields), gear_text='D' if mode == 'drive' else 'P',
+                  is_real_pv5=mode != 'park', onroad=mode != 'park')
+  row = []
+  monkeypatch.setattr(ui, '_rounded_rect', lambda *args: None)
+  monkeypatch.setattr(ui, '_draw_text', lambda text, x, cy, *args, **kwargs: row.append(text) if cy == y else None)
+  monkeypatch.setattr(ui, '_measure_text', lambda text, size, *args: (len(text) * size * .6, size))
+  monkeypatch.setattr(ui, '_draw_trip_soc_chart', lambda *_: None)
+  monkeypatch.setattr(r.rl, 'draw_line_ex', lambda *_: None)
+  if mode == 'charge':
+    ui._draw_charge_overview(state, history())
+  else:
+    ui._draw_battery_panel(state)
+  assert row == ['공조 합계 추정', '0.50 kW', '압축기', '0.28 kW', 'PTC', '0.22 kW', '팩 히터', '2.0 kW']
+  if mode == 'charge':
+    row.clear()
+    ui._draw_charge_overview(state, history(False))
+    assert row[1::2] == ['-- kW'] * 4

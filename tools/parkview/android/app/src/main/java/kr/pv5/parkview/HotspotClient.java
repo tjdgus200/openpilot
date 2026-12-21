@@ -378,6 +378,43 @@ public final class HotspotClient {
     });
   }
 
+  /** Use the current authenticated vehicle session for the complete user-initiated transfer. */
+  java.io.File downloadUpdate() throws IOException {
+    synchronized (lock) {
+      if (sessionCookie == null) throw new IOException("차량 연결이 준비되지 않았습니다.");
+      String host = currentHost();
+      String cookie = sessionCookie;
+      requireParkedForUpdate(host, cookie);
+      Response metadata = request(host, "GET", "/api/mobile/update", null, cookie, 2500,
+          null, 0, "application/json", 4096, 10000);
+      if (metadata.code == 204) return null;
+      if (metadata.code == 404) throw new IOException("차량 서버에 앱 업데이트가 준비되어 있지 않습니다.");
+      requireCode(metadata, 200, "앱 업데이트 확인");
+      JSONObject json;
+      try { json = new JSONObject(new String(metadata.body, StandardCharsets.UTF_8)); }
+      catch (Exception e) { throw new IOException("앱 업데이트 정보를 읽을 수 없습니다."); }
+      AppUpdate update = AppUpdate.parse(json);
+      long installed = AppUpdate.installedVersion(context);
+      if (update.versionCode == installed) return null;
+      if (update.versionCode < installed) throw new IOException("차량에 현재 앱보다 오래된 버전이 있습니다.");
+      Response download = request(host, "GET", "/api/mobile/update.apk", null, cookie, 4000,
+          null, 0, UpdateApkProvider.MIME, update.size, 20000);
+      requireCode(download, 200, "앱 업데이트 다운로드");
+      requireParkedForUpdate(host, cookie);
+      return update.verifyAndStage(context, download.body);
+    }
+  }
+
+  private void requireParkedForUpdate(String host, String cookie) throws IOException {
+    Response status = request(host, "GET", "/api/status", null, cookie, 2500,
+        null, 0, "application/json", 32768, 10000);
+    requireCode(status, 200, "차량 상태 확인");
+    JSONObject data;
+    try { data = new JSONObject(new String(status.body, StandardCharsets.UTF_8)); }
+    catch (Exception e) { throw new IOException("차량 상태 응답을 읽지 못했습니다."); }
+    if (!data.optBoolean("parked", false)) throw new IOException("주차 상태에서만 앱을 업데이트할 수 있습니다.");
+  }
+
   public String start(String camera) throws IOException {
     if (!"road".equals(camera) && !"driver".equals(camera) && !"wide".equals(camera)) throw new IllegalArgumentException("camera must be road, wide, or driver");
     return withSession(() -> {
@@ -758,6 +795,14 @@ public final class HotspotClient {
 
   private Response request(String host, String method, String path, String body, String cookie, int timeout,
                           SSLSocketFactory explicitSocketFactory, long audioId) throws IOException {
+    return request(host, method, path, body, cookie, timeout, explicitSocketFactory, audioId,
+        "application/json", audioId == 0 ? 4 * 1024 * 1024 : MAX_AUDIO_BYTES, 0);
+  }
+
+  private Response request(String host, String method, String path, String body, String cookie, int timeout,
+                           SSLSocketFactory explicitSocketFactory, long audioId, String accept, int limit,
+                           long maxDurationMs) throws IOException {
+    long started = android.os.SystemClock.elapsedRealtime();
     if (!isPrivateAddress(host)) throw new IOException("차량 주소가 사설 IPv4가 아닙니다.");
     HttpsURLConnection c = null;
     boolean responseDrained = false;
@@ -774,7 +819,7 @@ public final class HotspotClient {
       c.setReadTimeout(timeout);
       c.setInstanceFollowRedirects(false);
       c.setRequestMethod(method);
-      c.setRequestProperty("Accept", "application/json");
+      c.setRequestProperty("Accept", accept);
       if (cookie != null) c.setRequestProperty("Cookie", "__Host-pv5park=" + cookie);
       if (body != null) {
         c.setDoOutput(true);
@@ -792,7 +837,8 @@ public final class HotspotClient {
         try (InputStream input = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
           byte[] buf = new byte[8192]; int n;
           while ((n = input.read(buf)) != -1) {
-            int limit = audioId == 0 ? 4 * 1024 * 1024 : MAX_AUDIO_BYTES;
+            if (maxDurationMs > 0 && android.os.SystemClock.elapsedRealtime() - started > maxDurationMs)
+              throw new IOException("차량 응답 시간이 초과되었습니다.");
             if (out.size() + n > limit) throw new IOException("차량 응답이 너무 큽니다.");
             out.write(buf, 0, n);
           }
