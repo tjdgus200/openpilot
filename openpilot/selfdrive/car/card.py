@@ -138,9 +138,13 @@ class Car:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
-    self.tesla_signals = TeslaTurnSignals.from_car_params(self.CP, enabled=self.params.get_bool("TeslaAutoTurnSignals"))
-    self.tesla_signal_status = None if self.CP.brand == "tesla" else self.tesla_signals.status
-    self.tesla_signal_log_ns = 0
+    # Keep Tesla-only observers out of other vehicles' CarParams startup path.
+    if self.CP.brand == "tesla":
+      self.tesla_signals = TeslaTurnSignals.from_car_params(self.CP, enabled=self.params.get_bool("TeslaAutoTurnSignals"))
+      self.tesla_signal_status = None
+      self.tesla_signal_log_ns = 0
+    else:
+      self.tesla_signals = None
 
     if self.CP.secOcRequired:
       # Copy user key if available
@@ -423,7 +427,7 @@ class Car:
       model_v2 = self.sm['modelV2'] if self.sm.valid['modelV2'] and self.sm.alive['modelV2'] else None
       radar_state = self.sm['radarState'] if self.sm.valid['radarState'] and self.sm.alive['radarState'] else None
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2, radar_state)
-      if self.tesla_signals.configured:
+      if self.tesla_signals is not None and self.tesla_signals.configured:
         fresh = all(self.sm.seen[s] and self.sm.alive[s] and self.sm.valid[s] and
                     0 <= time.monotonic() - self.sm.recv_time[s] <= 0.2 for s in ('carControl', 'modelV2'))
         signal_now = now_nanos if REPLAY else time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
