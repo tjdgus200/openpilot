@@ -18,7 +18,7 @@ PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
 # Runtime, Jetlink transport and cache implementation verified across this
 # specific set of eight hosts. Do not enable a future bundle by name alone.
-FAMILY = 'pv5-host-1855-d9dfbcf31466dfd1f3d196360b551027500b5d1aebb8e4b3044ad59974a0aff0.json'
+FAMILY = 'pv5-host-1855-5741b23880a0b5a0f4cc9602d84984cf9d236394a57fbb25711412b3073cceed.json'
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok')
 
 

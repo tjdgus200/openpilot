@@ -58,6 +58,12 @@ class Results:
     return counts
 
 
+def check_live_pins(models, required, pins):
+  for key in required:
+    if key not in models or pins.get(key) != (models[key]['package_source'], models[key]['sha256']):
+      raise ValueError(f'PV5 live switch does not cover the reviewed USB package for {key}')
+
+
 def main(argv=None):
   if not __debug__:
     raise RuntimeError('Validation requires assertions; do not run Python with -O')
@@ -77,7 +83,7 @@ def main(argv=None):
   sys.path[:0] = list(map(str, paths))
   from openpilot.common import big_model_catalog as catalog
   import pytest
-  from openpilot.common.pv5_live_switch import MODELS
+  from openpilot.common.pv5_live_switch import MODELS, pins
   models = {}
   for key in catalog.available():
     release = catalog.usb_release(key)
@@ -86,8 +92,7 @@ def main(argv=None):
     if release is None:
       raise ValueError(f'Missing PV5 USB package for {key}')
     models[key] = {'sha256': catalog.model_spec(key)['sha256'], 'package_source': release['source_commit']}
-  if not set(MODELS).issubset(models):
-    raise ValueError('Missing required PV5 models')
+  check_live_pins(models, MODELS, pins())
   head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
   dirty = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain']).strip())
   tests = list(dict.fromkeys(name for group in value['groups'].values() for name in group['tests']))

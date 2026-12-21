@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,9 @@ from openpilot.common import pv5_live_switch as live
 
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2',
           'fairy-tale-v1-1', 'n16-kr-v8', 'springbok')
+HVAC_FAMILY = 'pv5-host-1855-5741b23880a0b5a0f4cc9602d84984cf9d236394a57fbb25711412b3073cceed.json'
+PRE_HVAC_FAMILY = 'pv5-host-1855-d9dfbcf31466dfd1f3d196360b551027500b5d1aebb8e4b3044ad59974a0aff0.json'
+PRE_HVAC_N16_SOURCE = '5ebc6cc6dbdec85b21e5942f3360ebee2be92d37'
 
 
 class LivePairingTest(unittest.TestCase):
@@ -67,13 +71,14 @@ class LivePairingTest(unittest.TestCase):
     return value
 
   def test_all_production_pairs_can_activate_and_match_full_spec(self):
+    self.assertEqual(live.FAMILY, HVAC_FAMILY)
     self.assertEqual(set(live.pins()), set(MODELS))
     self.assertEqual(len({source for source, _ in live.pins().values()}), len(MODELS))
     self.assertEqual(len({sha for _, sha in live.pins().values()}), len(MODELS))
-    for host, target in zip(MODELS, MODELS[1:] + MODELS[:1], strict=True):
+    for host, target in permutations(MODELS, 2):
       with self.subTest(host=host, target=target):
-        self.boot = f'fixture-{host}'
-        for name in (live.REQUEST, live.PROOF, live.ENGINE):
+        self.boot = f'fixture-{host}-{target}'
+        for name in (live.STATUS, live.REQUEST, live.PROOF, live.ENGINE, 'carrot-jetlink-model.json'):
           (self.ipc / name).unlink(missing_ok=True)
         catalog.atomic_json(self.storage / 'selection.json', {'selected': host})
         self.assertEqual(catalog.freeze_boot(), host)
@@ -82,7 +87,8 @@ class LivePairingTest(unittest.TestCase):
         request = self.select(target)
         expected = ModelSpec.from_dict(catalog.model_spec(target))
         release = catalog.usb_release(target)
-        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], live.FAMILY)
+        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], HVAC_FAMILY)
+        self.assertEqual(live.pins()[target], (release['source_commit'], expected.sha256))
         self.assertEqual((request['sha256'], expected.nbytes), (release['model']['sha256'], release['model']['size']))
         self.assertEqual(request['source_commit'], status['peer']['carrot_source_commit'])
         self.assertTrue(live.matches(request, expected))
@@ -118,6 +124,7 @@ class LivePairingTest(unittest.TestCase):
                     {'transport': 'tcp'}, {'peer': None}, {'peer': peer | {'carrot_host': 'mac'}},
                     {'peer': peer | {'loaded': 'f' * 64}},
                     {'peer': peer | {'carrot_source_commit': catalog.usb_release('flip-flop')['source_commit']}},
+                    {'peer': peer | {'carrot_source_commit': PRE_HVAC_N16_SOURCE}},
                     {'peer': peer | {'carrot_source_commit': 'f' * 40}},
                     {'peer': peer | {'carrot_internal_update_v1': False}},
                     {'sha256': 'f' * 64, 'peer': peer | {'loaded': 'f' * 64}}):
@@ -140,7 +147,8 @@ class LivePairingTest(unittest.TestCase):
     def changed_release(key):
       value = real_usb_release(key)
       if key == 'flip-flop':
-        return value | {'bundle': value['bundle'] | {'url': value['bundle']['url'] + '.other'}}
+        prefix = value['bundle']['url'].rsplit('/', 1)[0]
+        return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{PRE_HVAC_FAMILY}'}}
       if key == 'ctv3m':
         return value | {'profile': 'official-ctv3m'}
       return value
@@ -152,6 +160,22 @@ class LivePairingTest(unittest.TestCase):
       self.assertIsNone(live.selection('ctv3m'))
       self.assertIsNone(live.selection('springbock-noo-v8'))
       self.assertEqual(set(self.describe('light-speed')['live_switch_models']), set(live.pins()))
+
+  def test_consistent_unreviewed_common_index_does_not_admit_any_model(self):
+    self.ready('n16')
+    real_usb_release = catalog.usb_release
+    future_index = f'pv5-host-1855-{"a" * 64}.json'
+
+    def future_release(key):
+      value = real_usb_release(key)
+      prefix = value['bundle']['url'].rsplit('/', 1)[0]
+      return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{future_index}'}}
+
+    with patch.object(catalog, 'usb_release', future_release):
+      live.pins.cache_clear()
+      self.assertEqual(live.pins(), {})
+      self.assertIsNone(live.selection('flip-flop'))
+      self.assertNotIn('live_switch_models', self.describe('flip-flop'))
 
   def test_expired_proof_stale_token_invalid_request_and_failure(self):
     self.ready('n16')

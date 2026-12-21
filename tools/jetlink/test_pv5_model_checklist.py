@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from tools.jetlink.check_pv5_models import REQUIRED, Results, checklist
+from tools.jetlink.check_pv5_models import REQUIRED, Results, check_live_pins, checklist
 from types import SimpleNamespace as NS
 
 
@@ -27,6 +27,16 @@ def test_report_never_accepts_unrun_skipped_or_failed_checks(problem):
   if problem == 'collection':
     result.pytest_collectreport(NS(failed=True))
   assert result.failures or not result.group(['a.py'])['passed_all']
+
+
+def test_live_pins_must_cover_model_and_host_after_each_release():
+  model = {'n16': {'package_source': 'current', 'sha256': 'model'}}
+  check_live_pins(model, ['n16'], {'n16': ('current', 'model')})
+  for actual in ({}, {'n16': ('previous', 'model')}, {'n16': ('current', 'other')}):
+    with pytest.raises(ValueError, match='n16'):
+      check_live_pins(model, ['n16'], actual)
+  with pytest.raises(ValueError, match='springbok'):
+    check_live_pins(model, ['springbok'], {})
 
 
 def test_complete_pc_group_is_distinct_from_physical_release_checks():
