@@ -174,8 +174,11 @@ class RestoreSupervisorChecks(unittest.TestCase):
         s.configured()
       with patch.object(s, 'UNIT', s.PARK_UNIT):
         self.assertTrue(s.configured())
-        cfg.write_text(json.dumps(dict(config, resource_policy='parked_vehicle_capped_v1')))
-        self.assertTrue(s.configured())
+        for policy in ('parked_vehicle_capped_v1', 'parked_vehicle_memory_pids_capped_v1'):
+          cfg.write_text(json.dumps(dict(config, resource_policy=policy)))
+          self.assertTrue(s.configured())
+        cfg.write_text(json.dumps(dict(config, resource_policy=s.PARK_PIDS_POLICY, trial=True)))
+        self.assertFalse(s.configured())
         for overrides in ({'qualified_modes': ['detached_home']}, {'park_sidecar': False}, {'guard_sha256': '0'*64}):
           cfg.write_text(json.dumps(dict(config, **overrides)))
           with self.assertRaises(ValueError):

@@ -34,6 +34,9 @@ STAGE = 'entry'
 HOME_POLICY = 'detached_home_uncapped_v1'
 PARK_POLICY = 'parked_vehicle_capped_v1'
 PARK_COMPAT_POLICY = 'parked_vehicle_memory_capped_v1'
+PARK_PIDS_POLICY = 'parked_vehicle_memory_pids_capped_v1'
+SIDECAR_ONLY_POLICIES = (PARK_COMPAT_POLICY, PARK_PIDS_POLICY)
+PARK_POLICIES = (PARK_POLICY, *SIDECAR_ONLY_POLICIES)
 PARK_MODES = ['parked_vehicle']
 BOOT_HOOK = '''  # PV5_CONDITIONAL_REMOTE_RUNTIME_RESTORE_V2
   if [ -f /TICI ] && [ -f /data/pv5-remote-access/conditional_modes.json ] && [ -f /data/pv5-remote-access/conditional_remote.py ]; then
@@ -104,7 +107,7 @@ def home_policy(config):
 
 def access_policy(config):
   policy = config.get('resource_policy')
-  if policy in (PARK_POLICY, PARK_COMPAT_POLICY) and config.get('qualified_modes') == PARK_MODES:
+  if policy in PARK_POLICIES and config.get('qualified_modes') == PARK_MODES:
     return policy
   home_policy(config)
   return HOME_POLICY
@@ -131,11 +134,11 @@ def process_no_new_privs(status):
 def resource_limits(config, proc=Path('/proc/self/cgroup'), cgroups=Path('/sys/fs/cgroup')):
   """Read actual kernel limits, never infer enforcement from unit directives."""
   policy = access_policy(config)
-  if policy == PARK_COMPAT_POLICY and (not PARK_SIDECAR or UNIT != PARK_UNIT):
+  if policy in SIDECAR_ONLY_POLICIES and (not PARK_SIDECAR or UNIT != PARK_UNIT):
     raise ValueError('park_sidecar_required')
   groups = [line.split(':', 2) for line in proc.read_text().splitlines()]
   group = next((v[2] for v in groups if v[0] == '0' and v[1] == ''), '')
-  expected_unit = PARK_UNIT if policy == PARK_COMPAT_POLICY else UNIT
+  expected_unit = PARK_UNIT if policy in SIDECAR_ONLY_POLICIES else UNIT
   if not group.endswith('/' + expected_unit) or '..' in group.split('/'):
     raise ValueError('guard_cgroup_required')
   base = cgroups / group.lstrip('/')
@@ -147,10 +150,20 @@ def resource_limits(config, proc=Path('/proc/self/cgroup'), cgroups=Path('/sys/f
     if memory != 'max' or quota != 'max':
       raise ValueError('unexpected_home_resource_cap')
     return {'resource_policy': policy, 'memory_limit': None, 'CPU_quota_limit': None, 'CPU_controller': controller}
-  if policy == PARK_COMPAT_POLICY:
+  if policy in SIDECAR_ONLY_POLICIES:
     if memory != '268435456':
       raise ValueError('vehicle_memory_limit_required')
-    if cpu.exists() or (base / 'pids.max').exists() or kernel_resource_support(cgroups) != policy:
+    if cpu.exists() or kernel_resource_support(cgroups) != policy:
+      raise ValueError('vehicle_resource_profile_changed')
+    tasks = base / 'pids.max'
+    tasks_limit = None
+    if policy == PARK_PIDS_POLICY:
+      # The configured unit alone is insufficient. Check the effective
+      # group in both the guard and the authenticated session.
+      if not tasks.is_file() or tasks.read_text().strip() != '64':
+        raise ValueError('vehicle_tasks_limit_required')
+      tasks_limit = 64
+    elif tasks.exists():
       raise ValueError('vehicle_resource_profile_changed')
     # Check the calling guard or authenticated SSH process. PID1 directives
     # alone do not establish the effective settings of the login process.
@@ -166,7 +179,7 @@ def resource_limits(config, proc=Path('/proc/self/cgroup'), cgroups=Path('/sys/f
         or nofile != (256, 256) or core != (0, 0)):
       raise ValueError('park_process_protection_required')
     return {'resource_policy': policy, 'memory_limit': int(memory), 'CPU_quota_limit': None, 'CPU_controller': None,
-            'tasks_limit': None, 'nice': nice, 'cpu_affinity': affinity, 'oom_score_adj': oom_score,
+            'tasks_limit': tasks_limit, 'nice': nice, 'cpu_affinity': affinity, 'oom_score_adj': oom_score,
             'nofile_limit': nofile[1], 'core_limit': core[1], 'no_new_privs': no_new_privs}
   if not cpu.exists():
     # Existing hybrid mount only: never mount/reconfigure the host hierarchy.
@@ -480,9 +493,9 @@ def park_state(create=False):
 def installed_policy(config):
   policy = access_policy(config)
   if PARK_SIDECAR:
-    if config.get('park_sidecar') is not True or policy not in (PARK_POLICY, PARK_COMPAT_POLICY):
+    if config.get('park_sidecar') is not True or policy not in PARK_POLICIES:
       raise ValueError('matching_park_layout_required')
-  elif 'park_sidecar' in config or policy == PARK_COMPAT_POLICY:
+  elif 'park_sidecar' in config or policy in SIDECAR_ONLY_POLICIES:
     raise ValueError('matching_park_layout_required')
   return policy
 
@@ -579,9 +592,9 @@ def ssh_config():
 
 
 def unit_text(interpreter, policy=HOME_POLICY):
-  if policy not in (HOME_POLICY, PARK_POLICY, PARK_COMPAT_POLICY):
+  if policy not in (HOME_POLICY, *PARK_POLICIES):
     raise ValueError('invalid_resource_policy')
-  if policy == PARK_COMPAT_POLICY and (not PARK_SIDECAR or UNIT != PARK_UNIT):
+  if policy in SIDECAR_ONLY_POLICIES and (not PARK_SIDECAR or UNIT != PARK_UNIT):
     raise ValueError('park_sidecar_required')
   return '\n'.join(
     [
@@ -599,7 +612,8 @@ def unit_text(interpreter, policy=HOME_POLICY):
       'TimeoutStopSec=200ms',
       'TimeoutStartSec=30s',
       *(['CPUAccounting=yes', 'CPUQuota=10%', 'MemoryAccounting=yes', 'MemoryMax=256M', 'TasksMax=64'] if policy == PARK_POLICY else []),
-      *(['MemoryAccounting=yes', 'MemoryMax=256M', 'CPUAffinity=0 1 2 3', 'OOMScoreAdjust=500'] if policy == PARK_COMPAT_POLICY else []),
+      *(['MemoryAccounting=yes', 'MemoryMax=256M', 'CPUAffinity=0 1 2 3', 'OOMScoreAdjust=500'] if policy in SIDECAR_ONLY_POLICIES else []),
+      *(['TasksAccounting=yes', 'TasksMax=64'] if policy == PARK_PIDS_POLICY else []),
       'Nice=19',
       'IOSchedulingClass=idle',
       'LimitCORE=0',
@@ -810,7 +824,7 @@ def guard():
   protected(SCRIPT)
   protected(ROOT / 'conditional_modes.json', private=True)
   config = json.loads((ROOT / 'conditional_modes.json').read_bytes())
-  parked = installed_policy(config) in (PARK_POLICY, PARK_COMPAT_POLICY)
+  parked = installed_policy(config) in PARK_POLICIES
   registration = PARK_SIDECAR and parked and config.get('trial') is True
   if parked:
     resource_limits(config)
@@ -976,8 +990,10 @@ def kernel_resource_support(root=Path('/sys/fs/cgroup')):
     raise ValueError('vehicle_memory_controller_unavailable')
   if cpu and 'pids' in available:
     return PARK_POLICY
-  if not cpu and 'pids' not in available and not (root / 'pids/pids.max').exists():
-    return PARK_COMPAT_POLICY
+  # Never fall back from a host exposing a CPU controller. A hybrid
+  # legacy tasks mount is not evidence of a usable v2 tasks limit.
+  if not cpu and not (root / 'pids/pids.max').exists():
+    return PARK_PIDS_POLICY if 'pids' in available else PARK_COMPAT_POLICY
   raise ValueError('vehicle_tasks_controller_unavailable' if cpu else 'vehicle_cpu_controller_unavailable')
 
 

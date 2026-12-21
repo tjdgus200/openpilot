@@ -342,9 +342,10 @@ registration. A separate profile still requires selection and qualification
 before it can provide access.
 
 This command does not install a service, start SSH or enable automatic access.
-The separate access trial below still checks actual CPU and memory support,
-vehicle state and PC verification. A device that fails the CPU check can
-register its identity but still cannot use Park SSH.
+The separate access trial below checks the effective resource limits,
+vehicle state and PC verification. Saving the preference does not start a trial.
+A qualified detached Home connection is independent and stays available when
+the Park preference is on. The two guards never share an admission decision.
 
 ### Full SSH access trial from deep Park power saving
 
@@ -371,4 +372,18 @@ The tool temporarily releases deep Park power saving so that the existing guard 
 3. Set the PC's private `conditional_remote.park_device_ip` to that node's verified address. Use a different address from Home. On the PC run `python -m tools.pv5_remote.connect --policy <policy> --verify-park-sidecar`. The check authenticates the device and owner key, verifies the trial and resource limits, and tests that stopping the Park trial disconnects its job and blocks a new session.
 4. Back in the local terminal use the same Python environment to run `tools/pv5_remote/conditional_remote.py --enable-park-sidecar`. This checks the trial receipt and audited process exits. Then enable **설정 → PV5 → 오류 제보 → P단 자동 원격 SSH** in CarrotWeb. Use `python -m tools.pv5_remote.client --policy <policy> --park-sidecar-check` on the PC to check a normal connection.
 
-During the 15-minute Park trial, the normal 80% device RAM ceiling is relaxed. Once the node is authenticated and ready, the registered owner key also opens a normal SSH shell for the eligible remainder of that trial. An active disabling event (including the low-memory event), stale vehicle state, movement, thermal and other admission checks still close access. Normal operation after registration retains the 80% ceiling. On devices exposing only the memory controller, the service must demonstrate an enforced 256 MiB memory limit and the configured low priority, CPU affinity, OOM preference and process limits for file descriptors and core dumps. CPU affinity and priority do not enforce a percentage CPU quota or a cap on the total number of processes.
+During the 15-minute Park trial, the normal 80% device RAM ceiling is relaxed. Once the node is authenticated and ready, the registered owner key also opens a normal SSH shell for the eligible remainder of that trial. An active disabling event (including the low-memory event), stale vehicle state, movement, thermal and other admission checks still close access. Normal operation after registration retains the 80% ceiling. On devices exposing only the memory controller, the service must demonstrate an enforced 256 MiB memory limit and the configured low priority, CPU affinity, OOM preference and process limits for file descriptors and core dumps.
+
+For a separate Park service on a kernel exposing memory and v2 pids without a
+CPU controller, the service also sets TasksMax to 64. Both the guard and the
+authenticated session must show an effective pids.max of 64. This counts tasks,
+including threads. The PC checks the same limits before issuing a receipt.
+Neither compatibility policy provides a percentage CPU quota. A host with a
+CPU controller still requires the original CPU quota and task limits.
+
+An inactive trial from an earlier resource profile needs a new local trial
+and matching PC verification. Preserve the existing identity. Use the same
+reviewed release for the PC Park verifier, its receipt handler and the new
+device trial. A new checkout alone does not update an installed service.
+If deep Park sleep stops the live vehicle data, the guard closes access.
+Only the bounded local registration procedure requests a temporary wake.

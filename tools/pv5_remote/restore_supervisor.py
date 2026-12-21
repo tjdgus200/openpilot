@@ -18,6 +18,7 @@ ROOT = Path('/data/pv5-remote-access')
 UNIT = 'pv5-conditional-remote.service'
 PARK_UNIT = 'pv5-park-remote.service'
 PARK_POLICY = 'parked_vehicle_memory_capped_v1'
+PARK_PIDS_POLICY = 'parked_vehicle_memory_pids_capped_v1'
 ATTEMPT_TIMEOUT = 25
 PERMANENT = frozenset({
   'matching_code_qualification_required', 'home_resource_policy_required',
@@ -97,7 +98,7 @@ def configured():
   park = cfg.get('qualified_modes') == ['parked_vehicle'] and cfg.get('resource_policy') == 'parked_vehicle_capped_v1'
   if UNIT == PARK_UNIT:
     valid_profile = (cfg.get('park_sidecar') is True and cfg.get('qualified_modes') == ['parked_vehicle']
-                     and cfg.get('resource_policy') in (PARK_POLICY, 'parked_vehicle_capped_v1'))
+                     and cfg.get('resource_policy') in (PARK_POLICY, PARK_PIDS_POLICY, 'parked_vehicle_capped_v1'))
   else:
     valid_profile = 'park_sidecar' not in cfg and (home or park)
   if not valid_profile:

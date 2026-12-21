@@ -122,6 +122,8 @@ class EffectiveCompatibilityLimits(unittest.TestCase):
       self.controllers.write_text(controllers)
       if controllers == 'memory':
         self.assertEqual(remote.kernel_resource_support(self.sys), remote.PARK_COMPAT_POLICY)
+      elif controllers == 'memory pids':
+        self.assertEqual(remote.kernel_resource_support(self.sys), remote.PARK_PIDS_POLICY)
       elif controllers == 'memory cpu pids':
         self.assertEqual(remote.kernel_resource_support(self.sys), remote.PARK_POLICY)
       else:
@@ -165,6 +167,66 @@ class EffectiveCompatibilityLimits(unittest.TestCase):
       (self.base / controller).unlink()
     self.proc.write_text('0::/system.slice/pv5-conditional-remote.service')
     with self.assertRaisesRegex(ValueError, 'guard_cgroup_required'):
+      self.read()
+
+  def test_memory_pids_profile_requires_exact_v2_caps_and_existing_process_protections(self):
+    self.controllers.write_text('memory pids')
+    self.cfg['resource_policy'] = remote.PARK_PIDS_POLICY
+    tasks = self.base / 'pids.max'
+    for cap in (None, 'max', '63', '65', 'invalid', '64'):
+      with self.subTest(cap=cap):
+        if cap is not None:
+          tasks.write_text(cap)
+        if cap == '64':
+          proof = self.read()
+          self.assertEqual(proof['tasks_limit'], 64)
+          self.assertEqual(proof['memory_limit'], 268435456)
+          self.assertIsNone(proof['CPU_quota_limit'])
+          self.assertIsNone(proof['CPU_controller'])
+          self.assertTrue(proof['no_new_privs'])
+        else:
+          with self.assertRaises(ValueError):
+            self.read()
+
+    unit = remote.unit_text('/usr/bin/python3', remote.PARK_PIDS_POLICY)
+    compat_unit = remote.unit_text('/usr/bin/python3', remote.PARK_COMPAT_POLICY)
+    self.assertIn('TasksMax=64', unit.splitlines())
+    self.assertNotIn('CPUQuota=', unit)
+    for line in ('MemoryMax=256M', 'Nice=19', 'OOMScoreAdjust=500', 'CPUAffinity=0 1 2 3',
+                 'NoNewPrivileges=yes', 'LimitNOFILE=256', 'LimitCORE=0', 'KillMode=control-group'):
+      self.assertIn(line, compat_unit.splitlines())
+      self.assertIn(line, unit.splitlines())
+
+    self.nice.return_value = 18
+    with self.assertRaisesRegex(ValueError, 'park_process_protection_required'):
+      self.read()
+    self.nice.return_value = 19
+    (self.base / 'memory.max').write_text('max')
+    with self.assertRaisesRegex(ValueError, 'vehicle_memory_limit_required'):
+      self.read()
+
+  def test_memory_pids_profile_rejects_mixed_legacy_pids_or_cpu(self):
+    self.controllers.write_text('memory pids')
+    self.cfg['resource_policy'] = remote.PARK_PIDS_POLICY
+    (self.base / 'pids.max').write_text('64')
+    with patch.object(remote, 'PARK_SIDECAR', False):
+      with self.assertRaises(ValueError):
+        self.read()
+      with self.assertRaises(ValueError):
+        remote.unit_text('/usr/bin/python3', remote.PARK_PIDS_POLICY)
+    legacy_pids = self.sys / 'pids'
+    legacy_pids.mkdir()
+    (legacy_pids / 'pids.max').write_text('max')
+    with self.assertRaises(ValueError):
+      remote.kernel_resource_support(self.sys)
+    with self.assertRaises(ValueError):
+      self.read()
+    (legacy_pids / 'pids.max').unlink()
+    legacy_pids.rmdir()
+
+    self.controllers.write_text('memory cpu pids')
+    self.assertEqual(remote.kernel_resource_support(self.sys), remote.PARK_POLICY)
+    with self.assertRaises(ValueError):
       self.read()
 
   def test_missing_proc_field_requires_positive_kernel_proof(self):

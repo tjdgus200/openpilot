@@ -105,6 +105,37 @@ class SidecarTests(unittest.TestCase):
     (self.park / 'conditional_trial_processes.json').write_bytes(remote.encode(audit))
     return cfg
 
+  def test_retry_inactive_trial_with_pids_preserves_identity_and_requires_new_evidence(self):
+    old = self.trial_evidence()
+    state = self.park / 'state' / 'tailscaled.state'
+    state.write_bytes(b'existing Park state')
+    identity = self.park / 'conditional_park_node.json'
+    original = identity.read_bytes()
+    self.policy = remote.PARK_PIDS_POLICY
+    remote.install(parked=True)
+    fresh = json.loads(self.cfg.read_bytes())
+    self.assertTrue(fresh['trial'])
+    self.assertNotEqual(old['trial_id'], fresh['trial_id'])
+    self.assertEqual(fresh['resource_policy'], self.policy)
+    self.assertEqual(identity.read_bytes(), original)
+    self.assertEqual(state.read_bytes(), b'existing Park state')
+    self.assertIn('TasksMax=64', (self.park / remote.PARK_UNIT).read_text().splitlines())
+    with self.assertRaisesRegex(ValueError, 'matching_actual_device_qualification_required'):
+      remote.enable_home(parked=True)
+    self.assertFalse(remote.restore_runtime()['boot_restore_requested'])
+    self.assert_home_untouched()
+
+  def test_pids_qualified_trial_boot_restore_is_separate_from_home(self):
+    self.policy = remote.PARK_PIDS_POLICY
+    self.trial_evidence()
+    remote.enable_home(parked=True)
+    cfg = json.loads(self.cfg.read_bytes())
+    self.assertTrue(cfg['boot_restore'])
+    self.assertFalse(cfg['trial'])
+    self.assertEqual(cfg['resource_policy'], self.policy)
+    self.assertEqual(remote.restore_runtime(), {'boot_restore_requested': True, 'network_admitted': False})
+    self.assert_home_untouched()
+
   def test_local_trial_stages_pinned_keys_and_starts_guard_without_vehicle_sources(self):
     output = io.StringIO()
     with (patch.object(remote, 'Source') as source, patch.object(remote, 'await_eligible') as wait,

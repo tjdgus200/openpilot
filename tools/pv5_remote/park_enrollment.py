@@ -205,7 +205,7 @@ def _can_use_park():
       config = json.loads(modes.read_bytes())
       if (not isinstance(config, dict) or config.get('trial') is not True or config.get('boot_restore')
           or 'park_node' in config or config.get('park_sidecar') is not True
-          or guard.installed_policy(config) not in (guard.PARK_POLICY, guard.PARK_COMPAT_POLICY)):
+          or guard.installed_policy(config) not in guard.PARK_POLICIES):
         return False
     elif os.path.lexists(unit):
       return False

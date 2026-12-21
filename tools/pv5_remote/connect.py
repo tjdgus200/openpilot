@@ -16,6 +16,8 @@ import time
 HOME_POLICY = 'detached_home_uncapped_v1'
 PARK_POLICY = 'parked_vehicle_capped_v1'
 SIDECAR_POLICY = 'parked_vehicle_memory_capped_v1'
+PARK_PIDS_POLICY = 'parked_vehicle_memory_pids_capped_v1'
+SIDECAR_POLICIES = (PARK_POLICY, SIDECAR_POLICY, PARK_PIDS_POLICY)
 PARK_MODES = ['parked_vehicle']
 
 CHECK_ISOLATION = r'''
@@ -177,7 +179,7 @@ def park_sidecar_check(expected, client_digest, target, *, registration=False):
       raise ValueError('invalid_digest')
   target = str(ipaddress.IPv4Address(target))
   isolation = CHECK_ISOLATION.replace('/pv5-conditional-remote.service', '/pv5-park-remote.service')
-  bindings = f'expected={expected!r}\nclient_digest={client_digest!r}\ntarget={target!r}\nregistration={registration!r}\n'
+  bindings = f'expected={expected!r}\nclient_digest={client_digest!r}\ntarget={target!r}\nregistration={registration!r}\nsidecar_policies={SIDECAR_POLICIES!r}\n'
   return "if not __debug__: raise RuntimeError('probe_assertions_required')\n" + isolation + bindings + r'''
 import re,runpy,sys
 base=P('/data/pv5-remote-access/park')
@@ -185,7 +187,7 @@ guard=base/'conditional_remote.py'
 assert hashlib.sha256(guard.read_bytes().replace(b'\r\n',b'\n')).hexdigest()==expected,'guard_code_identity'
 m=runpy.run_path(str(guard))
 config=json.loads((base/'conditional_modes.json').read_bytes())
-assert config.get('qualified_modes')==['parked_vehicle'] and config.get('resource_policy') in ('parked_vehicle_memory_capped_v1','parked_vehicle_capped_v1'),'park_resource_policy'
+assert config.get('qualified_modes')==['parked_vehicle'] and config.get('resource_policy') in sidecar_policies,'park_resource_policy'
 trial=config.get('trial')
 assert type(trial) is bool and (not registration or trial),'registration_requires_trial'
 trial_id=config.get('trial_id') if trial else None
@@ -220,6 +222,8 @@ def valid_sidecar_proof(proof, *, guard_digest, client_digest, target, registrat
               and type(proof.get('tasks_limit')) is int and proof['tasks_limit'] == 64)
   elif proof.get('resource_policy') == SIDECAR_POLICY:
     limits = valid_memory_profile(proof)
+  elif proof.get('resource_policy') == PARK_PIDS_POLICY:
+    limits = valid_memory_profile(proof, tasks_limit=64)
   else:
     return False
   return (limits and type(proof.get('memory_limit')) is int and proof['memory_limit'] == 268435456
@@ -233,12 +237,13 @@ def valid_sidecar_proof(proof, *, guard_digest, client_digest, target, registrat
                                     and re.fullmatch('[0-9a-f]{32}', proof['trial_id']) is not None)))
 
 
-def valid_memory_profile(proof):
+def valid_memory_profile(proof, *, tasks_limit=None):
   cpus = proof.get('cpu_affinity')
   return (
     isinstance(cpus, list) and 0 < len(cpus) <= 4 and all(type(cpu) is int and 0 <= cpu <= 3 for cpu in cpus)
     and cpus == sorted(set(cpus)) and proof.get('no_new_privs') is True
-    and all(key in proof and proof[key] is None for key in ('CPU_quota_limit', 'CPU_controller', 'tasks_limit'))
+    and all(key in proof and proof[key] is None for key in ('CPU_quota_limit', 'CPU_controller'))
+    and 'tasks_limit' in proof and type(proof['tasks_limit']) is type(tasks_limit) and proof['tasks_limit'] == tasks_limit
     and all(type(proof.get(key)) is int and proof[key] == value for key, value in (
       ('nice', 19), ('oom_score_adj', 500), ('nofile_limit', 256), ('core_limit', 0)))
   )
@@ -248,7 +253,7 @@ def trial_command(action, *, sidecar=False, trial_id=None, policy=None):
   if sidecar:
     if not isinstance(trial_id, str) or not re.fullmatch('[0-9a-f]{32}', trial_id):
       raise ValueError('invalid_trial_id')
-    if policy not in (PARK_POLICY, SIDECAR_POLICY):
+    if policy not in SIDECAR_POLICIES:
       raise ValueError('invalid_sidecar_policy')
   unit = 'pv5-park-remote' if sidecar else 'pv5-conditional-remote'
   base = '/data/pv5-remote-access/park' if sidecar else '/data/pv5-remote-access'

@@ -90,7 +90,26 @@ class SidecarChecks(unittest.TestCase):
       self.assertIn(self.proof['trial_id'], code)
       compile(code, '<park-trial>', 'exec')
 
+  def test_memory_pids_policy_requires_integer_task_cap_and_memory_protections(self):
+    _, args = connect.sidecar_probe_arguments(self.policy, True)
+    proof = dict(self.proof, resource_policy=connect.PARK_PIDS_POLICY, tasks_limit=64)
+    self.assertTrue(connect.valid_sidecar_proof(proof, **args))
+    for key in ('tasks_limit', 'CPU_controller', 'CPU_quota_limit'):
+      self.assertFalse(connect.valid_sidecar_proof({k: v for k, v in proof.items() if k != key}, **args))
+    for changes in ({'tasks_limit': value} for value in (None, True, 64.0, '64', 63, 65)):
+      self.assertFalse(connect.valid_sidecar_proof(dict(proof, **changes), **args), changes)
+    for changes in ({'CPU_controller': 'v2'}, {'CPU_quota_limit': .1}, {'nice': 0},
+                    {'no_new_privs': False}, {'resource_policy': connect.SIDECAR_POLICY}):
+      self.assertFalse(connect.valid_sidecar_proof(dict(proof, **changes), **args), changes)
+
   def test_actual_sidecar_probe_reads_own_node_active_key_and_live_park(self):
+    self.check_actual_probe()
+
+  def test_actual_probe_for_memory_and_pids(self):
+    self.proof.update(resource_policy=connect.PARK_PIDS_POLICY, tasks_limit=64)
+    self.check_actual_probe()
+
+  def check_actual_probe(self):
     park = self.folder / 'guard'
     runtime = self.folder / 'runtime'
     cgroup = self.folder / 'cgroups/system.slice/pv5-park-remote.service'
@@ -124,7 +143,9 @@ class SidecarChecks(unittest.TestCase):
       runtime_module['run'] = enrolled_node
       runtime_module['await_eligible'] = lambda source, modes, *, registration: self.assertIs(registration, True)
       exec(compile(probe, '<sidecar-probe-fixture>', 'exec'), {})
-      self.assertEqual(json.loads(stdout.getvalue())['trial_id'], self.proof['trial_id'])
+      result = json.loads(stdout.getvalue())
+      self.assertEqual(result['trial_id'], self.proof['trial_id'])
+      self.assertEqual(result['resource_policy'], self.proof['resource_policy'])
       runtime_module['run'] = lambda args: self.cfg['device_ip'].encode()
       with self.assertRaisesRegex(AssertionError, 'unexpected_overlay_identity'):
         exec(compile(probe, '<sidecar-probe-fixture>', 'exec'), {})
@@ -172,6 +193,17 @@ class SidecarChecks(unittest.TestCase):
       self.ingest(pc.PARK_QUALIFICATION)
     with self.assertRaises(ValueError):
       self.ingest(pc.QUALIFICATION)
+
+  def test_memory_pids_trial_stop_and_pc_receipt(self):
+    self.proof.update(resource_policy=connect.PARK_PIDS_POLICY, tasks_limit=64)
+    self.run_verify()
+    result = self.ingest(pc.SIDECAR_QUALIFICATION)
+    self.assertEqual(result['resource_policy'], connect.PARK_PIDS_POLICY)
+    path = self.folder / 'park-sidecar-qualification.json'
+    receipt = json.loads(path.read_bytes())
+    path.write_bytes(encode(dict(receipt, tasks_limit=64.0)))
+    with self.assertRaisesRegex(ValueError, 'park_sidecar_qualification_required'):
+      self.ingest(pc.SIDECAR_QUALIFICATION)
 
   def test_home_legacy_park_expired_or_changed_receipt_refused(self):
     path = self.folder / 'park-sidecar-qualification.json'

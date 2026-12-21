@@ -1,6 +1,7 @@
 """Startup work must not trip or relax the active source/permission deadlines."""
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tools.pv5_remote import conditional_remote as remote
-from tools.pv5_remote.test_remote import home
+from tools.pv5_remote.test_remote import home, parked
 
 
 class StartupChecks(unittest.TestCase):
@@ -132,31 +133,58 @@ class StartupChecks(unittest.TestCase):
       self.assertEqual(len(output.getvalue().splitlines()), 1)
 
   def test_qualified_park_toggle_blocks_admission_then_closes_only_its_child(self):
-    import hashlib
+    self.check_guard_transition()
 
+  def test_qualified_memory_pids_sidecar_closes_while_preference_stays_on(self):
+    for service, field, value in (
+      ('carState', 'gear', 'drive'),
+      ('carState', 'raw_speed', 0.001),
+      ('carControl', 'enabled', True),
+      ('carControl', 'stamp', 0.),
+    ):
+      with self.subTest(service=service, field=field):
+        self.check_guard_transition(park_fault=(service, field, value))
+
+  def test_detached_home_is_independent_of_park_preference_and_closes_on_reconnection(self):
+    self.check_guard_transition(detached_home=True)
+
+  def check_guard_transition(self, *, park_fault=None, detached_home=False):
     from openpilot.common import pv5_park_ssh
-    from tools.pv5_remote.test_remote import parked
 
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       script = root / 'conditional_remote.py'
       script.write_bytes(b'fixture')
-      (root / 'conditional_modes.json').write_text(json.dumps({
+      config = {
         'trial': False, 'boot_restore': True, 'qualified_modes': remote.PARK_MODES,
         'resource_policy': remote.PARK_POLICY, 'binaries': {},
         'guard_sha256': hashlib.sha256(script.read_bytes()).hexdigest(),
-      }))
+      }
+      if park_fault is not None:
+        config.update(park_sidecar=True, resource_policy=remote.PARK_PIDS_POLICY)
+      if detached_home:
+        config.update(qualified_modes=['detached_home'], resource_policy=remote.HOME_POLICY)
+      (root / 'conditional_modes.json').write_text(json.dumps(config))
       clock = [0.]
       opened = []
       closed = []
       writes = []
 
       def read():
-        self.assertTrue((root / pv5_park_ssh.MARKER_NAME).is_file())
-        sample = parked()
-        for row in sample.values():
-          row['stamp'] = clock[0]
+        self.assertEqual((root / pv5_park_ssh.MARKER_NAME).is_file(), not detached_home)
+        sample = home(clock[0]) if detached_home else parked(clock[0])
+        if clock[0] >= 7:
+          if detached_home:
+            sample['pandaStates']['disconnected'] = False
+          elif park_fault is not None:
+            service, field, value = park_fault
+            sample[service][field] = value
         return sample
+
+      def requested():
+        if park_fault is not None:
+          return True
+        return 1 <= clock[0] < 2 or 4 <= clock[0] < 7
 
       def spawn(*args, **kwargs):
         opened.append(clock[0])
@@ -165,9 +193,10 @@ class StartupChecks(unittest.TestCase):
 
       def sleep(seconds):
         clock[0] += seconds
-        self.assertLess(clock[0], 12, 'guard did not exit after OFF')
+        self.assertLess(clock[0], 12, 'guard did not exit after qualification loss')
 
       with (
+        patch.object(remote, 'PARK_SIDECAR', park_fault is not None),
         patch.object(remote, 'ROOT', root),
         patch.object(remote, 'RUNTIME', root),
         patch.object(remote, 'SCRIPT', script),
@@ -184,12 +213,18 @@ class StartupChecks(unittest.TestCase):
         patch.object(remote.os, 'write', side_effect=lambda *args: writes.append(clock[0])),
         patch.object(remote.subprocess, 'Popen', side_effect=spawn),
         patch.object(Path, 'glob', return_value=iter(())),
-        patch.object(pv5_park_ssh, 'requested', side_effect=lambda: 1 <= clock[0] < 2 or 4 <= clock[0] < 7),
+        patch.object(pv5_park_ssh, 'requested', side_effect=requested) as preference,
       ):
         remote.guard()
-      limits.assert_called_once()
+      if detached_home:
+        limits.assert_not_called()
+        preference.assert_not_called()
+      else:
+        limits.assert_called_once()
+        self.assertGreater(preference.call_count, 1)
       self.assertEqual(len(opened), 1)
-      self.assertGreaterEqual(opened[0], 6)
+      expected_open = 2 if detached_home or park_fault is not None else 6
+      self.assertAlmostEqual(opened[0], expected_open)
       self.assertLess(writes[-1], 7)
       self.assertEqual(len(closed), 1)
       self.assertLessEqual(closed[0], 7.11)

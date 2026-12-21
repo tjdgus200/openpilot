@@ -373,6 +373,15 @@ class Enrollment(unittest.TestCase):
                      {'id': 'node-park', 'ip': '100.102.103.104'})
     self.assertIn('Park device registered.', sys.stdout.getvalue())
 
+  def test_new_tasks_limited_profile_is_recognized_only_as_an_inactive_trial(self):
+    self.make_inert_trial()
+    modes = self.root / 'conditional_modes.json'
+    cfg = dict(json.loads(modes.read_bytes()), resource_policy=guard.PARK_PIDS_POLICY)
+    modes.write_bytes(guard.encode(cfg))
+    self.assertTrue(app._can_use_park())
+    modes.write_bytes(guard.encode(dict(cfg, trial=False, boot_restore=True)))
+    self.assertFalse(app._can_use_park())
+
   def test_existing_node_without_state_is_never_replaced(self):
     setup = self.make_inert_trial()
     node = self.root / 'conditional_park_node.json'
