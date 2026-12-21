@@ -77,7 +77,9 @@ class StatusReader:
     self._vehicle_display_cache = {}
     self._input_power_cache = {}
 
-  def snapshot(self, details=False):
+  def snapshot(self, details=False, *, admission_only=False):
+    # Admission still consumes live messages and remembers display samples.
+    # Media handlers only need the current Park decision and mode.
     with self._lock:
       try:
         raw = self._provider() if self._provider is not None else self._read_live()
@@ -97,7 +99,9 @@ class StatusReader:
           if cp is not None or self._can_display_identity is None:
             self._clear_can_display_cache()
             return self._unavailable()
-          groups = _groups(None, None, self._vehicle_display_cache, now, power_cache=self._input_power_cache)
+          if admission_only:
+            return self._unavailable()
+          groups = _groups(None, None, self._vehicle_display_cache, now, self._input_power_cache)
           if details:
             groups.append(_battery_group(None, None, boot_ns, cache=self._can_display_cache,
                                          vehicle_cache=self._vehicle_display_cache))
@@ -119,8 +123,12 @@ class StatusReader:
         elif device is not None and _get(device, "started", False) and car is not None and _enum(_get(car, "gearShifter")) in ("drive", "reverse", "neutral"):
           mode = "onroad"
         peripheral = _fresh(services, "peripheralState", now, DEVICE_MAX_AGE_NS)
-        groups = _groups(device, peripheral, self._vehicle_display_cache, now,
-                         services["peripheralState"]["log_mono_time"] if peripheral is not None else None, self._input_power_cache)
+        if peripheral is not None:
+          _remember_input_power(self._input_power_cache, peripheral, services["peripheralState"]["log_mono_time"])
+        if admission_only:
+          self._pause_battery()
+          return {"parked": bool(parked), "mode": mode}
+        groups = _groups(device, peripheral, self._vehicle_display_cache, now, self._input_power_cache)
         if details and parked:
           groups.append(self._battery_group(raw, None))
         else:
@@ -310,7 +318,18 @@ def _park_admitted(device, car, control, sd, ignition=False):
   return ignition and _live_park_witness(device, car, control, sd)
 
 
-def _groups(device, peripheral, vehicle_cache, now_ns, peripheral_stamp_ns=None, power_cache=None):
+def _remember_input_power(cache, peripheral, stamp):
+  voltage_mv = _number(_get(peripheral, "voltage"))
+  current_ma = _number(_get(peripheral, "current"))
+  volts = voltage_mv / 1000 if voltage_mv is not None else None
+  amps = current_ma / 1000 if current_ma is not None else None
+  watts = volts * amps if volts is not None and amps is not None else None
+  for key, value in (("voltage", volts), ("current", amps), ("power", watts)):
+    if value is not None and stamp >= cache.get(key, (None, 0))[1]:
+      cache[key] = (value, stamp)
+
+
+def _groups(device, peripheral, vehicle_cache, now_ns, power_cache):
   groups = []
   now = now_ns / 1e9
 
@@ -336,17 +355,6 @@ def _groups(device, peripheral, vehicle_cache, now_ns, peripheral_stamp_ns=None,
              (("fl", "앞 왼쪽"), ("fr", "앞 오른쪽"), ("rl", "뒤 왼쪽"), ("rr", "뒤 오른쪽"))]
     if any(item["value"] is not None for item in tires):
       groups.append({"title": "타이어 공기압", "items": tires})
-  power_cache = {} if power_cache is None else power_cache
-  if peripheral is not None:
-    voltage_mv = _number(_get(peripheral, "voltage"))
-    current_ma = _number(_get(peripheral, "current"))
-    volts = voltage_mv / 1000 if voltage_mv is not None else None
-    amps = current_ma / 1000 if current_ma is not None else None
-    watts = volts * amps if volts is not None and amps is not None else None
-    stamp = now_ns if peripheral_stamp_ns is None else peripheral_stamp_ns
-    for key, value in (("voltage", volts), ("current", amps), ("power", watts)):
-      if value is not None and stamp >= power_cache.get(key, (None, 0))[1]:
-        power_cache[key] = (value, stamp)
   if peripheral is not None or power_cache:
     rows = []
     for key, label, unit, digits in (("voltage", "전압", " V", 3), ("current", "전류", " A", 3),

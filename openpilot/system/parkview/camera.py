@@ -107,6 +107,22 @@ def _nv12_rgb(y, uv, scale: int):
   return rgb
 
 
+def _park_image(buf, w, h, stride, scale):
+  from PIL import Image
+  try:
+    from openpilot.system.parkview._park_rgb import convert
+  except ImportError:
+    # Source-only installations retain the bounded NumPy implementation.
+    import numpy as np
+    y = np.frombuffer(buf.data, dtype=np.uint8, count=stride * h).reshape(h, stride)[:, :w]
+    uv = np.frombuffer(buf.data, dtype=np.uint8, count=stride * (h // 2),
+                       offset=int(buf.uv_offset)).reshape(h // 2, stride)[:, :w]
+    return Image.fromarray(_nv12_rgb(y, uv, scale))
+
+  size = ((w + scale - 1) // scale, (h + scale - 1) // scale)
+  return Image.frombytes("RGB", size, convert(buf.data, w, h, stride, int(buf.uv_offset), scale))
+
+
 class CameraReader:
   """Nonblocking fresh NV12 capture; no topic publication, audio, or recording."""
   def __init__(self, max_size: tuple[int, int] = _MAX_SIZE, max_age_ns: int = _MAX_AGE_NS, vipc_name: str = "camerad"):
@@ -201,21 +217,13 @@ class CameraReader:
       w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
       if min(w, h) <= 0 or stride < w or w > 8192 or h > 8192:
         return None
-      import numpy as np
-      from PIL import Image
       self._last_frame[camera] = (frame_id, eof)
       self._awaiting_frame.discard(camera)
-      y = np.frombuffer(buf.data, dtype=np.uint8, count=stride * h).reshape(h, stride)[:, :w]
-      uv_h = h // 2
-      uv = np.frombuffer(buf.data, dtype=np.uint8, count=stride * uv_h, offset=int(buf.uv_offset)).reshape(uv_h, stride)
-      uv = uv[:h // 2, :w]
       # Subsample NV12 planes before RGB conversion and JPEG encoding.
       scale = max(1, (w + self.max_size[0] - 1) // self.max_size[0], (h + self.max_size[1] - 1) // self.max_size[1])
-      rgb = _nv12_rgb(y, uv, scale)
-      image = Image.fromarray(rgb)
-      output = io.BytesIO()
-      image.save(output, format="JPEG", quality=72, optimize=False)
-      encoded = output.getvalue()
+      with _park_image(buf, w, h, stride, scale) as image, io.BytesIO() as output:
+        image.save(output, format="JPEG", quality=72, optimize=False)
+        encoded = output.getvalue()
       return encoded if self.frame_is_fresh(camera) else None
     except Exception:
       return None

@@ -61,11 +61,11 @@ class Viewer:
     self._connection_allowed = park_view_connection_allowed if connection_allowed is None else connection_allowed
     self.park_lost = None
 
-  def snapshot(self, details=False):
+  def snapshot(self, details=False, *, admission_only=False):
     if self.status is None:
       self.status = self.status_factory()
     self.last_status = self.clock()
-    return self.status.snapshot(details=True) if details else self.status.snapshot()
+    return self.status.snapshot(details=details, admission_only=admission_only)
 
   def connection_allowed(self):
     if self.park_lost is not None and self.park_lost.is_set():
@@ -185,7 +185,7 @@ class Viewer:
     if not self.connection_allowed():
       self.stop()
       return None
-    state = self.snapshot()
+    state = self.snapshot(admission_only=True)
     if not state.get("parked"):
       self.stop()
       return None

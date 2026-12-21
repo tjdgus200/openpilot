@@ -285,6 +285,7 @@ SConscript(['rednose/SConscript'])
 # Build system services
 SConscript([
   'openpilot/system/loggerd/SConscript',
+  'openpilot/system/parkview/SConscript',
 ])
 
 if arch == "larch64":

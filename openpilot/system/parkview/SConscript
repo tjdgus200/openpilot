@@ -1,0 +1,6 @@
+Import('envCython')
+
+# Preserve float64 multiply/add order at the green-channel truncation boundary.
+park_env = envCython.Clone()
+park_env.Append(CCFLAGS=['-fno-fast-math', '-ffp-contract=off'])
+park_env.Program('_park_rgb.so', '_park_rgb.pyx')

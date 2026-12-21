@@ -14,7 +14,8 @@ from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
 from openpilot.system.parkview import config, server
-from openpilot.system.parkview import audio
+from openpilot.system.parkview import audio, status
+from openpilot.system.parkview.tests.test_status import base, event
 
 
 def test_interface_ipv4_decodes_ifreq_address_and_netmask(monkeypatch):
@@ -74,7 +75,7 @@ class Source:
     self.audio_readers = []
     self.audio_on_read = None
 
-  def snapshot(self, details=False):
+  def snapshot(self, details=False, *, admission_only=False):
     self.status_count += 1
     return {"parked": self.parked, "mode": self.mode if self.parked else "unavailable", "groups": []}
 
@@ -105,6 +106,50 @@ class Source:
       return reader
     return server.Viewer(lambda: self, lambda: self, self.renew, self.clear, lambda: self.now, audio_factory,
                          connection_allowed=lambda: self.parked)
+
+
+def test_frame_rechecks_park_without_formatting_status(monkeypatch):
+  source = Source()
+  data = base()
+  observations = []
+  render_calls = []
+  groups = status._groups
+
+  def read_status():
+    observations.append(data["services"]["carState"]["data"].gearShifter)
+    return data
+
+  def render(*args, **kwargs):
+    render_calls.append(True)
+    return groups(*args, **kwargs)
+
+  class Camera:
+    def frame_is_fresh(self, lens):
+      return source.frame_is_fresh(lens)
+
+    def read(self, lens):
+      if source.move_in_capture:
+        data["services"]["carState"] = event(SimpleNamespace(gearShifter="drive"))
+      return source.read(lens)
+
+    def close(self):
+      pass
+
+  monkeypatch.setattr(status, "_groups", render)
+  viewer = server.Viewer(lambda: status.StatusReader(read_status), Camera, source.renew, source.clear,
+                         lambda: source.now, connection_allowed=lambda: True)
+
+  async def run():
+    view = viewer.start("road", "owner")
+    assert await viewer.frame(view, "owner") == b"fixture-jpeg"
+    source.move_in_capture = True
+    with pytest.raises(web.HTTPConflict):
+      await viewer.frame(view, "owner")
+    assert viewer.view is None
+    assert observations == ["park", "park", "park", "park", "drive"]
+    assert len(render_calls) == 1  # Camera start, excluding both checks on each response.
+
+  asyncio.run(run())
 
 
 def test_pairing_and_api(tmp_path):

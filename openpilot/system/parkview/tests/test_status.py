@@ -85,6 +85,19 @@ def test_awake_p_uses_current_carcontrol_and_exits_immediately_on_drive():
   assert reader(data).snapshot()["parked"] is False
 
 
+def test_admission_only_preserves_last_display_samples():
+  data = base()
+  data["services"]["peripheralState"] = event(SimpleNamespace(voltage=12000, current=500))
+  status = reader(data)
+  assert status.snapshot(admission_only=True) == {"parked": True, "mode": "parked"}
+  data["services"].pop("peripheralState")
+  data["services"].pop("carState")
+  groups = status.snapshot()["groups"]
+  values = {row["label"]: row["value"] for group in groups for row in group["items"]}
+  assert values["콤마 입력 전력"] == "6.00 W"
+  assert values["변속기"] == "주차"
+
+
 def test_non_pv5_and_missing_car_identity_are_rejected_without_attestation():
   data = base()
   data["car_params"].carFingerprint = "KIA_EV6"

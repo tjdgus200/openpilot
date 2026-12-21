@@ -1,8 +1,11 @@
-from openpilot.system.parkview.status import _groups
+from openpilot.system.parkview.status import _groups, _remember_input_power
 
 
 def readings(peripheral):
-  groups = _groups(None, peripheral, {}, 10_000_000_000)
+  cache = {}
+  if peripheral is not None:
+    _remember_input_power(cache, peripheral, 10_000_000_000)
+  groups = _groups(None, peripheral, {}, 10_000_000_000, cache)
   return [row["value"] for group in groups if group["title"] == "차량 전원" for row in group["items"]]
 
 
@@ -20,7 +23,10 @@ def test_missing_or_invalid_input_does_not_produce_watts():
 def test_last_pair_survives_disconnect_and_single_field_refresh():
   cache = {}
   def snapshot(peripheral, seconds):
-    groups = _groups(None, peripheral, {}, seconds * 10**9, power_cache=cache)
+    now = seconds * 10**9
+    if peripheral is not None:
+      _remember_input_power(cache, peripheral, now)
+    groups = _groups(None, peripheral, {}, now, cache)
     return groups[0]["items"]
   first = snapshot({"voltage": 12000, "current": 500}, 3)
   assert first[2]["value"] == "6.00 W"
