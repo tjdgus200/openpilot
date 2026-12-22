@@ -81,3 +81,36 @@ def test_park_camera_teardown_reentry_and_ordinary_ignition():
   assert gate.supervise(processes, False, True, False, True, 6, 7) == ('modeld', 'signalcolord')
   assert not gate.supervise(processes, False, False, False, False, 7, 8)
   assert not gate.supervise(processes, False, True, False, False, 8, 9)
+
+
+@pytest.mark.parametrize('client', ['modeld', 'dmonitoringmodeld', 'signalcolord', 'encoderd', 'stream_encoderd',
+                                    'carrot_vision_encoderd', 'xiaoge_data', 'pv5_park_view'])
+def test_cold_wake_does_not_stack_camera_pools(client):
+  now = 0.
+  ns = load_process(clock=NS(monotonic=lambda: now))
+  camera = ns['NativeProcess']('camerad', 'test', ['./camerad'], lambda started, *_: started)
+  owner = ns['PythonProcess'](client, 'unused', lambda *_: False)
+  owner.proc = NS(exitcode=None, pid=1)
+  signals, launches = [], []
+  owner.signal = signals.append
+  ns['Process'] = lambda **kw: NS(exitcode=None, pid=2, start=lambda: launches.append(kw['args'][0]))
+  workers = {camera.name: camera, owner.name: owner}
+  gate = ParkInferenceHandoff()
+  gate.supervise(workers, True, False, False, False, 1, 1)
+  owner.stop(block=False)
+
+  def tick(stamp):
+    retiring = client == 'pv5_park_view' and owner.proc is not None and owner.proc.exitcode is None
+    hold = gate.supervise(workers, False, True, retiring, True, stamp, stamp)
+    ns['ensure_running'](workers.values(), True, only_if_running=hold)
+    return hold
+
+  for stamp in (2, 3, 4):
+    assert set(PARK_INFERENCE) <= set(tick(stamp))
+    assert not launches and gate.cold
+  assert signals == [2]
+  owner.proc.exitcode = 0
+  assert tick(5) == ('modeld', 'signalcolord')
+  assert tick(6) == ()
+  assert tick(7) == ()
+  assert launches == [['./camerad']] and not gate.cold

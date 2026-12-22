@@ -169,6 +169,7 @@ class ParkTelemetry:
 # Only the previously qualified Park lease may initiate a cold restart.
 # dmonitoringd owns the driver lockout state and is deliberately not an inference worker.
 PARK_INFERENCE = ('modeld', 'dmonitoringmodeld', 'signalcolord')
+PARK_CAMERA_BUFFER_CONSUMERS = (*PARK_INFERENCE, 'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'xiaoge_data')
 
 
 class ParkInferenceHandoff:
@@ -221,9 +222,16 @@ class ParkInferenceHandoff:
     camera = processes.get('camerad')
     old_camera = (camera is not None and camera.proc is not None and camera.proc.exitcode is None
                   and (camera.shutting_down or camera.cmdline != ['./camerad']))
-    old_inference = any((p := processes.get(name)) is not None and p.shutting_down
-                        and p.proc is not None and p.proc.exitcode is None for name in PARK_INFERENCE)
-    if viewer_retiring or old_camera or old_inference:
+    # On a quick reversal camerad may already be gone while the previous
+    # clients still own its buffers. Wait for their actual exit before
+    # allocating another pool. only_if_running keeps a live full camera,
+    # and normal asynchronous supervision still reaps the retiring clients.
+    retiring = any((p := processes.get(name)) is not None and p.shutting_down
+                   and p.proc is not None and p.proc.exitcode is None for name in PARK_CAMERA_BUFFER_CONSUMERS)
+    if retiring or viewer_retiring:
+      self._dm_started_ns = None
+      return (*PARK_INFERENCE, 'camerad')
+    if old_camera:
       self._dm_started_ns = None
       return PARK_INFERENCE
 

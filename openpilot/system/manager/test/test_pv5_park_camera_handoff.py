@@ -56,7 +56,7 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
                       blocked=False, device_valid=True, device_fresh=True, wake_pending=False,
                       camerad_shutting_down=False, camerad_exitcode=None, initial_cmdline=None,
                       memory_percent=50, view_allowed=True, view_running=True, view_configured=True, view_blocked=False,
-                      camera_consumer=None, view_deferred=False, qualifying=False):
+                      camera_consumer=None, view_deferred=False, qualifying=False, cold_handoff=False):
   started = stage in ('telemetry', 'normal')
   device = NS(started=started, pv5ParkOffroad=stage == 'deep', pv5ParkWakePending=wake_pending,
               thermalStatus=0, startedMonoTime=1, memoryUsagePercent=memory_percent)
@@ -113,6 +113,10 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
     PubMaster=lambda *_args: NS(send=Mock())))
   monkeypatch.setattr(manager, 'managed_processes', processes)
   monkeypatch.setattr(manager, 'ParkTelemetry', lambda: telemetry)
+  if cold_handoff:
+    handoff = manager.ParkInferenceHandoff()
+    handoff.cold = True
+    monkeypatch.setattr(manager, 'ParkInferenceHandoff', lambda: handoff)
   monkeypatch.setattr(manager, 'XiaogeStartupGate', lambda: NS(update=lambda *_args: True))
   monkeypatch.setattr(manager, 'ensure_running', fake_supervisor)
   monkeypatch.setattr(manager, 'park_view_configured', lambda: view_configured)
@@ -220,6 +224,26 @@ def test_driving_camera_does_not_wait_for_park_buffer_gate(monkeypatch):
   wanted, cmdline, not_run, _retain, _extra, only = run_manager_cycle(
     monkeypatch, 'normal', 'road', camerad_running=False, camera_consumer=worker)
   assert wanted and cmdline == ('./camerad',) and 'camerad' not in not_run and only == ()
+
+
+@pytest.mark.parametrize(('cold_handoff', 'shutting_down', 'exitcode', 'camera_running', 'camera_wanted'), [
+  (True, True, None, False, False),   # The retiring encoder still owns old camera buffers.
+  (True, True, 0, False, True),       # Its child exited before this supervision cycle.
+  (True, False, None, False, True),   # A non-retiring process is part of normal driving.
+  (True, True, None, True, True),     # An existing full-profile camera needs no cold allocation.
+  (False, True, None, False, True),   # The special handoff never gates ordinary driving.
+])
+def test_driving_camera_cold_park_handoff(monkeypatch, cold_handoff, shutting_down, exitcode,
+                                         camera_running, camera_wanted):
+  encoder = FakeProcess('encoderd', shutting_down=shutting_down, exitcode=exitcode)
+  wanted, cmdline, not_run, _retain, _extra, only = run_manager_cycle(
+    monkeypatch, 'normal', None, camerad_running=camera_running, camera_consumer=encoder,
+    view_running=False, view_allowed=False, cold_handoff=cold_handoff)
+  assert cmdline == ('./camerad',)
+  assert 'camerad' not in not_run
+  assert wanted is camera_wanted
+  if not camera_running:
+    assert ('camerad' in only) is not camera_wanted
 
 
 @pytest.mark.parametrize(('memory_percent', 'fresh'), [(90, True), (91, True), (91, False)])

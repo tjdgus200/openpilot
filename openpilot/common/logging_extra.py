@@ -8,7 +8,6 @@ import uuid
 import socket
 import logging
 import traceback
-import numpy as np
 from threading import local
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -16,7 +15,10 @@ from contextlib import contextmanager
 LOG_TIMESTAMPS = "LOG_TIMESTAMPS" in os.environ
 
 def json_handler(obj):
-  if isinstance(obj, np.bool_):
+  # A NumPy scalar implies NumPy was already imported by its producer.
+  # Avoid loading it in every fresh logging-only process after Park.
+  numpy_bool = getattr(sys.modules.get('numpy'), 'bool_', ())
+  if isinstance(obj, numpy_bool):
     return bool(obj)
   # if isinstance(obj, (datetime.date, datetime.time)):
   #   return obj.isoformat()

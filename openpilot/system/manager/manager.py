@@ -24,7 +24,7 @@ from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.system.manager.internal_model_prep import InternalModelPrep
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
-from openpilot.system.manager.park_telemetry import PARK_TELEMETRY_STOP, ParkInferenceHandoff, ParkTelemetry
+from openpilot.system.manager.park_telemetry import PARK_CAMERA_BUFFER_CONSUMERS, PARK_TELEMETRY_STOP, ParkInferenceHandoff, ParkTelemetry
 from openpilot.system.manager.park_view import ParkViewAdmission
 from openpilot.system.parkview.admission import ParkViewAdmissionLease
 from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
@@ -224,10 +224,6 @@ def _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_came
 
 PARK_CAMERA_RETRY_COOLDOWN_NS = 30_000_000_000
 PARK_CAMERA_MEMORY_LIMIT_PERCENT = 90
-PARK_CAMERA_BUFFER_CONSUMERS = (
-  'modeld', 'dmonitoringmodeld', 'signalcolord', 'encoderd', 'stream_encoderd',
-  'carrot_vision_encoderd', 'xiaoge_data',
-)
 
 
 def park_camera_memory_pressured(device, device_valid, device_log_ns, now_ns):
