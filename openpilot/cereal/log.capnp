@@ -484,6 +484,7 @@ struct DeviceState @0xa4d8b5af2aa492eb {
   pv5ParkOffroad @51 :Bool;  # Ignition live, driving stack off, Park checked by hardwared.
   pv5ParkWakePending @52 :Bool;  # Leaving Park, waiting for the old control session to stop.
   pv5ParkDriverView @53 :Bool;  # Fresh private Park View driver-camera lease admitted by hardwared.
+  pv5ParkCameraReady @54 :Bool;  # Wait for hardwared to restore big cores before a parked camera start.
 
   # system utilization
   freeSpacePercent @7 :Float32;
@@ -2691,6 +2692,7 @@ struct ManagerState {
   processes @0 :List(ProcessState);
   rebootRequired @1 :Bool; # checkout changed since manager startup
   pv5ParkTelemetryOnly @2 :Bool; # manager requests the parked low-power process set; false on older senders
+  pv5ParkDrivePreparing @3 :Bool; # Display-only. Never grants driving permission.
 
   struct ProcessState {
     name @0 :Text;

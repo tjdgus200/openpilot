@@ -12,6 +12,7 @@ from openpilot.common.reboot import reboot_device
 from openpilot.common.utils import sudo_read, sudo_write
 from openpilot.common.gpio import gpio_set, gpio_init, get_irqs_for_action
 from openpilot.system.hardware.base import HardwareBase, LPABase, ThermalConfig, ThermalZone
+from openpilot.system.hardware.pv5_park_cores import ParkCores
 from openpilot.system.hardware.tici import iwlist
 from openpilot.system.hardware.tici.lpa import TiciLPA
 from openpilot.system.hardware.tici.pins import GPIO
@@ -26,6 +27,22 @@ NetworkStrength = log.DeviceState.NetworkStrength
 def is_c3x_lite() -> bool:
   from openpilot.common.params import Params
   return Params().get_bool("HardwareC3xLite")
+
+
+_CAMERA_IRQS = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
+
+
+def _park_write(value: str, path: str) -> None:
+  # Only fixed device CPU/policy paths and kernel-reported interrupt numbers.
+  # Re-created cpufreq controls may have lost the normal boot-time permissions.
+  try:
+    Path(path).write_text(value)
+  except PermissionError:
+    try:
+      subprocess.run(['sudo', '-n', 'tee', path], input=value, text=True, timeout=0.1, check=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.SubprocessError as e:
+      raise OSError('Park CPU write unavailable') from e
 
 
 def affine_irq(val, action):
@@ -369,14 +386,14 @@ class Tici(HardwareBase):
 
     self.set_cpu_power_save(powersave_enabled)
 
-    # *** IRQ config ***
+    self._restore_drive_irqs()
 
+  def _restore_drive_irqs(self):
     # GPU, modeld core
     affine_irq(7, "kgsl-3d0")
 
     # Match camerad/main.cc: restore the AGNOS-isolated camera core.
-    camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
-    for n in camera_irqs:
+    for n in _CAMERA_IRQS:
       affine_irq(6, n)
 
   def set_cpu_power_save(self, powersave_enabled):
@@ -394,6 +411,47 @@ class Tici(HardwareBase):
       if not powersave_enabled:
         # Keep the existing normal onroad cap; never raise the platform maximum.
         sudo_write('1689600', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
+
+  @cached_property
+  def park_cores(self):
+    return ParkCores(lambda path: Path(path).read_text(), _park_write)
+
+  def offline_park_cores(self):
+    """Called only on an idle real PV5 after the no-output handoff."""
+    # Hotplug may migrate interrupts. Record only existing Tici drive affinities,
+    # never invent assignments for unsupported IRQs or other devices.
+    self._park_irqs = {}
+    for action in ('kgsl-3d0', *_CAMERA_IRQS):
+      target = '7' if action == 'kgsl-3d0' else '6'
+      for irq in get_irqs_for_action(action):
+        path = Path(f'/proc/irq/{int(irq)}/smp_affinity_list')
+        if path.read_text().strip() == target:
+          self._park_irqs[path] = target
+    policy = Path('/sys/devices/system/cpu/cpufreq/policy0/scaling_governor')
+    if 'ondemand' not in policy.with_name('scaling_available_governors').read_text().split():
+      return False
+    _park_write('ondemand', str(policy))
+    return policy.read_text().strip() == 'ondemand' and self.park_cores.enter()
+
+  def resume_park_cores(self):
+    # policy4 can disappear when the last core in the cluster goes offline.
+    if not self.park_cores.restore():
+      return False
+    for index in (0, 4):
+      policy = Path(f'/sys/devices/system/cpu/cpufreq/policy{index}')
+      cap, governor = policy / 'scaling_max_freq', policy / 'scaling_governor'
+      if not 0 < int(cap.read_text()) <= 1689600:
+        _park_write('1689600', str(cap))
+      if governor.read_text().strip() != 'performance':
+        _park_write('performance', str(governor))
+      if governor.read_text().strip() != 'performance' or not 0 < int(cap.read_text()) <= 1689600:
+        return False
+    for path, target in getattr(self, '_park_irqs', {}).items():
+      if path.read_text().strip() != target:
+        _park_write(target, str(path))
+        if path.read_text().strip() != target:
+          return False
+    return self.park_cores.available()
 
   def set_cpu_park_idle(self, idle_enabled):
     """Use online cores and existing ondemand governors for an idle deep Park."""

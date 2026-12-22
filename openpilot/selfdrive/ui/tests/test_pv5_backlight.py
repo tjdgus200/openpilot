@@ -255,12 +255,12 @@ def parked_screen(ui_state_tree):
   dev = env['Device']()
   dev._update_brightness = lambda **_: None
 
-  def step(delta_ns=125_000_000, *, stale=(), critical_visible=False, suspend_ns=0):
+  def step(delta_ns=125_000_000, *, stale=(), critical_visible=False, suspend_ns=0, preparing=False):
     clock.now_ns += delta_ns
     clock.suspend_ns += suspend_ns
     for source in sm.keys() - set(stale):
       sm.logMonoTime[source] = clock.now_ns
-    dev.update(pv5_critical_alert_visible=critical_visible)
+    dev.update(pv5_critical_alert_visible=critical_visible, pv5_park_drive_preparing=preparing)
 
   def reach_timeout(*, include_boundary=True):
     step(0)
@@ -382,3 +382,13 @@ def test_parked_screen_preserves_active_ui_recording(parked_screen):
   gui.is_recording = lambda: False
   step()
   assert not dev.awake and power == [False] and render == [False]
+
+
+def test_drive_preparing_wakes_dark_park_screen_until_ready(parked_screen):
+  _, dev, _, power, render, step, reach_timeout = parked_screen
+  reach_timeout()
+  assert not dev.awake
+  step(preparing=True)
+  assert dev.awake and power[-1] is True and render[-1] is True
+  step()
+  assert not dev.awake and power[-1] is False and render[-1] is False

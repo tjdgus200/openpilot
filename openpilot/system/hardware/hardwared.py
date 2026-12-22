@@ -23,7 +23,8 @@ from openpilot.system.loggerd.config import get_available_percent
 from openpilot.system.statsd import statlog
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.pv5_park_offroad import ParkOffroad
-from openpilot.system.hardware.pv5_park_cpu import (driver_view_active, is_pv5_carparams,
+from openpilot.system.hardware.pv5_park_cpu import (apply_park_cpu_mode, driver_view_active, is_pv5_carparams,
+                                                    park_camera_ready, park_workers_stopped,
                                                     park_cpu_hardware_supported, park_cpu_mode_request,
                                                     park_idle_cpu_candidate, park_idle_cpu_ready,
                                                     park_view_cpu_eligible)
@@ -232,6 +233,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   cpu_mode = "normal"
+  park_resuming = False
   offroad_cycle_count = 0
 
   params = Params()
@@ -436,12 +438,9 @@ def hardware_thread(end_event, hw_queue) -> None:
       carrot_vision_active = params.get_bool("CarrotVisionActive")
       if not (driver_view_enabled or taking_snapshot or carrot_vision_active):
         manager_stamp = sm.logMonoTime['managerState']
-        manager_fresh = (sm.valid['managerState'] and 0 <= now_ns - manager_stamp < 1_500_000_000)
-        active_camera_or_model = any(
-          p.name in ('camerad', 'modeld', 'dmonitoringmodeld', 'webcamerad', 'encoderd', 'stream_encoderd')
-          and (p.running or p.shouldBeRunning)
-          for p in sm['managerState'].processes
-        ) if manager_fresh else True
+        manager_fresh = (not park_offroad.teardown_since and sm.valid['managerState']
+                         and 0 < manager_stamp <= now_ns < manager_stamp + 1_500_000_000)
+        active_camera_or_model = not (manager_fresh and park_workers_stopped(sm['managerState']))
         park_idle = park_idle_cpu_ready(
           candidate=park_idle_context,
           driver_view_enabled=driver_view_enabled, taking_snapshot=taking_snapshot,
@@ -459,20 +458,33 @@ def hardware_thread(end_event, hw_queue) -> None:
       HARDWARE.set_power_save(should_pwrsave)
       pwrsave = should_pwrsave
       cpu_mode = "save" if should_pwrsave else "normal"
+      # On a hardwared restart or ignition edge the legacy writer has already
+      # attempted to wake the cluster. Never accept a partial PV5 restore.
+      if (not should_pwrsave and pv5_cpu_supported and cp_cache.last_confirmed_pv5
+          and HARDWARE.park_cores.supported() and not HARDWARE.park_cores.available()):
+        cpu_mode = "restore"
 
-    # Park View uses the exact existing capped normal CPU policy. Deep-Park
-    # idle keeps camera core 6 and system IRQ targets online, using ondemand
-    # only after manager and stock-camera/display activity have gone quiet.
+    # The screen, app camera and driving stack use the normal capped policy.
+    # A real Park exit cannot become started until the big cluster is back.
     requested_cpu_mode = park_cpu_mode_request(
       cpu_mode, view_active=park_view_lens is not None, idle_eligible=park_idle,
       hot_deep_park_hold=hot_deep_park_hold, should_pwrsave=should_pwrsave,
     )
-    if requested_cpu_mode == "idle":
-      if cpu_mode not in ("idle", "idle_fallback"):
-        cpu_mode = "idle" if HARDWARE.set_cpu_park_idle(True) else "idle_fallback"
-    elif requested_cpu_mode == "normal" and cpu_mode != "normal":
-      HARDWARE.set_cpu_power_save(False)
-      cpu_mode = "normal"
+    if requested_cpu_mode == "idle" or cpu_mode in ("idle", "idle_fallback", "restore"):
+      cpu_mode = apply_park_cpu_mode(HARDWARE, cpu_mode, requested_cpu_mode)
+      if cpu_mode == "restore":
+        should_start = False
+        wake_pending = wake_pending or (not parked_offroad and onroad_conditions["ignition"])
+    msg.deviceState.pv5ParkCameraReady = (
+      park_camera_ready(pv5_cpu_supported, parked_offroad, park_view_lens, cpu_mode)
+      and 0 <= time.monotonic_ns() - now_ns < 250_000_000
+    )
+
+    # Keep the cold handoff and driver notice through a startup delay (e.g.
+    # thermal hold). This is output only: it must not block the next start.
+    park_resuming = ((park_resuming or was_parked_offroad) and onroad_conditions["ignition"]
+                     and not parked_offroad and not should_start)
+    wake_pending = wake_pending or park_resuming
 
     if should_start:
       off_ts = None

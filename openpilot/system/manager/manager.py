@@ -24,7 +24,8 @@ from openpilot.system.manager.camera_config import configure_wide_camera
 from openpilot.system.manager.internal_model_prep import InternalModelPrep
 from openpilot.selfdrive.monitoring.config import configure_monitoring
 from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
-from openpilot.system.manager.park_telemetry import PARK_CAMERA_BUFFER_CONSUMERS, PARK_TELEMETRY_STOP, ParkInferenceHandoff, ParkTelemetry
+from openpilot.system.manager.park_telemetry import (PARK_CAMERA_BUFFER_CONSUMERS, PARK_DASHBOARD_STOP, PARK_TELEMETRY_STOP,
+                                                     ParkDriveWake, ParkInferenceHandoff, ParkTelemetry)
 from openpilot.system.manager.park_view import ParkViewAdmission
 from openpilot.system.parkview.admission import ParkViewAdmissionLease
 from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
@@ -192,6 +193,7 @@ def _park_camera_device_fresh(device_valid, device_log_ns, now_ns):
 def park_camera_admitted(device, device_valid, device_log_ns, now_ns, started, telemetry_only, lens):
   device_fresh = _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
   return (not started and device_fresh and device.pv5ParkOffroad and not device.pv5ParkWakePending
+          and getattr(device, 'pv5ParkCameraReady', False)
           and not telemetry_only and lens in ('road', 'wide', 'driver'))
 
 
@@ -215,7 +217,7 @@ def _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_came
   if parked_offroad:
     keep_camera = park_camera_lens is not None or retain_full_camera
     not_run.extend(name for name in PARK_TELEMETRY_STOP if name != 'camerad' or not keep_camera)
-    not_run.extend(('updated', 'pv5_basemap_install'))
+    not_run.extend(PARK_DASHBOARD_STOP)
   elif telemetry_only:
     not_run.extend(name for name in PARK_TELEMETRY_STOP
                    if name != 'camerad' or not keep_full_telemetry_camera)
@@ -333,6 +335,7 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
   xiaoge_startup = XiaogeStartupGate()
   park_telemetry = ParkTelemetry()
   handoff = ParkInferenceHandoff()
+  drive_wake = ParkDriveWake()
   park_camera_retry = ParkCameraRetryGate()
   park_view = managed_processes.get('pv5_park_view')
   supervise_park_view = park_view is not None and park_view.enabled and park_view.name not in ignore
@@ -490,8 +493,12 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
     only_if_running = ('pv5_park_view',) if park_view_allowed and (memory_pressured or view_deferred) else ()
     memory_ready = (handoff.cold and _park_camera_device_fresh(device_valid, device_log_ns, now_ns)
                     and 0 < device.memoryUsagePercent <= PARK_CAMERA_MEMORY_LIMIT_PERCENT)
+    # A shift during inference teardown also needs a staged wake, even if
+    # hardwared has not yet completed the dashboard transition.
+    wake_hold = drive_wake.update(sm, parked, now_ns)
+    only_if_running += wake_hold
     only_if_running += handoff.supervise(managed_processes, parked, started, park_view_retiring, memory_ready,
-                                         device_log_ns, now_ns)
+                                         device_log_ns, now_ns, defer_dm='dmonitoringmodeld' in wake_hold)
     if park_camera_requested and not park_camera_blocked_by_existing_gate:
       camera_process = managed_processes['camerad']
       if memory_pressured or park_camera_consumers_stopping(not_run):
@@ -526,6 +533,7 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
     msg = messaging.new_message('managerState', valid=not any(p.shutting_down for p in desired))
     msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values()]
     msg.managerState.pv5ParkTelemetryOnly = telemetry_only
+    msg.managerState.pv5ParkDrivePreparing = drive_wake.preparing
     # Check in the normal-priority manager, never in the 100 Hz control loop.
     msg.managerState.rebootRequired = update_status.update(now)
     pm.send('managerState', msg)

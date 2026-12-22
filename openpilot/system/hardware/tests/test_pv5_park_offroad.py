@@ -27,7 +27,8 @@ class TestParkOffroad(unittest.TestCase):
                                          parkedDashcamBlocking=True, alertStatus='normal'))
     self.panda = NS(ignitionLine=True, ignitionCan=False, safetyModel='noOutput', pandaType='redPanda', faultStatus='none',
                     controlsAllowed=False, heartbeatLost=False, safetyRxChecksInvalid=False)
-    self.sm = Samples(managerState=NS(pv5ParkTelemetryOnly=True, processes=[]), pandaStates=[self.panda])
+    inactive = [NS(name=n, running=False, shouldBeRunning=False) for n in ('modeld', 'dmonitoringmodeld', 'signalcolord')]
+    self.sm = Samples(managerState=NS(pv5ParkTelemetryOnly=True, processes=inactive), pandaStates=[self.panda])
     self.params = {dashcam.PARAM: True, dashcam.TELEMETRY_ONLY_PARAM: True}
     self.provider = NS(get_bool=lambda k: bool(self.params.get(k)), get=self.params.get)
     for sm in (self.adm, self.sm):
@@ -55,6 +56,27 @@ class TestParkOffroad(unittest.TestCase):
     self.sm['managerState'].pv5ParkTelemetryOnly = False
     self.adm.valid = dict.fromkeys(self.adm, False)
     self.assertTrue(self.tick())
+
+  def test_dashboard_waits_for_model_process_exit_not_just_stop_request(self):
+    for i in range(3):
+      for fault in ('running', 'shouldBeRunning', 'absent'):
+        with self.subTest(i=i, fault=fault):
+          self.setUp()
+          self.rx.ready = True
+          procs = self.sm['managerState'].processes
+          worker = procs[i]
+          if fault == 'absent':
+            procs.pop(i)
+          else:
+            setattr(worker, fault, True)
+          for _ in range(20):
+            self.assertFalse(self.tick())
+          self.assertIsNone(self.lease.receiver)
+          if fault == 'absent':
+            procs.append(worker)
+          else:
+            setattr(worker, fault, False)
+          self.assertTrue(self.tick())
 
   def test_wake_and_new_qualification(self):
     self.enter()
@@ -270,7 +292,7 @@ class TestParkOffroad(unittest.TestCase):
 
   def test_registration_keeps_engagement_block_and_releases_the_manager_request(self):
     request = dashcam.ParkedDashcamRequest()
-    for now in range(self.now - 60_000_000_000, self.now, 100_000_000):
+    for now in range(self.now - 600_000_000_000, self.now, 100_000_000):
       self.assertFalse(request.update(True, now, standby=True, stationary=True))
     self.assertFalse(request.update(True, self.now - 1, standby=True, stationary=True))
     self.assertTrue(request.update(True, self.now, standby=True, stationary=True))

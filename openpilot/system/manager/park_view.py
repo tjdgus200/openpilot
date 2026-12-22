@@ -1,9 +1,10 @@
 """Process admission for the owner-only PV5 Park View service."""
 import time
 
-from openpilot.common.pv5_parked_dashcam import PARK_STANDBY_DELAY_NS
 from openpilot.system.parkview.status import (CAR_MAX_AGE_NS, DEVICE_MAX_AGE_NS, STATE_MAX_AGE_NS,
                                               _is_pv5, _park_admitted)
+
+PARK_VIEW_DWELL_NS = 60_000_000_000
 
 _LIVE_WITNESSES = ('deviceState', 'carParams', 'carState', 'carControl', 'selfdriveState', 'pandaStates')
 
@@ -113,4 +114,4 @@ class ParkViewAdmission:
     self._deadline = deadline
     self._session = device.startedMonoTime
     self._stamps = stamps
-    return deadline if now_ns - self._park_since >= PARK_STANDBY_DELAY_NS else None
+    return deadline if now_ns - self._park_since >= PARK_VIEW_DWELL_NS else None

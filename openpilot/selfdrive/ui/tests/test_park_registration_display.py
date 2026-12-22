@@ -122,13 +122,16 @@ def test_offroad_park_uses_hardwared_attestation_and_revokes_on_wake_pending():
   ("user_prompt", False), ("critical", False), ("full", False), ("other_notice", False),
   ("timeout", False), ("record", False), ("cli_record", False), ("impact", False),
   ("modal", False), ("moving", False), ("expired", False),
+  ("preparing_offroad", False), ("preparing_onroad", False),
+  ("preparing_critical", False), ("preparing_regular_critical", False),
 ])
 def test_code_in_cabin_frame(monkeypatch, tmp_path, screen, case, visible):
+  import sys
   import time
 
   from openpilot.cereal import log
   from openpilot.selfdrive.ui import ui as cabin
-  from openpilot.selfdrive.ui.onroad import alert_renderer, park_registration_display
+  from openpilot.selfdrive.ui.onroad import alert_renderer, park_drive_preparing, park_registration_display
   from openpilot.system.parkview import config, web_registration
 
   # Start a real temporary challenge using the store shared with the portal.
@@ -151,7 +154,15 @@ def test_code_in_cabin_frame(monkeypatch, tmp_path, screen, case, visible):
     state.started, state.park_offroad = False, True
     state.sm["deviceState"].started = False
     state.sm["deviceState"].pv5ParkOffroad = True
-  if case == "moving":
+  preparing = case.startswith("preparing_")
+  state.critical_alert_rendered_frame = 1 if case == "preparing_regular_critical" else -1
+  if case == "preparing_offroad":
+    state.started = state.sm["deviceState"].started = False
+    state.sm["deviceState"].pv5ParkWakePending = True
+  elif preparing:
+    state.sm.data["managerState"] = NS(pv5ParkDrivePreparing=True)
+    state.sm.valid["managerState"] = True
+  if case == "moving" or preparing:
     state.sm["carState"].gearShifter = "drive"
   sd = log.SelfdriveState.new_message()
   sd.state = "disabled"
@@ -161,7 +172,12 @@ def test_code_in_cabin_frame(monkeypatch, tmp_path, screen, case, visible):
   if case == "no_alert":
     sd.alertType = ""
   state.sm.data["selfdriveState"] = sd
-  state.update = lambda **kwargs: refresh(state, time.monotonic())
+  def update_state(**kwargs):
+    now = time.monotonic()
+    refresh(state, now)
+    if "managerState" in state.sm.data:
+      state.sm.logMonoTime["managerState"] = int(now * 1e9)
+  state.update = update_state
   monkeypatch.setattr(alert_renderer, "ui_state", state)
   road = NS(alert_renderer=object.__new__(alert_renderer.AlertRenderer))
   if case == "timeout":
@@ -180,19 +196,26 @@ def test_code_in_cabin_frame(monkeypatch, tmp_path, screen, case, visible):
   monkeypatch.setattr(cabin, "ensure_ui_sched_other", lambda: None)
   monkeypatch.setattr(cabin, "DisplayScheduler", lambda *args, **kwargs: NS(update=lambda *a, **kw: None))
   monkeypatch.setattr(cabin, "gui_app", gui)
-  monkeypatch.setattr(cabin, "MainLayout", lambda: layout)
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.ui.layouts.main", NS(MainLayout=lambda: layout))
   monkeypatch.setattr(cabin, "ImpactDashcamPrompt", lambda: NS(render=lambda: None, notice=case == "impact"))
-  monkeypatch.setattr(cabin, "device", NS(update=lambda **kwargs: None))
+  device_updates = []
+  monkeypatch.setattr(cabin, "device", NS(update=lambda **kwargs: device_updates.append(kwargs)))
   monkeypatch.setattr(cabin, "ui_state", state)
-  monkeypatch.setattr(cabin, "draw_critical_alert", lambda state: case == "critical")
-  monkeypatch.setattr(cabin, "uses_pv5_critical_alert", lambda state: False)
+  fullscreen_critical = case in ("critical", "preparing_critical")
+  monkeypatch.setattr(cabin, "draw_critical_alert", lambda state: fullscreen_critical)
+  monkeypatch.setattr(cabin, "uses_pv5_critical_alert", lambda state: True)
   monkeypatch.setattr(cabin, "RECORD", case == "cli_record", raising=False)
   drawn = []
   def draw(rect, code):
     drawn.append(code == digits and rect.width == gui.width and rect.height == gui.height)
   monkeypatch.setattr(park_registration_display, "draw_park_registration_code", draw)
-  # The previous release imported the draw function directly in ui.main.
-  if hasattr(cabin, "draw_park_registration_code"):
-    monkeypatch.setattr(cabin, "draw_park_registration_code", draw)
+  preparing_draws = []
+  monkeypatch.setattr(park_drive_preparing, "_draw_park_drive_preparing", preparing_draws.append)
   cabin.main()
   assert drawn == ([True] if visible else [])
+  critical = fullscreen_critical or case == "preparing_regular_critical"
+  assert preparing_draws == ([gui] if preparing and not critical else [])
+  assert device_updates == [{
+    "pv5_park_drive_preparing": preparing,
+    "pv5_critical_alert_visible": critical,
+  }]

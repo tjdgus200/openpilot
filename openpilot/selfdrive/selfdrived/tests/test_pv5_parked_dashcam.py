@@ -47,14 +47,14 @@ def test_entry_restarts_on_any_interruption_and_exit_needs_new_camera_and_plan()
   enter(gate, release + TICK)
 
 
-def test_standby_requires_one_minute_after_switching_from_ordinary_park_pause():
+def test_standby_requires_ten_minutes_after_switching_from_ordinary_park_pause():
   gate = park.ParkedDashcamRequest()
   switched = enter(gate) + TICK
-  for now in range(switched, switched + 60_000_000_000, TICK):
+  for now in range(switched, switched + 600_000_000_000, TICK):
     assert not gate.update(True, now, standby=True, stationary=True)
     assert gate.block_engagement(True, now, now, True)
   assert gate.last_resume == switched
-  boundary = switched + 60_000_000_000
+  boundary = switched + 600_000_000_000
   assert not gate.update(True, boundary - 1, standby=True, stationary=True)
   assert gate.update(True, boundary, standby=True, stationary=True)
   assert gate.update(True, boundary + TICK)  # Returning to ordinary Park preserves its policy.

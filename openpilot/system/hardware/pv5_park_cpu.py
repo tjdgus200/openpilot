@@ -38,3 +38,53 @@ def park_cpu_mode_request(current_mode, *, view_active, idle_eligible, hot_deep_
   if idle_eligible or (current_mode == "idle" and hot_deep_park_hold):
     return "idle"
   return "save" if should_pwrsave else "normal"
+
+
+# Every listed owner must be in the supervisor report. A missing entry cannot
+# attest that its old camera, model mapping or control writer has exited.
+PARK_QUIET_PROCESSES = frozenset((
+  'card', 'controlsd', 'selfdrived', 'camerad', 'webcamerad', 'modeld', 'dmonitoringmodeld', 'signalcolord',
+  'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'carrot_webrtcd', 'xiaoge_data',
+))
+
+
+def park_workers_stopped(manager):
+  if manager.pv5ParkTelemetryOnly:
+    return False
+  stopped = set()
+  for process in manager.processes:
+    if process.name in PARK_QUIET_PROCESSES:
+      if process.name in stopped or process.running or process.shouldBeRunning:
+        return False
+      stopped.add(process.name)
+  return stopped == PARK_QUIET_PROCESSES
+
+
+def apply_park_cpu_mode(hardware, current, requested):
+  """Only hardwared changes core state. Never report a partial restore as normal."""
+  if requested == 'idle':
+    if current in ('idle', 'idle_fallback'):
+      return current
+    if current == 'normal':
+      if not hardware.park_cores.supported():
+        return 'idle_fallback'  # Unsupported topology, no new writes.
+      try:
+        if hardware.park_cores.available() and hardware.offline_park_cores():
+          return 'idle'
+      except (ValueError, OSError):
+        pass
+      current = 'restore'
+  if current in ('idle', 'restore'):
+    try:
+      if hardware.resume_park_cores():
+        return 'idle_fallback' if requested == 'idle' else 'normal'
+    except (ValueError, OSError):
+      pass
+    return 'restore'
+  return requested
+
+
+def park_camera_ready(supported, parked_offroad, lens, mode):
+  # A manager poll may observe a new lens request before hardwared does.
+  # Require an explicit awake observation before starting the selected camera.
+  return parked_offroad and mode == 'normal' and (not supported or lens is not None)

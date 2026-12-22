@@ -117,7 +117,7 @@ def test_manager_camera_override_is_scoped_and_respects_ignore(monkeypatch):
 
 def test_manager_admission_requires_fresh_deep_park_without_wake_pending():
   import openpilot.system.manager.manager as manager
-  device = SimpleNamespace(pv5ParkOffroad=True, pv5ParkWakePending=False)
+  device = SimpleNamespace(pv5ParkOffroad=True, pv5ParkWakePending=False, pv5ParkCameraReady=True)
   now = 10_000_000_000
   args = (device, True, now - 10, now, False, False, "road")
   assert manager.park_camera_admitted(*args)

@@ -1,7 +1,7 @@
 """Transfer an already-qualified manager lease to an independent Park witness."""
 from openpilot.common import pv5_parked_dashcam as dashcam
 from openpilot.common.pv5_park_ssh import MAX_WINDOW_NS, registration_deadline
-from openpilot.system.manager.park_telemetry import _parked_panda_ready
+from openpilot.system.manager.park_telemetry import PARK_INFERENCE, _parked_panda_ready
 
 _WAKE_POLL_NS = 500_000_000
 
@@ -81,6 +81,13 @@ class ParkOffroad:
       self.clear_stamp = stamp
     request = (fresh_manager and not self.await_clear and stamp > self.clear_stamp
                and sm['managerState'].pv5ParkTelemetryOnly)
+    if request:
+      # A nonblocking stop can take several manager ticks. Do not start the
+      # independent witness timeout or switch to the dashboard until all
+      # inference owners, including optional disabled workers, are accounted for.
+      owners = [p for p in sm['managerState'].processes if p.name in PARK_INFERENCE]
+      request = (len(owners) == len(PARK_INFERENCE) and {p.name for p in owners} == set(PARK_INFERENCE)
+                 and not any(p.running or p.shouldBeRunning for p in owners))
     # Read only while a current Park request is being considered or a witness
     # is active. A valid owner-created enrollment window revokes an existing
     # deep lease through the ordinary wake_pending teardown path.

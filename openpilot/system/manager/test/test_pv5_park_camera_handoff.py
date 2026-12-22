@@ -4,7 +4,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from openpilot.common.pv5_parked_dashcam import PARK_STANDBY_DELAY_NS
 from openpilot.system.manager import manager, park_view
 
 
@@ -53,12 +52,12 @@ class FakeProcess:
 
 
 def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, camerad_running=True,
-                      blocked=False, device_valid=True, device_fresh=True, wake_pending=False,
+                      blocked=False, device_valid=True, device_fresh=True, wake_pending=False, camera_ready=True,
                       camerad_shutting_down=False, camerad_exitcode=None, initial_cmdline=None,
                       memory_percent=50, view_allowed=True, view_running=True, view_configured=True, view_blocked=False,
                       camera_consumer=None, view_deferred=False, qualifying=False, cold_handoff=False):
   started = stage in ('telemetry', 'normal')
-  device = NS(started=started, pv5ParkOffroad=stage == 'deep', pv5ParkWakePending=wake_pending,
+  device = NS(started=started, pv5ParkOffroad=stage == 'deep', pv5ParkWakePending=wake_pending, pv5ParkCameraReady=camera_ready,
               thermalStatus=0, startedMonoTime=1, memoryUsagePercent=memory_percent)
   sm = FakeSubMaster(device, device_valid, device_fresh)
   params = NS(get=lambda key: 'test-dongle' if key == 'DongleId' else None,
@@ -142,6 +141,16 @@ def run_manager_cycle(monkeypatch, stage, lens, *, selfdrived_running=True, came
   else:
     view_lease.publish.assert_not_called()
   return stop.value.args[0]
+
+
+def test_camera_request_waits_until_hardware_confirms_cluster_restore(monkeypatch):
+  for ready in (False, True):
+    wanted, _, stopped, _, extra, _ = run_manager_cycle(
+      monkeypatch, 'deep', 'wide', selfdrived_running=False, camerad_running=False, camera_ready=ready)
+    assert wanted is ready
+    assert ('camerad' in extra) is ready
+    assert ('camerad' in stopped) is not ready
+    assert set(manager.PARK_DASHBOARD_STOP) <= set(stopped)
 
 
 def test_only_if_running_is_checked_after_reaping_a_raced_camera_exit():
@@ -418,14 +427,14 @@ def test_cold_viewer_admission_is_scoped_and_clears_old_lease(monkeypatch, view_
 def test_manager_grants_after_park_dwell_revokes_and_allows_repark(monkeypatch, late_enrollment):
   tick = 100_000_000
   boot_offset = 20_000_000_000
-  threshold_index = 1 + PARK_STANDBY_DELAY_NS // tick
+  threshold_index = 1 + park_view.PARK_VIEW_DWELL_NS // tick
   # Routine deviceState ticks are at indices divisible by 5. The dwell
   # threshold occurs between those ticks and must be able to start the viewer.
   grant_index = threshold_index + 4 if late_enrollment else threshold_index
   drive_index = grant_index + 1
   exit_index = drive_index + 2
   repark_index = exit_index + 1
-  reopen_index = repark_index + PARK_STANDBY_DELAY_NS // tick
+  reopen_index = repark_index + park_view.PARK_VIEW_DWELL_NS // tick
   device = NS(started=True, startedMonoTime=1, pv5ParkOffroad=False, pv5ParkWakePending=False)
   sm = FakeSubMaster(device)
   sm['carState'] = NS(gearShifter='drive', canValid=True, canTimeout=False, standstill=True, vEgo=0., vEgoRaw=0., gasPressed=False)

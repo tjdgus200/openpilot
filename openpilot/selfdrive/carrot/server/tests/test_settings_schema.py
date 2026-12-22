@@ -412,7 +412,7 @@ def test_parked_dashcam_trial_uses_default_off_toggle_in_pv5_menu(settings):
   standby = "Pv5ParkTelemetryOnly10Min"
   assert items.count(standby) == 1
   assert (by_name[standby]["control"], by_name[standby]["default"]) == ("toggle", 0)
-  for prefix, duration in (("", "1분"), ("e", "1 minute"), ("c", "1 分钟")):
+  for prefix, duration in (("", "10분"), ("e", "10 minutes"), ("c", "10 分钟")):
     for name, key in ((standby, "title"), (standby, "descr"), (PARAM, "descr")):
       assert duration in by_name[name][prefix + key].lower()
   assert "녹화를 멈춤" in by_name[standby]["descr"]

@@ -9,6 +9,10 @@ PARK_TELEMETRY_STOP = frozenset({
   'locationd', 'plannerd', 'radard', 'radarcan', 'xiaoge_data', 'carrot_cluster',
   'navd', 'mapsd', 'carrot_man', 'carrot_navi', 'feedbackd', 'cweb_push',
 })
+# Stop background housekeeping only after hardwared takes ownership of
+# the parked CAN witness. Preserve transport, time, app, dashboard, diagnostics
+# and the live DM lockout owner. Never signal processes outside the supervisor.
+PARK_DASHBOARD_STOP = ('updated', 'pv5_basemap_install', 'statsd', 'deleter', 'tombstoned')
 PARK_TELEMETRY_SERVICES = ('carState', 'carControl', 'selfdriveState', 'pandaStates')
 _DEVICE_FRESH_NS = 1_500_000_000
 _RECOVERY_STABLE_NS = 5_000_000_000
@@ -172,6 +176,70 @@ PARK_INFERENCE = ('modeld', 'dmonitoringmodeld', 'signalcolord')
 PARK_CAMERA_BUFFER_CONSUMERS = (*PARK_INFERENCE, 'encoderd', 'stream_encoderd', 'carrot_vision_encoderd', 'xiaoge_data')
 
 
+# Start the bus, sensors and road camera first. Defer the remaining heavy
+# consumers until after a later device sample, and cold extras until modeld.
+_WAKE_PERCEPTION = ('dmonitoringmodeld', 'modeld', 'signalcolord', 'locationd', 'plannerd', 'radard',
+                    'radarcan', 'calibrationd', 'torqued', 'paramsd', 'lagd', 'controlsd', 'selfdrived')
+_WAKE_EXTRAS = ('carrot_vision_encoderd', 'carrot_webrtcd', 'carrot_cluster', 'xiaoge_data',
+                'feedbackd', 'cweb_push', 'navd', 'mapsd', 'statsd', 'tombstoned', 'deleter')
+
+
+class ParkDriveWake:
+  """Sequence only a cold dashboard exit. Existing controls own all admission checks."""
+  def __init__(self):
+    self._armed = False
+    self._camera_after = 0
+    self._session = 0
+    self.preparing = False
+
+  def update(self, sm, parked, now_ns, boot_ns=None):
+    device = sm['deviceState']
+    if parked or not device.started:
+      self._armed = parked
+      self._camera_after = self._session = 0
+      self.preparing = bool(parked and device.pv5ParkWakePending)
+      return ()
+    if not self._armed:
+      return ()
+
+    epoch = device.startedMonoTime
+    stamp = sm.logMonoTime['deviceState']
+    fresh = sm.valid['deviceState'] and 0 < epoch <= stamp <= now_ns < stamp + _DEVICE_FRESH_NS
+    self.preparing = True
+    if not self._session and fresh:
+      self._session = epoch
+    elif fresh and self._session != epoch:
+      self._camera_after = 0
+      self._session = epoch
+    if not self._camera_after:
+      self._camera_after = now_ns
+    if not fresh or stamp <= self._camera_after:
+      return _WAKE_PERCEPTION + _WAKE_EXTRAS
+
+    # A quick shift during model retirement keeps the existing startedMonoTime.
+    # Reject a newly published envelope containing a pre-wake image in either case.
+    after = max(epoch, self._camera_after)
+
+    def current(name):
+      return sm.logMonoTime[name] > after and dashcam.fresh(sm.valid[name], sm.logMonoTime[name], now_ns)
+
+    # Keep the mandatory driving pipeline independent of optional services.
+    if not current('modelV2'):
+      return _WAKE_EXTRAS
+    # AGNOS exposure timestamps include suspend time. Python message stamps
+    # do not. Compare ages, never the two raw clock values.
+    if boot_ns is None:
+      boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else now_ns
+    frame_age = boot_ns - sm['modelV2'].timestampEof
+    if not 0 <= frame_age < min(dashcam.FRESH_NS, now_ns - after):
+      return _WAKE_EXTRAS
+    if current('selfdriveState') and current('carState') and current('carControl'):
+      state, car = sm['selfdriveState'], sm['carState']
+      if car.canValid and not car.canTimeout and (not state.parkedDashcamBlocking or str(car.gearShifter) == 'park'):
+        self._armed = self.preparing = False
+    return ()
+
+
 class ParkInferenceHandoff:
   def __init__(self):
     self.cold = False
@@ -200,7 +268,7 @@ class ParkInferenceHandoff:
       self._view_wait_ns = None
     return False
 
-  def supervise(self, processes, parked, started, viewer_retiring, memory_ready, device_ns, now_ns):
+  def supervise(self, processes, parked, started, viewer_retiring, memory_ready, device_ns, now_ns, *, defer_dm=False):
     """Return only-if-running gates. Never wait in manager or stop a live driving stack on pressure."""
     if parked:
       self.cold = True
@@ -231,7 +299,7 @@ class ParkInferenceHandoff:
     if retiring or viewer_retiring:
       self._dm_started_ns = None
       return (*PARK_INFERENCE, 'camerad')
-    if old_camera:
+    if old_camera or defer_dm:
       self._dm_started_ns = None
       return PARK_INFERENCE
 

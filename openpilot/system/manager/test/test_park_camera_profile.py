@@ -206,10 +206,14 @@ def test_ignore_or_block_still_suppresses_forced_camera(monkeypatch):
 
 @pytest.mark.parametrize('lens', ['road', 'wide', 'driver', 'bad', None])
 def test_park_camera_admission_requires_valid_lens_and_fresh_deep_park(lens):
-  device = SimpleNamespace(pv5ParkOffroad=True, pv5ParkWakePending=False)
+  device = SimpleNamespace(pv5ParkOffroad=True, pv5ParkWakePending=False, pv5ParkCameraReady=True)
   now = 10_000_000_000
   admitted = manager.park_camera_admitted(device, True, now - 10, now, False, False, lens)
   assert admitted is (lens in ('road', 'wide', 'driver'))
   assert not manager.park_camera_admitted(device, True, now - 1_500_000_000, now, False, False, lens)
   assert not manager.park_camera_admitted(device, True, now - 10, now, True, False, lens)
   assert not manager.park_camera_admitted(device, True, now - 10, now, False, True, lens)
+  device.pv5ParkCameraReady = False
+  assert not manager.park_camera_admitted(device, True, now - 10, now, False, False, lens)
+  del device.pv5ParkCameraReady
+  assert not manager.park_camera_admitted(device, True, now - 10, now, False, False, lens)

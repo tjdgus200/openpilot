@@ -12,7 +12,7 @@ from openpilot.system.manager.test.process_stop_probe import load_process
 
 
 TICK_NS = 100_000_000
-EXPECTED_DWELL_NS = 60_000_000_000
+EXPECTED_DWELL_NS = 600_000_000_000
 PLAN_SERVICES = ('longitudinalPlan', 'livePose', 'radarState', 'liveCalibration', 'liveParameters', 'driverAssistance')
 
 
@@ -132,7 +132,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
     self.assertTrue(self.tick())
     self.assertEqual(self.now, target)
 
-  def test_opt_in_enters_at_one_minute_with_fresh_pause_without_another_dwell(self):
+  def test_opt_in_enters_at_ten_minutes_with_fresh_pause_without_another_dwell(self):
     self.enter()
     self.assertEqual(self.now, TICK_NS + EXPECTED_DWELL_NS)
     self.assertTrue(self.messages['managerState'].pv5ParkTelemetryOnly)
@@ -315,7 +315,7 @@ class TestParkTelemetryIntegration(unittest.TestCase):
 
     # First lose cross-tick continuity inside update while all consumer
     # freshness checks still pass, then repeat hard panda faults after 3.9 s
-    # clean runs. No recovery interval reaches the one-minute threshold.
+    # clean runs. No recovery interval reaches the standby threshold.
     self.assertFalse(self.tick(continuity_fault=True))
     for _ in range(39):
       self.assertFalse(self.tick())

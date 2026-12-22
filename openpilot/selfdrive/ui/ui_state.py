@@ -346,20 +346,23 @@ class Device:
   def add_interactive_timeout_callback(self, callback: Callable):
     self._interactive_timeout_callbacks.append(callback)
 
-  def update(self, *, pv5_critical_alert_visible: bool | None = None):
+  def update(self, *, pv5_critical_alert_visible: bool | None = None,
+             pv5_park_drive_preparing: bool = False):
     # do initial reset
     if self._interaction_time <= 0:
       self._reset_interactive_timeout()
 
-    self._update_wakefulness(pv5_critical_alert_visible)
-    self._update_brightness(pv5_critical_alert_visible=pv5_critical_alert_visible)
+    self._update_wakefulness(pv5_critical_alert_visible, pv5_park_drive_preparing=pv5_park_drive_preparing)
+    self._update_brightness(pv5_critical_alert_visible=pv5_critical_alert_visible,
+                            pv5_park_drive_preparing=pv5_park_drive_preparing)
 
   def set_offroad_brightness(self, brightness: int | None):
     if brightness is None:
       brightness = BACKLIGHT_OFFROAD
     self._offroad_brightness = min(max(brightness, 0), 100)
 
-  def _update_brightness(self, *, pv5_critical_alert_visible: bool | None = None):
+  def _update_brightness(self, *, pv5_critical_alert_visible: bool | None = None,
+                         pv5_park_drive_preparing: bool = False):
     clipped_brightness = self._offroad_brightness
 
     pv5_brightness = ui_state.pv5_comma_brightness
@@ -396,6 +399,7 @@ class Device:
 
     parked_brightness = ui_state.parked_dashcam_brightness
     parked_active = parked_brightness > 0 and (ui_state.parked_dashcam_active or getattr(ui_state, 'charge_dashcam_active', False))
+    parked_active = parked_active and not pv5_park_drive_preparing
     if parked_active:
       if pv5_critical_alert_visible is None:
         state = ui_state.sm['selfdriveState']
@@ -451,7 +455,8 @@ class Device:
     remaining_ns = oldest_ns + pv5_parked_dashcam.FRESH_NS - source_now_ns
     return self._parked_screen_timeout.update(charge_source_now_ns(), remaining_ns)
 
-  def _update_wakefulness(self, pv5_critical_alert_visible: bool | None = None):
+  def _update_wakefulness(self, pv5_critical_alert_visible: bool | None = None, *,
+                         pv5_park_drive_preparing: bool = False):
     # Handle interactive timeout
     ignition_just_turned_off = not ui_state.ignition and self._ignition
     self._ignition = ui_state.ignition
@@ -468,7 +473,7 @@ class Device:
     self._prev_timed_out = interaction_timeout
 
     park_screen_off = self._parked_dashcam_screen_due(touched=touched, critical_alert_visible=pv5_critical_alert_visible)
-    self._set_awake((ui_state.ignition or not interaction_timeout or PC) and not park_screen_off,
+    self._set_awake(pv5_park_drive_preparing or ((ui_state.ignition or not interaction_timeout or PC) and not park_screen_off),
                     render_while_off=park_screen_off and not getattr(ui_state, 'park_telemetry_only', False) and gui_app.is_recording())
 
   def _set_awake(self, on: bool, *, render_while_off: bool = False):

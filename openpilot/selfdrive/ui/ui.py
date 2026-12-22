@@ -12,6 +12,7 @@ from openpilot.system.ui.lib.application import RECORD, FontWeight, gui_app
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.impact_dashcam import ImpactDashcamPrompt
 from openpilot.selfdrive.ui.critical_alert import draw_critical_alert, uses_pv5_critical_alert
+from openpilot.selfdrive.ui.onroad.park_drive_preparing import park_drive_preparing, render_park_drive_preparing
 from openpilot.selfdrive.ui.onroad.park_registration_display import ParkRegistrationDisplay
 
 BIG_UI = gui_app.big_ui()
@@ -60,12 +61,15 @@ def main():
       # The regular onroad timeout alert can outlast the fullscreen timeout layer.
       pv5_critical_visible = (ui_state.started and rendered
                               and (critical_drawn or ui_state.critical_alert_rendered_frame == gui_app.frame))
-    device.update(pv5_critical_alert_visible=pv5_critical_visible)
+    now = time.monotonic()
+    preparing = c3 and park_drive_preparing(ui_state, now)
+    device.update(pv5_critical_alert_visible=pv5_critical_visible, pv5_park_drive_preparing=preparing)
     if rendered and not critical_drawn:
       impact_prompt.render()
     if rendered and c3:
-      park_registration_display.render(ui_state, layout, gui_app, time.monotonic(),
+      park_registration_display.render(ui_state, layout, gui_app, now,
                                        critical=critical_drawn, impact=bool(impact_prompt.notice), cli_recording=RECORD)
+      render_park_drive_preparing(ui_state, gui_app, preparing=preparing, critical=critical_drawn)
 
 
 if __name__ == "__main__":

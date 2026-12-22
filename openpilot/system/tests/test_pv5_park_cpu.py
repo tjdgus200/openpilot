@@ -156,3 +156,111 @@ def test_park_idle_uses_online_cores_and_ondemand_or_falls_back_to_normal():
   assert all(("1", f"/sys/devices/system/cpu/cpu{core}/online") in writes for core in range(4, 8))
   assert all(("performance", f"/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor") in writes
              for n in ("0", "4"))
+
+
+def test_tici_park_policy_restores_original_affinities_and_capped_governors(tmp_path):
+  from openpilot.system.hardware.pv5_park_cpu import apply_park_cpu_mode
+
+  def fixture_path(path):
+    return tmp_path / str(path).lstrip('/')
+
+  def put(path, value):
+    file = fixture_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(value)
+
+  def policy(index, field):
+    return f'/sys/devices/system/cpu/cpufreq/policy{index}/scaling_{field}'
+
+  for i in (0, 4):
+    put(policy(i, 'governor'), 'performance')
+    put(policy(i, 'max_freq'), '1689600')
+  put(policy(0, 'available_governors'), 'performance ondemand')
+  gpu, cam, other = (f'/proc/irq/{i}/smp_affinity_list' for i in (40, 41, 42))
+  for path, target in [(gpu, '7'), (cam, '6'), (other, '1')]:
+    put(path, target)
+  ignored = set()
+
+  def write(value, path):
+    original = '/' + Path(path).relative_to(tmp_path).as_posix()
+    if original not in ignored:
+      put(original, value)
+
+  ns = {'Path': fixture_path, '_park_write': write, '_CAMERA_IRQS': ('ife',),
+        'get_irqs_for_action': lambda action: {'kgsl-3d0': ['40'], 'ife': ['41', '42']}[action]}
+  methods = {name: load_function("openpilot/system/hardware/tici/hardware.py", name, ns)
+             for name in ('offline_park_cores', 'resume_park_cores')}
+  device = type('Device', (), methods)()
+  device.park_cores = SimpleNamespace(available=lambda: True, supported=lambda: True, enter=lambda: True, restore=lambda: True)
+  assert apply_park_cpu_mode(device, 'normal', 'idle') == 'idle'
+  assert fixture_path(policy(0, 'governor')).read_text() == 'ondemand'
+  for path in (gpu, cam, other):
+    put(path, '0-3')
+  put(policy(4, 'governor'), 'powersave')
+  put(policy(4, 'max_freq'), '2000000')
+  put(policy(0, 'max_freq'), '1100000')  # do not lift a thermal limit
+  ignored.add(policy(4, 'max_freq'))
+  assert apply_park_cpu_mode(device, 'idle', 'normal') == 'restore'
+  ignored.clear()
+  ignored.add(cam)
+  assert apply_park_cpu_mode(device, 'restore', 'normal') == 'restore'
+  ignored.clear()
+  assert apply_park_cpu_mode(device, 'restore', 'normal') == 'normal'
+  assert [fixture_path(p).read_text() for p in (gpu, cam, other)] == ['7', '6', '0-3']
+  assert [fixture_path(policy(i, 'max_freq')).read_text() for i in (0, 4)] == ['1100000', '1689600']
+  assert all(fixture_path(policy(i, 'governor')).read_text() == 'performance' for i in (0, 4))
+  put(policy(0, 'available_governors'), 'performance')
+  assert apply_park_cpu_mode(device, 'normal', 'idle') == 'idle_fallback'
+
+
+def test_tici_park_permission_error_is_bounded_and_reported():
+  import subprocess
+  from unittest.mock import Mock
+  import pytest
+
+  path = Mock()
+  path.write_text.side_effect = PermissionError()
+  runner = Mock(SubprocessError=subprocess.SubprocessError)
+  runner.run.side_effect = subprocess.TimeoutExpired('tee', .1)
+  write = load_function("openpilot/system/hardware/tici/hardware.py", "_park_write",
+                        {"Path": lambda _: path, "subprocess": runner})
+  with pytest.raises(OSError):
+    write('1', 'fixture')
+  assert runner.run.call_args.args[0] == ['sudo', '-n', 'tee', 'fixture']
+  assert runner.run.call_args.kwargs['timeout'] == .1
+
+
+def test_hardwared_park_wake_holds_started_and_camera_until_readback():
+  from openpilot.system.hardware import pv5_park_cpu as power
+  from unittest.mock import Mock
+
+  source = ROOT / 'openpilot/system/hardware/hardwared.py'
+  thread = next(n for n in ast.parse(source.read_text(encoding='utf8')).body
+                if isinstance(n, ast.FunctionDef) and n.name == 'hardware_thread')
+  body = next(n.body for n in thread.body if isinstance(n, ast.While))
+  first = next(i for i, n in enumerate(body) if isinstance(n, ast.If) and 'should_pwrsave != pwrsave' in ast.unparse(n.test))
+  last = next(i for i, n in enumerate(body) if i > first and isinstance(n, ast.If) and ast.unparse(n.test) == 'should_start')
+  cpu_transition = compile(ast.Module(body=body[first:last], type_ignores=[]), str(source), 'exec')
+  hw, msg = Mock(), SimpleNamespace(deviceState=SimpleNamespace())
+  ns = dict(vars(power), HARDWARE=hw, msg=msg, pwrsave=False, should_pwrsave=False, count=4,
+            cp_cache=SimpleNamespace(last_confirmed_pv5=True), onroad_conditions={'ignition': True},
+            pv5_cpu_supported=True, park_resuming=False, hot_deep_park_hold=False, cpu_mode='normal',
+            time=SimpleNamespace(monotonic_ns=lambda: 20), now_ns=10)
+
+  def transition(parked, *, lens=None, startup_ok=True, was_parked=True):
+    ns.update(parked_offroad=parked, was_parked_offroad=was_parked, park_view_lens=lens,
+              park_idle=parked and lens is None, should_start=not parked and startup_ok, wake_pending=False)
+    exec(cpu_transition, ns)
+    return ns['cpu_mode'], ns['should_start'], ns['wake_pending'], msg.deviceState.pv5ParkCameraReady
+
+  hw.resume_park_cores.side_effect = [False, True, False, True]
+  assert transition(True) == ('idle', False, False, False)
+  assert transition(True, lens='wide') == ('restore', False, False, False)
+  assert transition(True, lens='wide') == ('normal', False, False, True)
+  ns['time'].monotonic_ns = lambda: 250_000_010
+  assert transition(True, lens='wide') == ('normal', False, False, False)
+  assert transition(True) == ('idle', False, False, False)
+  assert transition(False) == ('restore', False, True, False)
+  assert transition(False, was_parked=False, startup_ok=False) == ('normal', False, True, False)
+  assert transition(False, was_parked=False) == ('normal', True, False, False)
+  hw.set_power_save.assert_not_called()
