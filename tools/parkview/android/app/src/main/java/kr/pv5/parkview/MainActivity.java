@@ -45,7 +45,14 @@ public final class MainActivity extends Activity {
   private static final int UPDATE_PERMISSION = 40, UPDATE_READY = 41, UPDATE_INSTALLER = 42;
   private Button updateButton;
   private TextView updateStatus;
-  private LinearLayout statusRows;
+  private LinearLayout statusRows, settingsPanel;
+  private VehicleCard vehicleCard;
+  private TripPanel mapPanel, historyPanel;
+  private TextView mapTab, historyTab, settingsTab, registrationNotice, receivedAt, modeLed;
+  private JSONObject tripData;
+  private boolean tripsLoading, tripsRequested;
+  private long tripGeneration, lastStatusTime;
+  private String tripNotice;
   private File stagedUpdate;
   private long updateBaseVersion;
   private int updateStep;
@@ -58,14 +65,14 @@ public final class MainActivity extends Activity {
   private FrameLayout host, fullscreenOverlay;
   private LinearLayout root, videoPanel, statusPanel, header, tabs, footer, content, fullscreenControls;
   private android.widget.ScrollView scroll;
-  private TextView connectionLabel, modeTitle, modeDescription, videoMessage, videoStatus, roadTab, wideTab, driverTab, liveTab, carTab;
+  private TextView connectionLabel, modeTitle, modeDescription, videoMessage, videoStatus, roadTab, wideTab, driverTab, carTab;
   private ImageView frameImage;
   private Button streamButton, registerButton, retryButton, forgetButton, fullscreenButton, audioButton;
   private Button fullRoadButton, fullWideButton, fullDriverButton, fullExitButton, fullAudioButton;
   private TextView audioIndicator;
   private FrameLayout preview;
   private String viewToken, camera = "road";
-  private volatile String activeTab = "video";
+  private volatile String activeTab = "";
   private long lifecycle = 0;
   private boolean resumed, streaming, streamWanted, streamOpenInFlight, connected, statusParked, registrationKnown;
   private boolean statusRequestInFlight, statusDue, frameRequestInFlight, pendingStart;
@@ -183,7 +190,7 @@ public final class MainActivity extends Activity {
         stagedUpdate = saved;
         updateStep = step;
         updateBaseVersion = state.getLong("updateBaseVersion");
-        chooseTab("status");
+        chooseTab("settings");
       }
     }
   }
@@ -206,6 +213,14 @@ public final class MainActivity extends Activity {
 
   @Override protected void onPause() {
     resumed = false; lifecycle++;
+    clearTrips();
+    connected = false;
+    statusParked = false;
+    showingLastStatusReceipt = latestStatus != null;
+    if (showingLastStatusReceipt) renderGroups(latestStatus);
+    setConnection("연결 확인 중", false);
+    modeTitle.setText("주차 상태 확인 대기");
+    modeDescription.setText("차량 연결을 다시 확인합니다.");
     if (stagedUpdate == null && updateChecking) updateStatus.setText("업데이트 확인을 중단했습니다.");
     if (registrationDialog != null) { registrationDialog.setOnDismissListener(null); registrationDialog.dismiss(); registrationDialog = null; registrationDialogShowing = false; }
     statusRequestInFlight = false;
@@ -241,42 +256,94 @@ public final class MainActivity extends Activity {
 
     LinearLayout modeCard = column(); modeCard.setPadding(dp(17), dp(14), dp(17), dp(14)); modeCard.setBackground(round(CARD, 18));
     LinearLayout modeLine = row(); modeLine.setGravity(Gravity.CENTER_VERTICAL);
-    TextView led = label("●", 16, MINT, true); modeLine.addView(led);
+    modeLed = label("●", 16, MUTED, true); modeLine.addView(modeLed);
     modeTitle = label("차량 상태 대기", 20, TEXT, true); LinearLayout.LayoutParams mt = new LinearLayout.LayoutParams(0, -2, 1); mt.leftMargin = dp(10); modeLine.addView(modeTitle, mt);
     modeCard.addView(modeLine);
     modeDescription = label("등록된 휴대폰으로 차량 상태를 확인합니다.", 13, MUTED, false); modeDescription.setPadding(0, dp(6), 0, 0); modeCard.addView(modeDescription);
-    LinearLayout.LayoutParams mcp = params(-1, -2); mcp.topMargin = dp(6); root.addView(modeCard, mcp);
+    scroll = new ScrollView(this);
+    scroll.setVerticalScrollBarEnabled(false);
+    content = column();
+    content.setPadding(0, dp(4), 0, dp(14));
+    content.addView(modeCard, params(-1, -2));
 
-    tabs = row(); tabs.setPadding(dp(4), dp(4), dp(4), dp(4)); tabs.setBackground(round(CARD_ALT, 16));
-    liveTab = tabLabel("영상", "video"); carTab = tabLabel("차량 상태", "status"); tabs.addView(liveTab, new LinearLayout.LayoutParams(0, dp(48), 1)); tabs.addView(carTab, new LinearLayout.LayoutParams(0, dp(48), 1));
-    LinearLayout.LayoutParams tp = params(-1, -2); tp.topMargin = dp(12); root.addView(tabs, tp);
+    registerButton = smallButton("휴대폰 등록", true);
+    registerButton.setVisibility(View.GONE);
+    registerButton.setOnClickListener(v -> findRegistration());
+    addSection(registerButton);
+    registrationNotice = label("", 13, MUTED, false);
+    registrationNotice.setVisibility(View.GONE);
+    content.addView(registrationNotice);
 
-    scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.setClipToPadding(false); scroll.setVerticalScrollBarEnabled(false);
-    content = column(); content.setPadding(0, dp(12), 0, dp(10));
-    videoPanel = column(); buildVideoPanel(); content.addView(videoPanel, params(-1, -2));
-    statusPanel = column(); statusPanel.setVisibility(View.GONE); content.addView(statusPanel, params(-1, -2));
+    statusPanel = column();
+    vehicleCard = new VehicleCard(this);
+    statusPanel.addView(vehicleCard, params(-1, -2));
+    receivedAt = label("", 12, MUTED, false);
+    receivedAt.setPadding(dp(4), dp(6), 0, dp(8));
+    statusPanel.addView(receivedAt);
+    Button cameras = smallButton("주차 영상", true);
+    cameras.setOnClickListener(v -> chooseTab("video"));
+    statusPanel.addView(cameras, params(-1, dp(50)));
+    statusRows = column();
+    statusRows.setPadding(0, dp(12), 0, 0);
+    statusPanel.addView(statusRows, params(-1, -2));
+    addSection(statusPanel);
+
+    videoPanel = column();
+    buildVideoPanel();
+    addSection(videoPanel);
+    mapPanel = new TripPanel(this, true, this::refreshTrips);
+    historyPanel = new TripPanel(this, false, this::refreshTrips);
+    addSection(mapPanel);
+    addSection(historyPanel);
+    settingsPanel = column();
+    settingsPanel.addView(label("앱 관리  ·  1.6", 18, TEXT, true));
     updateButton = smallButton("앱 업데이트", false);
     updateButton.setOnClickListener(v -> checkAppUpdate());
-    statusPanel.addView(updateButton, params(-1, -2));
+    settingsPanel.addView(updateButton, spaced());
     updateStatus = label("", 13, MUTED, false);
     updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-    statusPanel.addView(updateStatus, params(-1, -2));
-    statusRows = column();
-    statusPanel.addView(statusRows, params(-1, -2));
-    scroll.addView(content); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+    settingsPanel.addView(updateStatus, spaced());
 
     footer = row(); footer.setGravity(Gravity.CENTER_VERTICAL);
-    retryButton = smallButton("다시 연결", false); retryButton.setOnClickListener(v -> connect(true)); footer.addView(retryButton, new LinearLayout.LayoutParams(0, dp(48), 1));
-    forgetButton = smallButton("등록 해제", false); LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(0, dp(48), 1); fp.leftMargin = dp(8); footer.addView(forgetButton, fp);
+    retryButton = smallButton("다시 연결", false); retryButton.setOnClickListener(v -> connect(true));
+    footer.addView(retryButton, new LinearLayout.LayoutParams(0, dp(48), 1));
+    forgetButton = smallButton("등록 해제", false);
+    LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(0, dp(48), 1); fp.leftMargin = dp(8);
+    footer.addView(forgetButton, fp);
     forgetButton.setOnClickListener(v -> confirmForget());
-    registerButton = smallButton("휴대폰 등록", true); registerButton.setOnClickListener(v -> findRegistration());
-    LinearLayout.LayoutParams rp = params(-1, dp(50)); rp.topMargin = dp(8); root.addView(footer, params(-1, dp(48))); root.addView(registerButton, rp);
+    settingsPanel.addView(footer, spaced());
+    settingsPanel.addView(infoCard("주차 연결", "콤마를 이 휴대폰의 핫스팟에 연결하세요. P단 정차와 주행 보조 해제를 1분간 확인하면 연결할 수 있습니다."), spaced());
+    settingsPanel.addView(infoCard("위치와 기록", "지도와 기록을 열면 콤마에 남은 최근 주행을 불러옵니다. 경로는 휴대폰에 파일로 저장하지 않으며 앱이 배경으로 가면 표시를 지웁니다."), spaced());
+    addSection(settingsPanel);
+    scroll.addView(content);
+    root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+    tabs = row();
+    tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+    tabs.setBackground(round(CARD_ALT, 16));
+    carTab = tabLabel("차량", "status");
+    mapTab = tabLabel("지도", "map");
+    historyTab = tabLabel("기록", "history");
+    settingsTab = tabLabel("설정", "settings");
+    for (TextView tab : new TextView[]{carTab, mapTab, historyTab, settingsTab})
+      tabs.addView(tab, new LinearLayout.LayoutParams(0, dp(48), 1));
+    root.addView(tabs, params(-1, -2));
     host.addView(root, new FrameLayout.LayoutParams(-1, -1));
     buildFullscreenOverlay();
     styleCameraTabs(); styleFullscreenCameraButtons();
     host.addView(fullscreenOverlay, new FrameLayout.LayoutParams(-1, -1));
     setContentView(host);
-    chooseTab("video");
+    chooseTab("status");
+  }
+
+  private LinearLayout.LayoutParams spaced() {
+    LinearLayout.LayoutParams lp = params(-1, -2);
+    lp.topMargin = dp(12);
+    return lp;
+  }
+
+  private void addSection(View view) {
+    content.addView(view, spaced());
   }
 
   private void buildVideoPanel() {
@@ -564,18 +631,96 @@ public final class MainActivity extends Activity {
     if (client != null) io.execute(() -> { try { client.stop(token); } catch (Exception ignored) {} });
   }
 
+  private boolean tripTab() {
+    return "map".equals(activeTab) || "history".equals(activeTab);
+  }
+
   private void chooseTab(String tab) {
-    if (tab.equals(activeTab) && videoPanel != null && ("video".equals(tab) ? videoPanel.getVisibility() == View.VISIBLE : statusPanel.getVisibility() == View.VISIBLE)) return;
+    if (tab.equals(activeTab)) { scroll.scrollTo(0, 0); return; }
+    boolean wasVideo = "video".equals(activeTab);
     activeTab = tab;
-    if (!"status".equals(tab) && updateStep == UPDATE_READY)
-      finishUpdate("앱 업데이트를 취소했습니다.");
-    if (!"video".equals(tab)) cancelPendingStart("화면이 바뀌어 영상 시작을 취소했습니다.");
-    if (videoPanel != null) { videoPanel.setVisibility("video".equals(tab) ? View.VISIBLE : View.GONE); statusPanel.setVisibility("status".equals(tab) ? View.VISIBLE : View.GONE); }
-    styleTab(liveTab, "video".equals(tab)); styleTab(carTab, "status".equals(tab));
-    if (!"video".equals(tab)) stopStream("차량 상태 화면으로 이동해 영상을 종료했습니다.", true);
-    if (statusPanel != null) renderGroups(latestStatus);
+    if (!"settings".equals(tab) && updateStep == UPDATE_READY) finishUpdate("앱 업데이트를 취소했습니다.");
+    if (wasVideo) {
+      cancelPendingStart(null);
+      stopStream("영상 시작을 누르면 연결합니다.", true);
+    }
+    boolean video = "video".equals(tab), status = "status".equals(tab);
+    videoPanel.setVisibility(video ? View.VISIBLE : View.GONE);
+    statusPanel.setVisibility(status ? View.VISIBLE : View.GONE);
+    mapPanel.setVisibility("map".equals(tab) ? View.VISIBLE : View.GONE);
+    historyPanel.setVisibility("history".equals(tab) ? View.VISIBLE : View.GONE);
+    settingsPanel.setVisibility("settings".equals(tab) ? View.VISIBLE : View.GONE);
+    styleTab(carTab, video || status);
+    styleTab(mapTab, "map".equals(tab));
+    styleTab(historyTab, "history".equals(tab));
+    styleTab(settingsTab, "settings".equals(tab));
+    if (status) {
+      showingLastStatusReceipt = latestStatus != null;
+      renderGroups(latestStatus);
+    }
+    if (tripTab()) {
+      renderTrips();
+      if (!tripsRequested) refreshTrips();
+    }
     updateControls();
-    if (resumed) { main.removeCallbacks(statusPoll); main.post(statusPoll); }
+    scroll.scrollTo(0, 0);
+    if (resumed && connected) { main.removeCallbacks(statusPoll); main.post(statusPoll); }
+  }
+
+  private void clearTrips() {
+    tripGeneration++;
+    tripData = null;
+    tripNotice = null;
+    tripsLoading = tripsRequested = false;
+    mapPanel.bind(null, false, "주차 연결 후 확인할 수 있습니다.");
+    historyPanel.bind(null, false, "주차 연결 후 확인할 수 있습니다.");
+  }
+
+  private void renderTrips() {
+    if (!tripTab()) return;
+    TripPanel panel = "map".equals(activeTab) ? mapPanel : historyPanel;
+    panel.bind(tripData, tripsLoading, connected && statusParked ? tripNotice : "주차 연결 후 확인할 수 있습니다.");
+  }
+
+  private void refreshTrips() {
+    if (!tripTab() || !resumed || !connected || !statusParked || tripsLoading) return;
+    tripsRequested = tripsLoading = true;
+    tripNotice = null;
+    renderTrips();
+    fetchTrips(lifecycle, ++tripGeneration);
+  }
+
+  private void fetchTrips(long epoch, long generation) {
+    if (!resumed || epoch != lifecycle || generation != tripGeneration) return;
+    if (!tripTab() || !connected || !statusParked) {
+      tripsLoading = tripsRequested = false;
+      return;
+    }
+    if (!busy.compareAndSet(false, true)) {
+      main.postDelayed(() -> fetchTrips(epoch, generation), 150);
+      return;
+    }
+    io.execute(() -> {
+      JSONObject result = null;
+      String notice = null;
+      try { result = client.trips(); }
+      catch (HotspotClient.TripUnavailableException ex) { notice = ex.getMessage(); }
+      catch (IOException | RuntimeException ex) {
+        notice = "주행 기록을 가져오지 못했습니다. 콤마 업데이트와 주차 연결을 확인한 뒤 다시 시도해 주세요.";
+      }
+      final JSONObject response = result;
+      final String failure = notice;
+      main.post(() -> {
+        busy.set(false);
+        if (!resumed || epoch != lifecycle || generation != tripGeneration || !connected || !statusParked) return;
+        tripsLoading = false;
+        if (response != null) tripData = response;
+        tripNotice = failure != null && tripData != null ? failure + " 이전 조회 결과입니다." : failure;
+        renderTrips();
+        main.removeCallbacks(statusPoll);
+        main.post(statusPoll);
+      });
+    });
   }
 
   private void renderStatus(JSONObject data) {
@@ -590,16 +735,20 @@ public final class MainActivity extends Activity {
       case "onroad": headline = "주행 상태"; detail = "차량 상태를 확인할 수 있습니다. 영상은 P단에서 사용할 수 있습니다."; break;
       default: headline = "주차 확인 대기"; detail = "최근 차량 신호를 기다리고 있습니다.";
     }
-    modeTitle.setText(headline); modeDescription.setText(showingLastStatusReceipt ? detail + " 표시 항목은 마지막 수신값이며, 주차 확인 전에는 영상을 사용할 수 없습니다." : detail); modeTitle.setTextColor("unavailable".equals(mode) ? RED : TEXT);
+    modeTitle.setText(headline); modeDescription.setText(showingLastStatusReceipt && "status".equals(activeTab) ? detail + " 표시 항목은 마지막 수신값이며, 주차 확인 전에는 영상을 사용할 수 없습니다." : detail); modeTitle.setTextColor("unavailable".equals(mode) ? RED : TEXT);
     if (!statusParked && streaming) stopStream("주차 상태가 아니어서 영상을 종료했습니다.", true);
     if ("status".equals(activeTab)) renderGroups(latestStatus);
   }
 
   private void renderGroups(JSONObject data) {
     if (statusPanel == null) return;
+    vehicleCard.bind(data, showingLastStatusReceipt || (!connected && data != null));
+    receivedAt.setText(data == null ? "차량 신호 대기 중" :
+        "상세 정보 수신  " + android.text.format.DateFormat.format("HH:mm:ss", lastStatusTime)
+        + (showingLastStatusReceipt ? "  ·  이전 수신값" : ""));
     statusRows.removeAllViews();
     if (showingLastStatusReceipt) statusRows.addView(infoCard("마지막 수신값", "연결이 복구될 때까지 보존한 이전 표시입니다. 현재 주차 상태 확인에는 사용하지 않습니다."));
-    if (data == null) { statusRows.addView(infoCard("차량 상태", "연결 중입니다.")); return; }
+    if (data == null) return;
     JSONArray groups = data.optJSONArray("groups");
     if (groups == null || groups.length() == 0) { statusRows.addView(infoCard("차량 상태", "표시할 최신 정보가 없습니다.")); return; }
     for (int i = 0; i < groups.length(); i++) {
@@ -630,7 +779,7 @@ public final class MainActivity extends Activity {
   }
 
   private boolean canCheckUpdate() {
-    return resumed && connected && statusParked && "status".equals(activeTab) &&
+    return resumed && connected && statusParked && "settings".equals(activeTab) &&
         !streaming && !streamWanted && !streamOpenInFlight && !pendingStart && pendingCameraSwitch == null;
   }
 
@@ -770,9 +919,13 @@ public final class MainActivity extends Activity {
   private void renderRegistration() {
     if (updateStep == UPDATE_READY) finishUpdate("차량 연결 후 다시 업데이트해 주세요.");
     connected = false; statusParked = false; latestStatus = null; showingLastStatusReceipt = false; stopStream("휴대폰을 등록한 뒤 차량에 연결하세요.", true);
-    setConnection("휴대폰 등록 필요", false); modeTitle.setText("안전한 연결 준비"); modeDescription.setText("휴대폰을 차량 핫스팟에 연결한 뒤 등록을 시작하세요.");
-    videoMessage.setText("차량 핫스팟에 연결한 뒤 휴대폰을 등록해 주세요."); videoStatus.setText("차량을 찾을 준비가 되었습니다.");
-    if (registerButton != null) { registerButton.setText("휴대폰 등록"); registerButton.setVisibility(View.VISIBLE); }
+    clearTrips();
+    renderGroups(null);
+    registrationNotice.setText("");
+    registrationNotice.setVisibility(View.VISIBLE);
+    setConnection("휴대폰 등록 필요", false); modeTitle.setText("안전한 연결 준비"); modeDescription.setText("콤마를 이 휴대폰의 핫스팟에 연결하고 차량에서 등록을 시작하세요.");
+    videoMessage.setText("콤마를 휴대폰 핫스팟에 연결한 뒤 등록해 주세요."); videoStatus.setText("차량을 찾을 준비가 되었습니다.");
+    if (registerButton != null) { registerButton.setEnabled(true); registerButton.setText("휴대폰 등록"); registerButton.setVisibility(View.VISIBLE); }
     if (retryButton != null) retryButton.setEnabled(false);
     if (forgetButton != null) forgetButton.setEnabled(false);
   }
@@ -781,7 +934,7 @@ public final class MainActivity extends Activity {
     if (!resumed || client == null || registrationDialogShowing || !busy.compareAndSet(false, true)) return;
     final long epoch = lifecycle;
     registerButton.setEnabled(false);
-    videoStatus.setText("차량 핫스팟에서 등록 정보를 찾는 중…");
+    registrationNotice.setText("핫스팟에서 등록 정보를 찾는 중…");
     io.execute(() -> {
       String fingerprint = null; Exception failure = null;
       try { fingerprint = client.findRegistration(); } catch (Exception e) { failure = e; }
@@ -791,7 +944,7 @@ public final class MainActivity extends Activity {
         if (registerButton != null) registerButton.setEnabled(true);
         if (!resumed || epoch != lifecycle || isFinishing()) return;
         if (error != null || found == null) {
-          videoStatus.setText(error == null ? "차량 등록 정보를 찾지 못했습니다." : usefulRegistrationError(error));
+          registrationNotice.setText(error == null ? "차량 등록 정보를 찾지 못했습니다." : usefulRegistrationError(error));
           return;
         }
         showRegistrationConfirmation(found, epoch);
@@ -804,7 +957,7 @@ public final class MainActivity extends Activity {
     registrationDialogShowing = true;
     AlertDialog dialog = new AlertDialog.Builder(this).setTitle("차량 등록 확인")
         .setMessage("차량 화면에 표시된 지문과 아래 값이 같은지 확인하세요.\n\n" + fingerprint + "\n\n같을 때만 등록을 진행합니다.")
-        .setNegativeButton("취소", (d, w) -> { registrationDialogShowing = false; if (resumed && epoch == lifecycle) videoStatus.setText("등록을 취소했습니다. 차량을 다시 찾을 수 있습니다."); })
+        .setNegativeButton("취소", (d, w) -> { registrationDialogShowing = false; if (resumed && epoch == lifecycle) registrationNotice.setText("등록을 취소했습니다. 차량을 다시 찾을 수 있습니다."); })
         .setPositiveButton("같음 · 등록", null).create();
     registrationDialog = dialog;
     dialog.setOnCancelListener(d -> { registrationDialogShowing = false; });
@@ -813,7 +966,7 @@ public final class MainActivity extends Activity {
       if (!resumed || epoch != lifecycle || !busy.compareAndSet(false, true)) return;
       dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
       dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-      videoStatus.setText("차량 등록을 확인하는 중…");
+      registrationNotice.setText("차량 등록을 확인하는 중…");
       io.execute(() -> {
         Exception failure = null;
         try { client.confirmRegistration(fingerprint); } catch (Exception e) { failure = e; }
@@ -824,11 +977,11 @@ public final class MainActivity extends Activity {
           if (!resumed || epoch != lifecycle || isFinishing()) { dialog.dismiss(); registrationDialog = null; return; }
           if (error != null) {
             dialog.dismiss(); registrationDialog = null; registerButton.setEnabled(true);
-            videoStatus.setText(usefulRegistrationError(error));
+            registrationNotice.setText(usefulRegistrationError(error));
             return;
           }
           dialog.dismiss(); registrationDialog = null; registrationKnown = true;
-          videoStatus.setText("휴대폰 등록 완료 · 차량 상태를 확인합니다."); loadStatusWithCurrentSession();
+          registrationNotice.setText("휴대폰 등록 완료 · 차량 상태를 확인합니다."); loadStatusWithCurrentSession();
         });
       });
     }));
@@ -871,14 +1024,18 @@ public final class MainActivity extends Activity {
       return;
     }
     connected = true;
+    registrationNotice.setVisibility(View.GONE);
     JSONArray groups = data.optJSONArray("groups");
     boolean hasRows = groups != null && groups.length() > 0;
     if (hasRows && (includeDetails || latestStatus == null)) {
       latestStatus = data;
+      lastStatusTime = System.currentTimeMillis();
     }
-    showingLastStatusReceipt = latestStatus != null && (!hasRows || "unavailable".equals(data.optString("mode")));
+    showingLastStatusReceipt = latestStatus != null && (!includeDetails || !hasRows || "unavailable".equals(data.optString("mode")));
     renderStatus(data);
     setConnection("차량에 연결됨", true);
+    if (!statusParked) clearTrips();
+    else if (tripTab() && !tripsRequested) refreshTrips();
     if (updateStep == UPDATE_READY) {
       if (canCheckUpdate()) openUpdateInstaller();
       else finishUpdate("주차 상태에서 다시 업데이트해 주세요.");
@@ -892,13 +1049,15 @@ public final class MainActivity extends Activity {
   }
 
   private void forgetNow() {
-    stopStream("등록 정보를 지웠습니다.", true); connected = false;
-    if (!busy.compareAndSet(false, true)) { videoStatus.setText("연결 작업이 끝난 뒤 다시 시도해 주세요."); return; }
+    if (!busy.compareAndSet(false, true)) { updateStatus.setText("연결 작업이 끝난 뒤 다시 시도해 주세요."); return; }
+    stopStream("등록 해제 중…", true);
+    clearTrips();
+    connected = false;
     final long epoch = lifecycle;
     io.execute(() -> {
       Exception failure = null; try { client.forget(); } catch (Exception e) { failure = e; }
       final Exception error = failure;
-      main.post(() -> { busy.set(false); if (!resumed || epoch != lifecycle) return; if (error != null) videoStatus.setText("등록 정보를 지우지 못했습니다."); else { registrationKnown = false; renderRegistration(); } });
+      main.post(() -> { busy.set(false); if (!resumed || epoch != lifecycle) return; if (error != null) updateStatus.setText("등록 정보를 지우지 못했습니다."); else { registrationKnown = false; renderRegistration(); } });
     });
   }
 
@@ -906,6 +1065,7 @@ public final class MainActivity extends Activity {
     cancelPendingStart("연결이 끊겨 영상 시작을 취소했습니다.");
     stopStream("연결이 끊겨 영상을 종료했습니다.", true);
     connected = false; statusParked = false;
+    clearTrips();
     boolean expired = e instanceof HotspotClient.RegistrationExpiredException;
     if (expired) { latestStatus = null; showingLastStatusReceipt = false; registrationKnown = false; client.forget(); renderGroups(null); }
     else if (latestStatus != null) showingLastStatusReceipt = true;
@@ -918,6 +1078,7 @@ public final class MainActivity extends Activity {
     if (frameImage != null) { frameImage.setImageDrawable(null); frameImage.setVisibility(View.GONE); }
     if (videoMessage != null) { videoMessage.setText("콤마가 이 휴대폰의 핫스팟에 연결되면 다시 찾습니다."); videoMessage.setVisibility(View.VISIBLE); }
     if ("status".equals(activeTab)) renderGroups(latestStatus);
+    if (expired) { renderRegistration(); return; }
     if (resumed) { main.removeCallbacks(statusPoll); main.postDelayed(() -> connect(false), 4000); }
   }
 
@@ -1024,9 +1185,10 @@ public final class MainActivity extends Activity {
     String selected = pendingCameraSwitch;
     if (selected != null) startSelectedCameraWhenIdle(selected, lifecycle, streamRequestGeneration);
   }
-  @Override public void onBackPressed() { if (fullscreen) setFullscreen(false); else super.onBackPressed(); }
-  private void styleTab(TextView view, boolean selected) { if (view != null) { view.setBackground(round(selected ? CARD : Color.TRANSPARENT, 13)); view.setTextColor(selected ? MINT : MUTED); } }
+  @Override public void onBackPressed() { if (fullscreen) setFullscreen(false); else if ("video".equals(activeTab)) chooseTab("status"); else super.onBackPressed(); }
+  private void styleTab(TextView view, boolean selected) { if (view != null) { view.setSelected(selected); view.setBackground(round(selected ? CARD : Color.TRANSPARENT, 13)); view.setTextColor(selected ? MINT : MUTED); } }
   private void setConnection(String text, boolean online) {
+    if (modeLed != null) modeLed.setTextColor(online ? MINT : MUTED);
     if (connectionLabel != null) {
       connectionLabel.setText((online ? "●  " : "○  ") + text);
       connectionLabel.setTextColor(online ? MINT : MUTED);

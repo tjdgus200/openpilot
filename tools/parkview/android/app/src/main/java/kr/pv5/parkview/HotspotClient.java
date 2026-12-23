@@ -378,6 +378,26 @@ public final class HotspotClient {
     });
   }
 
+  static final class TripUnavailableException extends IOException {
+    TripUnavailableException(String message) { super(message); }
+  }
+
+  JSONObject trips() throws IOException {
+    synchronized (lock) {
+      if (sessionCookie == null) throw new IOException("주차 연결을 확인해 주세요.");
+      Response r = request(currentHost(), "GET", "/api/mobile/trips", null, sessionCookie, 11500,
+          null, 0, "application/json", 128 * 1024, 13000);
+      if (r.code == 404) throw new TripUnavailableException("콤마에 주행 기록을 지원하는 버전이 필요합니다.");
+      if (r.code == 429) throw new TripUnavailableException("3초 후 새로고침해 주세요.");
+      if (r.code != 200) throw new IOException("주차와 연결 상태를 확인한 뒤 다시 시도해 주세요.");
+      try {
+        JSONObject result = new JSONObject(new String(r.body, StandardCharsets.UTF_8));
+        if (result.optJSONArray("trips") != null) return result;
+      } catch (org.json.JSONException ignored) {}
+      throw new IOException("주행 기록을 읽을 수 없습니다.");
+    }
+  }
+
   /** Use the current authenticated vehicle session for the complete user-initiated transfer. */
   java.io.File downloadUpdate() throws IOException {
     synchronized (lock) {

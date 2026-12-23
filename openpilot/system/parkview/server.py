@@ -5,12 +5,14 @@ import errno
 import hashlib
 import json
 import ipaddress
+import os
 import re
 from pathlib import Path
 import secrets
 import socket
 import ssl
 import struct
+import sys
 import time
 
 from aiohttp import web
@@ -373,6 +375,39 @@ def _mobile_release(with_apk):
     raise web.HTTPServiceUnavailable() from None
 
 
+async def _recent_trips(viewer):
+  """Keep decompression, parsing and disk IO off the status/video event loop."""
+  env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+  try:
+    process = await asyncio.create_subprocess_exec(
+      sys.executable, "-B", "-m", "openpilot.system.parkview.trip_worker", str(os.getpid()),
+      stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+  except OSError:
+    raise web.HTTPServiceUnavailable() from None
+  job = asyncio.create_task(process.communicate())
+  try:
+    deadline = time.monotonic() + 9.
+    while not job.done():
+      viewer.require_parked()
+      if time.monotonic() >= deadline or viewer.view is not None:
+        raise web.HTTPServiceUnavailable()
+      await asyncio.wait((job,), timeout=PARK_CHECK_SECONDS)
+    data, _ = job.result()
+    if process.returncode or len(data) > 128 * 1024:
+      raise web.HTTPServiceUnavailable()
+    result = json.loads(data)
+    if not isinstance(result, dict) or not isinstance(result.get("trips"), list):
+      raise web.HTTPServiceUnavailable()
+    return result
+  except (OSError, ValueError):
+    raise web.HTTPServiceUnavailable() from None
+  finally:
+    if process.returncode is None:
+      with contextlib.suppress(ProcessLookupError):
+        process.kill()
+    await asyncio.gather(job, return_exceptions=True)
+
+
 def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port=config.PUBLIC_PORT):
   hotspot = isinstance(store, config.HotspotStore)
   def current_state():
@@ -521,6 +556,29 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
       viewer.stop()
       raise web.HTTPUnauthorized()
 
+  reading_trips = False
+  next_trip_read = 0.
+
+  async def mobile_trips(req):
+    nonlocal reading_trips, next_trip_read
+    if not hotspot:
+      raise web.HTTPNotFound()
+    if req.query_string:
+      raise web.HTTPBadRequest()
+    if viewer.view is not None:
+      raise web.HTTPConflict()
+    if reading_trips or time.monotonic() < next_trip_read:
+      raise web.HTTPTooManyRequests()
+    reading_trips = True
+    try:
+      data = await _recent_trips(viewer)
+      viewer.require_parked()
+      require_current_media_session(req)
+      return web.json_response(data)
+    finally:
+      reading_trips = False
+      next_trip_read = time.monotonic() + 3.
+
   async def mobile_update(req):
     if not hotspot:
       raise web.HTTPNotFound()
@@ -567,6 +625,7 @@ def app_for(store, viewer, hotspot_address=None, close_viewer=True, hotspot_port
   app.add_routes([web.get("/", asset), web.get("/{name}", asset), web.post("/api/pair", pair),
                   web.post("/api/mobile/enroll", mobile_enroll), web.post("/api/mobile/claim", mobile_claim),
                   web.post("/api/mobile/session", mobile_session),
+                  web.get("/api/mobile/trips", mobile_trips, allow_head=False),
                   web.get("/api/mobile/update", mobile_update), web.get("/api/mobile/update.apk", mobile_update),
                   web.get("/api/status", status), web.post("/api/view", start), web.get("/api/frame", frame),
                   web.get("/api/audio", audio_chunk),

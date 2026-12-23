@@ -556,7 +556,7 @@ def test_direct_tls_pairing(tmp_path):
   asyncio.run(run())
 
 
-def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
+def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path, monkeypatch):
   async def run():
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
@@ -602,7 +602,7 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
         base = origin
         status = await phone.get(base + "/api/status", ssl=trust)
         assert status.status == 401
-        for path in ("/api/mobile/update", "/api/mobile/update.apk"):
+        for path in ("/api/mobile/update", "/api/mobile/update.apk", "/api/mobile/trips"):
           assert (await phone.get(base + path, ssl=trust)).status == 401
         denied = await phone.post(base + "/api/mobile/enroll", json={"key": pair["key"], "refresh": refresh},
                                   headers={"Origin": "https://192.168.1.99:8443"}, ssl=trust)
@@ -627,6 +627,19 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
         assert logged_in.status == 200
         assert logged_in.cookies[server.COOKIE]["secure"] and logged_in.cookies[server.COOKIE]["httponly"]
         assert (await phone.get(base + "/api/status", ssl=trust)).status == 200
+        requested = []
+
+        async def fake_trips(*args):
+          requested.append(True)
+          return {"trips": [{"id": "opaque", "path": [[37.0, 127.0]]}], "partial": False}
+
+        monkeypatch.setattr(server, "_recent_trips", fake_trips, raising=False)
+        trips = await phone.get(base + "/api/mobile/trips", ssl=trust)
+        assert trips.status == 200 and trips.headers["Cache-Control"] == "no-store"
+        assert (await trips.json())["trips"][0]["path"] == [[37.0, 127.0]]
+        assert (await phone.get(base + "/api/mobile/trips?file=forbidden", ssl=trust)).status == 400
+        assert (await phone.get(base + "/api/mobile/trips", ssl=trust)).status == 429
+        assert requested == [True]
         release = await phone.get(base + "/api/mobile/update", ssl=trust)
         assert release.status == 200 and release.headers["Cache-Control"] == "no-store"
         metadata = await release.json()
@@ -637,10 +650,12 @@ def test_hotspot_tls_enrollment_retry_login_and_rotation(tmp_path):
         assert len(content) == metadata["size"] and hashlib.sha256(content).hexdigest() == metadata["sha256"]
         assert (await phone.get(base + "/parkview.apk", ssl=trust)).status == 404
         source.parked = False
-        for path in ("/api/mobile/update", "/api/mobile/update.apk"):
+        for path in ("/api/mobile/update", "/api/mobile/update.apk", "/api/mobile/trips"):
           assert (await phone.get(base + path, ssl=trust)).status == 409
         source.parked = True
         owner.rotate_pairing()
+        assert (await phone.get(base + "/api/mobile/trips", ssl=trust)).status == 401
+        assert requested == [True]
         assert (await phone.get(base + "/api/mobile/update.apk", ssl=trust)).status == 401
         assert (await phone.get(base + "/api/status", ssl=trust)).status == 401
         stale = await phone.post(base + "/api/mobile/session", json={"refresh": refresh},
@@ -905,3 +920,31 @@ def test_mobile_release_rejects_tampering_and_malformed_metadata(tmp_path, monke
     path.write_text(json.dumps({**meta, **change}))
     with pytest.raises(web.HTTPServiceUnavailable):
       server._mobile_release(False)
+
+
+def test_trip_worker_is_reaped_on_park_loss(monkeypatch):
+  class Job:
+    returncode = None
+    killed = False
+
+    async def communicate(self):
+      while not self.killed:
+        await asyncio.sleep(0)
+      return b"", None
+
+    def kill(self):
+      self.killed = True
+
+  async def run():
+    job = Job()
+
+    async def spawn(*args, **kwargs):
+      return job
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    viewer = server.Viewer(connection_allowed=lambda: False)
+    with pytest.raises(web.HTTPConflict):
+      await asyncio.wait_for(server._recent_trips(viewer), timeout=1)
+    assert job.killed
+
+  asyncio.run(run())
