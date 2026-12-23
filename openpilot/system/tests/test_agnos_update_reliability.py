@@ -222,36 +222,11 @@ def test_non_network_failure_is_not_retried(monkeypatch, tmp_path: Path, retry_n
     agnos.flash_agnos_update(str(manifest), 1, FakeLog(), standalone=True, retry_network=retry_network)
 
 
-@pytest.mark.parametrize("already_ready", [False, True])
-def test_automatic_cli_only_swaps_verified_images(monkeypatch, mocker, already_ready):
+@pytest.mark.parametrize("args", [[], ["--verify"], ["--swap", "--retry-network"]])
+def test_c3xl_cli_refuses_os_operations(monkeypatch, args):
   path = Path(agnos.__file__)
   entrypoint = ast.parse(path.read_text(encoding="utf-8")).body[-1]
-  monkeypatch.setattr(sys, "argv", [str(path), "--swap", "--retry-network", "/agnos.json"])
-  namespace = vars(agnos).copy()
-  namespace.update({
-    "acquire_update_lock": mocker.Mock(), "get_target_slot_number": lambda: 1,
-    "verify_agnos_update": mocker.Mock(side_effect=[True] if already_ready else [False, True]),
-    "flash_agnos_update": mocker.Mock(), "swap": mocker.Mock(),
-  })
-  exec(compile(ast.Module(body=entrypoint.body, type_ignores=[]), str(path), "exec"), namespace)
-  assert namespace["flash_agnos_update"].call_count == (0 if already_ready else 1)
-  if not already_ready:
-    assert namespace["flash_agnos_update"].call_args.kwargs == {"standalone": True, "retry_network": True}
-  namespace["swap"].assert_called_once()
-  assert namespace["swap"].call_args.args[:2] == ("/agnos.json", 1)
-
-
-def test_automatic_cli_never_swaps_after_verification_failure(monkeypatch, mocker):
-  path = Path(agnos.__file__)
-  entrypoint = ast.parse(path.read_text(encoding="utf-8")).body[-1]
-  monkeypatch.setattr(sys, "argv", [str(path), "--swap", "--retry-network", "/agnos.json"])
-  namespace = vars(agnos).copy()
-  namespace.update({
-    "acquire_update_lock": mocker.Mock(), "get_target_slot_number": lambda: 1,
-    "verify_agnos_update": mocker.Mock(return_value=False),
-    "flash_agnos_update": mocker.Mock(), "swap": mocker.Mock(),
-  })
-  with pytest.raises(RuntimeError, match="verification failed"):
-    exec(compile(ast.Module(body=entrypoint.body, type_ignores=[]), str(path), "exec"), namespace)
-  assert namespace["flash_agnos_update"].call_count == agnos.VERIFY_FLASH_MAX_ATTEMPTS
-  namespace["swap"].assert_not_called()
+  monkeypatch.setattr(sys, "argv", [str(path), *args, "/agnos.json"])
+  namespace = {"__name__": "__main__"}
+  with pytest.raises(SystemExit, match="C3XL"):
+    exec(compile(ast.Module(body=[entrypoint], type_ignores=[]), str(path), "exec"), namespace)

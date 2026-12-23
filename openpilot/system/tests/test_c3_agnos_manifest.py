@@ -1,13 +1,7 @@
-import ast
 import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
-from types import SimpleNamespace
-from unittest.mock import Mock, mock_open
+from unittest.mock import Mock
 
 import pytest
 
@@ -52,67 +46,12 @@ def test_c3_manifest_preserves_proven_legacy_firmware() -> None:
   assert {name: c3[name]["hash_raw"] for name in expected_hashes} == expected_hashes
 
 
-def test_c3_and_clone_select_the_c3_manifest() -> None:
-  launcher = (Path(BASEDIR) / "launch_chffrplus.sh").read_text(encoding="utf-8")
-  updater = (Path(BASEDIR) / "openpilot/system/updated/updated.py").read_text(encoding="utf-8")
-
-  assert 'if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then' in launcher
-  assert 'if model in ("c3", "tici"):' in updater
-  assert "agnos-tici.json" in launcher
-  assert "agnos-tici.json" in updater
-
-
-def test_launch_declares_both_agnos_versions() -> None:
-  launch_env = (Path(BASEDIR) / "launch_env.sh").read_text(encoding="utf-8")
-  assert 'export AGNOS_VERSION="19.8-carrot-bt1"' in launch_env
-  assert 'export AGNOS_VERSION="20.8-carrot-bt1"' in launch_env
-
-
-@pytest.mark.parametrize(("model", "expected"), [
-  ("comma tici", "19.8-carrot-bt1"), ("C3", "19.8-carrot-bt1"),
-  ("comma tizi", "20.8-carrot-bt1"), ("C3X", "20.8-carrot-bt1"),
-  ("comma mici", "20.8-carrot-bt1"), ("C4", "20.8-carrot-bt1"),
-  ("other", "current"), ("", "current"), (None, "current"),
-])
-def test_agnos_version_per_device(tmp_path, model, expected):
-  bash = shutil.which("bash")
-  if bash is None:
-    pytest.skip("bash is unavailable")
-  if model is not None:
-    (tmp_path / "model").write_bytes(model.encode() + b"\x00")
-  (tmp_path / "AGNOS").touch()
-  (tmp_path / "VERSION").write_bytes(b"current\n")
-  source = (Path(BASEDIR) / "launch_env.sh").read_text(encoding="utf-8")
-  source = source.replace("/sys/firmware/devicetree/base/model", "./model").replace("/VERSION", "./VERSION").replace("/AGNOS", "./AGNOS")
-  result = subprocess.check_output([bash, "-c", "unset AGNOS_VERSION\n" + source + '\necho -n "$AGNOS_VERSION"'], cwd=tmp_path)
-  assert result.decode() == expected
-
-
-@pytest.mark.parametrize(("model", "expected"), [
-  ("comma tici", "agnos-tici.json"), ("C3", "agnos-tici.json"), ("comma tizi", "agnos.json"), ("C3X", "agnos.json"),
-  ("comma mici", "agnos.json"), ("C4", "agnos.json"), ("other", None), ("", None), (None, None),
-])
-def test_agnos_background_manifest(model, expected, monkeypatch):
-  source = (Path(BASEDIR) / "openpilot/system/updated/updated.py").read_text(encoding="utf-8")
-  method = next(f for f in ast.parse(source).body if isinstance(f, ast.FunctionDef) and f.name == "handle_agnos_update")
-  flash = Mock()
-  get_slot = Mock(return_value=1)
-  fake = SimpleNamespace(flash_agnos_update=flash, get_target_slot_number=get_slot)
-  monkeypatch.setitem(sys.modules, "openpilot.system.hardware.tici.agnos", fake)
-  namespace = {
-    "HARDWARE": SimpleNamespace(get_os_version=lambda: "prior"), "run": Mock(return_value="target"), "OVERLAY_MERGED": BASEDIR,
-    "cloudlog": Mock(), "os": os, "set_consistent_flag": Mock(), "set_offroad_alert": Mock(),
-    "open": mock_open(read_data=model + "\x00") if model is not None else Mock(side_effect=OSError),
-  }
-  exec(compile(ast.Module(body=[method], type_ignores=[]), __file__, "exec"), namespace)
-  if expected:
-    namespace["handle_agnos_update"]()
-    flash.assert_called_once_with(os.path.join(BASEDIR, "openpilot/system/hardware/tici/" + expected), 1, namespace["cloudlog"])
-  else:
-    with pytest.raises(RuntimeError):
-      namespace["handle_agnos_update"]()
-    get_slot.assert_not_called()
-    flash.assert_not_called()
+def test_c3xl_keeps_the_installed_os_instead_of_selecting_a_manifest():
+  for name in ("launch_env.sh", "launch_chffrplus.sh", "openpilot/system/updated/updated.py"):
+    src = (Path(BASEDIR) / name).read_text(encoding="utf-8")
+    assert "agnos-tici.json" not in src
+    assert "agnos.json" not in src
+    assert "handle_agnos_update" not in src
 
 
 def test_offline_raylib_matches_lock():

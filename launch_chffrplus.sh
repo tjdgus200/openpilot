@@ -125,7 +125,7 @@ function bootstrap_runtime_dependencies {
   fi
 
   # Carrot imports external EGL images. Use its locked wheel before SCons and UI startup.
-  if [ -f /AGNOS ] && [ "$(< /VERSION)" = "20.8-carrot-bt1" ]; then
+  if [ -f /AGNOS ]; then
     if ! ensure_python_package "importlib.metadata as md; assert md.version('comma-deps-raylib') == '6.0.0.1.post103'; import raylib" \
           "comma-deps-raylib==6.0.0.1.post103" 1; then
       return 1
@@ -167,82 +167,17 @@ function bootstrap_runtime_dependencies {
   ensure_python_package shapely shapely 0
 }
 
-function show_agnos_update_failure {
-  local reason="$1"
-  local message
-
-  printf -v message 'AGNOS update paused.\n\n%s\n\nOpen the recovery address shown above (port 6999).\nLog: /data/agnos-updater-ui.log\n\nTap Reboot to try the updater again.' "$reason"
-  printf '%s\n' "$message"
-  python3 "$DIR/openpilot/system/ui/text.py" "$message" || true
-}
-
 function agnos_init {
-  # TODO: move this to agnos
-  sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
-  # Cache repair runs under the common cache guard before any Params build.
-
-  sudo abctl --set_success
-
-  # TODO: do this without udev in AGNOS
-  # udev does this, but sometimes we startup faster
+  # Mr.One owns the kernel, system and A/B state. Only prepare runtime devices.
   sudo chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
   sudo chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
+}
 
-  export AGNOS_UPDATE_CONFIRMATION_FILE="${AGNOS_UPDATE_CONFIRMATION_FILE:-/data/agnos-update-confirmed}"
-
-  # Check if AGNOS update is required
-  if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
-    AGNOS_PY="$DIR/openpilot/system/hardware/tici/agnos.py"
-    MANIFEST="$DIR/openpilot/system/hardware/tici/agnos.json"
-    MODEL="$(tr -d '\000\r\n' 2>/dev/null < /sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')"
-    MODEL="${MODEL#comma }"
-    if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then
-      MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tici.json"
-    elif [[ ! "$MODEL" =~ ^(tizi|mici|c3x|c4)$ ]]; then
-      show_agnos_update_failure "Unknown device model. Cannot select an AGNOS image."
-      return 1
-    fi
-    echo "AGNOS_PY=${AGNOS_PY}"
-    echo "MANIFEST=${MANIFEST}"
-    echo "MODEL=${MODEL}"
-
-    # A completed inactive slot only needs activation and a reboot. Check this
-    # before any network or standalone-UI dependency work.
-    if python3 "$AGNOS_PY" --verify "$MANIFEST"; then
-      echo "Verified AGNOS update activated; rebooting."
-      if sudo reboot; then
-        while true; do sleep 1; done
-      fi
-      show_agnos_update_failure "The updated slot is ready, but the reboot command failed."
-      return 1
-    fi
-
-    if python3 -c "import jeepney" > /dev/null 2>&1; then
-      echo "jeepney already installed."
-    else
-      echo "Installing the AGNOS updater UI dependency."
-      if ! python3 -m pip install --target "$PYDEPS" --upgrade --timeout 15 --retries 2 jeepney; then
-        show_agnos_update_failure "The updater UI dependency could not be installed. Check the network, then retry."
-        return 1
-      fi
-    fi
-
-    local AGNOS_UI_LOG="/data/agnos-updater-ui.log"
-    local ui_result
-    : > "$AGNOS_UI_LOG"
-    for attempt in 1 2 3; do
-      echo "Starting AGNOS updater UI (${attempt}/3)." | tee -a "$AGNOS_UI_LOG"
-      python3 "$DIR/openpilot/system/ui/updater.py" "$AGNOS_PY" "$MANIFEST" 2>&1 | tee -a "$AGNOS_UI_LOG"
-      ui_result=${PIPESTATUS[0]}
-      echo "AGNOS updater UI exited with status ${ui_result}." | tee -a "$AGNOS_UI_LOG"
-      sleep 2
-    done
-
-    show_agnos_update_failure "The automatic updater stopped three times. Check the updater log for the failure."
-    return 1
-  else
-    rm -f "$AGNOS_UPDATE_CONFIRMATION_FILE"
-  fi
+function c3xl_update_ready {
+  # A previous installation may have left a complete stock update in staging.
+  local staged="$STAGING_ROOT/finalized"
+  [ -f "$staged/.overlay_consistent" ] &&
+    grep -Fxq '# C3XL app-only v1' "$staged/launch_env.sh"
 }
 
 function start_carrot_recovery {
@@ -698,7 +633,7 @@ function launch {
     if [ $? -eq 0 ]; then
       echo "${DIR} has been modified, skipping overlay update installation"
     else
-      if [ -f "${STAGING_ROOT}/finalized/.overlay_consistent" ]; then
+      if c3xl_update_ready; then
         if [ ! -d /data/safe_staging/old_openpilot ]; then
           echo "Valid overlay update found, installing"
           LAUNCHER_LOCATION="${BASH_SOURCE[0]}"
@@ -724,14 +659,7 @@ function launch {
   mkdir -p "$PYDEPS"
   export PYTHONPATH="$PYDEPS:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
-  # Keep recovery access available even when an OS update or source build fails.
-  if [ ! -f /data/params/d/GithubSshKeys ]; then
-    echo -n openpilot > /data/params/d/GithubUsername
-    cat /usr/comma/setup_keys > /data/params/d/GithubSshKeys
-  fi
-  if [ "$(cat /data/params/d/SshEnabled 2>/dev/null)" != "1" ]; then
-    echo -n 1 > /data/params/d/SshEnabled
-  fi
+  # Keep local recovery available without provisioning SSH keys or enabling SSH.
   (
     exec 9>&-
     unset CARROT_BOOT_LOCK_FD
@@ -740,23 +668,21 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
-    # The updater UI imports TiciLPA through HARDWARE before the full runtime
-    # bootstrap. Its pure-Python serial dependency also works on the old OS.
+    # HARDWARE imports TiciLPA before the full runtime bootstrap.
     if ! run_startup_command ensure_python_package serial pyserial 1; then
       show_startup_failure "AGNOS startup dependency pyserial is unavailable"
     fi
     if ! agnos_init; then
-      flock -u 9
-      while true; do sleep 1; done
+      show_startup_failure "C3XL GPU device permissions unavailable"
     fi
-    # Offline wall-clock floor after any OS update, before dependency/bootstrap
+    # Offline wall-clock floor before dependency/bootstrap
     # or Params SCons work. GPS timed starts only after the main build.
     if ! run_startup_command python3 "$DIR/openpilot/common/build_time.py"; then
       show_startup_failure "System clock correction failed before build"
     fi
   fi
 
-  # AGNOS must be current before installing its matching offline wheels. SCons
+  # Install app dependencies without replacing the vendor OS. SCons
   # imports native dependency modules while building Params, so bootstrap them
   # before the first SCons invocation.
   if ! run_startup_command bootstrap_runtime_dependencies; then

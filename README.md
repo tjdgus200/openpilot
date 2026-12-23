@@ -1,4 +1,4 @@
-# carrotpilot
+# carrotpilot · Mr.One C3XL
 
 [한국어](#한국어) · [English](#english) · [简体中文](#简体中文)
 
@@ -14,15 +14,17 @@ carrotpilot은 comma.ai가 개발·검토·승인하거나 공식적으로 지�
 
 ### 설치 및 배포 정책
 
-초기화한 장치의 설치 주소 입력 화면에서 다음 주소를 사용합니다.
+Mr.One AGNOS가 설치된 **C3XL 전용 실험 브랜치**입니다. 기준은 [carrot-wip 00aecb4337](https://github.com/ajouatom/openpilot/commit/00aecb433768626f84f466a3a5d724fa3715a07e)입니다. 별도 PV5 커스텀 브랜치의 변경은 포함하지 않습니다.
+
+초기화 전 필요한 데이터를 백업하세요. 초기 설정에서 Wi-Fi를 연결하고 **Custom Software → Enter URL**에 아래 주소를 입력합니다. 운영체제 재설치나 SSH 작업은 필요하지 않습니다.
 
 ```text
-i.carrotpilot.app/carrot-wip
+installer.comma.ai/tjdgus200/carrot-wip-3xl
 ```
 
-`carrot-wip`은 상시 개발과 배포가 동시에 이루어지는 rolling branch입니다. 차량별 문제, 위험 요소 및 버그를 수정하기 위해 수시로 업데이트되며, 일반적인 stable release처럼 장기간 고정된 동작을 보장하지 않습니다. 업데이트 전에 변경 내용을 확인하고, 업데이트 후에는 차량을 즉시 제어할 수 있는 환경에서 동작을 확인하세요.
+부팅과 앱 업데이트에서 Mr.One AGNOS와 부팅 슬롯을 유지합니다. 이 브랜치는 기본 SSH 키를 등록하거나 SSH를 강제로 켜지 않습니다. 앱 업데이트는 이 브랜치의 Git Pull을 사용하세요. 다른 브랜치를 직접 설치하면 이 보호가 사라질 수 있습니다. Panda 펌웨어는 별도이며 원본 정책에 따라 자동으로 갱신될 수 있습니다.
 
-prebuilt `carrot` branch도 공개되어 있지만 적극적으로 관리되지 않으므로 현재 권장 배포판은 `carrot-wip`입니다.
+실물 부팅과 차량 동작은 검증되지 않았습니다. 차량에서 분리한 상태로 먼저 화면, 카메라, 운전자 모니터링과 경고 출력을 확인하세요. 부저 전용 보드 여부가 확인되지 않아 HardwareC3xLite 설정은 자동으로 바꾸지 않습니다.
 
 ### Jetson 연결과 설치 안내
 
@@ -41,7 +43,7 @@ M.2 NVMe SSD는 같은 이미지 기록 후 **03 공용 패치**를 적용하는
 [통합 범위와 검증 상태](docs/jetson_wip_integration_20260927.md)도 함께 확인합니다.
 PC 오프라인 핫픽스로 기록한 카드의 실물 첫 부팅 시험은 아직 남아 있으므로 해당 설치 경로는 시험판입니다.
 
-### 지원 장치
+### 원본 carrot-wip의 지원 장치
 
 - comma three(C3)
 - comma 3X(C3X)
@@ -122,17 +124,15 @@ carrotpilot is not an openpilot distribution developed, reviewed, approved, or o
 
 ### Installation and release policy
 
-After resetting the device, enter the following address in the installer URL field:
+Experimental **Mr.One C3XL** build based on carrot-wip 00aecb4337. Back up data before a reset. With Mr.One AGNOS installed, connect to Wi-Fi at setup and enter this address under **Custom Software → Enter URL**.
 
 ```text
-i.carrotpilot.app/carrot-wip
+installer.comma.ai/tjdgus200/carrot-wip-3xl
 ```
 
-`carrot-wip` is a rolling branch used for both continuous development and distribution. It is updated frequently to address vehicle-specific problems, potential hazards, and bugs. Its behavior is not frozen like a conventional stable release. Review changes before updating and verify operation in an environment where you can immediately take control of the vehicle.
+Startup and app updates preserve the installed OS and boot slots. SSH and its keys stay under your control. Update this branch with Git Pull. Installing a different branch can remove these protections. The original Panda firmware updater remains independent. Hardware boot and driving are unverified. Check cameras, driver monitoring and alerts off vehicle first.
 
-A prebuilt `carrot` branch is also public, but it is not actively maintained. The currently recommended branch is `carrot-wip`.
-
-### Supported devices
+### Devices supported by upstream carrot-wip
 
 - comma three (C3)
 - comma 3X (C3X)
@@ -213,17 +213,15 @@ carrotpilot 不是由 comma.ai 开发、审查、批准或正式支持的 openpi
 
 ### 安装与发布策略
 
-在重置设备后，在安装地址输入框中使用以下地址：
+本实验分支基于 carrot-wip 00aecb4337，仅适用于已安装 Mr.One AGNOS 的 C3XL。重置前请备份数据。在初始设置中连接 Wi-Fi，然后在 **Custom Software → Enter URL** 输入以下地址。
 
 ```text
-i.carrotpilot.app/carrot-wip
+installer.comma.ai/tjdgus200/carrot-wip-3xl
 ```
 
-`carrot-wip` 是持续开发和发布同步进行的 rolling branch。为了解决车辆特定问题、风险点和错误，代码会经常更新，它并不像传统稳定版那样长期冻结不变。更新前请确认改动内容，更新后请在能够立即接管车辆控制的环境中进行验证。
+启动和应用更新保留原有系统和启动槽位，不强制启用 SSH 或写入默认密钥。请在此分支使用 Git Pull 更新。切换分支可能导致保护失效。Panda 固件仍可独立自动更新。尚未验证实机启动和车辆运行，请先在车外检查摄像头、驾驶员监控及警报。
 
-公开的预构建 `carrot` 分支也存在，但没有积极维护，因此当前推荐的发布分支是 `carrot-wip`。
-
-### 支持设备
+### 上游 carrot-wip 支持的设备
 
 - comma three (C3)
 - comma 3X (C3X)

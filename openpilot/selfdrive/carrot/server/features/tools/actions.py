@@ -5,6 +5,7 @@ free-form shell command policy in one small module.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 
@@ -53,6 +54,9 @@ def is_known_action(action: object) -> bool:
 
 def validate_action(action: object) -> Optional[Tuple[str, str]]:
   normalized = normalize_action(action)
+  if normalized in {"git_checkout", "git_reset_repo_fetch", "git_reset_repo_checkout", "git_remote_set"} and (
+      Path("/AGNOS").is_file() or Path("/TICI").is_file()):
+    return "Keep the C3XL application-only branch. Use Git Pull to update.", "C3XL_BRANCH_REQUIRED"
   if normalized:
     if normalized in KNOWN_TOOL_ACTIONS:
       return None

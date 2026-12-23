@@ -670,6 +670,8 @@ def main() -> int:
   ))
   parser.add_argument("--target-slot", type=int, choices=(0, 1))
   args = parser.parse_args()
+  if args.command not in ("status", "collect"):
+    parser.error("C3XL preserves the Mr.One kernel and boot slots")
 
   try:
     if args.command == "status":

@@ -5,8 +5,9 @@ from openpilot.system.hardware.base import HardwareBase
 from openpilot.system.hardware.tici.hardware import Tici
 from openpilot.system.hardware.pc.hardware import Pc
 
-TICI = os.path.isfile('/TICI')
 AGNOS = os.path.isfile('/AGNOS')
+# Match SCons on Mr.One images that omit the legacy TICI marker.
+TICI = AGNOS or os.path.isfile('/TICI')
 PC = not TICI
 
 

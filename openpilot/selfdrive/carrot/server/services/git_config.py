@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 
 from openpilot.common.repo_update import child_lock_kwargs
 
@@ -132,8 +133,13 @@ def prepare_git_pull(repo_dir: str) -> tuple[int, str, str]:
     )
     if proc.returncode:
       return proc.returncode, output + "\n" + proc.stderr.strip(), ""
-    return 0, output, proc.stdout.strip()
-  except (OSError, subprocess.TimeoutExpired) as exc:
+    target = proc.stdout.strip()
+    if Path("/AGNOS").is_file() or Path("/TICI").is_file():
+      # Check the same pinned object that recovery, web and automatic pulls merge.
+      if "# C3XL app-only v1" not in _git(repo_dir, "show", f"{target}:launch_env.sh").splitlines():
+        return 1, "C3XL update refused: application-only marker missing", ""
+    return 0, output, target
+  except (OSError, subprocess.TimeoutExpired, GitConfigError) as exc:
     return 1, output + "\n" + str(exc), ""
 
 

@@ -116,8 +116,7 @@ def test_recovery_and_agnos_precede_params_build() -> None:
   launch = source[source.index("function launch {"):]
 
   pythonpath = launch.index('export PYTHONPATH=')
-  ssh_access = launch.index("/data/params/d/SshEnabled")
-  recovery = launch.index("  start_carrot_recovery", ssh_access)
+  recovery = launch.index("  start_carrot_recovery", pythonpath)
   updater_dependency = launch.index("run_startup_command ensure_python_package serial pyserial 1")
   agnos_update = launch.index("    if ! agnos_init; then")
   clock_floor = launch.index('python3 "$DIR/openpilot/common/build_time.py"')
@@ -127,7 +126,7 @@ def test_recovery_and_agnos_precede_params_build() -> None:
   build = launch.index("    if ! run_startup_command ./build.py; then")
   manager = launch.index("  if ! run_startup_command start_manager; then")
 
-  assert pythonpath < ssh_access < recovery < updater_dependency < agnos_update < clock_floor < dependencies < params_build < web < build < manager
+  assert pythonpath < recovery < updater_dependency < agnos_update < clock_floor < dependencies < params_build < web < build < manager
 
 
 def test_usbpd_kernel_is_supplied_only_by_the_agnos_manifest() -> None:
@@ -156,19 +155,12 @@ def test_restart_defers_params_build_to_dependency_aware_launcher() -> None:
   assert "launch_openpilot.sh" in source
 
 
-def test_agnos_ui_failure_never_auto_installs_and_shows_recovery_status() -> None:
-  launcher = Path(BASEDIR) / "launch_chffrplus.sh"
-  source = launcher.read_text(encoding="utf-8")
-  agnos_init = source[source.index("function agnos_init {"):source.index("function start_carrot_recovery {")]
-
-  assert 'python3 "$AGNOS_PY" --swap "$MANIFEST"' not in agnos_init
-  assert "$DIR/openpilot/system/hardware/tici/updater" not in source
-  assert "for attempt in 1 2 3" in agnos_init
-  assert "show_agnos_update_failure" in source
-  assert "/data/agnos-updater-ui.log" in source
-  assert "--timeout 15 --retries 2 jeepney" in agnos_init
-  assert 'rm -f "$AGNOS_UPDATE_CONFIRMATION_FILE"' in agnos_init
-  assert "if ! agnos_init; then" in source
+def test_c3xl_initializes_gpu_without_triggering_the_agnos_updater() -> None:
+  source = (Path(BASEDIR) / "launch_chffrplus.sh").read_text(encoding="utf-8")
+  init = source[source.index("function agnos_init {"):source.index("function start_carrot_recovery {")]
+  assert "chgrp gpu" in init and "chmod 660" in init
+  for command in ("hardware/tici/updater", "agnos.py", "abctl", "show_agnos_update_failure", "AGNOS_UPDATE_CONFIRMATION_FILE"):
+    assert command not in source
   assert source.index("if ! agnos_init; then") < source.index('bash "$DIR/scripts/ensure_params_build.sh"')
 
 

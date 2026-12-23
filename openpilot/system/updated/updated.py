@@ -18,7 +18,7 @@ from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.system.hardware import AGNOS, HARDWARE
+from openpilot.system.hardware import AGNOS
 from openpilot.system.version import get_build_metadata
 from openpilot.system.updated.process import run
 
@@ -202,42 +202,6 @@ def finalize_update() -> None:
   cloudlog.info("done finalizing overlay")
 
 
-def handle_agnos_update() -> None:
-  from openpilot.system.hardware.tici.agnos import flash_agnos_update, get_target_slot_number
-
-  cur_version = HARDWARE.get_os_version()
-  updated_version = run(["bash", "-c", r"unset AGNOS_VERSION && source launch_env.sh && \
-                          echo -n $AGNOS_VERSION"], OVERLAY_MERGED).strip()
-
-  cloudlog.info(f"AGNOS version check: {cur_version} vs {updated_version}")
-  if cur_version == updated_version:
-    return
-
-  # prevent an openpilot getting swapped in with a mismatched or partially downloaded agnos
-  set_consistent_flag(False)
-
-  cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
-  set_offroad_alert("Offroad_NeosUpdate", True)
-
-  manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos.json")
-  try:
-    with open("/sys/firmware/devicetree/base/model") as f:
-      model = f.read().replace("\x00", "").strip().lower().removeprefix("comma ")
-    print(f"[agnos] device model: {model}", flush=True)
-
-    if model in ("c3", "tici"):
-      manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos-tici.json")
-      print(f"[agnos] manifest_path: {manifest_path}", flush=True)
-    elif model not in ("tizi", "mici", "c3x", "c4"):
-      raise RuntimeError(f"Unknown AGNOS device model {model!r}")
-  except OSError as e:
-    raise RuntimeError("Unable to select AGNOS device image") from e
-  target_slot_number = get_target_slot_number()
-  flash_agnos_update(manifest_path, target_slot_number, cloudlog)
-  set_offroad_alert("Offroad_NeosUpdate", False)
-
-
-
 class Updater:
   def __init__(self):
     self.params = Params()
@@ -250,13 +214,10 @@ class Updater:
 
   @property
   def target_branch(self) -> str:
-    b: str | None = self.params.get("UpdaterTargetBranch")
-    if b is None:
-      b = self.get_branch(BASEDIR)
-    b = {
-      ("tizi", "release3"): "release-tizi",
-    }.get((HARDWARE.get_device_type(), b), b)
-    return b
+    # An old target saved by a previous app must not replace this branch.
+    if AGNOS:
+      return "carrot-wip-3xl"
+    return self.params.get("UpdaterTargetBranch") or self.get_branch(BASEDIR)
 
   @property
   def update_ready(self) -> bool:
@@ -378,7 +339,8 @@ class Updater:
       ls_remotes_re = r'(?P<commit_sha>\b[0-9a-f]{5,40}\b)(\s+)(refs\/heads\/)(?P<branch_name>.*$)'
       x = re.fullmatch(ls_remotes_re, line.strip())
       if x is not None and x.group('branch_name') not in excluded_branches:
-        self.branches[x.group('branch_name')] = x.group('commit_sha')
+        if not AGNOS or x.group('branch_name') == self.target_branch:
+          self.branches[x.group('branch_name')] = x.group('commit_sha')
 
     cur_branch = self.get_branch(OVERLAY_MERGED)
     cur_commit = self.get_commit_hash(OVERLAY_MERGED)
@@ -419,9 +381,9 @@ class Updater:
     r = [run(cmd, OVERLAY_MERGED) for cmd in cmds]
     cloudlog.info("git reset success: %s", '\n'.join(r))
 
-    # TODO: show agnos download progress
-    if AGNOS:
-      handle_agnos_update()
+    # Never source the incoming launch script or run an OS updater here.
+    if AGNOS and "# C3XL app-only v1" not in (Path(OVERLAY_MERGED) / "launch_env.sh").read_text().splitlines():
+      raise RuntimeError("C3XL update refused: application-only marker missing")
 
     # Create the finalized, ready-to-swap update
     self.params.put("UpdaterState", "finalizing update...")

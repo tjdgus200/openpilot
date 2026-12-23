@@ -703,6 +703,8 @@ def _git_log_output() -> dict:
 
 
 def _git_action(action: str, payload: dict) -> dict:
+  if action in {"git_checkout", "git_checkout_commit", "git_reset_repo"} and (os.path.isfile("/AGNOS") or os.path.isfile("/TICI")):
+    return {"ok": False, "error": "Use Git Pull to keep the C3XL application-only build."}
   if action not in GIT_ACTIONS:
     return {"ok": False, "error": f"unknown action: {action}"}
   if action == "git_branches":

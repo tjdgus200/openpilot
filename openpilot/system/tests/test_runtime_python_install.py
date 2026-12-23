@@ -131,11 +131,11 @@ def test_failed_repair_blocks_only_required_packages(tmp_path, required, failure
 
 
 @pytest.mark.parametrize("package_state", ["missing", "installed", "unavailable"])
-def test_agnos_startup_repairs_serial_before_updater_import(tmp_path, package_state):
+def test_agnos_startup_repairs_serial_before_hardware_import(tmp_path, package_state):
   source = (Path(BASEDIR) / "launch_chffrplus.sh").read_text(encoding="utf-8")
   functions = source[source.index("function install_runtime_python_package {"):source.index("function bootstrap_runtime_dependencies {")]
   launch = source[source.index("function launch {"):]
-  startup = launch[launch.index("  # hardware specific init"):launch.index("  # AGNOS must be current")]
+  startup = launch[launch.index("  # hardware specific init"):launch.index("  # Install app dependencies")]
   functions = functions.replace("/TICI", "./mock_tici").replace("/AGNOS", "./mock_agnos")
   startup = startup.replace("/AGNOS", "./mock_agnos")
   (tmp_path / "mock_agnos").touch()
@@ -162,20 +162,20 @@ DIR="$BOOTSTRAP_ROOT"
 PYDEPS="$DIR/pydeps"
 python3() { "$BOOTSTRAP_PYTHON" "$@"; }
 run_startup_command() { "$@"; }
-agnos_init() { python3 -c 'import serial; assert serial.VERSION == "3.5"; print("UPDATER_IMPORT_OK")'; }
+agnos_init() { python3 -c 'import serial; assert serial.VERSION == "3.5"; print("HARDWARE_IMPORT_OK")'; }
 show_startup_failure() { echo "RECOVERY: $*"; exit 72; }
 flock() { exit 73; }
 ''' + functions + startup.replace('python3 "$DIR/openpilot/common/build_time.py"', 'true'), encoding="utf-8")
   result = subprocess.run([_bash(), script.name], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60)
   if package_state == "unavailable":
     assert result.returncode == 72, result.stdout + result.stderr
-    assert "UPDATER_IMPORT_OK" not in result.stdout
+    assert "HARDWARE_IMPORT_OK" not in result.stdout
     assert "RECOVERY: AGNOS startup dependency pyserial is unavailable" in result.stdout
     assert "online package index" not in result.stdout
   else:
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "UPDATER_IMPORT_OK" in result.stdout
+    assert "HARDWARE_IMPORT_OK" in result.stdout
     if package_state == "installed":
       assert "installing from local wheel" not in result.stdout
     else:
-      assert result.stdout.index("pyserial installed.") < result.stdout.index("UPDATER_IMPORT_OK")
+      assert result.stdout.index("pyserial installed.") < result.stdout.index("HARDWARE_IMPORT_OK")

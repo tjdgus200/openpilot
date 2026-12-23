@@ -261,7 +261,14 @@ def noop(f: StreamingDecompressor) -> Generator[bytes, None, None]:
     yield chunk
 
 
+def require_offline_host() -> None:
+  # Keep the upstream library for PC fixtures only.
+  if Path("/AGNOS").is_file() or Path("/TICI").is_file() or Path("/dev/disk/by-partlabel/boot_a").exists():
+    raise RuntimeError("C3XL preserves Mr.One AGNOS. OS writes and slot changes are disabled.")
+
+
 def get_target_slot_number() -> int:
+  require_offline_host()
   current_slot = subprocess.check_output(["abctl", "--boot_slot"], encoding='utf-8').strip()
   return 1 if current_slot == "_a" else 0
 
@@ -272,6 +279,7 @@ def slot_number_to_suffix(slot_number: int) -> str:
 
 
 def get_partition_path(target_slot_number: int, partition: dict) -> str:
+  require_offline_host()
   path = f"/dev/disk/by-partlabel/{partition['name']}"
 
   if partition.get('has_ab', True):
@@ -410,6 +418,7 @@ def extract_casync_image(target_slot_number: int, partition: dict, cloudlog):
 
 
 def flash_partition(target_slot_number: int, partition: dict, cloudlog, standalone=False):
+  require_offline_host()
   cloudlog.info(f"Downloading and writing {partition['name']}")
   report_progress(f"Checking {partition['name']}", 0)
 
@@ -437,6 +446,7 @@ def flash_partition(target_slot_number: int, partition: dict, cloudlog, standalo
 
 
 def swap(manifest_path: str, target_slot_number: int, cloudlog) -> None:
+  require_offline_host()
   update = json.load(open(manifest_path))
   for partition in update:
     if not partition.get('full_check', False):
@@ -477,6 +487,7 @@ def transient_download_error(error: requests.exceptions.RequestException) -> boo
 
 
 def flash_agnos_update(manifest_path: str, target_slot_number: int, cloudlog, standalone=False, retry_network=False) -> None:
+  require_offline_host()
   update = json.load(open(manifest_path))
 
   cloudlog.info(f"Target slot {target_slot_number}")
@@ -508,40 +519,4 @@ def verify_agnos_update(manifest_path: str, target_slot_number: int) -> bool:
 
 
 if __name__ == "__main__":
-  import argparse
-  import logging
-
-  parser = argparse.ArgumentParser(description="Flash and verify AGNOS update",
-                                   formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-
-  parser.add_argument("--verify", action="store_true", help="Verify and perform swap if update ready")
-  parser.add_argument("--swap", action="store_true", help="Verify and perform swap, downloads if necessary")
-  parser.add_argument("--retry-network", action="store_true", help="Wait for connectivity and retry transient download failures automatically")
-  parser.add_argument("manifest", help="Manifest json")
-  args = parser.parse_args()
-
-  logging.basicConfig(level=logging.INFO)
-
-  update_lock = acquire_update_lock()
-  target_slot_number = get_target_slot_number()
-  if args.verify:
-    report_progress("Verifying update", 0)
-    if verify_agnos_update(args.manifest, target_slot_number):
-      swap(args.manifest, target_slot_number, logging)
-      exit(0)
-    exit(1)
-  elif args.swap:
-    for attempt in range(VERIFY_FLASH_MAX_ATTEMPTS + 1):
-      report_progress(f"Verifying update {attempt + 1}/{VERIFY_FLASH_MAX_ATTEMPTS + 1}", 0)
-      if verify_agnos_update(args.manifest, target_slot_number):
-        break
-      if attempt >= VERIFY_FLASH_MAX_ATTEMPTS:
-        raise RuntimeError(f"AGNOS verification failed after {VERIFY_FLASH_MAX_ATTEMPTS} flash attempts")
-      logging.error(f"Verification failed. Flashing AGNOS ({attempt + 1}/{VERIFY_FLASH_MAX_ATTEMPTS})")
-      flash_agnos_update(args.manifest, target_slot_number, logging, standalone=True, retry_network=args.retry_network)
-
-    logging.warning(f"Verification succeeded. Swapping to slot {target_slot_number}")
-    swap(args.manifest, target_slot_number, logging)
-    report_progress("Update complete; rebooting", 100)
-  else:
-    flash_agnos_update(args.manifest, target_slot_number, logging, standalone=True, retry_network=args.retry_network)
+  raise SystemExit("C3XL preserves Mr.One AGNOS. OS installation and slot changes are disabled.")

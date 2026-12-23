@@ -4,7 +4,14 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
-git pull
+# Only restart into an app-only checkout. Pin the inspected commit.
+git fetch
+target="$(git rev-parse --verify '@{upstream}^{commit}')"
+if ! git show "$target:launch_env.sh" | grep -Fxq '# C3XL app-only v1'; then
+  echo "C3XL update refused: application-only marker missing" >&2
+  exit 1
+fi
+git merge --ff-only "$target"
 
 wait_for_carrot_web_process_exit() {
   local pattern="$1"
