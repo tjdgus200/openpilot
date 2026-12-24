@@ -2,9 +2,10 @@
 from openpilot.common import big_model_catalog as catalog, pv5_live_switch as live
 
 GATE = 'pv5-jetson-install.json'
-# Previous published PV5 profiles (before f619f64d88). These identify only
-# which same-model Park update the old receiver will accept, never a live pin.
+# Previous published PV5 profiles identify which same-model Park update
+# the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # Earlier PV5 release.
   '728270602ebfdd197aeb1e610f4bfa2c620e9be2': 'n16',
   '035c6027bec0fd1a69fae84bef015dfe7ef6cb45': 'flip-flop',
   '3ab50aa7789c756224fc38782f7b8f373efd7c34': 'ctv3m',
@@ -14,6 +15,16 @@ PREVIOUS = {
   'd750c844af7cb2d1c77f2c20dc2d169cfcf893e7': 'n16-kr-v8',
   '45fe5fedf3a85891d022f7dda53108bf69e6209e': 'springbok',
   'f99fb500b62bcefe8e8cd2588383f6a7625b23f9': 'impala',
+  # Unified B13 release (6fee43c4f9).
+  '8b6a5ae42f13ba6ab1e126155c52485a1d0849aa': 'n16',
+  '444198e85108821d66914a9adcd8ca79573c7f61': 'flip-flop',
+  'acaac65311c2481166b5c66b66b801e7658a61ce': 'ctv3m',
+  'ad3ce166616e42463f6c794ca41c02bcdfa9d369': 'light-speed',
+  '6863692232684105416631c98f54aa92990338b4': 'light-speed-2',
+  '8bfb1d969d29e592aebdfcb676b7caafe0a0b857': 'fairy-tale-v1-1',
+  '2d00cb7352762d0ac3d7b264aef35c97c5b2809b': 'n16-kr-v8',
+  'c6d7dde63826c26b52294617ecf7dfc37d531cff': 'springbok',
+  '943e031ef62e8d51017b993db9f8b7779997a4dd': 'impala',
 }
 
 

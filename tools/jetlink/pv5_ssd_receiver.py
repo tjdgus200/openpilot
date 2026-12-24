@@ -16,20 +16,29 @@ RESERVE = 4 << 30
 LEASE_SECONDS = 1.
 TEMP = '.pv5-ssd-stage.part'
 
+# Bootstrapped hosts can carry older, profile-specific catalogs. Pin the nine
+# reviewed ONNX identities here so no comma selection code or network is needed.
+# test_pinned_models_match_nine_distinct_local_specs checks the complete set.
+MODEL_PINS = {
+  'n16': ('01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a', 814591107),
+  'flip-flop': ('35976b11be3904eb78e32f7dc55a6abf8e9433ac5aa391a1998f1e9ce001b199', 768750198),
+  'ctv3m': ('404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4', 766354845),
+  'light-speed': ('6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21', 792305602),
+  'light-speed-2': ('909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8', 768749892),
+  'fairy-tale-v1-1': ('be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7', 766137036),
+  'n16-kr-v8': ('82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e', 814591107),
+  'springbok': ('833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432', 766137036),
+  'impala': ('1c0b59d6b9e5a499cf491bdd7020303f30bd2b022a5fba68ca57d42f4cb2627d', 764143646),
+}
+
 
 def pinned_models():
-  from openpilot.common import big_model_catalog as catalog, pv5_live_switch
-  entries = catalog.catalog()
   models = {}
-  for key in pv5_live_switch.MODELS:
-    if key not in entries or entries[key].get('retired') is True:
-      raise ValueError('Incomplete PV5 model catalog')
-    spec = catalog.model_spec(key)
-    sha, size = spec['sha256'], spec['nbytes']
+  for sha, size in MODEL_PINS.values():
     if not re.fullmatch('[0-9a-f]{64}', sha) or type(size) is not int or not 0 < size <= 4 << 30:
       raise ValueError('Invalid local PV5 model identity')
     models[sha] = size
-  if len({sha[:16] for sha in models}) != len(pv5_live_switch.MODELS):
+  if len(MODEL_PINS) != 9 or len({sha[:16] for sha in models}) != len(MODEL_PINS):
     raise ValueError('Ambiguous PV5 cache names')
   return models
 

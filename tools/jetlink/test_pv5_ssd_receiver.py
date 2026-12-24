@@ -127,8 +127,21 @@ def test_pinned_models_match_nine_distinct_local_specs(monkeypatch):
   monkeypatch.setattr(big_model_catalog, 'USB_PIN', Path('unavailable-host-pin'))
   models = ssd.pinned_models()
   assert len(models) == 9
-  assert models == {spec['sha256']: spec['nbytes']
-                    for spec in map(big_model_catalog.model_spec, pv5_live_switch.MODELS)}
+  assert set(ssd.MODEL_PINS) == set(pv5_live_switch.MODELS)
+  for key, (sha, size) in ssd.MODEL_PINS.items():
+    spec = big_model_catalog.model_spec(key)
+    assert big_model_catalog.catalog()[key].get('retired') is not True
+    assert (sha, size) == (spec['sha256'], spec['nbytes'])
+    assert models[sha] == size
+
+
+def test_standalone_host_pins_do_not_require_comma_modules(monkeypatch):
+  monkeypatch.setitem(sys.modules, 'openpilot.common', None)
+  assert len(ssd.pinned_models()) == 9
+  duplicate = ssd.MODEL_PINS['n16']
+  monkeypatch.setitem(ssd.MODEL_PINS, 'impala', duplicate)
+  with pytest.raises(ValueError):
+    ssd.pinned_models()
 
 
 def test_fresh_conflicting_hud_is_vetoed(monkeypatch):

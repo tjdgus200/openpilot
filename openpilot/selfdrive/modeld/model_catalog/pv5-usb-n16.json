@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-n16-20261224-8b6a5a-2a2c15",
-  "source_commit": "8b6a5ae42f13ba6ab1e126155c52485a1d0849aa",
+  "profile": "jetson-pv5-hud-n16-20261224-a4a1a2-db2ccc",
+  "source_commit": "a4a1a2267909887d0d8cd9331b7cce46ce091dc9",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261224-b13-e1261696ea/pv5-host-2064-e1261696ea8e592d419bb406cdd61bf519ba80059bac23af77041088ac68461f.json",
-    "size": 70823392,
-    "sha256": "2a2c154d2691e70ad8653bb569b4a2978bce449901e3e7bfabeaccd3b42d89a4"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261224-ssd-6d7c997b7f/pv5-host-2064-6d7c997b7f61de41694782d3a799ba1f8c5d0af4c8d185f8cedc4fd407db4657.json",
+    "size": 70827252,
+    "sha256": "db2ccc6dd9eb10b17913420f19549211425f992a2d452b2dbf93e4eb5f97fa67"
   },
   "model": {
     "url": "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx",

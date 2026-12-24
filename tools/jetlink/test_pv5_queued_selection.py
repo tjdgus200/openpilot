@@ -246,23 +246,26 @@ class QueuedSelection(unittest.TestCase):
     from jetlink.spec import ModelSpec
     self.ready(state='updating')
     catalog.select('springbok')
-    peer = dict(carrot_host='jetson', carrot_park_update_v1=True, carrot_internal_update_v1=True,
-                carrot_source_commit='45fe5fedf3a85891d022f7dda53108bf69e6209e')
-    self.assertFalse(pv5_profile.bind(peer))
-    self.assertTrue(park_update.requires_jetson_reboot(peer, self.impala))
-    sent = []
-    client = NS(t=NS(send_json=lambda k, n, payload: sent.append(payload)), _next_seq=lambda: 1,
-                _expect=lambda *args: NS(payload=b'{"accepted":true}'), state=lambda: None)
     self.enterContext(patch('openpilot.common.jetson_model.selected_release', return_value=self.impala))
     self.enterContext(patch.object(contracts, 'JETSON_SPEC', ModelSpec.from_dict(catalog.model_spec('impala'))))
-    for allow in (False, True):
-      with patch.object(park_update.ParkPermission, 'allowed', return_value=allow):
-        attached = [True]
-        with self.assertRaises(ConnectionError):
-          park_update.wait_for_running_update(client, peer, NS(), lambda: attached[0], lambda *a, **k: None,
-                                             sleep=lambda _: attached.__setitem__(0, False))
-      self.assertEqual(sent, [{'manifest': self.spring, 'parked': True}] if allow else [])
-    self.assertEqual(live.host_id(), 'impala')
+    for source in ('45fe5fedf3a85891d022f7dda53108bf69e6209e', 'c6d7dde63826c26b52294617ecf7dfc37d531cff'):
+      with self.subTest(source=source):
+        peer = dict(carrot_host='jetson', carrot_park_update_v1=True, carrot_internal_update_v1=True,
+                    carrot_source_commit=source)
+        self.assertFalse(pv5_profile.bind(peer))
+        self.assertTrue(park_update.requires_jetson_reboot(peer, self.impala))
+        self.assertFalse(park_update.requires_jetson_reboot(peer, self.spring))
+        sent = []
+        client = NS(t=NS(send_json=lambda k, n, payload: sent.append(payload)), _next_seq=lambda: 1,
+                    _expect=lambda *args: NS(payload=b'{"accepted":true}'), state=lambda: None)
+        for allow in (False, True):
+          with patch.object(park_update.ParkPermission, 'allowed', return_value=allow):
+            attached = [True]
+            with self.assertRaises(ConnectionError):
+              park_update.wait_for_running_update(client, peer, NS(), lambda: attached[0], lambda *a, **k: None,
+                                                 sleep=lambda _: attached.__setitem__(0, False))
+          self.assertEqual(sent, [{'manifest': self.spring, 'parked': True}] if allow else [])
+        self.assertEqual(live.host_id(), 'impala')
 
   def test_boot_barrier_is_not_reported_as_automatic_activation(self):
     self.ready(state='updating', host_update={'state': 'waiting_comma_reboot'})
