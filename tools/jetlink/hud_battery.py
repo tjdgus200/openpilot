@@ -1,7 +1,7 @@
 """Opt-in PV5 battery telemetry in the low-priority comma HUD worker.
 
 PV5 cell voltages, module temperatures, their derived statistics, pack power, BMS regen limit,
-displayed 0x235 SOC and battery and drive coolant readings use receive-only CAN
+displayed 0x235 SOC, battery coolant and drivetrain temperature use receive-only CAN
 broadcasts. Optional scalar UDS replies still require a validated profile, and
 the worker sends no diagnostic requests or flow control.
 """
@@ -15,7 +15,7 @@ from openpilot.common.pv5_charge_display import (
 )
 from openpilot.selfdrive.carrot.cluster.cluster_battery import (
     ARRAYS, CAN_CELL_VOLTAGES_MAX_AGE_S, CAN_MODULE_TEMPS_MAX_AGE_S, CAN_WIRE_GROUPS, CAN_WIRE_KEY,
-    COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD, METRICS, PASSIVE_CAN_SCALARS,
+    COOLANT_TEMP_B_FIELD, DRIVE_TEMP_FIELD, METRICS, PASSIVE_CAN_SCALARS,
     PV5_CABIN_PTC_KW_FIELD, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_REGEN_LIMIT_KEY, PV5_COMPRESSOR_KW_FIELD,
     field_max_age_s, finite_number, packet_from_metrics, valid_value,
 )
@@ -39,11 +39,11 @@ CLIMATE_STATUS_ADDRESS = 0x382
 CABIN_CLIMATE_ADDRESS = 0x1B0
 CLIMATE_BROADCASTS = frozenset((COMPRESSOR_ADDRESS, CLIMATE_DISPLAY_ADDRESS, CLIMATE_STATUS_ADDRESS, CABIN_CLIMATE_ADDRESS))
 PACK_HEATER_ADDRESS = 0x25A
-DRIVE_COOLING_ADDRESS = 0x15D
-DRIVE_COOLING_CRC_ADDRESS = DRIVE_COOLING_ADDRESS.to_bytes(2, 'little')
+DRIVE_TEMP_ADDRESS = 0x120
+DRIVE_TEMP_CRC_ADDRESS = DRIVE_TEMP_ADDRESS.to_bytes(2, 'little')
 POWER_BROADCASTS = frozenset((PACK_VOLTAGE_SOC_ADDRESS, CURRENT_SOC_ADDRESS))
 BATTERY_BROADCASTS = POWER_BROADCASTS | {
-    CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_COOLING_ADDRESS, CLIMATE_POWER_ADDRESS,
+    CELL_ADDRESS, COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS, DRIVE_TEMP_ADDRESS, CLIMATE_POWER_ADDRESS,
 }
 CAN_COOLANT_MAX_AGE_S = 1.2
 CLIMATE_SAMPLE_MAX_AGE_S = 1.0
@@ -311,15 +311,14 @@ class BatterySweeps:
         if address == CLIMATE_POWER_ADDRESS:
             self._feed_climate_power(data, stamp)
             return
-        if address == DRIVE_COOLING_ADDRESS:
-            # Bus 0, 10 Hz, unsigned little-endian. Reject unexpected bits
-            # outside @24+9 and leave the unverified endpoint codes blank.
-            raw = int.from_bytes(data[3:5], 'little') if len(data) == 32 else 0
-            if (0 < raw < 0x1ff
-                and int.from_bytes(data[:2], 'little') == (crc_hqx(data[2:] + DRIVE_COOLING_CRC_ADDRESS, 0) ^ 0x9F5B)):
-                self.scalar_samples[DRIVE_COOLING_TEMP_FIELD] = raw / 10, stamp
+        if address == DRIVE_TEMP_ADDRESS:
+            # PV5 B13 (zero-based). Cold-soak fit only, with unverified endpoints withheld.
+            raw = data[13] if len(data) == 32 else 0
+            if (0 < raw < 0xff
+                and int.from_bytes(data[:2], 'little') == (crc_hqx(data[2:] + DRIVE_TEMP_CRC_ADDRESS, 0) ^ 0x9F5B)):
+                self.scalar_samples[DRIVE_TEMP_FIELD] = raw - 42, stamp
             else:
-                self.scalar_samples.pop(DRIVE_COOLING_TEMP_FIELD, None)
+                self.scalar_samples.pop(DRIVE_TEMP_FIELD, None)
             return
         if address in (COMPRESSOR_ADDRESS, PACK_HEATER_ADDRESS):
             # The compressor is an unscaled count. The confirmed heater scale is 0.1 kW/count.
@@ -594,12 +593,12 @@ class BatteryPublisher:
                 self.decoder.consume(event, observed_now)
         return clock() if self.sweeps is not None and clock is not None else now
 
-    def _with_can_battery(self, report, now, *, include_drive_cooling=True):
+    def _with_can_battery(self, report, now, *, include_drive_temp=True):
         if self.sweeps is None or self.sweeps.power_only:
             return report
         can_packet = packet_from_metrics(self.sweeps.scalar_samples, now)
-        if not include_drive_cooling:
-            can_packet.pop(CAN_WIRE_KEY[DRIVE_COOLING_TEMP_FIELD], None)
+        if not include_drive_temp:
+            can_packet.pop(CAN_WIRE_KEY[DRIVE_TEMP_FIELD], None)
         observed = {}
         for name, sample in (('cell_voltages_v', self.sweeps.cell_sample),
                              ('module_temps_c', self.sweeps.temp_sample)):
@@ -727,4 +726,4 @@ class BatteryPublisher:
         self.decoder = None
         now = self._drain_can(now, clock)
         self.climate_samples = self.sweeps.fresh_climate_samples(now) if include_climate else {}
-        return self._with_can_battery(packet_from_metrics({}, now), now, include_drive_cooling=False)
+        return self._with_can_battery(packet_from_metrics({}, now), now, include_drive_temp=False)
