@@ -282,7 +282,8 @@ def nav_badge_rect(rect):
 
 
 def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool,
-                          nav_input_labels: tuple[str, str] | None = None, *, vehicle_voltage: str = "--"):
+                          nav_input_labels: tuple[str, str] | None = None, *, vehicle_voltage: str = "--",
+                          model_label: str | None = None):
   scale = layout_scale(rect)
   clock_box = Pv5DrivingLayout._clock_rect(rect)
   y = clock_box.y + clock_box.height / 2
@@ -307,8 +308,15 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
   x = clock_box.x + DRIVING_HEADER_JETSON_OFFSET * scale
   text, color = JETSON_STATUS[jetson_status]
   rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
-  layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
-  layout_label(text, x + 128 * scale, y, 37 * scale, font, color, 'left_center')
+  if model_label:
+    # Keep both rows inside the existing status cell, clear of NOO and the wheel.
+    center = x + (DRIVING_HEADER_BASE_WIDTH - DRIVING_HEADER_JETSON_OFFSET) * scale / 2
+    layout_label('젯슨', center - 64 * scale, y - 15 * scale, 24 * scale, font, MUTED)
+    layout_label(text, center + 35 * scale, y - 15 * scale, 24 * scale, font, color)
+    layout_label(model_label, center, y + 12 * scale, 22 * scale, font)
+  else:
+    layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
+    layout_label(text, x + 128 * scale, y, 37 * scale, font, color, 'left_center')
   if nav_input_labels is not None:
     x = clock_box.x + DRIVING_HEADER_BASE_WIDTH * scale
     rl.draw_rectangle_rec(rl.Rectangle(x, y - 22 * scale, 2 * scale, 44 * scale), DIVIDER)

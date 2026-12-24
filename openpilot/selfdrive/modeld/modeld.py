@@ -156,6 +156,7 @@ class ModelState:
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.usbgpu = usbgpu
+    self.pv5_internal_id = None if usbgpu else 'cd210'
     self.internal_daylight = InternalDaylight75() if not usbgpu else None
 
     self.frame_skip = ModelConstants.MODEL_RUN_FREQ // ModelConstants.MODEL_CONTEXT_FREQ
@@ -410,6 +411,7 @@ def main(demo=False):
             model_class = CheddarModelState
           alternate = model_class(vipc_client_main.width, vipc_client_main.height, candidate)
           warm_internal_model_from_camera(alternate, vipc_client_main)
+          alternate.pv5_internal_id = selected
           internal_model.record_loaded(True)
           small_model = alternate
           internal_warmed = True

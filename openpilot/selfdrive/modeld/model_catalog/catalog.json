@@ -122,7 +122,7 @@
     "pv5_only": true
   },
   "springbok": {
-    "name": "Springbok",
+    "name": "Springbock · PV5 HUD (Springbok)",
     "display_name": "Springbok (96459b27)",
     "requires_pv5_usb": true,
     "source_ref": "commaai/openpilot@v1.0",

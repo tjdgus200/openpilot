@@ -191,3 +191,15 @@ def test_model_status_publishes_nav_demand_and_releases_it_on_fallback(monkeypat
   m.active, m.next_status = False, 0
   m.update(sm, NS(timestamp_sof=0))
   assert not jetlink_map_demand(path)
+  assert 'internal_model' not in json.loads(path.read_text())
+
+  m.live_handoff = NS(update=lambda *_: None)
+  m.small = NS(pv5_internal_id='scarab')
+  m.next_status = 0.
+  m.update(sm, NS(timestamp_sof=0))
+  assert json.loads(path.read_text())['internal_model'] == 'scarab'
+  assert not jetlink_map_demand(path)
+  m.active, m.next_status = True, 0.
+  m.update(sm, NS(timestamp_sof=0))
+  assert 'internal_model' not in json.loads(path.read_text())
+  assert jetlink_map_demand(path)

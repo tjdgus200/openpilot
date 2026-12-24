@@ -109,6 +109,29 @@ test('selection alone saves next boot and exposes no deletion action', async t =
   assert.equal(editor.querySelector('select').value, 'n16');
 });
 
+test('distinguish the PV5 HUD Springbock choice from stock and keep its model ID', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson };
+  t.after(() => Object.assign(globalThis, old));
+  const { root, editor } = setupDocument();
+  const catalog = JSON.parse(readFileSync(new URL('../../../modeld/model_catalog/catalog.json', import.meta.url), 'utf8'));
+  const models = ['springbock', 'springbok'].map(id => ({ id, name: catalog[id].name, noo: false }));
+  const library = { ...data, models: [...data.models, ...models], live_switch_models: ['springbok'] };
+  globalThis.postJson = async (url, body) => {
+    assert.equal(url, '/api/egpu/model/library');
+    assert.deepEqual(body, { action: 'select', model: 'springbok' });
+    return { library: { ...library, selected: body.model } };
+  };
+  renderLibrary(library, true);
+  const select = editor.querySelector('select');
+  assert.deepEqual(select.children.slice(-2).map(option => [option.value, option.textContent]), [
+    ['springbock', 'Springbock · NOO not supported'],
+    ['springbok', 'Springbock · PV5 HUD (Springbok) · NOO not supported · Live switch'],
+  ]);
+  select.value = 'springbok';
+  await select.events.change();
+  assert.equal(root.querySelector('strong').textContent, 'Selected · Springbock · PV5 HUD (Springbok)');
+});
+
 test('failed selection restores the saved choice', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson };
   t.after(() => Object.assign(globalThis, old));

@@ -415,6 +415,9 @@ class JoiningModel:
                               'compact_reply': self.spec.sha256 == PARALLAX_SHA or bool(getattr(self.client, 'project_output', False))}}
       if self.live_model_id is not None:
         record['live_model'] = self.live_model_id
+      if self.live_handoff is not None and not self.active:
+        # The external spec stays selected even while the internal model runs.
+        record['internal_model'] = getattr(self.small, 'pv5_internal_id', None)
       tmp = MODEL_STATUS.with_suffix('.tmp')
       tmp.write_text(json.dumps(record))
       os.replace(tmp, MODEL_STATUS)

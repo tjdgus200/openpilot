@@ -12,6 +12,7 @@ from openpilot.selfdrive.carrot.pv5_posted_speed_limit import current_posted_spe
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.onroad.mounting_angle import MountingAngleDisplay
 from openpilot.selfdrive.ui.onroad.pv5_driving_feedback import Pv5DrivingFeedbackOverlay
+from openpilot.selfdrive.ui.onroad.pv5_model_label import driving_model_label, model_label_identities
 from openpilot.selfdrive.ui.onroad.pv5_driving_view import (
   ACCENT, CAR_STATE_AGE, CONTROL_PAUSED_INK, DRIVING_HEADER_BASE_WIDTH, DRIVING_HEADER_HEIGHT, DRIVING_HEADER_WIDTH, MUTED, WHEEL_ANCHOR,
   CommaControlFeedback, CommaHealth, ControlStatus, DrivingView, bottom_bar_y,
@@ -194,6 +195,8 @@ class HudRenderer(Widget):
     self._overlay = OverlayLayer(1)
     self._mounting_angle = MountingAngleDisplay()
     self._driving_feedback = Pv5DrivingFeedbackOverlay()
+    if getattr(ui_state, 'pv5_comma_brightness', False):
+      model_label_identities()  # Cache the installed model catalog before the first driving frame.
     self._pv5_edge_stability = RoadEdgeEstimateStability()
     self._clean_layout = None
     self.clean_layout_visible = False
@@ -502,6 +505,8 @@ class HudRenderer(Widget):
                             and fresh_sample(sm, 'modelV2', started_frame, now, JETSON_MODEL_OUTPUT_AGE) is not None
                             and not ui_state.parked_dashcam_active)
       jetson_status = jetson_connection_state(jetlink_snapshot, now, model_output_fresh=model_output_fresh)
+      model_label = driving_model_label(jetlink_snapshot, now, model_output_fresh=model_output_fresh,
+                                        jetson_status=jetson_status, usbgpu_active=getattr(ui_state, 'usbgpu_active', False))
       posted_limit = None
       if can_valid and car_state.gearShifter == 'drive':
         posted_limit = current_posted_speed_limit_kph(sm, int(now * 1e9))
@@ -509,7 +514,7 @@ class HudRenderer(Widget):
           posted_limit = round(posted_limit * KM_TO_MILE)
       voltage = vehicle_voltage_text(car_state, charge_source_now_ns()) if can_valid else '--'
       render_driving_header(rect, self._font_display, self._pv5_clock_text, health, jetson_status, self.layout_selector_visible,
-                            getattr(self._clean_layout, 'model_nav_labels', None), vehicle_voltage=voltage)
+                            getattr(self._clean_layout, 'model_nav_labels', None), vehicle_voltage=voltage, model_label=model_label)
       self._draw_pv5_nav_advisory(rect, car_state, now)
       render_bottom_bar(rect, self._font_display, speed, unit, set_speed, control_status,
                         posted_limit=posted_limit,

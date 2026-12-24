@@ -861,9 +861,11 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
     layout.state.parked_dashcam_active = page == 'parked'
 
   # Keep actual HUD and bottom-row code, stubbing unrelated HUD and draw resources.
+  from openpilot.common.big_model_catalog import model_spec
+  digest = model_spec('springbok')['sha256']
   layout.state.jetlink_status_snapshot = (
-    {'updated': 99.9, 'state': 'ready', 'peer': {'carrot_host': 'jetson'}, 'sha256': 'a' * 64},
-    {'updated': 99.9, 'active': True, 'sha256': 'a' * 64},
+    {'updated': 99.9, 'state': 'ready', 'peer': {'carrot_host': 'jetson'}, 'sha256': digest},
+    {'updated': 99.9, 'active': True, 'sha256': digest, 'live_model': 'springbok'},
   )
   real_hud = load_ui_module(monkeypatch, '_pv5_strip_test_hud', 'onroad/hud_renderer.py')
   monkeypatch.setattr(real_hud, 'charge_source_now_ns', lambda: int(layout.clock.now * 1e9))
@@ -918,6 +920,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   layout.view._render(layout.rect)
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
+  assert ('Springbock • PV5' in texts) == (lat and page != 'parked')
   if page == 'parked':
     assert not {'CPU', 'MEM', '칩', '차량 12V', '13.9 V', '젯슨', '제한속도', '100', '62'}.intersection(texts)
     return
@@ -971,7 +974,11 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert len(jetson_labels) == 2
   for _, label_x, label_y, *_ in jetson_labels:
     assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
-    assert label_y == pytest.approx(content.y + 53 * scale)
+    assert label_y == pytest.approx(content.y + (38 if lat else 53) * scale)
+  if lat:
+    _, label_x, label_y, *_ = next(label for label in labels if label[0] == 'Springbock • PV5')
+    assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_BASE_WIDTH * scale
+    assert label_y == pytest.approx(content.y + 65 * scale)
   for text, fraction, delta_y in (('실제 속도', .032, 65), ('제한속도', .24, 65),
                                  ('조향', .4125, 71), ('가감속', .6595, 71), ('설정 속도', .886, 77)):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)

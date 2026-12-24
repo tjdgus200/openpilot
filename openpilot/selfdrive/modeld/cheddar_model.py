@@ -45,6 +45,7 @@ class CheddarModelState:
   def __init__(self, cam_w, cam_h, pkl_path, *, model='scarab'):
     _, checkpoint, self.output_count = MODELS[model]
     self.k_navigation = model == 'k-model'
+    self.pv5_internal_id = model
     self.camera_size = cam_w, cam_h
     self.process = self.shared = self.file = None
     self.views = {}

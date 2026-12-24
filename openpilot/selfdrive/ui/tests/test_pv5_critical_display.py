@@ -196,6 +196,7 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
     renderer = SimpleNamespace(get_alert=lambda sm: alerts.AlertRenderer.get_alert(None, sm),
                                _attention_icon=SimpleNamespace(scale=lambda *_: 0),
                                _draw_scc_popup_text=lambda *_: pytest.fail('unexpected SCC popup'),
+                               _draw_lane_change_complete_text=lambda *_: pytest.fail('unexpected lane change popup'),
                                _get_alert_rect=lambda *args: rect, _draw_background=lambda *args: None,
                                _draw_text=lambda *args, **kwargs: draw_calls.append(('onroad_alert',)))
     alerts.AlertRenderer._render(renderer, rect)
@@ -211,11 +212,13 @@ def test_critical_overlay_draws_after_widgets_and_blocks_impact_prompt(draw_call
 
   gui.render = render
   monkeypatch.setattr(app, 'gui_app', gui)
-  monkeypatch.setattr(app, 'device', SimpleNamespace(update=lambda *, pv5_critical_alert_visible: backlight.append(pv5_critical_alert_visible)))
+  def update_backlight(*, pv5_critical_alert_visible, pv5_park_drive_preparing):
+    assert not pv5_park_drive_preparing
+    backlight.append(pv5_critical_alert_visible)
+  monkeypatch.setattr(app, 'device', SimpleNamespace(update=update_backlight))
   monkeypatch.setattr(app, 'ui_state', state)
-  state.park_telemetry_only = False
+  state.park_telemetry_only = state.park_offroad = False
   monkeypatch.setattr(app, 'BIG_UI', True)
-  monkeypatch.setattr(app, 'MainLayout', lambda: None)
   monkeypatch.setattr(app, 'gc', SimpleNamespace(disable=lambda: None))
   monkeypatch.setattr(app, 'set_core_affinity', lambda _: None)
   monkeypatch.setattr(app, 'ensure_ui_sched_other', lambda: None)
