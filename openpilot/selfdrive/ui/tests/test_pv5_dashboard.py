@@ -199,9 +199,12 @@ def test_alert_has_priority_and_stops_background_scan():
 
 def test_both_camera_views_draw_panel_before_alert():
   root=Path(__file__).parents[1]
-  for name,alert_call in [('onroad/augmented_road_view.py',"timing.call('alert'"),('mici/onroad/augmented_road_view.py','self._alert_renderer.render(')]:
-    source=(root/name).read_text(encoding='utf-8')
-    assert source.index('render_dashboard(self._content_rect')<source.index(alert_call)
+  for name, dashboard_rect, alert_call in [
+    ("onroad/augmented_road_view.py", "dashboard_rect", "timing.call('alert'"),
+    ("mici/onroad/augmented_road_view.py", "self._content_rect", "self._alert_renderer.render("),
+  ]:
+    source = (root / name).read_text(encoding="utf-8")
+    assert source.index(f"render_dashboard({dashboard_rect}, onroad=True,") < source.index(alert_call)
 
 
 def test_normal_home_is_preserved_but_pv5_or_dashcam_shows_status():
@@ -220,9 +223,12 @@ def test_stock_emergency_warning_hides_panel(flag):
 
 def test_dashboard_is_behind_hud_including_scc_popups():
   root=Path(__file__).parents[1]
-  for name,hud in [('onroad/augmented_road_view.py',"timing.call('hud'"),('mici/onroad/augmented_road_view.py','self._hud_renderer.render(')]:
-    source=(root/name).read_text(encoding='utf-8')
-    assert source.index('render_dashboard(self._content_rect')<source.index(hud)
+  for name, dashboard_rect, hud_call in [
+    ("onroad/augmented_road_view.py", "dashboard_rect", "timing.call('hud'"),
+    ("mici/onroad/augmented_road_view.py", "self._content_rect", "self._hud_renderer.render("),
+  ]:
+    source = (root / name).read_text(encoding="utf-8")
+    assert source.index(f"render_dashboard({dashboard_rect}, onroad=True,") < source.index(hud_call)
 
 
 def test_video_only_completion_never_counts_as_log(tmp_path):

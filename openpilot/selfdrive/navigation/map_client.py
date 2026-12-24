@@ -1,5 +1,6 @@
 """Nonblocking model map input. Unsupported driving models do no map work."""
 import logging
+import math
 import re
 import time
 from typing import NamedTuple
@@ -10,7 +11,8 @@ from openpilot.common.big_model_catalog import model_spec
 from openpilot.selfdrive.navigation.helpers import NavigationInputTracker, VALHALLA_COMMAND_COUNT
 from openpilot.selfdrive.navigation.odin import encode_nav_instruction
 from openpilot.selfdrive.navigation.pv5_commands import navigation_input
-from openpilot.selfdrive.navigation.source import vehicle_instruction_deadline, vehicle_route_status
+from openpilot.selfdrive.navigation.source import (VEHICLE_INSTRUCTION_TTL_NS, fresh_navigation_stamp,
+                                                    vehicle_instruction_deadline, vehicle_route_status)
 
 
 N16_NOO_PARAM = 'Pv5N16Noo'
@@ -263,8 +265,24 @@ class MapInput(_StockMapInput):
             self.image = None
     elif cadence:
       self.image = None
+    # The map producer can publish during recv. Check both the map and its
+    # instruction against a clock sampled after that receive.
+    post_receive_clock = not cadence and not kr_v8
     result = {}
-    if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
+    instruction_deadline = None
+    if sm.valid['navInstructionCarrot']:
+      received = sm.recv_time['navInstructionCarrot']
+      if post_receive_clock:
+        now = time.monotonic()
+        now_ns = round(now * 1e9)
+        received_ns = received * 1e9
+        if math.isfinite(received_ns):
+          received_ns = round(received_ns)
+          if 0 <= now_ns - received_ns < 2_000_000_000:
+            instruction_deadline = received_ns + 2_000_000_000
+      elif 0 <= now - received < 2.:
+        instruction_deadline = int((received + 2.) * 1e9)
+    if instruction_deadline is not None:
       instruction = sm['navInstructionCarrot']
       try:
         route = sm['navRoute']
@@ -273,27 +291,38 @@ class MapInput(_StockMapInput):
       vehicle_claimed, vehicle_paired = vehicle_route_status(route, instruction)
       # Compare like clocks after recv. Two floating-point conversions of
       # the same timestamp can otherwise make a new image appear future-dated.
+      stamp = self.image_time_ns
       if cadence:
         now_ns = time.monotonic_ns()
-        in_time = 0 <= now_ns - self.image_time_ns < 500_000_000
-      else:
+        in_time = 0 <= now_ns - stamp < 500_000_000
+      elif kr_v8:
         in_time = 0 <= now - self.image_time < .5
+      else:
+        # Older caches may only have a seconds timestamp.
+        if not stamp and math.isfinite(self.image_time * 1e9):
+          stamp = round(self.image_time * 1e9)
+        in_time = fresh_navigation_stamp(stamp, now_ns, 500_000_000)
       fresh_image = (self.image is not None and in_time
                      and route is not None and self.route_time != 0 and self.route_time == route.carrotRouteId and sm.valid['navRoute'])
-      instruction_deadline = int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9)
       if vehicle_claimed:
         paired = (pv5_n16 or kr_v8) and vehicle_paired and sm.valid['navRoute']
-        instruction_deadline = min(instruction_deadline, vehicle_instruction_deadline(instruction, now)) if paired else 0
+        if paired and post_receive_clock:
+          vehicle_stamp = getattr(instruction, 'pv5VehicleMonoTime', 0)
+          vehicle_deadline = (vehicle_stamp + VEHICLE_INSTRUCTION_TTL_NS
+                              if fresh_navigation_stamp(vehicle_stamp, now_ns, VEHICLE_INSTRUCTION_TTL_NS) else 0)
+        else:
+          vehicle_deadline = vehicle_instruction_deadline(instruction, now) if paired else 0
+        instruction_deadline = min(instruction_deadline, vehicle_deadline)
         if not instruction_deadline:
           if cadence:
             self.image = None
           return result
       result['navigation'] = (np.zeros(47, dtype=np.float32) if kr_v8 else
                               navigation_input(instruction.allManeuvers,
-                                               max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
+                                               max(0., speed) * (now - received),
                                                filter_n16_maneuvers=(pv5_n16 or kr_v8)))
       if fresh_image:
-        pixels, stamp = self.image, self.image_time_ns
+        pixels = self.image
         if cadence:
           self._n16_slot = self._select_n16_map(None if getattr(model, 'reset', False) else previous,
                                              link, int(camera_frame), now_ns)

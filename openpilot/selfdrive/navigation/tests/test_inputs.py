@@ -309,6 +309,65 @@ def test_map_input_keeps_stock_and_pv5_model_specific_filters_without_hiding_map
   assert result['nav_map'] is client.image
 
 
+@pytest.mark.parametrize('new_image,map_ns,route_id,received,outcome', [
+  (True, 8_150_000_000, 123, 7.0, 'map'),
+  (True, 8_200_000_000, 123, 7.0, 'map'),
+  (True, 8_200_000_001, 123, 7.0, 'command'),
+  (True, 8_150_000_000, 456, 7.0, 'command'),
+  (True, 8_150_000_000, 123, 6.19, 'expired'),
+  (True, 8_199_999_999, 123, 6.200000001, 'map'),
+  (True, 8_199_999_999, 123, 6.2, 'expired'),
+  (True, 8_199_999_999, 123, 8.200000001, 'expired'),
+  (True, 8_199_999_999, 123, float('nan'), 'expired'),
+  (True, 8_199_999_999, 123, float('inf'), 'expired'),
+  (True, 8_199_999_999, 123, 1e308, 'expired'),
+  (False, 7_700_000_001, 123, 7.0, 'map'),
+  (False, 7_700_000_000, 123, 7.0, 'command'),
+])
+def test_pv5_non_cadence_navigation_freshness_uses_time_after_map_receive(monkeypatch, new_image, map_ns,
+                                                                       route_id, received, outcome):
+  from openpilot.selfdrive.navigation import map_client
+
+  now = 8.1
+  monkeypatch.setattr(map_client.time, 'monotonic', lambda: now)
+  pixels = np.ones((256, 256), np.uint8)
+
+  def recv(_):
+    nonlocal now
+    now = 8.2
+    return NS(width=256, height=256, data=pixels.tobytes()) if new_image else None
+
+  map_input = MapInput(pv5=True)
+  map_input.client = NS(is_connected=lambda: True, recv=recv, timestamp_eof=map_ns, timestamp_sof=route_id)
+  if not new_image:
+    map_input.image = pixels
+    map_input.image_time, map_input.route_time = map_ns * 1e-9, route_id
+
+  class SM(dict):
+    pass
+
+  turn = NS(type='turn', modifier='right', distance=100)
+  sm = SM(navInstructionCarrot=NS(allManeuvers=[turn]), navRoute=NS(carrotRouteId=123))
+  sm.valid = {'navInstructionCarrot': True, 'navRoute': True}
+  sm.recv_time = {'navInstructionCarrot': received}
+  metadata = []
+  model = NS(views={'nav_map': None}, set_nav_metadata=metadata.append)
+
+  result = map_input.update(model, sm, 10)
+  if outcome == 'expired':
+    assert result == {}
+  else:
+    assert result['navigation'][10] == 1
+    assert result['navigation'][-1] == pytest.approx((100 - 10 * (8.2 - received)) / 100)
+  if outcome == 'map':
+    np.testing.assert_array_equal(result['nav_map'], pixels)
+    deadline = min(map_ns + 500_000_000, round(received * 1e9) + 2_000_000_000)
+    assert metadata == [None, (route_id, map_ns, deadline)]
+  else:
+    assert 'nav_map' not in result
+    assert metadata == [None]
+
+
 @pytest.mark.parametrize('failure', ['missing', 'malformed_json', 'invalid_identity'])
 def test_pv5_map_input_keeps_running_when_n16_catalog_is_unavailable(monkeypatch, failure):
   from openpilot.selfdrive.navigation import map_client

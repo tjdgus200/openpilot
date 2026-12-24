@@ -940,3 +940,40 @@ def test_model_speed_up_raises_only_to_a_live_limit(road, live, car_limit, model
   helper._road_limit_live = live
   helper._speed_up_limit = helper._live_road_limit(car.CarState(speedLimit=car_limit))
   assert helper._auto_speed_up(20) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+@pytest.mark.parametrize("overrides", [
+  {}, {"carFingerprint": "KIA_EV6"}, {"notCar": True}, {"passive": True},
+  {"pcmCruise": True}, {"openpilotLongitudinalControl": False},
+])
+def test_pv5_auto_cruise_mode_is_not_a_speed(monkeypatch, mode, overrides):
+  values = {"AutoCruiseControl": mode, "AutoGasTokSpeed": 20, "AutoGasCancelSpeed": 30,
+            "UseLaneLineSpeed": 40, "CruiseSpeed1": 50, "CruiseOnDist": 550}
+  params = SimpleNamespace(get_int=lambda k: values.get(k, 0), get_float=lambda k: float(values.get(k, 0)),
+                           get_bool=lambda _: False)
+  monkeypatch.setattr("openpilot.selfdrive.car.cruise.Params", lambda *args: params)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.AssistantSpeed', lambda **kwargs: None)
+  cp = dict(brand="hyundai", carFingerprint="KIA_PV5", openpilotLongitudinalControl=True, pcmCruise=False)
+  helper = VCruiseCarrot(car.CarParams.new_message(**(cp | overrides)))
+  helper._cruise_available = True
+  for frame, metric in ((0, True), (10, False), (20, True)):
+    helper.frame = frame
+    helper.update_params(metric)
+    factor = 1.0 if metric else CV.MPH_TO_KPH
+    assert helper.autoCruiseControl == (mode * factor if overrides else mode)
+    assert (helper.autoGasTokSpeed, helper.autoGasCancelSpeed, helper.useLaneLineSpeed,
+            helper._cruise_speed_table[0]) == pytest.approx([v * factor for v in (20, 30, 40, 50)])
+    assert helper.cruiseOnDist == pytest.approx(5.5)
+    helper._activate_cruise = 0
+    helper._cruise_control(1, 0, "test")
+    assert helper._activate_cruise == int(mode != 0)
+    helper._activate_cruise = 0
+    helper.autoCruiseControl_cancel_timer = 1
+    helper._cruise_control(1, 0, "test")
+    assert helper._activate_cruise == 0
+    helper.autoCruiseControl_cancel_timer = 0
+    helper.frame += 1
+    helper.update_params(not metric)
+    assert helper.autoGasTokSpeed == pytest.approx(20 * factor)
+    assert helper.autoCruiseControl == (mode * factor if overrides else mode)

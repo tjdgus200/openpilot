@@ -2,18 +2,21 @@ import math
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, DT_CTRL, structs
+from opendbc.car.hyundai import pv5_carstate
 from opendbc.car.hyundai.carstate import (
   CANFD_HDA_INFO_MSG, CANFD_NAVI_PROFILE_MSG, CANFD_NAVI_STATUS_MSG, CarState,
   VEHICLE_NAVI_POSITION_TIMEOUT_NS, VEHICLE_NAVI_ROUTE_TIMEOUT_NS, VEHICLE_NAVI_SCHOOL_ZONE_MAX_DISTANCE,
   VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES, is_canfd_navi_camera_active,
 )
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
+from opendbc.car.hyundai.pv5_bsd_display import MIRROR_MSG
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.values import CAR, Buttons, HyundaiFlags
 
@@ -881,6 +884,27 @@ def test_pv5_canfd_navi_messages_are_registered_on_their_logged_buses():
   assert CANFD_NAVI_PROFILE_MSG in parsers[Bus.pt].vl
   assert CANFD_NAVI_STATUS_MSG in parsers[Bus.alt].vl
   assert "NEW_MSG_4B4" not in parsers[Bus.pt].vl
+
+
+@pytest.mark.parametrize("enable_bsm", [False, True])
+def test_pv5_navi_and_bsd_messages_are_registered_on_their_logged_buses(monkeypatch, enable_bsm):
+  params = Mock()
+  params.get_int.return_value = 0
+  params.get_bool.return_value = False
+  params.get.return_value = "{0: {}, 1: {}, 2: {}}"
+  monkeypatch.setattr(pv5_carstate, "Params", lambda: params)
+  flags = HyundaiFlags.CANFD | HyundaiFlags.EV | HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CANFD_ALT_BUTTONS
+  cp = structs.CarParams(carFingerprint=CAR.KIA_PV5, brand="hyundai", enableBsm=enable_bsm,
+                         flags=int(flags), safetyConfigs=[{}])
+  parsers = pv5_carstate.CarState(cp).get_can_parsers(cp)
+
+  assert parsers[Bus.pt].bus == 0
+  assert parsers[Bus.alt].bus == 1
+  assert CANFD_HDA_INFO_MSG in parsers[Bus.pt].vl
+  assert CANFD_NAVI_PROFILE_MSG in parsers[Bus.pt].vl
+  assert CANFD_NAVI_STATUS_MSG in parsers[Bus.alt].vl
+  assert "NEW_MSG_4B4" not in parsers[Bus.pt].vl
+  assert (MIRROR_MSG in parsers[Bus.pt].vl) == enable_bsm
 
 
 def test_pv5_canfd_navi_profile_uses_wrapped_message_timestamp():
