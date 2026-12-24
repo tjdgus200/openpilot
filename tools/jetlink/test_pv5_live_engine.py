@@ -62,7 +62,7 @@ class EngineTests(unittest.TestCase):
   def switch(self):
     return engine.switch(self.usb, self.peer, self.attached, self.publish)
 
-  def test_all_eight_graphs_roundtrip_with_resident_reconnect(self):
+  def test_all_paired_graphs_roundtrip_with_resident_reconnect(self):
     for key in (*live.MODELS[1:], 'n16'):
       with self.subTest(key=key):
         if key != 'flip-flop':
@@ -77,7 +77,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.resume_spec(self.peer, spec('n16')), self.target)
         live.ack(self.item, 'active')
         self.assertIsNone(self.switch())
-    self.assertEqual(self.usb.ensure_engine.call_count, 8)
+    self.assertEqual(self.usb.ensure_engine.call_count, len(live.MODELS))
 
   def test_no_engine_request_without_internal_ownership(self):
     for state in ('waiting_control', 'internal'):

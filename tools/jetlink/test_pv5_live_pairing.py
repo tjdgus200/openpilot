@@ -1,4 +1,4 @@
-"""Exercise live selection using the eight production PV5 USB model pins."""
+"""Exercise live selection using the nine production PV5 USB model pins."""
 import sys
 import tempfile
 import unittest
@@ -17,8 +17,9 @@ from openpilot.common import pv5_live_switch as live
 
 
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2',
-          'fairy-tale-v1-1', 'n16-kr-v8', 'springbok')
+          'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
 HVAC_FAMILY = 'pv5-host-1855-5741b23880a0b5a0f4cc9602d84984cf9d236394a57fbb25711412b3073cceed.json'
+IMPALA_INDEX = 'pv5-host-366-0617099772f0a11426b4f4f19f22dc7e7ab2aa1895c347d248c0bc6ec510e59a.json'
 PRE_HVAC_FAMILY = 'pv5-host-1855-d9dfbcf31466dfd1f3d196360b551027500b5d1aebb8e4b3044ad59974a0aff0.json'
 PRE_HVAC_N16_SOURCE = '5ebc6cc6dbdec85b21e5942f3360ebee2be92d37'
 
@@ -87,7 +88,7 @@ class LivePairingTest(unittest.TestCase):
         request = self.select(target)
         expected = ModelSpec.from_dict(catalog.model_spec(target))
         release = catalog.usb_release(target)
-        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], HVAC_FAMILY)
+        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], IMPALA_INDEX if target == 'impala' else HVAC_FAMILY)
         self.assertEqual(live.pins()[target], (release['source_commit'], expected.sha256))
         self.assertEqual((request['sha256'], expected.nbytes), (release['model']['sha256'], release['model']['size']))
         self.assertEqual(request['source_commit'], status['peer']['carrot_source_commit'])
@@ -139,6 +140,24 @@ class LivePairingTest(unittest.TestCase):
     self.marker.unlink()
     self.assertIsNone(live.selection('flip-flop'))
     self.assertNotIn('live_switch_models', self.describe('flip-flop'))
+
+  def test_extension_and_original_indexes_cannot_be_exchanged(self):
+    self.ready('n16')
+    real_release = catalog.usb_release
+
+    def swapped(key):
+      value = real_release(key)
+      if key not in ('springbok', 'impala'):
+        return value
+      index = HVAC_FAMILY if key == 'impala' else IMPALA_INDEX
+      prefix = value['bundle']['url'].rsplit('/', 1)[0]
+      return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{index}'}}
+
+    with patch.object(catalog, 'usb_release', swapped):
+      live.pins.cache_clear()
+      self.assertEqual(set(live.pins()), set(MODELS) - {'springbok', 'impala'})
+      self.assertIsNone(live.selection('impala'))
+      self.assertIsNone(live.selection('springbok'))
 
   def test_rejects_different_common_index_and_non_pv5_profile(self):
     self.ready('n16')

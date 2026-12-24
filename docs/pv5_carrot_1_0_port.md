@@ -5,8 +5,11 @@
 ## PV5 USB model changes within a boot
 
 On a supported PV5 with a ready USB Jetson, select an installed model in
-the model library. The eight matching common-host releases in
-`openpilot/common/pv5_live_switch.py` support this path. The two Springbock
+the model library. The eight HVAC releases and the Impala extension use
+the same common host bytes. Each model requires its own reviewed index.
+Impala uses the public commaai ONNX checkpoint 0468a55e at step 24576.
+It is optional and does not change the default or existing saved selection.
+The first installation still requires the paired USB boot update. The two Springbock
 Parallax variants and changes to the host software use the existing boot
 procedure. The selection is also saved for the next boot. A boot-local
 request never rewrites a signed host pin or the active boot manifest.

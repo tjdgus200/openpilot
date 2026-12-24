@@ -180,6 +180,15 @@ def test_impala_is_pv5_jetson_only_and_uses_its_own_spec():
   assert 'egpu' not in entry and 'jetson_release' not in entry
 
 
+@pytest.mark.parametrize('key', ['ctv3m', 'fairy-tale-v1-1'])
+def test_egpu_manifests_survive_branch_retirement(key):
+  entry = C.catalog()[key]
+  assert entry['manifest_url'] == ('https://raw.githubusercontent.com/tjdgus200/openpilot/'
+                                   '456de6a7c4bce3aec8040fc7d9ee2f3b6187c403/'
+                                   f'openpilot/selfdrive/modeld/model_catalog/{key}-egpu.json')
+  assert json.loads((C.DIRECTORY / f'{key}-egpu.json').read_text()) == entry['egpu']
+
+
 def test_official_inputs_and_retired_legacy_alias():
   assert set(C.available()) == {'n16', 'flip-flop', 'springbock', 'springbock-noo-v8'}
   assert C.catalog()['md-v3']['retired']

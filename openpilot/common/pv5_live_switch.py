@@ -17,9 +17,11 @@ REQUEST = 'pv5-jetson-pick.json'
 PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
 # Runtime, Jetlink transport and cache implementation verified across this
-# specific set of eight hosts. Do not enable a future bundle by name alone.
+# set of eight HVAC hosts and the Impala extension with the same shared bytes.
+# Bind each model to its reviewed index. Never accept a new bundle by name alone.
 FAMILY = 'pv5-host-1855-5741b23880a0b5a0f4cc9602d84984cf9d236394a57fbb25711412b3073cceed.json'
-MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok')
+IMPALA_INDEX = 'pv5-host-366-0617099772f0a11426b4f4f19f22dc7e7ab2aa1895c347d248c0bc6ec510e59a.json'
+MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
 
 
 @lru_cache(maxsize=1)
@@ -27,7 +29,8 @@ def pins():
   result = {}
   for key in MODELS:
     value = catalog.usb_release(key)
-    if (value and value['bundle']['url'].rsplit('/', 1)[-1] == FAMILY
+    expected = IMPALA_INDEX if key == 'impala' else FAMILY
+    if (value and value['bundle']['url'].rsplit('/', 1)[-1] == expected
         and value['profile'].startswith('jetson-pv5-')):
       result[key] = (value['source_commit'], value['model']['sha256'])
   return result

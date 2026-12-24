@@ -128,14 +128,43 @@ def test_permission_lost_and_recovered(release):
     sender.host_parts(item, cache, lambda: False)
 
 
+def test_cache_is_shared_across_release_indexes(release, monkeypatch):
+  public, items, requests, cache = release
+  first = items['one']
+  second = dict(items['two'])
+  first_parts = sender.host_parts(first, cache, lambda: True)
+  # Another release may use the identical compressed prefix with an independent index.
+  data = json.loads((public / Path(first['url']).name).read_bytes())
+  data['hosts'].pop(first['sha256'])
+  index = json.dumps(data).encode()
+  second['url'] = ('https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-other/'
+                   f'pv5-host-{len(index)}-{hashlib.sha256(index).hexdigest()}.json')
+
+  def fetch(url, **kwargs):
+    name = Path(url).name
+    assert name in (Path(second['url']).name, 'two.bin')
+    requests.append(name)
+    reply = io.BytesIO(index if url == second['url'] else (public / name).read_bytes())
+    reply.url = url
+    return reply
+
+  monkeypatch.setattr(sender.urllib.request, 'urlopen', fetch)
+  parts = sender.host_parts(second, cache, lambda: True)
+  assert parts[0] == first_parts[0]
+  assert requests.count('common.bin') == 1
+  assert b''.join(sender.blocks(parts, 0)) == (public.parent / 'two/host.tar.gz').read_bytes()
+
+
 def test_checked_in_pins():
   root = Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/modeld'
   directory = root / 'model_catalog'
   profiles = [usb.validate(json.loads(path.read_bytes())) for path in sorted(directory.glob('pv5-usb-*.json'))]
-  assert len(profiles) == 8
+  assert len(profiles) == 9
   assert len({p['source_commit'] for p in profiles}) == len({p['bundle']['sha256'] for p in profiles}) == len(profiles)
-  urls = {p['bundle']['url'] for p in profiles}
-  assert len(urls) == 1 and sender.HOST_INDEX.fullmatch(urls.pop())
+  impala = usb.validate(json.loads((directory / 'pv5-usb-impala.json').read_bytes()))
+  urls = {p['bundle']['url'] for p in profiles if p != impala}
+  assert len(urls) == 1 and sender.HOST_INDEX.fullmatch(next(iter(urls)))
+  assert sender.HOST_INDEX.fullmatch(impala['bundle']['url'])
   assert json.loads((root / 'jetlink/usb_host_sha256_release.json').read_bytes()) == json.loads((directory / 'pv5-usb-n16.json').read_bytes())
 
 

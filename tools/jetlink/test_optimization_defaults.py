@@ -30,6 +30,7 @@ def spec(request):
 def bindings(runtime, spec):
   e = runtime.engine.TrtEngine.__new__(runtime.engine.TrtEngine)
   e.stream, e.graph_exec, e.device_state, e._state_host_sources = 1, None, None, {}
+  e.state_taps = ()  # Mirror TrtEngine.__init__ for this deferred CUDA fixture.
   e.bindings = {}
   for is_input, shapes in ((True, spec.input_shapes), (False, spec.output_shapes)):
     for name, shape in shapes.items():
