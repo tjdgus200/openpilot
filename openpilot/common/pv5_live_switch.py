@@ -1,4 +1,4 @@
-"""Boot-local PV5 model handoff. No change to the installed USB release or its boot pin.
+"""Boot-local PV5 model handoff. Mobile and eGPU retain the launch selection.
 
 The picker owns the request, modeld owns publication evidence, and Jetlink
 owns engine progress. Tokens prevent an old write from completing a later pick.
@@ -16,6 +16,7 @@ STATUS = 'carrot-jetlink.json'
 REQUEST = 'pv5-jetson-pick.json'
 PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
+HOST = 'pv5-jetson-host.json'
 # Bind all nine models to the reviewed B13 index, including its size and digest.
 FAMILY = 'pv5-host-2064-e1261696ea8e592d419bb406cdd61bf519ba80059bac23af77041088ac68461f.json'
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
@@ -41,43 +42,105 @@ def fresh(record, ttl):
   return type(stamp) in (float, int) and 0 <= time.monotonic() - stamp < ttl
 
 
-def eligible():
+def host_id():
+  """Only the USB owner may bind a different, verified common-host profile."""
+  base = catalog.effective_id()
+  record = read(HOST)
+  key = record.get('profile')
+  if (isinstance(key, str) and key in pins() and base in pins()
+      and record.get('boot') == catalog.boot_id() and record.get('base') == base
+      and record.get('source_commit') == pins()[key][0]):
+    return key
+  return base
+
+
+def local_override():
+  return catalog.USB_PIN.with_name('local_host_release.json').exists()
+
+
+def retry_requested(item):
+  saved = catalog.read_json(catalog.storage() / 'selection.json')
+  return saved.get('selected') == item['target'] and saved.get('retry_token') == item['token']
+
+
+def desired():
+  """An absent or corrupt preference is not an instruction to switch to N16."""
+  if not Path('/TICI').is_file() or local_override():
+    return None
+  key = catalog.read_json(catalog.storage() / 'selection.json').get('selected')
+  if (isinstance(key, str) and key in pins() and catalog.effective_id() in pins()
+      and catalog.last_vehicle_is_pv5() and key in catalog.available()):
+    return key
+  return None
+
+
+def eligible(status=None):
   """Only a ready, identified physical PV5 USB session can start a switch."""
-  status = read(STATUS)
+  status = read(STATUS) if status is None else status
   peer = status.get('peer')
   if (status.get('state') != 'ready' or not fresh(status, 3.) or status.get('transport') != 'usb'
       or not isinstance(peer, dict) or peer.get('carrot_host') != 'jetson'
-      or peer.get('carrot_internal_update_v1') is not True or peer.get('loaded') != status.get('sha256')
-      or not catalog.last_vehicle_is_pv5()):
+      or peer.get('carrot_internal_update_v1') is not True or not isinstance(status.get('sha256'), str)
+      or peer.get('loaded') != status.get('sha256')
+      or not catalog.last_vehicle_is_pv5() or local_override()):
     return None
-  host = pins().get(catalog.effective_id())
+  host = pins().get(host_id())
   if host and host[0] == peer.get('carrot_source_commit') and any(pin[1] == status['sha256'] for pin in pins().values()):
     return host[0]
   return None
 
 
-def selection(key):
+def selection(key, *, defer_busy=False, status=None):
   """Called inside the existing picker lock. A normal reboot still uses preferences."""
   if not Path('/TICI').is_file():
     return None
+  source = eligible(status)
   previous = request()
   if (previous and previous['state'] in ('requested', 'loading', 'ready')
-      and previous['source_commit'] == pins().get(catalog.effective_id(), (None,))[0]):
+      and previous['source_commit'] == pins().get(host_id(), (None,))[0]):
     if previous['target'] == key:
       return None
+    if defer_busy and key in pins() and (previous['state'] == 'loading' or source is None):
+      return None  # Save the preference without replacing an in-flight token.
     if previous['state'] == 'loading':
       raise ValueError('Jetson is still preparing the previous model')
-    if key not in MODELS or eligible() is None or key not in pins():
+    if key not in MODELS or source is None or key not in pins():
       raise ValueError('Wait for the current Jetson switch before saving a boot-only selection')
   if key not in MODELS:
     return None
-  source = eligible()
   if source is None or key not in pins():
     return None
-  if key == catalog.effective_id() and previous is None:
+  if key == catalog.effective_id() == host_id() and previous is None:
     return None
   return dict(token=secrets.token_hex(16), target=key, source_commit=source,
               sha256=pins()[key][1], updated=time.monotonic())
+
+
+@catalog.synchronized
+def reconcile(status=None):
+  """Run outside modeld. Retrying a rejected graph requires a new user pick."""
+  target = desired()
+  if target is None:
+    return
+  item = request()
+  status = read(STATUS) if status is None else status
+  if item and item['source_commit'] == pins().get(host_id(), (None,))[0]:
+    if item['state'] == 'loading':
+      return
+    if item['target'] == target:
+      if item['state'] != 'failed' or item['reason'] == 'not_cached':
+        return
+      if item['reason'] == 'disconnected':
+        # A stale ready snapshot from before the disconnect cannot rearm it.
+        failed = evidence(item, ENGINE).get('updated')
+        ready = status.get('updated')
+        if type(failed) not in (float, int) or type(ready) not in (float, int) or not ready > failed:
+          return
+      elif not retry_requested(item):
+        return
+  pending = selection(target, defer_busy=True, status=status)
+  if pending is not None:
+    catalog.atomic_json(ROOT / REQUEST, dict(pending, deferred=True))
 
 
 def evidence(req, name=PROOF):
@@ -141,27 +204,49 @@ def matches(req, spec):
 def describe(result):
   if not Path('/TICI').is_file():
     return
-  source = eligible()
+  status = read(STATUS)
+  source = eligible(status)
   item = request()
   if source:
     result['live_switch_models'] = list(pins())
-  if not item or item['target'] != result['selected']:
+  target = result['selected']
+  runtime = read('carrot-jetlink-model.json')
+  running = {}
+  if fresh(runtime, 3.):
+    if runtime.get('active') is True and source and runtime.get('sha256') == status.get('sha256'):
+      current = next((key for key, (_, sha) in pins().items() if sha == runtime['sha256']), None)
+      if current:
+        running.update(backend='jetson', active=current)
+    elif runtime.get('active') is False:
+      running.update(backend='internal')
+      key = runtime.get('internal_model')
+      if isinstance(key, str) and key in result.get('internal_models', catalog.INTERNAL):
+        running.update(active=key)
+    if 'active' in running:
+      result['running_model'] = running
+  peer = status.get('peer')
+  if fresh(status, 3.) and (status.get('transport') not in (None, 'usb', 'auto')
+                            or isinstance(peer, dict) and peer.get('carrot_host') not in (None, 'jetson')):
+    return
+  update = status.get('host_update')
+  if (fresh(status, 3.) and status.get('state') == 'updating' and isinstance(update, dict)
+      and update.get('state') in ('waiting_comma_reboot', 'waiting_jetson_reboot', 'receiver_required')):
+    return  # Never promise automatic activation across a receiver-imposed barrier.
+  if (not item or item['target'] != target or item['source_commit'] != pins().get(host_id(), (None,))[0]):
+    if (item or target != catalog.effective_id() or host_id() != target) and target == desired():
+      result.update(switch_pending=True, reboot_required=False)
+    return
+  if (item['state'] == 'failed' and item['reason'] != 'not_cached'
+      and (item['reason'] == 'disconnected' or retry_requested(item)) and target == desired()):
+    result.update(switch_pending=True, reboot_required=False)
     return
   target, state, reason = item['target'], item['state'], item['reason']
   proof = evidence(item)
   if state == 'requested' and fresh(proof, .5) and proof.get('state') in ('waiting_control', 'internal'):
     state = proof['state']
-  runtime = read('carrot-jetlink-model.json')
-  summary = {'state': state, 'reason': reason, 'target': target}
-  if fresh(runtime, 3.):
-    if runtime.get('active') is True:
-      current = next((key for key, (_, sha) in pins().items() if sha == runtime.get('sha256')), None)
-      if current:
-        summary.update(backend='jetson', active=current)
-    elif runtime.get('active') is False:
-      summary.update(backend='internal')
-      if result.get('internal_effective'):
-        summary.update(active=result['internal_effective'])
+  summary = {'state': state, 'reason': reason, 'target': target, **running}
+  if item.get('deferred') is True:
+    summary['deferred'] = True
   if state == 'active':
     if summary.get('active') == target and source == item['source_commit']:
       result.update(effective=target, effective_name=catalog.catalog()[target]['name'], effective_noo=catalog.noo(target))

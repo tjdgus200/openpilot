@@ -2,7 +2,18 @@
 const EN = {
   title: "Driving models", internal: "Internal model", external: "External model",
   internal_help: "Used without an external GPU or when it disconnects. Restart comma to apply. Scarab and K-model Nav compile on first use.",
-  internal_saved: "Saved. Restart comma to apply.", failed: "Internal model failed to start. Using CD210.",
+  internal_saved: "Saved. Restart comma to apply.",
+  failed: "Internal model failed to start.", internal_fallback: "Boot fallback",
+  saved_internal: "Saved internal model", saved_external: "Saved external model",
+  internal_boot: "Internal boot choice", external_boot: "External boot choice",
+  running_unknown: "Running model unconfirmed",
+  internal_reason_runtime: "The internal model runtime could not start.",
+  internal_reason_model_file: "The internal model file could not be loaded.",
+  internal_reason_compile: "Model compilation failed.",
+  internal_reason_timeout: "Model preparation timed out.",
+  internal_reason_worker: "The model preparation process failed.",
+  internal_reason_artifact: "The prepared model file could not be used.",
+  internal_reason_storage: "The model could not be stored.",
   help: "One choice for eGPU and Jetson. Choosing saves the next-boot selection. Reboot comma and Jetson while parked with ignition off and internet available. First use downloads files; Jetson also prepares its engine.",
   change: "Change model", close: "Close", pending_apply: "Apply after restart",
   current: "This boot", next: "Next boot", saved: "Saved. Reboot comma and Jetson to apply.",
@@ -11,7 +22,7 @@ const EN = {
   px_summary: "The model was trained with additional recent drives and driver takeovers. The map encoder now distinguishes different road images. Carrot runs Parallax without a map. NOO v8 keeps its separate route input. Steering and speed predictions may change.",
   px_watch: "Watch for · The model may change lanes or turn unexpectedly and may take an exit from the wrong lane. It may drift on highways and does not reliably stop for pedestrians.",
   v8_warning: "⚠ Caution", v8_confirm: "Experimental Jetson model. Steering and acceleration may change. Road performance is unverified. Select only while parked.",
-  live_help: "USB Jetson models marked Live switch apply without restarting. With driving assist disengaged, comma uses its internal model while Jetson prepares and checks the selected model. Models already on the SSD are reused. Other choices apply after restart.",
+  live_help: "USB Jetson models marked Live switch apply without restarting. For queued changes, when stopped in Park with driving assist off, comma uses its internal model while Jetson prepares and checks the selected model. Models already on the SSD are reused. Other choices apply after restart.",
   live_choice: "Live switch", selected: "Selected", running: "In use",
   live_requested: "Switch requested",
   live_waiting_control: "Waiting for driving assist to be confirmed disengaged",
@@ -28,6 +39,8 @@ const EN = {
   live_reason_disconnected: "Jetson connection lost",
   live_reason_internal_failed: "Could not switch to the comma internal model",
   selection_saved: "Model selection saved",
+  switch_pending: "Latest choice saved. Automatically retries when Jetson is ready, stopped in Park with driving assist off.",
+  waiting_park: "Waiting for a full stop in Park with driving assist off",
 };
 const V8_ID = "springbock-noo-v8";
 const LIVE_STATES = new Set(["requested", "waiting_control", "internal", "loading", "ready", "active", "failed", "unsupported"]);
@@ -55,6 +68,7 @@ async function action(kind, model) {
     if (typeof showAppToast === "function") {
       const state = liveSwitch(response.library)?.state;
       const key = kind === "select_internal" ? "internal_saved"
+        : response.library?.switch_pending === true ? "switch_pending"
         : response.library?.reboot_required ? "saved"
         : state ? `live_${state}` : "selection_saved";
       showAppToast(t(key));
@@ -80,11 +94,12 @@ export function renderLibrary(library, force = false) {
   const effectiveName = effective?.name || library.effective_name || library.effective;
   const live = liveSwitch(library);
   const liveModels = Array.isArray(library.live_switch_models) ? library.live_switch_models : [];
-  const liveEditor = liveModels.length > 0 || !!live;
+  const switchPending = library.switch_pending === true;
+  const rebootRequired = !switchPending && library.reboot_required;
+  const liveEditor = liveModels.length > 0 || !!live || switchPending;
   if (!root.querySelector("button")) {
     const summary = text("div", "");
     summary.className = "model-library__summary";
-    summary.append(text("strong", ""), text("p", ""));
     const button = text("button", "");
     button.id = "btnChangeModel";
     button.type = "button";
@@ -96,29 +111,47 @@ export function renderLibrary(library, force = false) {
     document.getElementById("btnCloseModelLibrary").addEventListener("click", () => dialog.close());
   }
   const selectedName = (library.selected === V8_ID ? t("v8_warning") + " · " : "") + (selected?.name || library.selected);
-  root.querySelector("strong").textContent = liveEditor ? `${t("selected")} · ${selectedName}` : selectedName;
   const card = document.getElementById("egpuModelCard");
   const state = card && !card.hidden ? document.getElementById("egpuModelState").textContent : "";
   const internal = library.internal_models;
-  const current = library.internal || "CD210";
+  const current = library.internal;
   const next = internal?.[library.internal_selected];
-  const local = `${t("internal")} ${current}${next && next !== current ? " → " + next : ""}`;
+  const failedModel = ["scarab", "k-model"].includes(library.internal_failed_model)
+    ? internal?.[library.internal_failed_model] : "";
+  const internalReasonKey = `internal_reason_${library.internal_failure_reason}`;
+  const internalReason = library.internal_failed && Object.hasOwn(EN, internalReasonKey) ? t(internalReasonKey) : "";
+  const internalBoot = library.internal_failed
+    ? [t("failed"), failedModel, current && `${t("internal_fallback")} · ${current}`].filter(Boolean).join(" ")
+    : current && `${t("internal_boot")} · ${current}`;
   const amount = card && !card.hidden ? document.getElementById("egpuModelAmount").textContent : "";
   const reasonKey = `live_reason_${live?.reason}`;
-  const liveText = live ? t(`live_${live.state}`) : "";
-  const liveReason = live?.state === "failed" && Object.hasOwn(EN, reasonKey) ? t(reasonKey) : "";
-  const liveCurrent = liveRunningModel(live, library);
-  root.querySelector("p").textContent = [liveText, liveReason, liveCurrent || (!live && (internal || !state) ? local : ""), library.internal_failed && t("failed"),
-    library.reboot_required && `${t("pending_apply")} · ${t("current")} ${effectiveName}`, state, amount].filter(Boolean).join(" · ");
-  root.dataset.state = live?.state === "failed" ? "error" : card?.dataset.state || "";
+  const pendingText = switchPending ? t("switch_pending") : "";
+  const deferred = live?.deferred && ["requested", "waiting_control", "ready"].includes(live.state);
+  const liveText = deferred ? (switchPending ? "" : t("waiting_park"))
+    : live?.state === "failed" && Object.hasOwn(EN, reasonKey) ? t(reasonKey)
+    : live ? t(`live_${live.state}`) : "";
+  const liveCurrent = liveRunningModel(library.running_model || live, library);
+  const runningStatus = liveCurrent || ((switchPending || library.internal_failed) ? t("running_unknown") : "");
+  const bootStatus = rebootRequired && [
+    effectiveName && `${t("external_boot")} · ${effectiveName}`, t("pending_apply"),
+  ].filter(Boolean).join(" · ");
+  const deviceStatus = [state, amount].filter(Boolean).join(" · ");
+  const summaryLines = [
+    runningStatus, internalBoot, next && (next !== current || library.internal_failed) && `${t("saved_internal")} · ${next}`,
+    liveText, pendingText, bootStatus, deviceStatus,
+  ].filter(Boolean);
+  root.querySelector(".model-library__summary").replaceChildren(
+    text("strong", `${t("saved_external")} · ${selectedName}`),
+    ...Array.from(new Set(summaryLines), line => text("p", line)),
+  );
   root.querySelector("button").textContent = t("change");
   document.getElementById("modelLibraryTitle").textContent = t("title");
   document.getElementById("btnCloseModelLibrary").textContent = t("close");
   const signature = JSON.stringify([library.models, library.selected, library.effective,
-    library.effective_name, library.effective_noo, library.reboot_required, internal, library.internal_noo, current, next, library.internal_failed,
+    library.effective_name, library.effective_noo, rebootRequired, switchPending, internal, library.internal_noo, current, next, internalBoot, internalReason,
     liveModels, liveEditor, !!live, t("title")]);
-  const liveStatus = [liveText, liveReason, liveCurrent].filter(Boolean).join(" · ");
-  const canRetry = live?.state === "failed" && live.reason !== "not_cached" && liveModels.includes(live.target);
+  const liveStatus = [pendingText, liveText, runningStatus, deviceStatus].filter(Boolean).join("\n");
+  const canRetry = !switchPending && live?.state === "failed" && live.reason !== "not_cached" && liveModels.includes(live.target);
   if (!force && editor.dataset.signature === signature) {
     const status = editor.querySelector(".model-library__live-status");
     if (status && status.textContent !== liveStatus) {
@@ -129,11 +162,12 @@ export function renderLibrary(library, force = false) {
     return;
   }
   editor.dataset.signature = signature;
-  editor.replaceChildren(text("strong", t("external")), text("p", t(liveModels.length > 0 ? "live_help" : "help")));
-  if (!live || library.reboot_required) {
-    editor.append(text("p", `${t("current")} ${effectiveName} · ${t((effective?.noo ?? library.effective_noo) ? "noo" : "no_noo")}`));
+  editor.replaceChildren(text("strong", t("external")), text("p", t(liveModels.length > 0 || switchPending ? "live_help" : "help")));
+  if (effectiveName && ((!live && !switchPending) || rebootRequired)) {
+    editor.append(text("p", `${t("external_boot")} · ${effectiveName} · ${t((effective?.noo ?? library.effective_noo) ? "noo" : "no_noo")}`));
   }
   const status = text("p", liveStatus);
+  status.style.whiteSpace = "pre-line";
   status.className = "model-library__live-status";
   status.setAttribute("role", "status");
   status.hidden = !liveStatus;
@@ -186,7 +220,7 @@ export function renderLibrary(library, force = false) {
     warning.setAttribute("role", "note");
     editor.append(warning);
   }
-  if (library.reboot_required) editor.append(text("p", t("saved")));
+  if (rebootRequired) editor.append(text("p", t("saved")));
   if (!internal) return;
   const internalLabel = text("label", t("internal"));
   const choice = document.createElement("select");
@@ -200,7 +234,9 @@ export function renderLibrary(library, force = false) {
   controls.push(choice);
   choice.addEventListener("change", () => save("select_internal", choice.value));
   internalLabel.append(choice);
-  editor.append(internalLabel, text("p", `${t("current")} ${current} · ${t("internal_help")}`));
-  if (library.internal_failed) editor.append(text("p", t("failed")));
-  else if (next !== current) editor.append(text("p", t("internal_saved")));
+  editor.append(internalLabel);
+  if (internalBoot) editor.append(text("p", internalBoot));
+  if (internalReason) editor.append(text("p", internalReason));
+  if (next && next !== current) editor.append(text("p", t("internal_saved")));
+  editor.append(text("p", t("internal_help")));
 }

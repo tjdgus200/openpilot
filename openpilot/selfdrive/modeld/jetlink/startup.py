@@ -135,10 +135,36 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
   internal_gate = (peer.get(INTERNAL_CAPABILITY) is True and peer.get('engine_state') == 'none'
                    and 'loaded' in peer and peer['loaded'] is None)
   parked_gate = peer.get('carrot_park_update_gate_v1') is True
+  from openpilot.selfdrive.modeld.jetlink import pv5_profile
+  boot = manifest
+  target = pv5_profile.gate_target(boot) if internal_gate else None
+  if target is not None:
+    manifest = pv5_profile.verified(target)
+    # A reconnect can meet an older receiver still validating a candidate.
+    # Do not issue a new BEGIN or renew its lease with a different manifest.
+    while connected():
+      current = client.state().get('carrot_update')
+      if not isinstance(current, dict) or current.get('state') == 'ready':
+        raise RuntimeHandoff('PV5 gate reached runtime')
+      if current.get('state') not in ('installing', 'verifying', 'downloading'):
+        break
+      report(current)
+      sleep(.2)
+    else:
+      raise ConnectionError('Jetson disconnected during gate recovery')
+  retargeted = manifest != boot
+
+  def check_choice():
+    if internal_gate and pv5_profile.gate_target(boot) != target:
+      client.t.send_json(MESSAGE, client._next_seq(), {'pause': True})
+      raise RuntimeHandoff('PV5 selection changed at idle gate', stage='profile-reselection')
+
   if parked_gate or internal_gate:
     from openpilot.common.params import Params
     from openpilot.selfdrive.modeld.jetlink.park_update import GatePermission
-    permission = GatePermission(Params(), allow_internal=internal_gate)
+    # A native ownership proof names the frozen code release. Never repurpose
+    # it for a different profile or clear the receiver's paired reboot barrier.
+    permission = GatePermission(Params(), allow_internal=internal_gate and not retargeted)
     def waiting():
       # Explicit revocation also reaches a candidate probe already in progress.
       client.t.send_json(MESSAGE, client._next_seq(), {'pause': True})
@@ -164,7 +190,7 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
         usb_change = not available(client, manifest, connected)
     if usb_change:
       from openpilot.common.params import Params
-      if not parked_gate:
+      if not parked_gate and not retargeted:
         permission = Permission(Params(), allow_parked=(peer.get('engine_state') == 'none'
                                                        and 'loaded' in peer and peer['loaded'] is None),
                                 allow_internal=internal_gate)
@@ -188,6 +214,7 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
                  uploading='lane' if main_registered else 'main')
         while True:
           wait_for_permission(permission, connected, waiting, sleep)
+          check_choice()
           try:
             if not main_registered:
               upload(client, manifest, cache, allowed, progress, **options)
@@ -203,6 +230,7 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
             if not connected():
               raise ConnectionError('Jetson disconnected during USB transfer') from None
           except DownloadUnavailable:
+            check_choice()
             # The HTTPS fetch runs on comma. A server timeout by itself does
             # not require a new Jetson handshake or discarding staged bytes.
             for _ in range(5):
@@ -213,13 +241,19 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
                 wifi.send(client)
               client.state()
               sleep(1.)
+  sent = False
   while connected():
     if usb_change or parked_gate or internal_gate:
       wait_for_permission(permission, connected, waiting, sleep)
+    if not sent:
+      check_choice()
+      if target is not None:
+        pv5_profile.remember(target)
+      sent = True
     # The release selection is independent of NetworkManager profile reads.
     # Network provisioning stays on its private channel and out of status/logs.
     selection = manifest
-    if internal_gate and lease().allowed():
+    if internal_gate and not retargeted and lease().allowed():
       selection = {'manifest': manifest, 'internal': lease().proof}
     client.t.send_json(MESSAGE, client._next_seq(), selection)
     if wifi is not None:
@@ -230,6 +264,8 @@ def _run_boot_update(client, peer, wifi, connected, report, sleep):
       # Greet the new server instead of sending boot selections indefinitely.
       break
     report(host_failure(value) if value.get('state') == 'failed' else value)
+    if value.get('state') in ('failed', 'waiting_internet', 'waiting_park', 'waiting_comma_reboot'):
+      check_choice()
     if value.get('state') == 'ready':
       break
     sleep(.2 if parked_gate or internal_gate else .5)

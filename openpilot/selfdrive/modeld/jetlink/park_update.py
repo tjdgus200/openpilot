@@ -75,24 +75,27 @@ class Watcher:
       if (manifest.get('delivery') != 'usb' or manifest['source_commit'] == self.peer.get('carrot_source_commit')
           or manifest['model']['sha256'] != spec.sha256 or manifest['model']['size'] != spec.nbytes):
         return None
+      from openpilot.selfdrive.modeld.jetlink import pv5_profile
+      if pv5_profile.bound(self.peer):
+        return None  # A live engine can match the launch spec on another bound host.
       return manifest
     except (OSError, ValueError, KeyError, TypeError):
       return None  # A malformed/new pin must not interrupt the active model.
 
-  def tick(self, client, *, spec=None):
+  def tick(self, client, *, spec=None, recovery=None):
     if not self.enabled or self.clock() < self.next_poll:
       return
     self.next_poll = self.clock() + .2
     if self.clock() < max(self.next_manifest, self.next_attempt):
       return
     self.next_manifest = self.clock() + 1.
-    manifest = self.changed_manifest(client.spec if spec is None else spec)
+    manifest = recovery if recovery is not None else self.changed_manifest(client.spec if spec is None else spec)
     if manifest is None:
       return
     if self.resident_retry.pending(self.peer, manifest, self.clock()):
       return
     proof = None
-    if self.internal:
+    if self.internal and recovery is None:
       from openpilot.common.jetlink_maintenance import lease
       if lease().allowed():
         proof = lease().proof
@@ -118,10 +121,12 @@ def requires_jetson_reboot(peer, manifest):
   # or have a different model loaded. Match only known installed source pins.
   from openpilot.common import big_model_catalog
   source = peer.get('carrot_source_commit')
+  from openpilot.selfdrive.modeld.jetlink.pv5_profile import PREVIOUS
+  previous = PREVIOUS.get(source) if isinstance(source, str) else None
   try:
     for key in big_model_catalog.available():
       installed = big_model_catalog.usb_release(key)
-      if installed is not None and installed['source_commit'] == source:
+      if installed is not None and (installed['source_commit'] == source or key == previous):
         return (installed['model']['sha256'], installed['model']['size']) != (
           manifest['model']['sha256'], manifest['model']['size'])
   except (OSError, ValueError, KeyError, TypeError):
@@ -142,12 +147,27 @@ def wait_for_running_update(client, peer, params, connected, publish, *, wifi=No
   if not watcher.enabled:
     return
   from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
+  from openpilot.selfdrive.modeld.jetlink import pv5_profile
+  if pv5_profile.bind(peer):
+    return
   manifest = watcher.changed_manifest(JETSON_SPEC)
   if manifest is None or not str(manifest.get('profile', '')).startswith('jetson-pv5-'):
     return  # Other peers and non-PV5 delivery keep their existing startup path.
   needs_reboot = requires_jetson_reboot(peer, manifest)
   state = 'waiting_jetson_reboot' if needs_reboot else 'waiting_park'
+  next_choice = 0.
   while connected():
+    if needs_reboot and watcher.clock() >= next_choice:
+      next_choice = watcher.clock() + 1.
+      if pv5_profile.bind(peer):
+        return
+      recovery = pv5_profile.recovery(peer, manifest)
+      if recovery is not None:
+        state = 'waiting_park'
+        if watcher.tick(client, recovery=recovery) is False:
+          state = 'handoff_rejected'
+      else:
+        state = 'waiting_jetson_reboot'
     if not needs_reboot and watcher.tick(client, spec=JETSON_SPEC) is False:
       state = 'handoff_rejected'
     pending = not needs_reboot and watcher.resident_retry.pending(peer, manifest, watcher.clock())

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.modeld import cheddar_model, internal_model as native
+from openpilot.selfdrive.modeld import pv5_cheddar_model as cheddar_model, pv5_internal_model as native
 
 spec = importlib.util.spec_from_file_location('cc_process_probe', Path(__file__).with_name('process_stop_probe.py'))
 probe = importlib.util.module_from_spec(spec)

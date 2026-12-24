@@ -1,5 +1,6 @@
 import hashlib
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -98,3 +99,33 @@ def test_prepare_caches_only_the_selected_artifact(tmp_path, monkeypatch):
 def test_scarab_bytes_match_worker():
   with (internal_model.ROOT / 'models/scarab.onnx').open('rb') as stream:
     assert hashlib.file_digest(stream, 'sha256').hexdigest() == cheddar_runtime.MODEL_SHA256
+
+
+@pytest.mark.parametrize('failure, reason', [
+  ('invalid_runtime', 'runtime'), ('compiler_error', 'compile'),
+  ('slow_compiler', 'timeout'), ('missing_output', 'artifact'),
+])
+def test_prepare_reports_failure_stage(monkeypatch, tmp_path, failure, reason):
+  from openpilot.selfdrive.modeld import helpers
+  monkeypatch.setattr(catalog, 'internal_id', lambda: 'scarab')
+  monkeypatch.setattr(internal_model, 'artifact_for', lambda key: tmp_path / f'{key}.pkl')
+  monkeypatch.setattr(helpers, 'get_tg_input_devices', lambda *args: {'WARP_DEV': 'QCOM'})
+  failures = []
+  monkeypatch.setattr(catalog, 'internal_failed', failures.append)
+
+  def ensure_runtime(directory):
+    if failure == 'invalid_runtime':
+      raise ValueError('invalid runtime checksum')
+
+  def compile_model(args, **kwargs):
+    if failure == 'compiler_error':
+      raise subprocess.CalledProcessError(1, args)
+    if failure == 'slow_compiler':
+      raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+
+  monkeypatch.setattr(cheddar_runtime, 'ensure_runtime', ensure_runtime)
+  monkeypatch.setattr(internal_model.subprocess, 'run', compile_model)
+  internal_model.prepare_for_boot()
+  assert failures == [reason]
+  assert not (tmp_path / 'scarab.pkl').exists()
+  assert not (tmp_path / 'scarab.stamp').exists()

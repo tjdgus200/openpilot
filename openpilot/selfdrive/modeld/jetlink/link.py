@@ -160,6 +160,7 @@ class Client:
       self.sock.connect(path)
       hello = json.loads(receive(self.sock, time.monotonic() + timeout))
       self.spec = validate_model_spec(ModelSpec.from_dict(hello['spec']))
+      self.pv5_live_only = hello.get('pv5_live_only') is True
       from jetlink import parallax_wire as px
       if self.spec.sha256 == px.MODEL_SHA and hello.get(px.CAPABILITY) != px.SPEC_SHA:
         raise ValueError('Jetlink daemon lacks Parallax support')

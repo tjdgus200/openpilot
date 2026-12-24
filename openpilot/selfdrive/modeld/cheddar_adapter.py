@@ -7,6 +7,17 @@ from openpilot.selfdrive.modeld.generic_model_runtime import GenericModelRuntime
 from openpilot.selfdrive.modeld.precompiled_artifact import prepare_jit
 
 
+def compile_cheddar_copy(tensor):
+  from tinygrad.codegen.compile import compile_linear
+  from tinygrad.engine.jit import CapturedJit
+
+  # This pinned runtime separates the schedule from its external buffers.
+  # Bind those buffers once for repeated copies of the current shared input.
+  linear, externs = tensor.linear_with_externs()
+  jit = CapturedJit(tensor, compile_linear(linear), externs, [], [], {})
+  return lambda: jit([], {})
+
+
 class CheddarAdapter(GenericModelRuntime):
   def __init__(self, bundle, width, height):
     from tinygrad import Tensor
@@ -48,4 +59,14 @@ class CheddarAdapter(GenericModelRuntime):
       self.outputs[next_name] = input_view(state._buffer(), state.shape, state.dtype)
     self.run_model = prepare_jit(bundle['run'])
     self.run_warp = prepare_jit(pickle.loads(bundle['warps'][(width, height)])['run'])
-    self.compiled_copies = True
+
+  def bind_transfers(self, packed):
+    from tinygrad import Tensor
+
+    host = Tensor(packed, device='NPY')
+    device = host.to(self.device)
+    self.copy_inputs = compile_cheddar_copy(device)
+    self.copy_inputs()
+    self.host, self.device_buffer = host._buffer(), device._buffer()
+    self.copy_outputs = compile_cheddar_copy(self.outputs['outputs'].to('CPU'))
+    self.copy_outputs().numpy()

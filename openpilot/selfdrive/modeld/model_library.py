@@ -147,6 +147,10 @@ def status():
           'internal_failed': boot.get('boot') == C.boot_id() and boot.get('internal_failed') is True,
           'effective_name': C.catalog()[C.effective_id()]['name'], 'effective_noo': C.noo(C.effective_id()),
           'jetson_inventory_fresh': host_fresh}
+  if result['internal_failed'] and boot.get('internal_failed_model') in ('scarab', 'k-model'):
+    result['internal_failed_model'] = boot['internal_failed_model']
+    reason = boot.get('internal_failure_reason')
+    result['internal_failure_reason'] = reason if reason in C.INTERNAL_FAILURES else 'unknown'
   try:
     from openpilot.selfdrive.modeld.pv5_internal_model import status as internal_status
     internal = internal_status()

@@ -9,7 +9,7 @@ from openpilot.selfdrive.modeld.jetlink.startup import RuntimeHandoff
 
 
 def paired(peer, item):
-  host = live.pins().get(catalog.effective_id())
+  host = live.pins().get(live.host_id())
   return (host is not None and peer.get('carrot_host') == 'jetson'
           and peer.get('carrot_internal_update_v1') is True
           and peer.get('carrot_source_commit') == host[0] == item['source_commit']
@@ -17,9 +17,14 @@ def paired(peer, item):
 
 
 def resume_spec(peer, default):
-  """Reconnect only to an already resident graph. Provisioning retains its boot pin."""
+  """Use the verified USB host pin, or resume its already resident live graph."""
   if peer.get('carrot_host') != 'jetson' or not live.Path('/TICI').is_file():
     return default
+  host = live.host_id()
+  if host != catalog.effective_id():
+    if not paired(peer, {'source_commit': live.pins()[host][0]}):
+      raise ValueError('PV5 USB host does not match the bound profile')
+    default = validate_model_spec(ModelSpec.from_dict(catalog.model_spec(host)))
   item = live.request()
   if not item or not paired(peer, item):
     return default

@@ -299,6 +299,30 @@ def test_library_only_allows_curated_selection_even_offroad(feature, monkeypatch
   assert asyncio.run(feature.api_library(Request('select', '../../anything'))).status == 409
 
 
+def test_library_maintenance_catches_save_before_ready_publication(feature, monkeypatch, tmp_path):
+  from openpilot.common import big_model_catalog as catalog, pv5_live_switch as live
+
+  marker = tmp_path / 'TICI'
+  marker.touch()
+  monkeypatch.setattr(feature, 'HAS_PARAMS', True)
+  monkeypatch.setattr(feature, 'Params', lambda: SimpleNamespace(get_bool=lambda key: key == 'IsOnroad'))
+  monkeypatch.setattr(catalog, 'storage', lambda: tmp_path / 'models')
+  monkeypatch.setattr(catalog, 'last_vehicle_is_pv5', lambda: True)
+  monkeypatch.setattr(live, 'Path', lambda name: marker if name == '/TICI' else Path(name))
+  monkeypatch.setattr(live, 'ROOT', tmp_path / 'ipc')
+  catalog.freeze_boot()
+  live.reconcile()
+  catalog.select('springbok')
+  assert feature.maintain_library_once() == [] and live.request() is None
+  source, digest = live.pins()[catalog.effective_id()]
+  peer = dict(carrot_host='jetson', carrot_internal_update_v1=True, carrot_source_commit=source, loaded=digest)
+  catalog.atomic_json(live.ROOT / live.STATUS, dict(state='ready', updated=time.monotonic(), transport='usb', sha256=digest, peer=peer))
+  assert feature.maintain_library_once() == []
+  request = live.request()
+  assert request['deferred'] and request['target'] == 'springbok'
+  assert feature.maintain_library_once() == [] and live.request()['token'] == request['token']
+
+
 def test_library_maintenance_runs_off_request_thread_and_stops(feature, monkeypatch):
   from aiohttp import web
   calls = []

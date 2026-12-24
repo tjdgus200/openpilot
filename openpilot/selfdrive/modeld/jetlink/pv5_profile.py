@@ -1,0 +1,84 @@
+"""Reconcile only reviewed PV5 USB profiles, never the mobile/eGPU boot pin."""
+from openpilot.common import big_model_catalog as catalog, pv5_live_switch as live
+
+GATE = 'pv5-jetson-install.json'
+# Previous published PV5 profiles (before f619f64d88). These identify only
+# which same-model Park update the old receiver will accept, never a live pin.
+PREVIOUS = {
+  '728270602ebfdd197aeb1e610f4bfa2c620e9be2': 'n16',
+  '035c6027bec0fd1a69fae84bef015dfe7ef6cb45': 'flip-flop',
+  '3ab50aa7789c756224fc38782f7b8f373efd7c34': 'ctv3m',
+  '51b2e51ff501128a96c51e597c54c2832e51c2ec': 'light-speed',
+  '2611dee998dc949da4aabca0cb405ced6168c7fe': 'light-speed-2',
+  'a1b0581c12f9d5e73076a56a3aed9fdaa766854a': 'fairy-tale-v1-1',
+  'd750c844af7cb2d1c77f2c20dc2d169cfcf893e7': 'n16-kr-v8',
+  '45fe5fedf3a85891d022f7dda53108bf69e6209e': 'springbok',
+  'f99fb500b62bcefe8e8cd2588383f6a7625b23f9': 'impala',
+}
+
+
+def verified(key):
+  manifest = catalog.usb_release(key)
+  if not manifest or live.pins().get(key) != (manifest['source_commit'], manifest['model']['sha256']):
+    raise ValueError('PV5 profile changed during boot')
+  return manifest
+
+
+def gate_target(boot):
+  """Return a validated target only for the exact unified PV5 release family."""
+  if boot.get('delivery') != 'usb' or not live.Path('/TICI').is_file():
+    return None
+  key = live.desired()
+  if key is None or boot != verified(catalog.effective_id()):
+    return None
+  return key
+
+
+def identity(key):
+  return dict(boot=catalog.boot_id(), base=catalog.effective_id(), profile=key, source_commit=live.pins()[key][0])
+
+
+def remember(key):
+  catalog.atomic_json(live.ROOT / GATE, identity(key))
+
+
+def recovery(peer, boot):
+  """Only offer the last selected model's matching upgrade to a previous host."""
+  source = peer.get('carrot_source_commit')
+  key = PREVIOUS.get(source) if isinstance(source, str) else None
+  if (key and peer.get('carrot_internal_update_v1') is True and
+      gate_target(boot) == key and key != catalog.effective_id()):
+    return verified(key)
+  return None
+
+
+def bound(peer):
+  if not live.Path('/TICI').is_file() or not (live.ROOT / live.HOST).is_file():
+    return False
+  key = live.host_id()
+  return key != catalog.effective_id() and peer.get('carrot_source_commit') == live.pins()[key][0]
+
+
+def bind(peer):
+  """A saved pick cannot authorize an unknown, stock or older runtime.
+
+  A selection may change again as the prior install finishes. Accept that
+  profile only if this boot actually sent it, then use the normal live path.
+  """
+  if (peer.get('carrot_host') != 'jetson' or peer.get('carrot_internal_update_v1') is not True
+      or not live.Path('/TICI').is_file() or live.local_override()):
+    return False
+  source = peer.get('carrot_source_commit')
+  key = next((k for k, pin in live.pins().items() if pin[0] == source), None)
+  if key is None or catalog.effective_id() not in live.pins() or not catalog.last_vehicle_is_pv5():
+    return False
+  if key == catalog.effective_id():
+    if live.host_id() != key:
+      catalog.atomic_json(live.ROOT / live.HOST, identity(key))
+    return False  # Keep the ordinary same-model update checks.
+  if key != live.host_id() and key != live.desired() and live.read(GATE) != identity(key):
+    return False
+  verified(key)
+  if key != live.host_id():
+    catalog.atomic_json(live.ROOT / live.HOST, identity(key))
+  return True

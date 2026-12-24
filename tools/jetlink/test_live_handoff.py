@@ -200,6 +200,19 @@ class TestPublication(TestCase):
     self.enterContext(patch.object(self.model_module, 'fill_inputs'))
     return client
 
+  def test_retargeted_usb_profile_cannot_join_on_ordinary_boot_permission(self):
+    from jetlink.spec import ModelSpec
+    from openpilot.common.big_model_catalog import model_spec
+
+    client = self.candidate(ModelSpec.from_dict(model_spec('springbok')))
+    client.pv5_live_only = True
+    self.model.live_handoff = None
+    self.model.join_allowed = True
+    self.assertIs(self.run_frame(), self.output)
+    self.assertEqual(self.actions, ['closed'])
+    self.assertIsNone(self.model.client)
+    self.assertIn('requires a live handoff', self.model.error)
+
   def test_handshake_rejects_wrong_contract_with_right_sha(self):
     from dataclasses import replace
     from jetlink.spec import ModelSpec

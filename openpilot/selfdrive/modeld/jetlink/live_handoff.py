@@ -71,6 +71,13 @@ class LiveHandoff:
     now = time.monotonic()
     if not 0 <= now - self.camera_eof < CAMERA_AGE or not disengaged(self.sm, now):
       return False
+    if self.request and self.request.get('deferred') and not require_legacy:
+      # An automatic retry may be much later than the driver's explicit pick.
+      # Revalidate both before inference and immediately before publication.
+      car = self.sm['carState']
+      if (str(getattr(car, 'gearShifter', '')) != 'park' or not getattr(car, 'standstill', False)
+          or car.vEgoRaw != 0. or abs(car.vEgo) >= .01):
+        return False
     return not require_legacy or may_join(now, self.sm, self.sm.valid, self.sm.recv_time)
 
   def ack(self, request, phase):

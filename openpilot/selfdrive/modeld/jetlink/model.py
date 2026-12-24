@@ -634,6 +634,8 @@ class JoiningModel:
         if self.connection.future.done():
           self.client = self.connection.future.result()
           self.connection = None
+          if getattr(self.client, 'pv5_live_only', False) and not live_candidate:
+            raise ValueError('PV5 USB profile requires a live handoff')
           if request is not None and not live.matches(request, self.client.spec):
             raise ValueError('Jetlink live switch received an unexpected model spec')
           self.spec = self.client.spec

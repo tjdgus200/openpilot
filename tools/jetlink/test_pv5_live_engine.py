@@ -22,6 +22,7 @@ class EngineTests(unittest.TestCase):
   def setUp(self):
     root = Path(self.enterContext(TemporaryDirectory()))
     self.enterContext(patch.object(live, 'ROOT', root))
+    self.enterContext(patch.object(catalog, 'storage', return_value=root / 'models'))
     self.enterContext(patch.object(live, 'Path', return_value=SimpleNamespace(is_file=lambda: True)))
     self.enterContext(patch.object(catalog, 'effective_id', return_value='n16'))
     self.enterContext(patch.object(catalog, 'last_vehicle_is_pv5', return_value=True))
@@ -165,6 +166,7 @@ class EngineTests(unittest.TestCase):
     daemon._serve_local(SimpleNamespace(accept=lambda: (Connection(), None)), self.usb, self.peer, None, None)
     self.assertEqual([call.args[0] for call in publish.call_args_list], ['loading', 'ready'])
     self.assertEqual(publish.call_args.kwargs['spec'], self.target)
+    self.assertTrue(hello[0]['pv5_live_only'])
     self.assertEqual(hello[0]['peer']['loaded'], self.target.sha256)
     self.assertEqual(ModelSpec.from_dict(hello[0]['spec']), self.target)
     self.assertNotEqual(self.peer['loaded'], self.target.sha256)

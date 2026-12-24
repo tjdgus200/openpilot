@@ -1,7 +1,7 @@
-"""Reviewed external models and a selection frozen for the entire device boot.
+"""Reviewed external models and a launch selection frozen for this boot.
 
-The setting is deliberately separate from downloaded/loaded model status. Saving
-a choice must never change a running model, including during worker recovery.
+A saved preference is not proof of activation. Only the verified PV5 USB
+handoff can apply a different graph without replacing the launch selection.
 """
 from contextlib import contextmanager
 from functools import wraps
@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = ROOT / 'openpilot/selfdrive/modeld/model_catalog'
 DEFAULT = 'n16'
 INTERNAL = {'cd210': 'CD210', 'scarab': 'Scarab', 'k-model': 'K-model Nav'}
+INTERNAL_FAILURES = ('runtime', 'model_file', 'compile', 'timeout', 'worker', 'artifact', 'storage', 'unknown')
 USB_PIN = ROOT / 'openpilot/selfdrive/modeld/jetlink/usb_host_sha256_release.json'
 USB_DIRECTORY = DIRECTORY
 
@@ -157,12 +158,13 @@ def select_internal(key):
 
 
 @synchronized
-def internal_failed():
+def internal_failed(reason='unknown'):
   # Never retry a failed worker on every modeld restart during this boot.
   path = storage() / 'boot-selection.json'
   boot = read_json(path)
   if boot.get('boot') == boot_id() and boot.get('internal') in ('scarab', 'k-model'):
-    atomic_json(path, {**boot, 'internal': 'cd210', 'internal_failed': True})
+    atomic_json(path, {**boot, 'internal': 'cd210', 'internal_failed': True, 'internal_failed_model': boot['internal'],
+                       'internal_failure_reason': reason if isinstance(reason, str) and reason in INTERNAL_FAILURES else 'unknown'})
 
 
 def effective_id():
@@ -234,9 +236,16 @@ def select(key):
     raise ValueError('model is not available')
   # Normal boot remains authoritative for the paired host, mobile and eGPU.
   from openpilot.common import pv5_live_switch as live
-  pending = live.selection(key)
+  pending = live.selection(key, defer_busy=True)
   value = preferences()
   value['selected'] = key
+  if pending is None and key in live.MODELS:
+    previous = live.request()
+    if (previous and previous['target'] == key and previous['state'] == 'failed'
+        and previous['reason'] not in ('not_cached', 'disconnected')):
+      # The user explicitly reselected this failed pick while USB was down.
+      # Only this token may be superseded, never a later failure.
+      value['retry_token'] = previous['token']
   atomic_json(storage() / 'selection.json', value)
   if pending is not None:
     atomic_json(live.ROOT / live.REQUEST, pending)

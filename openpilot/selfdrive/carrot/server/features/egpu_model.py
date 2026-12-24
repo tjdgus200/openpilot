@@ -232,6 +232,11 @@ async def api_library(request: web.Request) -> web.Response:
 def maintain_library_once():
   from openpilot.selfdrive.modeld.model_library import reconcile_retired
   if HAS_PARAMS and Params is not None:
+    # The picker can save after the USB owner's last reconciliation but
+    # before its ready status reaches disk. Reuse the existing slow pass.
+    from openpilot.common import pv5_live_switch as live
+    if live.Path('/TICI').is_file() and live.eligible():
+      live.reconcile()
     return reconcile_retired(Params())
   return []
 

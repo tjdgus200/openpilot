@@ -507,10 +507,15 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
   live_usb = (peer.get('carrot_host') == 'jetson' and session_mode() == 'usb'
               and peer.get('carrot_internal_update_v1') is True and Path('/TICI').is_file())
   if live_usb:
+    from openpilot.common import pv5_live_switch
     from openpilot.selfdrive.modeld.jetlink import live_engine
     # HELLO predates ensure_engine and ten successful reset inferences.
     peer = dict(peer, loaded=spec.sha256)
   next_live_check = 0.
+
+  def reconcile_pick():
+    # Use the USB owner's verified state before advertising ready on IPC.
+    pv5_live_switch.reconcile(dict(state='ready', transport='usb', updated=time.monotonic(), peer=peer, sha256=spec.sha256))
 
   def display_idle(connection, parked=False):
     if not usb_display:
@@ -536,6 +541,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         client.last_state = client.state()
         check_loaded(client, client.last_state)
         telemetry_updated = last_ping = time.monotonic()
+      if live_usb and was_parked is not False:
+        reconcile_pick()
       park_update.tick(client)
       if live_usb and time.monotonic() >= next_live_check:
         next_live_check = time.monotonic() + .1
@@ -543,6 +550,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         if updated is not None:
           spec = updated
           peer = dict(peer, loaded=spec.sha256)
+          reconcile_pick()
           telemetry_updated = last_ping = time.monotonic()
           last_status = 0.
           requested = True
@@ -599,6 +607,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
         compact_reply = client.output_projection_available
         deferred_available = bool(getattr(client, 'deferred_map_available', False))
         hello = {'spec': spec.to_dict(), 'peer': peer, shared_input.CAPABILITY: shared_input.supported()}
+        if live_usb and spec.sha256 != JETSON_SPEC.sha256:
+          hello['pv5_live_only'] = True
         from jetlink import parallax_wire as px
         if spec.sha256 == px.MODEL_SHA:
           hello[px.CAPABILITY] = px.SPEC_SHA
