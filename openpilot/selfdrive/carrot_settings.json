@@ -394,7 +394,8 @@
                 "CruiseCoastingPercent",
                 "CarrotCruiseDecel",
                 "CarrotCruiseAtcDecel",
-                "CarrotCruiseMode"
+                "CarrotCruiseMode",
+                "ParallaxLaneAssist"
               ]
             }
           ]
@@ -2102,13 +2103,13 @@
       "group": "크루즈",
       "name": "CruiseOnDist",
       "title": "크루즈ON거리(0cm)",
-      "descr": "페달을 땠을 때, 앞차가 가까워지면 크루즈ON",
+      "descr": "0보다 크면 페달을 놓고 앞차가 설정 거리 안에 들어올 때 크루즈를 켬. 오토크루즈 1에서는 서행 중 감속하는 앞차에 접근할 때 더 일찍 켜질 수 있음.",
       "egroup": "CRUISE",
       "etitle": "CruiseOnDist(0cm)",
-      "edescr": "Cruise ON when releasing the pedal and the front car gets close",
+      "edescr": "A positive distance enables cruise within that range after pedal release. With Auto Cruise 1, cruise may resume earlier when approaching a slowing lead at low speed.",
       "cgroup": "巡航设置",
       "ctitle": "巡航开启距离(0cm)",
-      "cdescr": "松开油门且前车靠近时开启巡航",
+      "cdescr": "设为正值时，松开踏板且前车进入设定距离后可开启巡航。自动巡航为1时，低速接近减速的前车可提前恢复巡航。",
       "min": 0,
       "max": 2500,
       "default": 0,
@@ -2691,17 +2692,20 @@
       "group": "버튼설정",
       "name": "LfaButtonMode",
       "title": "LFA버튼작동모드(0)",
-      "descr": "0: 일반\n1: 감속 정지 후 대기\n2: 당근크루즈 켜기 (Parallax 모드 1·2는 짧게 누를 때마다 켜기·끄기, 3은 당크 레디 켜기·끄기, 부팅 시 꺼짐)",
+      "descr": "0: 조향 보조 켜기·끄기\n1: 감속 정지 후 대기\n2: 당근크루즈 버튼으로 사용\n짧게 눌렀다 떼면 당근크루즈모드 0은 켜기, 1·2는 켜기·끄기, 3은 Carrot 대기·해제. 모드 3에서 일반 크루즈는 별도로 켜야 함.\n길게 누르면 레인모드 속도 조건 전환.",
       "egroup": "BUTN",
       "etitle": "LFA Button Mode(0)",
-      "edescr": "0: Standard\n1: Slow to a stop and wait\n2: Enable Carrot Cruise (short presses toggle it in Parallax modes 1 and 2, toggle PX READY in mode 3, initially off)",
+      "edescr": "0: Toggle steering assistance\n1: Slow to a stop and wait\n2: Use LFA for Carrot Cruise\nTap and release to enable Carrot Cruise in mode 0, toggle it in modes 1–2 or toggle Carrot standby in mode 3. Engage regular cruise separately in mode 3.\nA long press toggles the lane mode speed condition.",
       "cgroup": "按键设置",
       "ctitle": "LFA 按钮模式(0)",
-      "cdescr": "0: 普通\n1: 减速停车后待命\n2: 开启 Carrot 巡航（Parallax 模式 1 和 2 下短按切换开关，模式 3 下切换待命，启动时关闭）",
+      "cdescr": "0: 开关转向辅助\n1: 减速停车后待命\n2: 使用 LFA 控制 Carrot 巡航\n短按并松开时，模式 0 开启 Carrot 巡航，模式 1、2 切换开关，模式 3 切换 Carrot 待命。模式 3 需单独开启普通巡航。\n长按切换车道模式速度条件。",
       "min": 0,
       "max": 2,
       "default": 0,
-      "unit": 1
+      "unit": 1,
+      "related": [
+        "CarrotCruiseMode"
+      ]
     },
     {
       "group": "버튼설정",
@@ -4954,13 +4958,13 @@
       "group": "감속제어",
       "name": "SignalAssistMode",
       "title": "신호보조 모드 (시험)",
-      "descr": "0:신호보조 인식·표시·제어 모두 끔. 1:주행 중에도 인식 결과를 표시하고 알림·정차 중 적색 출발 제한을 사용함. 2:1의 기능에 주행 중 감속 준비 추가. 앞차가 없거나 두 추적 앞차 모두 50m보다 멀 때 유효한 적색을 확인하면 약 -0.5m/s²까지 점진적으로 감속을 요청함. 50m 이내 앞차가 있으면 보조 감속을 해제하고 기존 앞차 추종을 사용함. 정차 후에는 1과 동일하며 보조 감속만으로 정지시키지 않음. 정차용 적색 출발 제한은 5km/h 이하에서만 유지하며, 그보다 빨라지면 이전 정지 기억을 해제함. 야간에는 적색 램프 2개 이상과 도로 방향 지지가 필요함. 적색 증거 소실·녹색 충돌 시 감속 준비를 해제함. 인식 표시는 제어 개입과 별개이며 이전 결과는 최대 2초간 흐리게 표시한 뒤 미확인으로 전환함. 기본 모델과 별개인 시험 기능으로 오감지·미감지가 가능함.",
+      "descr": "PV5 콤마 3·3X 전방 영상(1928×1208) CPU 인식 시 모드 1과 2 모두 콤마 화면에만 신호색 표시. 감속 준비, 출발 제한, 젯슨 HUD 신호색 전송은 지원하지 않음. 출발 전 실제 신호 확인 필수.\n\n기존 1344×760 경로\n0:신호보조 인식·표시·제어 모두 끔. 1:주행 중에도 인식 결과를 표시하고 알림·정차 중 적색 출발 제한을 사용함. 2:1의 기능에 주행 중 감속 준비 추가. 앞차가 없거나 두 추적 앞차 모두 50m보다 멀 때 유효한 적색을 확인하면 약 -0.5m/s²까지 점진적으로 감속을 요청함. 50m 이내 앞차가 있으면 보조 감속을 해제하고 기존 앞차 추종을 사용함. 정차 후에는 1과 동일하며 보조 감속만으로 정지시키지 않음. 정차용 적색 출발 제한은 5km/h 이하에서만 유지하며, 그보다 빨라지면 이전 정지 기억을 해제함. 야간에는 적색 램프 2개 이상과 도로 방향 지지가 필요함. 적색 증거 소실·녹색 충돌 시 감속 준비를 해제함. 인식 표시는 제어 개입과 별개이며 이전 결과는 최대 2초간 흐리게 표시한 뒤 미확인으로 전환함. 기본 모델과 별개인 시험 기능으로 오감지·미감지가 가능함.",
       "egroup": "SPEED",
       "etitle": "Signal Assistance Mode (Trial)",
-      "edescr": "0: Observer, display and assistance off. 1: Show recognition throughout driving, with alerts and a stopped-red departure veto. 2: Mode 1 plus moving preparation toward -0.5m/s² with qualified red evidence when no lead is within 50m. Either tracked lead at or within 50m cancels extra preparation; normal lead following remains. Once stopped, behavior is identical to mode 1. The stopped-red veto retains its stop memory only up to 5km/h and clears it above that speed. Preparation does not command a full stop. Night evidence requires two red lamps and road-direction support. Missing red or conflicting green cancels preparation. Display is independent of control activity; previous results are dim for at most two seconds, then unknown. Experimental and separate from the driving model; false and missed detections remain possible.",
+      "edescr": "On the PV5 with a comma 3 or 3X, CPU tracking from the 1928×1208 camera shows the confirmed signal color only on the comma screen in modes 1 and 2. It provides no deceleration preparation, departure restriction, or signal color transmission to the Jetson HUD. Do not rely on it for driving decisions.\n\nExisting 1344×760 path\n0: Observer, display and assistance off. 1: Show recognition throughout driving, with alerts and a stopped-red departure veto. 2: Mode 1 plus moving preparation toward -0.5m/s² with qualified red evidence when no lead is within 50m. Either tracked lead at or within 50m cancels extra preparation; normal lead following remains. Once stopped, behavior is identical to mode 1. The stopped-red veto retains its stop memory only up to 5km/h and clears it above that speed. Preparation does not command a full stop. Night evidence requires two red lamps and road-direction support. Missing red or conflicting green cancels preparation. Display is independent of control activity; previous results are dim for at most two seconds, then unknown. Experimental and separate from the driving model; false and missed detections remain possible.",
       "cgroup": "速度控制",
       "ctitle": "信号辅助模式（试验）",
-      "cdescr": "0:关闭识别、显示及控制。1:行驶中持续显示识别结果，提供提醒及停车时红灯起步限制。2:在1的基础上增加行驶中减速准备；确认有效红灯且50米以内没有前车时逐渐请求约-0.5m/s²。任一跟踪前车进入50米以内则取消辅助减速，保留原有跟车。停车后与模式1相同，辅助减速不直接要求停车。停车红灯起步限制仅在5km/h及以下保留，超过该速度后清除此前的停车记忆。夜间需要两个红灯及道路方向支持；红灯证据消失或绿灯冲突时取消准备。显示与控制介入独立，旧结果最多暗显2秒后转为未知。与主模型独立，试验功能仍可能误检或漏检。",
+      "cdescr": "PV5 使用 comma 3 或 3X 通过 CPU 跟踪 1928×1208 摄像头画面时，模式 1 和 2 均仅在 comma 屏幕上显示确认的信号灯颜色。此路径不提供减速准备或起步限制，也不会将信号灯颜色发送到 Jetson HUD。请勿依赖此显示作出驾驶判断。\n\n现有 1344×760 路径\n0:关闭识别、显示及控制。1:行驶中持续显示识别结果，提供提醒及停车时红灯起步限制。2:在1的基础上增加行驶中减速准备；确认有效红灯且50米以内没有前车时逐渐请求约-0.5m/s²。任一跟踪前车进入50米以内则取消辅助减速，保留原有跟车。停车后与模式1相同，辅助减速不直接要求停车。停车红灯起步限制仅在5km/h及以下保留，超过该速度后清除此前的停车记忆。夜间需要两个红灯及道路方向支持；红灯证据消失或绿灯冲突时取消准备。显示与控制介入独立，旧结果最多暗显2秒后转为未知。与主模型独立，试验功能仍可能误检或漏检。",
       "min": 0,
       "max": 2,
       "default": 0,
@@ -6091,22 +6095,44 @@
       "group": "크루즈",
       "name": "CarrotCruiseMode",
       "title": "당근크루즈모드",
-      "descr": "당근크루즈 활성 중 Parallax 적용 범위\n0: 기존 방식\n1: 가감속만\n2: 가감속과 조향\n3: 부팅 시 꺼짐. LFA 버튼 모드 2에서 짧게 눌러 당크 레디 또는 해제. 크루즈 작동 중 신호 정지·출발 후 직진·회전·분기에서 가감속과 조향, 커브·정지차량 접근은 감속 보조만\n모드 1~3은 마이크 소리의 특징값을 USB로 Jetson에 전송. 소리 입력 없이도 작동함.\nSpringbock 선택 후 콤마와 Jetson 모두 재부팅 필요. 첫 준비 시 인터넷 필요. 준비 전과 오류 시 기존 방식으로 작동함. 실험용.",
+      "descr": "Parallax가 도와주는 범위\n0: 기존 방식\n1: 가감속만\n2: 가감속과 조향\n3: 조건부 자동 전환. 부팅 시 꺼짐\n차로 변경 진행 중이나 운전자 조향이 감지되면 기본 조향 사용\n모드 3은 LFA버튼작동모드 2로 설정 후 LFA를 짧게 눌렀다 떼면 대기. 다시 누르면 해제. 일반 크루즈는 별도로 켜야 함.\n콤마 3·3X 대형 화면의 Carrot 표시가 회색이면 대기, 녹색이면 작동 중. 당근파일럿이 가감속을 제어할 때 신호 정지·교차로 통과·회전 안내 등 조건에 따라 작동.\n모드 1~3은 Jetson Springbock 또는 NOO v8 필요. 처음 설정하면 인터넷 연결 후 두 기기 모두 재부팅. 마이크 소리 특징을 USB로 전송하며 소리 없이도 작동. 실험용.",
       "related": [
         "LfaButtonMode",
+        "ParallaxLaneAssist",
         "CarrotCruiseDecel",
         "CarrotCruiseAtcDecel"
       ],
       "egroup": "CRUISE",
       "etitle": "Carrot Cruise Mode",
-      "edescr": "Parallax while Carrot Cruise is active\n0: Standard\n1: Acceleration and braking only\n2: Acceleration, braking and steering\n3: Off at startup. Tap LFA (button mode 2) to toggle PX READY. With cruise engaged, use both axes at signal stops, after straight departures and near turns or forks. Extra deceleration only for curves and stopped vehicles\nModes 1–3 send microphone features to Jetson over USB. Works without audio.\nSelect Springbock and reboot both the comma and Jetson. Internet required for first setup. Standard control during warm-up or errors. Experimental.",
+      "edescr": "When to use Parallax\n0: Standard control\n1: Speed only\n2: Speed and steering\n3: Automatic selection, off at startup\nDuring a lane change or detected driver steering, standard steering takes over.\nFor mode 3, set LFA Button Mode to 2. Tap and release LFA to arm or disarm. Engage regular cruise separately.\nOn comma 3 and 3X Big UI, gray Carrot means standby and green means active. CarrotPilot must control speed and a condition such as a signal stop, intersection crossing or guided turn must apply.\nModes 1–3 require Jetson Springbock or NOO v8. Connect to the internet and restart both devices after setup. Microphone features travel over USB when available. Experimental.",
       "cgroup": "巡航设置",
       "ctitle": "胡萝卜巡航模式",
-      "cdescr": "胡萝卜巡航启用时应用 Parallax\n0: 原有方式\n1: 仅加减速\n2: 加减速和转向\n3: 启动时关闭。短按 LFA（按键模式 2）切换 PX READY 待命。巡航时在信号灯停车、起步后直行、转弯或分岔时使用加减速和转向。弯道和静止前车仅辅助减速\n模式 1–3 通过 USB 向 Jetson 发送麦克风声音特征。无声音输入也可运行。\n选择 Springbock 后重启 comma 和 Jetson。首次准备需联网。预热或出错时使用原有方式。实验功能。",
+      "cdescr": "Parallax 辅助范围\n0: 原有方式\n1: 仅加减速\n2: 加减速和转向\n3: 按条件自动切换，启动时关闭\n变道期间或检测到驾驶员转向时，使用原有转向控制。\n模式 3 需将 LFA 按钮模式设为 2。短按并松开 LFA 进入待命，再按一次取消。普通巡航需单独开启。\ncomma 3 and 3X Big UI 上的 Carrot 灰色表示待命，绿色表示工作中。需由 CarrotPilot 控制车速，并满足信号灯停车、通过路口或导航转弯等条件。\n模式 1–3 需使用 Jetson Springbock 或 NOO v8。首次设置后联网并重启两台设备。麦克风特征通过 USB 传输，无音频也可运行。实验功能。",
       "min": 0,
       "max": 3,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "크루즈",
+      "name": "ParallaxLaneAssist",
+      "title": "PV5 · Parallax 고속 차로 중앙 보정",
+      "descr": "고속에서 Parallax 조향이 허용될 때 차선을 이용해 차로 중앙 쪽으로 조금 보정함. 끄면 보정만 서서히 사라지고 기존 조향은 유지됨. 약 1초마다 설정 확인.",
+      "related": [
+        "CarrotCruiseMode"
+      ],
+      "egroup": "CRUISE",
+      "etitle": "PV5 · Parallax highway lane centering",
+      "edescr": "Uses lane lines to help center the car at highway speed when Parallax steering is active. Switching off fades out the correction and keeps the underlying steering. Checked about once per second.",
+      "cgroup": "巡航设置",
+      "ctitle": "PV5 · Parallax 高速车道居中修正",
+      "cdescr": "仅在高速且允许 Parallax 转向时根据车道线微调。关闭后修正逐渐消失，保留原有转向。约每秒读取一次设置。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     },
     {
       "group": "조향일반",

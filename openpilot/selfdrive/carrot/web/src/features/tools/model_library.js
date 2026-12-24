@@ -7,9 +7,9 @@ const EN = {
   change: "Change model", close: "Close", pending_apply: "Apply after restart",
   current: "This boot", next: "Next boot", saved: "Saved. Reboot comma and Jetson to apply.",
   noo: "NOO supported", no_noo: "NOO not supported", shared: "N16 Nav, K-model Nav and Springbock NOO v8 support navigation inputs. The v8 model requires Jetson. An eGPU uses standard Springbock.",
-  px_changes: "Changes from V4.1.1",
-  px_summary: "Training included more driver takeovers and corrected side camera brightness and blinker inputs. The model uses the same settings and adds no new maneuvers.",
-  px_watch: "Watch for · Long waits for cross traffic, lane changes that fail to start with the blinker and excessive steering from a stop.",
+  px_changes: "Training changes",
+  px_summary: "The model was trained with additional recent drives and driver takeovers. The map encoder now distinguishes different road images. Carrot runs Parallax without a map. NOO v8 keeps its separate route input. Steering and speed predictions may change.",
+  px_watch: "Watch for · The model may change lanes or turn unexpectedly and may take an exit from the wrong lane. It may drift on highways and does not reliably stop for pedestrians.",
   v8_warning: "⚠ Caution", v8_confirm: "Experimental Jetson model. Steering and acceleration may change. Road performance is unverified. Select only while parked.",
   live_help: "USB Jetson models marked Live switch apply without restarting. With driving assist disengaged, comma uses its internal model while Jetson prepares and checks the selected model. Models already on the SSD are reused. Other choices apply after restart.",
   live_choice: "Live switch", selected: "Selected", running: "In use",
@@ -177,7 +177,7 @@ export function renderLibrary(library, force = false) {
   editor.append(label, retry, text("p", t("shared")));
   if ([library.selected, library.effective].some(id => id === V8_ID || id === "springbock")) {
     const card = document.createElement("details");
-    card.append(text("summary", "Jetson Parallax V4.1.2 · c73bd77221d7 · " + t("px_changes")),
+    card.append(text("summary", "Jetson Parallax V4.2.14 · 9d7d0728e778 · " + t("px_changes")),
       text("p", t("px_summary")));
     editor.append(card, text("p", t("px_watch")));
   }

@@ -268,7 +268,8 @@ def test_camera_and_critical_states_invalidate_both_layers(layer_env):
                 modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState=SimpleNamespace(raw=0))),
                 carrotMan=SimpleNamespace(trafficState=1), radarState=SimpleNamespace(
                   leadOne=SimpleNamespace(status=True, radarTrackId=12), leadTwo=SimpleNamespace(status=False)))
-  services = ['modelV2', 'carState', 'radarState', 'longitudinalPlan', 'carrotMan', 'liveCalibration']
+  sm['carControl'] = SimpleNamespace(actuators=SimpleNamespace(parallaxActive=False))
+  services = ['modelV2', 'carState', 'carControl', 'radarState', 'longitudinalPlan', 'carrotMan', 'liveCalibration']
   sm.recv_frame = dict.fromkeys(services, 1)
   sm.valid = dict.fromkeys(services, True)
   sm.alive = dict.fromkeys(services, True)
@@ -279,6 +280,14 @@ def test_camera_and_critical_states_invalidate_both_layers(layer_env):
   state = module.OverlayState()
   state.update(ui, camera, 0, 0)
   assert state.enabled and not state.urgent
+  for section, active, control_alive in [(6, False, True), (1, True, True), (1, True, False), (2, False, True)]:
+    old = state.key
+    cs.parallaxAutoState = section
+    sm['carControl'].actuators.parallaxActive = active
+    sm.alive['carControl'] = control_alive
+    state.update(ui, camera, 0, 0)
+    assert state.key != old
+    assert not state.urgent
   old = state.key
   sm['longitudinalPlan'].trafficState = 2
   state.update(ui, camera, 0, 0)

@@ -53,6 +53,7 @@ pid = _load(Path("openpilot/common/pid.py"), ("PIDController",), np=np, Number=N
 coasting = _load(CONTROL / "cruise_coasting.py", ("MAX_PLAN_AGE",))
 parallax = _load(CONTROL / "carrot_cruise.py", ("decel_only", "brake_trim", "longitudinal_targets"),
                  DECEL_ONLY=runpy.run_path(str(REPO / "openpilot/selfdrive/car/parallax_auto.py"))["DECEL_ONLY"])
+entry = runpy.run_path(str(REPO / "openpilot/selfdrive/carrot/lead_entry.py"))
 long = _load(
   CONTROL / "longcontrol.py",
   ("LongControl", "long_control_state_trans", "HYUNDAI_LONGITUDINAL_KP", "HYUNDAI_LONGITUDINAL_KI",
@@ -60,7 +61,7 @@ long = _load(
   np=np, math=math, DT_CTRL=.01, LongCtrlState=state, PIDController=pid.PIDController,
   Params=lambda: NS(get_float=lambda _: 50), CruiseCoastingControl=lambda: NS(reset=lambda: None),
   MAX_PLAN_AGE=coasting.MAX_PLAN_AGE, decel_only=parallax.decel_only, brake_trim=parallax.brake_trim,
-  longitudinal_targets=parallax.longitudinal_targets,
+  longitudinal_targets=parallax.longitudinal_targets, preview_vehicle=entry["preview_vehicle"], MAX_ENTRY_BRAKE=entry["MAX_ENTRY_BRAKE"],
 )
 stopping = runpy.run_path(str(REPO / HYUNDAI / "stopping.py"))
 sender = _load(

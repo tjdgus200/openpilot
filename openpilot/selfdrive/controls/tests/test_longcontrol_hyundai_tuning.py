@@ -285,3 +285,22 @@ def test_parallax_respects_planner_and_pid_bounds(monkeypatch, px_accel, expecte
   assert target == expected
   assert -1. <= output <= 1.
   assert control.update(True, cs, plan, (-1., 1.), 0., radar)[1] == .2
+
+
+@pytest.mark.parametrize("fingerprint", ["KIA_PV5", "HYUNDAI_IONIQ_5"])
+@pytest.mark.parametrize("target", [.3, -.6])
+def test_pv5_lead_entry_caps_propulsion_without_weakening_braking(monkeypatch, fingerprint, target):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  cp = make_cp()
+  cp.carFingerprint = fingerprint
+  cs = SimpleNamespace(softHoldActive=0, vEgo=2., aEgo=0., gasPressed=False, brakePressed=False,
+                       cruiseState=SimpleNamespace(standstill=False))
+  plan = SimpleNamespace(aTarget=target, vTargetNow=2., jTargetNow=0., shouldStop=False)
+  radar = SimpleNamespace(leadOne=SimpleNamespace(status=True, radar=True, dRel=6., vRel=-1.))
+  limits = (-3.5, 2.)
+  baseline = LongControl(cp).update(True, cs, plan, limits, 0., radar)[0]
+  entry = LongControl(cp).update(True, cs, plan, limits, 0., radar, entry_accel=-.2)[0]
+  expected = min(baseline, -.2) if fingerprint == "KIA_PV5" else baseline
+  assert entry == expected
+  if target < 0:
+    assert entry == baseline

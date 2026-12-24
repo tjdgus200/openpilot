@@ -18,6 +18,7 @@ from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_c
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
+from openpilot.selfdrive.controls.lib.parallax_steering import ParallaxSteering
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, Pv5SteeringResumeGate, lateral_vehicle_parameters
@@ -25,7 +26,7 @@ from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_s
 from openpilot.selfdrive.controls.tests.test_lateral_readiness import Messages
 
 
-def control_fixture(monotonic=time.monotonic):
+def control_fixture(monotonic=time.monotonic, candidate=carrot_cruise_candidate):
   # Execute the complete production state_control and actual torque controller,
   # replacing only IPC/settings, the longitudinal loop and hardware construction.
   path = Path(__file__).parents[1] / 'controlsd.py'
@@ -37,7 +38,7 @@ def control_fixture(monotonic=time.monotonic):
         'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
-        'carrot_cruise_candidate': carrot_cruise_candidate,
+        'carrot_cruise_candidate': candidate,
         'decel_only': decel_only, 'uses_steering': uses_steering,
         'inhibit_faulted_controls': inhibit_faulted_controls,
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
@@ -70,7 +71,8 @@ def control_fixture(monotonic=time.monotonic):
   params = NS(get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
               get_bool=lambda k: bool(settings.get(k, False)))
   control = NS(CP=cp, CI=ci, sm=sm, params=params, VM=VehicleModel(cp), LaC=LatControlTorque(cp, ci),
-               LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
+               px_steering=None, lead_entry=None,
+               LoC=NS(reset=lambda: None, update=lambda *args, entry_accel=None, entry_radar_fresh=False: (0.0, 0.0, 0.0), long_control_state='off'),
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False, is_real_pv5=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
                steer_limited_by_safety=False, pv5_steering_resume=None, pv5_scc_supported=False, pv5_accel_guard=None)
@@ -245,3 +247,29 @@ def test_laneless_smoothing_applied_only_in_pv5_control_loop(pv5, tau):
   cc, _ = step()
   assert cc.latActive
   assert cc.actuators.curvature == pytest.approx(0.001 * (1 - math.exp(-DT_CTRL / tau)))
+
+
+@pytest.mark.parametrize('pv5', [False, True])
+@pytest.mark.parametrize('driver_pressed', [False, True])
+def test_parallax_steering_yield_uses_existing_stock_path(pv5, driver_pressed):
+  def execute(candidate):
+    control, step = control_fixture(candidate=candidate)
+    control.is_real_pv5 = pv5
+    control.px_steering = ParallaxSteering() if pv5 else None
+    control.lateral_startup.ready = control.lateral_started = True
+    control.sm['carState'].steeringPressed = driver_pressed
+    action = control.sm['modelV2'].action
+    action.parallaxMode = 2
+    action.desiredCurvature, action.parallaxCurvature = .0002, .0003
+    command, _ = step()
+    assert command.latActive
+    return command, control.parallax_steering_active
+
+  stock, _ = execute(lambda *_: None)
+  actual, steering_active = execute(lambda sm, *_: sm['modelV2'].action)
+  assert actual.actuators.parallaxActive  # lateral yield does not change longitudinal selection
+  assert steering_active == (not pv5 or not driver_pressed)
+  if steering_active:
+    assert actual.actuators.curvature > stock.actuators.curvature
+  else:
+    assert actual.actuators.curvature == stock.actuators.curvature

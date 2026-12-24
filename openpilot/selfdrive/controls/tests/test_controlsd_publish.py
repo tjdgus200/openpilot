@@ -44,7 +44,7 @@ def new_message(service):
   return message
 
 
-def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
+def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5', *, lat_active=False):
   # Execute the entire production method with real cereal messages. Only live
   # IPC, settings and the physical blinker reader are replaced.
   path = Path(__file__).parents[1] / 'controlsd.py'
@@ -75,9 +75,10 @@ def publish_fixture(brand, flags, enabled, fingerprint='KIA_PV5'):
                pv5_steering_resume=None, pv5_collision_chime=None,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
                params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False,
+               parallax_steering_active=False,
                LoC=NS(long_control_state='off', pid=NS(p=0.0, i=0.0, f=0.0)),
                pm=NS(send=lambda service, message: sent.update({service: message})))
-  cc = car.CarControl.new_message(enabled=enabled, longActive=enabled)
+  cc = car.CarControl.new_message(enabled=enabled, latActive=lat_active, longActive=enabled)
   cc.actuators.longControlState = 'stopping' if enabled else 'off'
   lac_log = log.ControlsState.LateralPIDState.new_message()
   control.clock = clock
@@ -145,3 +146,12 @@ def test_publish_routes_only_real_pv5_collision_edges_with_original_timestamp(fi
   control.sm.valid['selfdriveState'] = False
   publish()
   assert sent['carControl'].carControl.hudControl.pv5CollisionChimeMonoTime == 0
+
+
+@pytest.mark.parametrize('active', [False, True])
+@pytest.mark.parametrize('lat_active', [False, True])
+def test_publish_parallax_steering_selection(active, lat_active):
+  control, sent, publish = publish_fixture('hyundai', 0, True, lat_active=lat_active)
+  control.parallax_steering_active = active
+  publish()
+  assert sent['controlsState'].controlsState.parallaxSteeringActive == (active and lat_active)

@@ -463,7 +463,11 @@ def main(demo=False):
   parallax_enabled = parallax.prepare(cloudlog)
   if parallax_enabled:
     from openpilot.selfdrive.modeld.parallax.sensors import Sensors
+    from openpilot.selfdrive.modeld.jetlink.noo_readout import apply_readout
+    from openpilot.selfdrive.modeld.lane_assist import LaneAssist, Switch as LaneAssistSwitch
     px_sensors = Sensors(messaging, cloudlog)
+    lane_assist = LaneAssist()
+    lane_switch = LaneAssistSwitch(params)
   extra_services = ["controlsState"] if parallax_enabled else []
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
                   "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute", *extra_services])
@@ -534,6 +538,7 @@ def main(demo=False):
                     boundary_indicator_supported=CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
   pv5_lane_source = CP.carFingerprint == 'KIA_PV5' and not CP.notCar
+  pv5_parallax_steering = pv5_lane_source and CP.brand == 'hyundai' and not (demo or SIMULATION)
   pv5_filter_supported = not (demo or SIMULATION) and supports_pv5_smoothing(CP)
   # Latch once at modeld startup. Do not switch coordinate systems mid-maneuver.
   pv5_lane_height = (pv5_lane_source and CP.brand == 'hyundai' and not (demo or SIMULATION)
@@ -810,14 +815,14 @@ def main(demo=False):
         parallax.publish(model_output, action, px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
         corrections = model_output.pop('_noo', None)
         if corrections is not None:
-          base, steering, actual = corrections
-          if base is not None:
-            action.desiredCurvature = base
-          if steering is not None and actual == 2 and action.parallaxMode:
-            action.parallaxCurvature = steering
+          apply_readout(action, corrections, modelv2_send.modelV2.nooReadout)
+        if pv5_parallax_steering:
+          now = time.monotonic()
+          lane_assist.apply(action, model_output, sm, meta_main.frame_id,
+                            DH.lane_change_state != log.LaneChangeState.off, now, enabled=lane_switch.update(now))
         if action.parallaxMode:
           scene = model_output.pop('_parallax_scene', None)
-          modelv2_send.modelV2.parallaxHead = 'V4.1.2'
+          modelv2_send.modelV2.parallaxHead = 'V4.2.14'
           if scene is not None:
             from openpilot.selfdrive.modeld.parallax.scene import publish_scene
             publish_scene(modelv2_send.modelV2, scene)

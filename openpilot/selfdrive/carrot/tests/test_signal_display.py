@@ -12,6 +12,28 @@ def record():
 CAMERA = (22, 10.1, 1344, 760, False)
 
 
+def test_c3_native_road_display_and_hud(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot import signal_display
+  monkeypatch.setattr(signal_display, 'display_requested', lambda: True)
+  path = tmp_path / 'display'
+  tracks = [dict(id=i, state='red', age=0, evidence=dict(raw='red'), box=box)
+            for i, box in enumerate(([416, 130, 520, 260], [-5, 50, 10, 80], [820, 120, 835, 140]), 1)]
+  publish_display(dict(source_size=(1928, 1208), frame_id=20, timestamp_eof=10_000_000_000,
+                       session='c3', tracks=tracks), path=path)
+  r = json.loads(path.read_text())
+  assert r['size'] == [1928, 1208]
+  assert tracks[0]['box'] == [416, 130, 520, 260]
+  assert not visible_tracks(r, 10.2, CAMERA)
+  assert not visible_tracks(r, 10.2, (22, 10.1, 1928, 1208, True))
+  assert not visible_tracks(r, 10.5, (22, 10.1, 1928, 1208, False))
+  track, = visible_tracks(r, 10.2, (22, 10.1, 1928, 1208, False))
+  assert track['box'] == (964, 302, 1205, 604)
+  assert project_box(track['box'], (-20, -40, 960, 600), r['size']) == (460, 110, 120, 150)
+  reader = SignalStatusReader(path)
+  assert reader.read(10.2) == (1, False, True)
+  assert reader.read(10.4) == (0, False, False)
+
+
 def test_summary_color_memory_is_bounded_and_new_red_replaces_old_green(monkeypatch, tmp_path):
   from openpilot.selfdrive.carrot import signal_display as display
   monkeypatch.setattr(display, 'display_requested', lambda: True)
@@ -247,3 +269,113 @@ def test_continuity_cannot_cross_camera_failure_disable_or_worker_session(tmp_pa
     path.write_text(json.dumps(r))
   assert reader.read(cam, 10.7) == ()
   assert not reader.continuity.tracks
+
+
+@pytest.mark.parametrize('transition', ['size', 'bad_box', 'wrong_stream', 'fractional_id'])
+def test_invalid_packet_or_resolution_change_clears_camera_and_summary(monkeypatch, tmp_path, transition):
+  from openpilot.selfdrive.carrot import signal_display as display
+
+  monkeypatch.setattr(display, 'display_requested', lambda: True)
+  path = tmp_path / 'display'
+  summary = SignalStatusReader(path)
+  continuity = DisplayContinuity()
+  packet = record()
+  camera_frame = CAMERA
+  if transition != 'size':
+    packet['size'] = [1928, 1208]
+    camera_frame = (22, 10.1, 1928, 1208, False)
+  path.write_text(json.dumps(packet))
+  assert summary.read(10.1) == (1, False, True)
+  assert continuity.update(packet, 10.1, camera_frame)[0]['state'] == 'red'
+
+  packet['tracks'][0]['raw'] = 'unknown'
+  switched_camera = camera_frame
+  if transition == 'size':
+    packet['size'] = [1928, 1208]
+    switched_camera = (22, 10.1, 1928, 1208, False)
+  elif transition == 'bad_box':
+    packet['tracks'][0]['box'] = [600, 200, 640]
+  elif transition == 'wrong_stream':
+    packet['stream'] = 'wide'
+  else:
+    packet['frame_id'] = 20.5
+  path.write_text(json.dumps(packet))
+
+  tracks = continuity.update(packet, 10.2, switched_camera)
+  if transition == 'size':
+    assert [(track['id'], track['state'], track['held']) for track in tracks] == [(3, 'unknown', False)]
+    assert summary.read(10.2) == (0, False, True)
+    assert continuity.update(packet, 10.21, CAMERA) == ()
+  else:
+    assert tracks == ()
+    assert summary.read(10.2) == (0, False, False)
+
+
+
+def test_legacy_packet_filters_an_invalid_box_without_losing_valid_tracks():
+  packet = record()
+  packet['tracks'].append(dict(packet['tracks'][0], id=4, box=[1320, 200, 1350, 215]))
+  assert [track['id'] for track in visible_tracks(packet, 10.2, CAMERA)] == [3]
+
+
+def test_c3_only_shows_confirmed_color_and_expires_at_max_age(monkeypatch, tmp_path):
+  from openpilot.selfdrive.carrot import signal_display as display
+
+  monkeypatch.setattr(display, 'display_requested', lambda: True)
+  path = tmp_path / 'display'
+  packet = record()
+  packet['size'] = [1928, 1208]
+  c3_frame = (22, 10.1, 1928, 1208, False)
+  memory = DisplayContinuity()
+  summary = SignalStatusReader(path)
+
+  packet['tracks'][0].update(raw='green', state='unknown')
+  path.write_text(json.dumps(packet))
+  assert visible_tracks(packet, 10.1, c3_frame)[0]['state'] == 'unknown'
+  assert memory.update(packet, 10.1, c3_frame)[0]['state'] == 'unknown'
+  assert summary.read(10.1) == (0, False, True)
+
+  packet['tracks'][0]['state'] = 'green'
+  packet.update(timestamp=10.1, frame_id=22)
+  path.write_text(json.dumps(packet))
+  assert memory.update(packet, 10.2, c3_frame)[0]['state'] == 'green'
+  assert summary.read(10.2) == (2, False, True)
+  assert memory.update(packet, 10.5, (28, 10.45, 1928, 1208, False)) == ()
+  assert summary.read(10.5) == (0, False, False)
+  assert memory.update(packet, 10.5, [28, 10.45, 1928, 1208, False]) == ()
+
+
+def test_c3_summary_conflict_and_no_color_inheritance_in_either_geometry(monkeypatch, tmp_path):
+  from openpilot.selfdrive.carrot import signal_display as display
+
+  monkeypatch.setattr(display, 'display_requested', lambda: True)
+  path = tmp_path / 'display'
+  memory = DisplayContinuity()
+  summary = SignalStatusReader(path)
+  packet = record()
+
+  def read(now, camera_time):
+    path.write_text(json.dumps(packet))
+    camera_frame = (packet['frame_id'], camera_time, *packet['size'], False)
+    return memory.update(packet, now, camera_frame), summary.read(now)
+
+  assert read(10.1, 10.05)[1] == (1, False, True)
+
+  packet.update(size=[1928, 1208], timestamp=10.15, frame_id=23)
+  packet['tracks'].append(dict(packet['tracks'][0], id=4, box=[680, 200, 720, 215],
+                               state='green', raw='green'))
+  tracks, status = read(10.2, 10.18)
+  assert {track['state'] for track in tracks} == {'red', 'green'}
+  assert status == (0, False, True)
+
+  packet.update(timestamp=10.25, frame_id=25)
+  packet['tracks'] = [dict(packet['tracks'][0], state='red', raw='green')]
+  tracks, status = read(10.3, 10.28)
+  assert tracks[0]['state'] == 'unknown' and not tracks[0]['held']
+  assert status == (0, False, True)
+
+  packet.update(size=[1344, 760], timestamp=10.35, frame_id=27)
+  packet['tracks'][0].update(raw='unknown', state='unknown')
+  tracks, status = read(10.4, 10.37)
+  assert tracks[0]['state'] == 'unknown'
+  assert status == (0, False, True)

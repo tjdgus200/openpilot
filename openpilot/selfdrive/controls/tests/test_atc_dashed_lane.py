@@ -446,3 +446,110 @@ def test_driver_blinker_with_same_atc_route_keeps_manual_origin(drive, cancel_fi
   drive.step(10)
   assert drive.h.lane_change_state == LCS.laneChangeStarting
   assert not drive.h.atc_lane_change
+
+
+@pytest.fixture
+def pv5_turn_drive(monkeypatch):
+  monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.Params', lambda: NS())
+  helper = DesireHelper()
+  helper._update_params_periodic = lambda: None
+  md = log.ModelDataV2.new_message()
+  md.orientationRate.z = [0.] * 33
+  cs = car.CarState.new_message(
+    canValid=True, gearShifter='drive', vEgo=20.0, tbtRearInputsAvailable=True, tbtRightRearBlocked=False, leftLaneLine=11, rightLaneLine=21
+  )
+  md.laneLines = [{'x': list(range(33)), 'y': [y] * 33} for y in (-5.4, -1.8, 1.8, 5.4)]
+  md.roadEdges = [{'x': list(range(33)), 'y': [y] * 33} for y in (-8.0, 8.0)]
+  md.laneLineProbs = [1.0] * 4
+  md.meta.desireState = [0.0] * 8
+  radar = log.RadarState.new_message()
+  nav = NS(atcType='', carrotCmdIndex=0, carrotCmd='', carrotArg='', xDistToTurn=999.)
+  state = NS(h=helper, cs=cs, md=md, radar=radar, nav=nav, now=10.0, valid=True, lateral=True, stale_line=False, pv5=False)
+
+  def step(n=1, probability=0.5):
+    for _ in range(n):
+      state.now += 0.05
+      cs.laneLineInfoMonoTime = int((state.now - (1.0 if state.stale_line else 0.01)) * 1e9)
+      codes = (cs.leftLaneLine, cs.rightLaneLine) if state.pv5 else None
+      helper.update(cs, md, state.lateral, probability, nav, radar,
+                    indicator_valid=state.pv5 and state.valid, pv5_lane_codes=codes,
+                    pv5_atc_valid=state.pv5 and state.valid, pv5_sensors_valid=state.pv5)
+    return helper.lane_change_state
+
+  monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: state.now)
+  state.step = step
+  step(30)  # Existing adjacent lane: do not arm the last-lane geometry shortcut.
+  nav.atcType = 'fork right'
+  step(3)
+  assert helper.lane_change_state == LCS.preLaneChange
+  assert not helper.auto_lane_change_enable
+  yield state
+
+
+@pytest.mark.parametrize('block', ['none', 'bsd', 'front', 'rear', 'oem', 'stale', 'countersteer'])
+def test_pending_atc_turn_does_not_lock_into_lane_change(pv5_turn_drive, block):
+  drive = pv5_turn_drive
+  drive.pv5 = True
+  drive.nav.atcType = 'turn right'
+  drive.nav.xDistToTurn = 31
+  drive.cs.vEgo = 16.8
+  drive.md.roadEdges[1].y = [4.7] * 33
+  drive.cs.rightLaneLine = 10
+  assert drive.step(6) == LCS.preLaneChange
+  assert drive.h.desire == log.Desire.none
+
+  drive.md.roadEdges[1].y = [6.2] * 33
+  drive.nav.xDistToTurn = 18
+  if block == 'bsd':
+    drive.cs.rightBlindspot = True
+  elif block == 'front':
+    drive.radar.leadsRight = [{'status': True, 'dRel': 3., 'vRel': -1.}]
+  elif block == 'rear':
+    drive.cs.tbtRightRearBlocked = True
+  elif block == 'oem':
+    drive.cs.pv5OemBlindspotRight = True
+  elif block == 'stale':
+    drive.valid = False
+  elif block == 'countersteer':
+    drive.cs.steeringPressed, drive.cs.steeringTorque = True, 1.
+  if block == 'none':
+    assert drive.step() == LCS.off
+    assert drive.h.desire == log.Desire.turnRight
+  elif block == 'countersteer':
+    assert drive.step(4) == LCS.off
+    assert drive.h.desire == log.Desire.none
+  else:
+    assert drive.step(4) == LCS.preLaneChange
+    assert drive.h.desire == log.Desire.none
+
+
+def test_atc_turn_does_not_redirect_executing_fork(pv5_turn_drive):
+  drive = pv5_turn_drive
+  drive.pv5 = True
+  drive.cs.rightLaneLine = 10
+  assert drive.step(8) == LCS.laneChangeStarting
+  drive.nav.atcType = 'turn right'
+  drive.nav.xDistToTurn = 20
+  assert drive.step() == LCS.laneChangeStarting
+  assert drive.h.desire == log.Desire.laneChangeRight
+
+
+@pytest.mark.parametrize('pv5', [False, True])
+def test_driver_wait_keeps_ownership_after_lamp_release(pv5_turn_drive, pv5):
+  drive = pv5_turn_drive
+  drive.pv5 = pv5
+  drive.nav.atcType = 'turn right'
+  drive.nav.xDistToTurn = 31
+  drive.cs.vEgo = 16.8
+  drive.h.laneChangeNeedTorque = 1
+  drive.cs.rightBlinker = True
+  drive.md.roadEdges[1].y = [4.7] * 33
+  assert drive.step() == LCS.preLaneChange
+
+  drive.cs.rightBlinker = False
+  drive.nav.xDistToTurn = 18
+  drive.md.roadEdges[1].y = [6.2] * 33
+  expected_state = LCS.preLaneChange if pv5 else LCS.off
+  expected_desire = log.Desire.none if pv5 else log.Desire.turnRight
+  assert drive.step() == expected_state
+  assert drive.h.desire == expected_desire

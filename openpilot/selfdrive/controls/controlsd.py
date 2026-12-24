@@ -27,7 +27,9 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+from openpilot.selfdrive.carrot.lead_entry import CRAWL_LIMIT, LeadEntryPreview, fresh as entry_fresh, preview_vehicle
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+from openpilot.selfdrive.controls.lib.parallax_steering import ParallaxSteering
 from openpilot.selfdrive.controls.lib.lateral_mode import ModelLateral, read_lateral_mode
 from openpilot.selfdrive.controls.lib.longitudinal_mode import ModelLongitudinal, read_longitudinal_mode
 from openpilot.selfdrive.controls.lib.pv5_cutin_control import Pv5AccelerationGuard
@@ -72,6 +74,9 @@ class Controls:
   model_lat = None
   model_long = None
   model_selected = False
+  parallax_steering_active = False
+  px_steering = None
+  lead_entry = None
 
   def __init__(self) -> None:
     self.params = Params()
@@ -113,6 +118,7 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.px_steering = ParallaxSteering() if self.is_real_pv5 and self.CP.brand == "hyundai" else None
     self.lateral_startup = LateralStartupGate()
     self.lateral_started = False
 
@@ -135,6 +141,7 @@ class Controls:
     }
 
     self.LoC = LongControl(self.CP)
+    self.lead_entry = LeadEntryPreview(controller=True) if preview_vehicle(self.CP) else None
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -252,7 +259,24 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
-    parallax = carrot_cruise_candidate(self.sm, CS, CC.longActive, time.monotonic(), self.params)
+    now = time.monotonic()
+    parallax = carrot_cruise_candidate(self.sm, CS, CC.longActive, now, self.params)
+    use_px_steering = (self.px_steering.select(now, CS, model_v2.meta, parallax, CC.latActive)
+                       if self.px_steering is not None else uses_steering(parallax))
+    self.parallax_steering_active = CC.latActive and use_px_steering
+    entry = None
+    radar_fresh = False
+    if self.lead_entry is not None:
+      radar_fresh = entry_fresh(self.sm, 'radarState', now)
+      # A moving pedal override can supply measurements while commands stay gated.
+      moving = CS.vEgo >= CRAWL_LIMIT
+      allowed = ((moving or (CC.latActive and not self.CP.pcmCruise))
+                 and (not CC.enabled or CC.longActive or (moving and (CS.gasPressed or self.LoC.recent_gas_time > .90)))
+                 and parallax is None and not CS.cruiseCancelState
+                 and CS.activateCruise >= 0 and entry_fresh(self.sm, 'carState', now))
+      preview = self.lead_entry.update(self.sm, CS, now, allowed, CC.longActive)
+      if CC.longActive:
+        entry = preview
     if self.pv5_scc_supported and CC.longActive and not CS.brakePressed and not CS.gasPressed and self.sm.valid['carOutput']:
       output = self.sm['carOutput'].actuatorsOutput
       if (output.pv5SccDecelEnabled and output.pv5SccDecelActive
@@ -273,7 +297,8 @@ class Controls:
         selected = selector.longitudinal(self.sm, now, forced, pid_accel_limits)
         if selected is not None:
           long_plan, pid_accel_limits, self.model_selected = selected
-    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'], *((parallax,) if parallax is not None else ()))
+    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan,
+                                         self.sm['radarState'], parallax, entry_accel=entry, entry_radar_fresh=radar_fresh)
     actuators.parallaxActive = self.LoC.parallax_trim > 0. if decel_only(parallax) else parallax is not None
     # A fresh mode 4 model brake can be stronger than both the assist ceiling
     # and LongControl's approach ramp. Bound this tick only: tracking it back
@@ -312,8 +337,10 @@ class Controls:
 
     if not CC.latActive:
       new_desired_curvature = self.curvature
-    elif uses_steering(parallax):
+    elif use_px_steering:
       new_desired_curvature = parallax.parallaxCurvature
+      if self.px_steering is not None:
+        new_desired_curvature = self.px_steering.target(CS, model_v2.meta, new_desired_curvature, self.desired_curvature, DT_CTRL)
     elif native_curvature is not None:
       # Replace only the target. Keep clip_curvature, MEB feedback and LaC below.
       new_desired_curvature = model_lat.control_target(native_curvature, self.desired_curvature, self.params, self.sm.frame)
@@ -603,6 +630,7 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    cs.parallaxSteeringActive = CC.latActive and self.parallax_steering_active
     if getattr(self, 'model_lat', None) is not None:
       cs.lateralControlMode = self.model_lat.mode
       cs.modelLateralActive = CC.latActive

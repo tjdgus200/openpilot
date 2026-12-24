@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import time
 
+from openpilot.selfdrive.carrot.signal_camera import C3_SIZE, REFERENCE_SIZE, c3_camera_box
 from openpilot.selfdrive.carrot.signal_mode import flag_override
 
 DISPLAY_FLAG = Path('/data/signal-color-shadow/display_enabled')
@@ -13,7 +14,7 @@ MAX_BYTES = 8192
 MAX_AGE = .35
 MAX_CAMERA_SKEW = .25
 DISPLAY_HOLD = 2.0  # UI memory only; never extends the control observation lifetime.
-SIZE = (1344, 760)
+SIZE = REFERENCE_SIZE
 
 
 def display_requested(path=DISPLAY_FLAG):
@@ -27,9 +28,16 @@ def display_requested(path=DISPLAY_FLAG):
 
 
 def publish_display(record, *, path=DISPLAY_PATH):
+  size = tuple(record.get('source_size', SIZE))
+  if size not in (SIZE, C3_SIZE):
+    raise ValueError('unsupported signal display geometry')
   tracks = [dict(id=t['id'], box=t['box'], state=t['state'], age=t['age'], raw=t['evidence']['raw'])
             for t in record['tracks'][:20]]
-  payload = dict(version=1, stream='road', size=SIZE, frame_id=record['frame_id'],
+  if size == C3_SIZE:
+    for track in tracks:
+      track['box'] = c3_camera_box(track['box'])
+    tracks = [t for t in tracks if t['box'] is not None]
+  payload = dict(version=1, stream='road', size=size, frame_id=record['frame_id'],
                  timestamp=record['timestamp_eof'] / 1e9, session=record['session'],
                  engine=('neural_' + record['backend']) if record.get('neural') else
                         'trial' if record.get('revalidated') or record.get('daytime_comparison') else 'legacy',
@@ -43,18 +51,33 @@ def publish_display(record, *, path=DISPLAY_PATH):
   temp.replace(path)
 
 
+def _valid_c3_track(track, width, height):
+  box = track['box']
+  x1, y1, x2, y2 = box
+  return (all(type(value) in (int, float) and math.isfinite(value) for value in box)
+          and 0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height
+          and type(track['age']) in (int, float) and math.isfinite(track['age']) and track['age'] >= 0
+          and type(track['id']) is int and 0 < track['id'] < 1_000_000
+          and isinstance(track['raw'], str) and isinstance(track['state'], str))
+
+
 def valid_record(record, now, camera_frame, *, hold=False):
   try:
     fid, timestamp, width, height, wide = camera_frame
     limit = DISPLAY_HOLD if hold else MAX_AGE
     skew = DISPLAY_HOLD if hold else MAX_CAMERA_SKEW
-    return (not wide and (width, height) == SIZE and record['version'] == 1
-            and record['stream'] == 'road' and record['size'] == list(SIZE)
+    return (not wide and (width, height) in (SIZE, C3_SIZE) and record['version'] == 1
+            and record['stream'] == 'road' and record['size'] == [width, height]
             and 0 <= now - timestamp <= MAX_AGE and 0 <= now - record['timestamp'] <= limit
             and abs(timestamp - record['timestamp']) <= skew
             and abs(fid - record['frame_id']) <= (40 if hold else 5)
             and isinstance(record['session'], str) and bool(record['session'])
-            and isinstance(record['tracks'], list) and len(record['tracks']) <= 20)
+            and isinstance(record['tracks'], list) and len(record['tracks']) <= 20
+            and ((width, height) == SIZE or (
+              all(type(n) is int for n in (width, height, *record['size'], fid, record['frame_id']))
+              and fid >= 0 and record['frame_id'] >= 0
+              and type(record['timestamp']) in (int, float)
+              and all(_valid_c3_track(track, width, height) for track in record['tracks']))))
   except (KeyError, TypeError, ValueError, OverflowError):
     return False
 
@@ -65,20 +88,19 @@ def visible_tracks(record, now, camera_frame, *, hold=False):
     if not valid_record(record, now, camera_frame, hold=hold):
       return ()
     _, _, width, height, _ = camera_frame
-    tracks = record['tracks']
-    if not isinstance(tracks, list) or len(tracks) > 20:
-      return ()
     result = []
-    for t in tracks:
+    for t in record['tracks']:
       x1, y1, x2, y2 = t['box']
       if not (all(isinstance(v, (int, float)) and math.isfinite(v) for v in t['box'])
               and 0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height
               and t['age'] == 0 and isinstance(t['id'], int) and 0 < t['id'] < 1_000_000):
         continue
-      # Display current color evidence independently of departure qualification.
-      # A green-first track cannot satisfy the observer's red-history gate.
+      # The reference display retains its independent raw evidence. C3
+      # requires the tracker and current observation to agree on the color.
       state = t['raw'] if t['raw'] in ('red', 'green') else 'unknown'
       confirmed = state != 'unknown' and t['state'] == state
+      if (width, height) == C3_SIZE and not confirmed:
+        state = 'unknown'
       result.append(dict(id=t['id'], box=tuple(t['box']), state=state, confirmed=confirmed))
     return tuple(result)
   except (KeyError, TypeError, ValueError, OverflowError):
@@ -95,11 +117,15 @@ class DisplayContinuity:
     self.tracks = {}
 
   def update(self, record, now, camera_frame):
+    if isinstance(camera_frame, (list, tuple)) and tuple(camera_frame[2:4]) == C3_SIZE:
+      self.reset()
+      current = visible_tracks(record, now, camera_frame)
+      return tuple(dict(track, held=False, age=now - record['timestamp']) for track in current)
     if not valid_record(record, now, camera_frame, hold=True):
       self.reset()
       return ()
-    key = (record['session'], record['timestamp'], record['frame_id'])
-    if self.key and (key[0] != self.key[0] or key[1] < self.key[1] or key[2] < self.key[2]):
+    key = (record['session'], record['timestamp'], record['frame_id'], tuple(record['size']))
+    if self.key and (key[0] != self.key[0] or key[3] != self.key[3] or key[1] < self.key[1] or key[2] < self.key[2]):
       self.reset()
     if key != self.key:
       current = visible_tracks(record, now, camera_frame, hold=True)
@@ -155,11 +181,11 @@ class DisplayContinuity:
     return tuple(result)
 
 
-def project_box(box, video_rect):
+def project_box(box, video_rect, size=SIZE):
   """Same full-image-to-destination mapping used by LiveRoadCamera.draw()."""
   x, y, w, h = video_rect
   x1, y1, x2, y2 = box
-  return (x + x1 * w / SIZE[0], y + y1 * h / SIZE[1], (x2-x1) * w / SIZE[0], (y2-y1) * h / SIZE[1])
+  return (x + x1 * w / size[0], y + y1 * h / size[1], (x2-x1) * w / size[0], (y2-y1) * h / size[1])
 
 
 class SignalDisplayReader:
@@ -197,6 +223,7 @@ class SignalDisplayReader:
       self.record = None
       self._record_bytes = None
       self.continuity.reset()
+      self.held_count = 0
       return ()
     if now >= self.next_read:
       self.next_read = now + .05
@@ -243,20 +270,27 @@ class SignalStatusReader:
           raise ValueError('oversize')
         record = json.loads(raw)
         stamp = record['timestamp']
-        camera = (record['frame_id'], now, *SIZE, False)
-        if not valid_record(record, now, camera, hold=True):
+        width, height = record['size']
+        camera = (record['frame_id'], now, width, height, False)
+        c3 = (width, height) == C3_SIZE
+        if not valid_record(record, now, camera, hold=not c3):
           raise ValueError('invalid display packet')
-        key = (record['session'], stamp, record['frame_id'])
-        if self.key and (key[0] != self.key[0] or key[1] < self.key[1] or key[2] < self.key[2]):
+        key = (record['session'], stamp, record['frame_id'], tuple(record['size']))
+        if self.key and (key[0] != self.key[0] or key[3] != self.key[3] or key[1] < self.key[1] or key[2] < self.key[2]):
           self.color, self.color_time = 0, -math.inf
-        if key != self.key:
-          colors = {t['state'] for t in visible_tracks(record, now, camera, hold=True)}
+        if c3 or key != self.key:
+          colors = {t['state'] for t in visible_tracks(record, now, camera, hold=not c3)}
           color = int('red' in colors) + 2*int('green' in colors)
-          if color:
+          if c3:
+            self.color, self.color_time = (color, stamp) if color in (1, 2) else (0, -math.inf)
+          elif color:
             self.color, self.color_time = color, stamp
           self.key, self.capture_time = key, stamp
       except (OSError, ValueError, TypeError, KeyError, OverflowError):
         self.key, self.color, self.color_time, self.capture_time = None, 0, -math.inf, -math.inf
+    if self.key and self.key[3] == C3_SIZE:
+      online = 0 <= now-self.capture_time <= MAX_AGE
+      return self.color if online else 0, False, online
     color = self.color if 0 <= now-self.color_time <= DISPLAY_HOLD else 0
     held = bool(color and (now-self.color_time > MAX_AGE or self.color_time != self.capture_time))
     return color, held, 0 <= now-self.capture_time <= DISPLAY_HOLD

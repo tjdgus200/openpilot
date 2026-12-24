@@ -2,6 +2,27 @@
 
 **For PC review only. Do not install, flash, or use on a vehicle.**
 
+## 2026-12-24 Carrot integration
+
+Reviewed carrot-wip from 7df9db863f through 37aecf1c6f against PV5 c4495e2384.
+Parallax V4.2.14 and NOO use their matching runtime indexes. The nine existing
+PV5 live USB choices, installed-model checks, and restart rules are retained.
+Existing PV5 message IDs are reserved for older logs. The new optional lane
+assist defaults off. No C4 research collection or upload is enabled.
+
+The PV5 longitudinal preview uses the existing engagement policy. At low speed
+it can advance an eligible automatic request when an observed lead is braking.
+The extra transition deceleration is limited to 0.35 m/s² for up to 0.30 s.
+The queue adjustment requires lead response 5, the shortest following setting,
+and a persistent rolling radar lead. It can reduce the soft reference by up
+to 0.5 m, with a second solve if predicted margins are insufficient. It does
+not change the configured standstill target. These bounds are software
+parameters. They do not establish the actual stopping gap or braking comfort.
+
+Driver steering intervention, lane change cancellation, and the C3/C3X visual
+indications have PC fixtures. The signal overlay is display only. Vehicle,
+EPS, brake, camera, real-time inference, and Android hardware tests remain open.
+
 ## PV5 USB model changes within a boot
 
 On a supported PV5 with a ready USB Jetson, select an installed model in

@@ -6,6 +6,7 @@ import numpy as np
 
 from openpilot.cereal import car
 from openpilot.common.constants import CV
+from openpilot.selfdrive.carrot.lead_entry import LeadEntryPreview, fresh as entry_fresh, preview_vehicle
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_personality, supported_gap_levels
@@ -182,6 +183,8 @@ class VCruiseCarrot:
   # Class defaults keep VCruiseCarrot.__new__ test helpers working; update_v_cruise sets them per instance.
   _road_limit_live = False
   _speed_up_limit = 0
+  lead_entry = None
+  _preview_accel = None
 
   def __init__(self, CP):
     self.CP = CP
@@ -220,6 +223,7 @@ class VCruiseCarrot:
     self._cruise_speed_unit_basic = 1
     self._cruise_button_mode = 2
     self._carrot_cruise_mode = 0
+    self.lead_entry = LeadEntryPreview() if preview_vehicle(CP) and not CP.pcmCruise else None
     self.parallax_extra_sections = pv5_openpilot_long and CP.brand == "hyundai"
     self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
     self._cancel_button_mode = 0
@@ -309,7 +313,8 @@ class VCruiseCarrot:
   def update_params(self, is_metric):
     unit_factor = 1.0 if is_metric else CV.MPH_TO_KPH
     if self.frame % 10 == 0:
-      self.autoCruiseControl = self.params.get_int("AutoCruiseControl") * unit_factor
+      cruise_mode = self.params.get_int("AutoCruiseControl")
+      self.autoCruiseControl = cruise_mode if self.lead_entry is not None else cruise_mode * unit_factor
       self.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")
       self.autoGasTokSpeed = self.params.get_int("AutoGasTokSpeed") * unit_factor
       self.autoGasCancelSpeed = self.params.get_int("AutoGasCancelSpeed") * unit_factor
@@ -432,6 +437,13 @@ class VCruiseCarrot:
       self._cruise_ready = False
       self._paddle_decel_active = False
       self._soft_hold_active = 0
+    if self.lead_entry is not None:
+      now = time.monotonic()
+      allowed = (self.autoCruiseControl == 1 and not CC.enabled and not CC.longActive and CC.latActive
+                 and self.cruiseOnDist > 0. and not self._cruise_cancel_state and not self._cancel_timer
+                 and not self.autoCruiseControl_cancel_timer and not self._soft_hold_active and not self._paddle_decel_active
+                 and not self.carrot_cruise_active and entry_fresh(sm, 'carControl', now))
+      self._preview_accel = self.lead_entry.update(sm, CS, now, allowed)
     self._prepare_brake_gas(CS, CC)
     if CC.enabled:
       self._cruise_ready = False
@@ -1177,6 +1189,8 @@ class VCruiseCarrot:
             self._cruise_control(1, -1, "Cruise on (fcw)")
           elif self.d_rel < self.cruiseOnDist:
             self._cruise_control(1, 0, "Cruise on (fcw dist)")
+          elif self._preview_accel is not None and not self._activate_cruise:
+            self._cruise_control(1, 0, "Cruise on (lead preview)")
           else:
             self._add_log(f"leadCar d={self.d_rel:.1f},v={self.v_rel:.1f},{CS.vEgo:.1f}, {safe_dist:.1f}")
             #self.events.append(EventName.stopStop)

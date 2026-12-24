@@ -59,7 +59,7 @@ def load_mpc_update(path):
 
 def run_update(cls, level=1, *, distance=45.15, speed=79.04/3.6, lead_speed=None,
                frames=10, status=True, radar=True, enabled=True, reset=False, lane_change=False, mode='acc', lead_index=0,
-               lead_accel=0., driving_mode=3, ego_accel=0., gap_enabled=True, relative_speed=None, stop_distance=6.):
+               lead_accel=0., driving_mode=3, ego_accel=0., gap_enabled=True, relative_speed=None, stop_distance=6., rolling_relief=0.):
   if lead_speed is None:
     lead_speed = speed-1.96
   lead = SimpleNamespace(status=status, radar=radar, radarTrackId=49, dRel=distance, vLead=lead_speed,
@@ -75,7 +75,7 @@ def run_update(cls, level=1, *, distance=45.15, speed=79.04/3.6, lead_speed=None
   mpc.set_accel_limits(-1.2, 2.)
   for _ in range(20):
     mpc.update(carrot, reset, rs, 30., *(np.zeros(13) for _ in range(4)), lead_accel_response_enabled=enabled, lead_gap_enabled=gap_enabled and enabled,
-               lead_track_frames=(frames, frames))
+               lead_track_frames=(frames, frames), rolling_relief=rolling_relief)
   return mpc
 
 
@@ -145,6 +145,56 @@ def test_braking_slack_is_resolved_without_relief_if_new_trajectory_loses_reserv
     assert np.any(trial[1][:,0] < fallback[1][:,0])
     np.testing.assert_array_equal(fallback[1][:,0], 0.)
   assert not result.lead_gap_margins.any()
+
+
+def test_queue_relief_changes_only_soft_reference_with_reserve(mpc_class, monkeypatch):
+  solves = []
+
+  def solve(mpc):
+    mpc.last_solve_ok = True
+    solves.append((mpc.params.copy(), mpc.yref.copy()))
+
+  monkeypatch.setattr(mpc_class, 'run', solve)
+  scene = dict(level=5, distance=6.8, speed=.7, lead_speed=.7)
+  baseline = run_update(mpc_class, **scene)
+  trial = run_update(mpc_class, **scene, rolling_relief=.5)
+  np.testing.assert_array_equal(trial.params, baseline.params)
+  assert trial.desired_distance == pytest.approx(baseline.desired_distance - .5)
+  # At the initial node the cruise obstacle is closer. The lead becomes
+  # restrictive over the horizon, and the MPC residual is speed-normalized.
+  shift = trial.yref[:, 0] - baseline.yref[:, 0]
+  assert shift[0] == 0.
+  assert np.min(shift) == pytest.approx(-.5 / (10. + scene['speed']))
+  horizon = mpc_class.update.__globals__['T_IDXS']
+  np.testing.assert_array_equal(shift[horizon >= 3.], 0.)
+  np.testing.assert_array_equal(trial.yref[:, 1:], baseline.yref[:, 1:])
+
+  def consumes_reserve(mpc):
+    solve(mpc)
+    mpc.x_sol[:, 0] = 4.
+
+  solves.clear()
+  monkeypatch.setattr(mpc_class, 'run', consumes_reserve)
+  fallback = run_update(mpc_class, **scene, rolling_relief=.5)
+  assert len(solves) == 40
+  for proposed, resolved in zip(solves[::2], solves[1::2], strict=True):
+    np.testing.assert_array_equal(proposed[0], resolved[0])
+    assert np.any(proposed[1][:, 0] < resolved[1][:, 0])
+    np.testing.assert_array_equal(resolved[1], baseline.yref)
+  np.testing.assert_array_equal(fallback.params, baseline.params)
+  np.testing.assert_allclose(fallback.yref, baseline.yref)
+
+
+@pytest.mark.parametrize('blocked', [
+  {'status': False}, {'radar': False}, {'gap_enabled': False}, {'speed': 0.}, {'level': 4}, {'lead_index': 1},
+])
+def test_queue_relief_does_not_change_ineligible_reference(mpc_class, blocked):
+  scene = dict(level=5, distance=6.8, speed=.7, lead_speed=.7) | blocked
+  baseline = run_update(mpc_class, **scene)
+  trial = run_update(mpc_class, **scene, rolling_relief=.5)
+  np.testing.assert_array_equal(trial.params, baseline.params)
+  np.testing.assert_array_equal(trial.yref, baseline.yref)
+  assert trial.desired_distance == baseline.desired_distance
 
 
 def step(state, **kwargs):

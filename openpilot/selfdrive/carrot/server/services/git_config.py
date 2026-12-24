@@ -10,7 +10,7 @@ class GitConfigError(Exception):
   pass
 
 
-def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstream: bool = True) -> tuple[int, str]:
+def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstream: bool = True, shallow_sync: bool = False) -> tuple[int, str]:
   """Verify remote heads, remove obsolete fetch refs, and reconnect missing upstreams.
 
   A valid differently named upstream is intentional and is preserved. A missing
@@ -34,15 +34,19 @@ def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstre
     remotes = git("remote").splitlines()
     selected_remote = remote or configured_remote or ("origin" if "origin" in remotes else "")
     if selected_remote == ".":
+      if shallow_sync:
+        raise GitConfigError("Shallow sync requires a remote upstream; the current upstream is local.")
       return 0, "Git configuration: local upstream preserved."
     if not selected_remote and not remotes:
+      if shallow_sync:
+        raise GitConfigError("Shallow sync requires a remote; none is configured.")
       return 0, "Git configuration: no remote configured."
     if selected_remote not in remotes:
       raise GitConfigError("Current Git remote is missing; select the intended repository before retrying.")
 
     messages.append(f"Checking Git configuration for {selected_remote}.")
     # Inspect the server, not potentially stale refs/remotes left in the checkout.
-    advertised = git("ls-remote", "--heads", selected_remote, timeout=30.0)
+    advertised = git("ls-remote", "--heads", "--", selected_remote, timeout=30.0)
     heads = {}
     for line in advertised.splitlines():
       parts = line.split()
@@ -71,6 +75,9 @@ def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstre
       elif not target:
         raise GitConfigError(f"No valid upstream or matching remote branch for {branch}; select the intended branch before retrying.")
 
+    if shallow_sync and not target:
+      raise GitConfigError("Shallow sync needs a checked-out branch with a remote counterpart.")
+
     key = f"remote.{selected_remote}.fetch"
     specs = git("config", "--get-all", key, allowed=(0, 1)).splitlines()
     local_specs = git("config", "--local", "--get-all", key, allowed=(0, 1)).splitlines()
@@ -82,17 +89,28 @@ def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstre
           raise GitConfigError(f"Obsolete fetch ref {source} is inherited from outside this checkout; its source config must be corrected.")
         obsolete.append(spec)
 
+    fetch_refs = [f"+refs/heads/{target}:refs/remotes/{selected_remote}/{target}"] if target else []
+    if shallow_sync:
+      source = f"refs/heads/{target}"
+      tracking = f"refs/remotes/{selected_remote}/{target}"
+      mapped = _has_tracking_mapping(specs, source, tracking, selected_remote)
+      output = git("fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--",
+                   selected_remote, *fetch_refs, timeout=180.0)
+      if git("rev-parse", "--verify", tracking) != heads[target]:
+        raise GitConfigError(f"Remote branch {selected_remote}/{target} changed during sync; retry.")
     for spec in dict.fromkeys(obsolete):
       git("config", "--local", "--fixed-value", "--unset-all", key, spec)
       messages.append(f"Removed obsolete fetch ref: {spec}")
-    wildcard = f"+refs/heads/*:refs/remotes/{selected_remote}/*"
-    if wildcard not in specs:
-      # Keep tag mappings, negative refspecs, and other deliberate mappings.
-      git("config", "--local", "--add", key, wildcard)
-      messages.append(f"Enabled remote branch tracking for {selected_remote}.")
-
-    fetch_refs = [f"+refs/heads/{target}:refs/remotes/{selected_remote}/{target}"] if target else []
-    output = git("fetch", "--prune", "--no-recurse-submodules", selected_remote, *fetch_refs, timeout=180.0)
+    if shallow_sync:
+      if not mapped:
+        git("config", "--local", "--add", key, fetch_refs[0])
+    else:
+      wildcard = f"+refs/heads/*:refs/remotes/{selected_remote}/*"
+      if wildcard not in specs:
+        # Keep tag mappings, negative refspecs, and other deliberate mappings.
+        git("config", "--local", "--add", key, wildcard)
+        messages.append(f"Enabled remote branch tracking for {selected_remote}.")
+      output = git("fetch", "--prune", "--no-recurse-submodules", selected_remote, *fetch_refs, timeout=180.0)
     if output:
       messages.append(output)
     if target:
@@ -179,6 +197,33 @@ def _map_branch_ref(pattern: str, ref: str) -> str | None:
   return None
 
 
+def _has_tracking_mapping(specs: list[str], source: str, tracking: str, remote: str) -> bool:
+  mapped = False
+  for spec in specs:
+    if spec.startswith("^"):
+      if _map_branch_ref(spec[1:], source) is not None:
+        raise GitConfigError(f"{source} is excluded by the fetch configuration for {remote}")
+      continue
+    pattern, _, destination = spec.removeprefix("+").partition(":")
+    wildcard = _map_branch_ref(pattern, source)
+    if wildcard is not None and destination:
+      if destination.replace("*", wildcard) != tracking:
+        raise GitConfigError(f"{source} uses a custom tracking ref for {remote}")
+      mapped = True
+
+  return mapped
+
+
+def sync_shallow_refs(repo_dir: str) -> tuple[int, str] | None:
+  """Refresh the selected tracking ref. Full clones keep their normal fetch."""
+  try:
+    if not _is_shallow(repo_dir):
+      return None
+  except GitConfigError as exc:
+    return 1, str(exc)
+  return repair_git_config(repo_dir, shallow_sync=True)
+
+
 def switch_shallow_branch(repo_dir: str, *, kind: str, branch: str, name: str, remote: str) -> tuple[str, str] | None:
   """Switch a picker selection using only its branch, returning (branch, Git output).
 
@@ -204,18 +249,7 @@ def switch_shallow_branch(repo_dir: str, *, kind: str, branch: str, name: str, r
   tracking = f"refs/remotes/{remote}/{name}"
   key = f"remote.{remote}.fetch"
   specs = _branch_git(repo_dir, "config", "--get-all", key, allowed=(0, 1)).stdout.splitlines()
-  mapped = False
-  for spec in specs:
-    if spec.startswith("^"):
-      if _map_branch_ref(spec[1:], source) is not None:
-        raise GitConfigError(f"{source} is excluded by the fetch configuration for {remote}")
-      continue
-    pattern, _, destination = spec.removeprefix("+").partition(":")
-    wildcard = _map_branch_ref(pattern, source)
-    if wildcard is not None and destination:
-      if destination.replace("*", wildcard) != tracking:
-        raise GitConfigError(f"{source} uses a custom tracking ref for {remote}")
-      mapped = True
+  mapped = _has_tracking_mapping(specs, source, tracking, remote)
 
   # An explicit refspec and empty refmap cannot pick up unrelated configured refs.
   # Keep the selected branch's ancestry so existing shallow boundaries stay intact.

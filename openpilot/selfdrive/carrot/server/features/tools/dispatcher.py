@@ -32,7 +32,7 @@ from openpilot.system.hardware import HARDWARE
 
 from ...config import PARAMS_BACKUP_PATH
 from ...services.auto_update import clear_recovered_git_ref_error
-from ...services.git_config import GitConfigError, prepare_git_pull, repair_git_config, shallow_branch_refs, switch_shallow_branch
+from ...services.git_config import GitConfigError, prepare_git_pull, repair_git_config, shallow_branch_refs, switch_shallow_branch, sync_shallow_refs
 from ...services.git_state import did_git_pull_update, write_git_pull_time
 from ...services.git_status import clear_git_status_cache, yield_status_to_update
 from ...services.params import HAS_PARAMS, Params, ParamKeyType, get_all_param_values_for_backup
@@ -339,8 +339,14 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
         jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc1))
         return
 
-      jobs.progress(job, message="fetch --all --prune", current=2, total=2)
-      rc2 = await jobs.stream_exec(job, ["git", "fetch", "--all", "--prune"], cwd=repo_dir, timeout=180)
+      jobs.progress(job, message="fetch remote refs", current=2, total=2)
+      shallow_sync = await run_locked_thread(sync_shallow_refs, repo_dir)
+      if shallow_sync is None:
+        rc2 = await jobs.stream_exec(job, ["git", "fetch", "--all", "--prune"], cwd=repo_dir, timeout=180)
+      else:
+        rc2, output = shallow_sync
+        clear_git_status_cache()
+        jobs.append(job, output + "\n")
       jobs.finish(job, ok=rc2 == 0, result=jobs.result_from_log(job, rc2, summary_key="git_result_sync_done"))
       return
 
@@ -960,7 +966,12 @@ async def _dispatch_sync(request: web.Request, body: Dict[str, Any]) -> web.Resp
       if rc1 != 0:
         return web.json_response({"ok": False, "rc": rc1, "out": out1})
 
-      rc2, out2 = run(["git", "fetch", "--all", "--prune"], cwd=REPO_DIR)
+      shallow_sync = await run_locked_thread(sync_shallow_refs, REPO_DIR)
+      if shallow_sync is None:
+        rc2, out2 = run(["git", "fetch", "--all", "--prune"], cwd=REPO_DIR)
+      else:
+        rc2, out2 = shallow_sync
+        clear_git_status_cache()
       out = (out1 + "\n\n" + out2).strip()
       return web.json_response({"ok": rc2 == 0, "rc": rc2, "out": out, "summary_key": "git_result_sync_done", "empty_output": not out})
 

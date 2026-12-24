@@ -22,6 +22,8 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   get_lead_preview_request,
   rate_limit_preview,
 )
+from openpilot.selfdrive.carrot.lead_entry import preview_vehicle
+from openpilot.selfdrive.controls.lib.queue_follow import QueueFollow
 from openpilot.selfdrive.controls.lib.pv5_radar_dec import create_longitudinal_assist
 from openpilot.selfdrive.controls.lib.pv5_far_radar import create_far_radar
 from openpilot.selfdrive.controls.lib.turn_accel import get_future_curvature, limit_accel_in_turns
@@ -100,6 +102,7 @@ class LongitudinalPlanner:
     self.lead_preview = 0.0
     self.lead_preview_action_time = 0.0
     self.lead_preview_accel = 0.0
+    self.queue_follow = QueueFollow() if preview_vehicle(CP) else None
     self.lead_track_ids = [-1, -1]
     self.lead_track_frames = [0, 0]
 
@@ -298,6 +301,16 @@ class LongitudinalPlanner:
     )
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
+    queue = getattr(self, "queue_follow", None)
+    rolling_relief = 0.
+    if queue is not None:
+      traffic = getattr(self, "tesla_traffic_decision", None)
+      rolling_relief = queue.update_from_plan(
+        sm, carrot, time.monotonic(), stopping=self.output_should_stop,
+        enabled=(self.mpc.mode == 'acc' and not reset_state and not force_slow_decel
+                 and not self.fcw and self.mpc.last_solve_ok and cutin_predecel_limit is None
+                 and accel_limits_turns[1] > 0. and not (traffic and traffic.active)),
+      )
     self.mpc.update(
       carrot, reset_state, sm['radarState'], v_cruise, x, v, a, j,
       personality=sm['selfdriveState'].personality,
@@ -305,6 +318,7 @@ class LongitudinalPlanner:
       jerk_factor=carrot.jerk_factor,
       a_change_cost_starting=carrot.aChangeCostStarting,
       lead_accel_response_enabled=lead_accel_response_enabled,
+      rolling_relief=rolling_relief,
       lead_gap_enabled=(
         not reset_state and not sm['carState'].gasPressed
         and not force_slow_decel and not carrot.lane_change_active

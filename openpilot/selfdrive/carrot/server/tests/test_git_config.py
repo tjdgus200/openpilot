@@ -706,3 +706,115 @@ def test_status_preemption_reaps_child_before_writer_enters(tmp_path, monkeypatc
     assert git_status._cache is None
 
   asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_shallow_sync_repairs_upstream_without_fetching_foreign_branch(tmp_path, migrated):
+  from openpilot.selfdrive.carrot.server.services.git_config import sync_shallow_refs
+
+  seed, remote, device = checkout(tmp_path)
+  git(seed, "switch", "-c", "foreign")
+  git(seed, "commit", "--allow-empty", "-qm", "unrelated branch")
+  foreign_head = git(seed, "rev-parse", "HEAD")
+  git(seed, "push", str(remote), "foreign")
+  wildcard = "+refs/heads/*:refs/remotes/origin/*"
+  stale = "+refs/heads/stale:refs/remotes/origin/stale"
+  git(device, "config", "--replace-all", "remote.origin.fetch", stale if migrated else wildcard)
+  if migrated:
+    git(device, "config", "branch.carrot-wip.merge", "refs/heads/stale")
+  head = git(device, "rev-parse", "HEAD")
+
+  rc, output = sync_shallow_refs(str(device))
+
+  assert rc == 0, output
+  assert git(device, "rev-parse", "HEAD") == head
+  assert git(device, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/carrot-wip"
+  assert git(device, "rev-parse", "@{upstream}") == git(remote, "rev-parse", "refs/heads/carrot-wip")
+  assert git(device, "show-ref", "--verify", "refs/remotes/origin/foreign", check=False).returncode != 0
+  assert git(device, "cat-file", "-e", foreign_head, check=False).returncode != 0
+  expected = "+refs/heads/carrot-wip:refs/remotes/origin/carrot-wip" if migrated else wildcard
+  assert git(device, "config", "--get-all", "remote.origin.fetch") == expected
+
+
+def test_shallow_sync_preserves_negative_refspec(tmp_path):
+  from openpilot.selfdrive.carrot.server.services.git_config import sync_shallow_refs
+
+  _, _, device = checkout(tmp_path)
+  excluded = "^refs/heads/carrot-*"
+  git(device, "config", "--add", "remote.origin.fetch", excluded)
+  before = git(device, "rev-parse", "refs/remotes/origin/carrot-wip")
+  rc, output = sync_shallow_refs(str(device))
+  assert rc != 0 and "excluded" in output
+  assert git(device, "rev-parse", "refs/remotes/origin/carrot-wip") == before
+  assert excluded in git(device, "config", "--get-all", "remote.origin.fetch").splitlines()
+
+
+def test_shallow_sync_leaves_full_clone_to_existing_fetch(tmp_path):
+  from openpilot.selfdrive.carrot.server.services.git_config import sync_shallow_refs
+
+  _, remote, _ = checkout(tmp_path)
+  full = tmp_path / "full"
+  git(tmp_path, "clone", remote.as_uri(), str(full))
+  assert sync_shallow_refs(str(full)) is None
+
+
+@pytest.mark.parametrize("api", ["job", "sync"])
+@pytest.mark.parametrize("excluded", [False, True])
+def test_web_shallow_sync_does_not_use_broad_fetch(web_dispatcher, api, excluded):
+  dispatcher, device, commands = web_dispatcher
+  seed = device.parent / "seed"
+  origin = device.parent / "origin.git"
+  other_remote = device.parent / "unrelated.git"
+  selected = add_other_model(device)
+  foreign = git(seed, "rev-parse", "carrot-other")
+  git(seed, "tag", "only-on-origin", "carrot-wip")
+  git(seed, "push", str(origin), "refs/tags/only-on-origin")
+  git(seed, "switch", "-c", "only-on-unrelated", "carrot-wip")
+  git(seed, "commit", "--allow-empty", "-qm", "unrelated remote commit")
+  unrelated = git(seed, "rev-parse", "HEAD")
+  git(device.parent, "init", "--bare", str(other_remote))
+  git(seed, "push", str(other_remote), "only-on-unrelated")
+  git(device, "remote", "add", "unrelated", other_remote.as_uri())
+  if excluded:
+    git(device, "config", "--add", "remote.origin.fetch", "^refs/heads/carrot-wip")
+  head = git(device, "rev-parse", "HEAD")
+  tracked = git(device, "rev-parse", "refs/remotes/origin/carrot-wip")
+  refs_before = set(git(device, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/tags").splitlines())
+  assert {"refs/remotes/origin/carrot-wip"} <= refs_before <= {"refs/remotes/origin/carrot-wip", "refs/remotes/origin/HEAD"}
+
+  result = dispatch(dispatcher, api, "git_sync")
+
+  assert result["ok"] is not excluded, result
+  assert git(device, "rev-parse", "HEAD") == head
+  assert git(device, "rev-parse", "refs/remotes/origin/carrot-wip") == (tracked if excluded else selected)
+  assert set(git(device, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/tags").splitlines()) == refs_before
+  assert all(git(device, "cat-file", "-e", oid, check=False).returncode != 0 for oid in (foreign, unrelated))
+  fetches = [argv for argv in commands if argv[:2] == ["git", "fetch"]]
+  if excluded:
+    assert "excluded" in str(result)
+    assert not fetches
+  else:
+    assert len(fetches) == 1
+    assert "--no-tags" in fetches[0] and "--refmap=" in fetches[0]
+    assert fetches[0][-2:] == ["origin", "+refs/heads/carrot-wip:refs/remotes/origin/carrot-wip"]
+
+
+@pytest.mark.parametrize("local_upstream", [False, True])
+def test_shallow_sync_requires_remote_but_general_repair_accepts_local_config(tmp_path, local_upstream):
+  from openpilot.selfdrive.carrot.server.services.git_config import sync_shallow_refs
+
+  _, _, device = checkout(tmp_path)
+  git(device, "remote", "remove", "origin")
+  if local_upstream:
+    git(device, "config", "branch.carrot-wip.remote", ".")
+    git(device, "config", "branch.carrot-wip.merge", "refs/heads/carrot-wip")
+  config = (device / ".git/config").read_bytes()
+  head = git(device, "rev-parse", "HEAD")
+
+  rc, output = sync_shallow_refs(str(device))
+  assert rc != 0, output
+  expected = "current upstream is local" if local_upstream else "none is configured"
+  assert expected in output
+  assert repair_git_config(str(device))[0] == 0
+  assert (device / ".git/config").read_bytes() == config
+  assert git(device, "rev-parse", "HEAD") == head

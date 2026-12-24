@@ -73,6 +73,7 @@ class DesireHelper:
     # auto lane change
     self.auto_lane_change_enable = False
     self.next_lane_change = False
+    self.pv5_waiting_driver_request = False
     self.pv5_atc_dashed_since = None
     self.pv5_atc_dashed_last = None
     self.pv5_initial_boundary = None
@@ -477,6 +478,7 @@ class DesireHelper:
     lever_decided_turn = False
     lever_undecided = False
     pv5_torque_pending = False
+    pending_turn = False
 
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState, pv5_lane_codes)
@@ -497,6 +499,10 @@ class DesireHelper:
     stalk_press = self._update_stalk(carstate)
     stalk_press = self.boundary_indicator.filter_lamp(stalk_press)
     lever = getattr(carstate, "blinkerLever", 0)
+    if prev_lane_change_state != LaneChangeState.preLaneChange:
+      self.pv5_waiting_driver_request = False
+    if pv5_lane_codes is not None and driver_enabled:
+      self.pv5_waiting_driver_request = True
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
@@ -636,6 +642,22 @@ class DesireHelper:
       if trailer_maneuver_blocked and new_type in ("lane_change", "turn"):
         new_type = "none"
 
+      # The adjacent opening can qualify for a lane change before it qualifies for a turn.
+      # Keep a waiting navigation request in preLaneChange until the turn is classified.
+      target_left = blinker_state == BLINKER_LEFT
+      turn_distance = getattr(carrotMan, "xDistToTurn", 999.)
+      pending_turn = (
+        pv5_request and atc_enabled and not driver_enabled and
+        not self.carrot_lane_change_count and not self._auto_app_direction and
+        self.lane_change_state == LaneChangeState.preLaneChange and
+        self.atc_type == ("turn left" if target_left else "turn right") and 0. <= turn_distance <= 40.
+      )
+      if pending_turn and new_type == "turn":
+        countersteer = carstate.steeringPressed and (carstate.steeringTorque < 0 if target_left else carstate.steeringTorque > 0)
+        if (self.pv5_waiting_driver_request or pv5_navigation_wait or not carstate.canValid or countersteer or
+            (not target_left and (carstate.tbtRightRearBlocked or not pv5_right_front_clear(radarState)))):
+          new_type = "lane_change"
+
       # switching rules
       if self.maneuver_type == "lane_change" and new_type == "turn" and self.lane_change_state not in (
         LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting
@@ -715,7 +737,8 @@ class DesireHelper:
                 self.lane_change_state = LaneChangeState.laneChangeStarting
             elif pv5_navigation_wait or (pv5_request and self.next_lane_change and not torque_applied):
               pass  # Wait without starting through any of the common torque/marking overrides.
-            elif pv5_lane_codes is None or side.lane_line_info_raw >= 0:
+            elif (not pending_turn or (torque_applied and not self.pv5_waiting_driver_request)) and (
+                pv5_lane_codes is None or side.lane_line_info_raw >= 0):
               # 차선변경 시작 조건:
               # - side.lane_change_available는 BSD+object 포함(요구사항)
               # - 하지만 BSD 중에도 torque override 허용해야 하므로, BSD 분기를 별도로 둠(원본 동작 유지)
@@ -835,6 +858,8 @@ class DesireHelper:
       (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
+      if pending_turn:
+        self.atc_active = 2
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True

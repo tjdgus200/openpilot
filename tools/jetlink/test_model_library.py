@@ -211,7 +211,7 @@ def test_official_inputs_and_retired_legacy_alias():
     label = {'md-v3': 'flip-flop', 'springbok': 'springbock'}.get(key, key)
     if key == 'springbock-noo-v8':
       from jetlink import parallax_wire as px
-      assert model_name(spec) == ('Springbock NOO v8 / Parallax V4.1.2' if px.V8 else 'Springbock + Parallax V4.1.2')
+      assert model_name(spec) == ('Springbock NOO v8 / Parallax V4.2.14' if px.V8 else 'Springbock + Parallax V4.2.14')
     else:
       assert model_name(spec) == C.catalog()[label]['display_name']
   from openpilot.selfdrive.modeld.generic_model_runtime import model_metadata
@@ -645,7 +645,7 @@ def test_parallax_signed_boot_selection(store, monkeypatch, mode, legacy_v4):
   assert pin == C.read_json(C.DIRECTORY / expected)
   if mode in (1, 2, 3):
     from openpilot.selfdrive.modeld.jetlink.contracts import model_name
-    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.1.2')
+    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.2.14')
   monkeypatch.setattr(C, 'boot_id', lambda: 'next')
   C.freeze_boot()
   assert C.parallax_profile() == (C.signed_parallax() if setting[0] == 2 else None)

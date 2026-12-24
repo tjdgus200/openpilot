@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from jetlink import deferred_map, output_projection as projection
+from jetlink import deferred_map, output_projection as projection, parallax_wire as px
 from jetlink.server.session import EngineHost
 from jetlink.spec import ModelSpec
 from openpilot.selfdrive.modeld.jetlink import link, model
@@ -62,12 +62,17 @@ def test_default_gpu_state_graph_image_and_n16_staging(runtime, monkeypatch, spe
     assert engine.device_state.input_names == set(spec.state_pairs)
     n16 = spec.sha256 == '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a'
     assert projection.eligible(spec) == n16
-    # An explicitly preloaded PC kernel handles the same N16 conversion.
+    kr = spec.sha256 == '82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e'
+    assert projection.kr_eligible(spec) == kr
+    map_staging = n16 or kr
+    native_image = map_staging or spec.sha256 == px.MODEL_SHA
+    # Parallax shares native image conversion but has its own map payload.
+    # An explicitly preloaded PC kernel handles the same conversion.
     # Managed Jetson starts before HELLO, so it must retain the C fallback.
-    assert bool(native_requests) == (n16 and pv5_fast._image is None)
+    assert bool(native_requests) == (native_image and pv5_fast._image is None)
     if pv5_fast._image is not None:
-      assert (loaded.queues.input_cast is not None) == n16
-    assert (loaded.queues.direct_map is not None) == n16
+      assert (loaded.queues.input_cast is not None) == native_image
+    assert (loaded.queues.direct_map is not None) == map_staging
     pixels = np.arange(spec.warped_nbytes, dtype=np.uint8).reshape(spec.warped_shape)
     loaded.queues.step_into(pixels, np.zeros(spec.packed_nelem, np.float32), loaded.host_inputs)
     np.testing.assert_array_equal(loaded.host_inputs['new_img'], pixels.astype(np.float16))
@@ -83,6 +88,8 @@ def test_default_shared_ram_and_compact_reply_negotiation(monkeypatch, spec, cap
   hello = {'spec': spec.to_dict(), link.shared_input.CAPABILITY: capable,
            projection.IPC_CAPABILITY: projection.descriptor(),
            deferred_map.IPC_CAPABILITY: deferred_map.descriptor()}
+  if spec.sha256 == px.MODEL_SHA:
+    hello[px.CAPABILITY] = px.SPEC_SHA
   sock = NS(settimeout=lambda *a: None, connect=lambda *a: None, close=lambda: None)
   shared = NS(close=lambda: None)
   sent = []
@@ -105,7 +112,8 @@ def test_cpu_preparation_overlap_is_default_for_every_model(monkeypatch, spec):
   monkeypatch.delenv('JETLINK_CPU_OVERLAP', raising=False)
   m = joining_model(monkeypatch)
   m.spec = spec
-  m.packed = np.zeros(spec.packed_nelem, np.float32)
+  m.parallax_input = None
+  m.packed = np.zeros(spec.wire_packed_nelem, np.float32)
   m.views = {}
   offset = 0
   for name, shape in spec.packed_shapes.items():
@@ -129,7 +137,8 @@ def test_cpu_preparation_overlap_is_default_for_every_model(monkeypatch, spec):
     calls.append('usb')
     assert calls == ['submit', 'prepare', 'read', 'usb']
     assert image.tobytes() == np.arange(16, dtype=np.uint8).tobytes()
-    assert packed.size == spec.packed_nelem and reset
+    assert packed.size == spec.wire_packed_nelem and reset
+    assert not np.any(packed[spec.packed_nelem:])
     return np.zeros(spec.output_nelem, np.float32)
   m.client = NS(image_buffer=lambda: None, infer=infer, timings=(0, 0, 0),
                 close=lambda: pytest.fail('unexpected local fallback'))
