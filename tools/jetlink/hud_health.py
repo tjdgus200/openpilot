@@ -13,7 +13,7 @@ from openpilot.common.jetlink_status import _fresh
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from openpilot.common.pv5_parked_dashcam import FRESH_NS as PARKED_FRESH_NS
 from openpilot.common.pv5_lane_departure_alert import OEM_LDW_BSD_CRITICAL_ALERT
-from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD,
+from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLANT_TEMP_B_FIELD, DRIVE_TEMP_FIELD,
                              PASSIVE_CAN_SCALARS, PV5_CAN_CLIMATE_POWER_FIELDS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
                              StationaryBatteryView, finite_number, format_pack_power_kw, remote_panel, valid_value)
 from cluster_config import (MAX_SPEED_KPH, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
@@ -44,7 +44,7 @@ CAN_DISPLAY_MISSES = 5
 # A display grace period only for missing slow readings. Count from measurement, independent of HUD rate.
 CAN_SLOW_DISPLAY_MAX_S = 2.5
 CAN_SLOW_SCALARS = frozenset((*(name for name, _ in CAN_SOC_FIELDS), PV5_CAN_REGEN_LIMIT_FIELD,
-                              'coolant_inlet_c', COOLANT_TEMP_B_FIELD, DRIVE_COOLING_TEMP_FIELD))
+                              'coolant_inlet_c', COOLANT_TEMP_B_FIELD))
 
 
 class CanBatteryDisplayHold:
@@ -67,7 +67,9 @@ class CanBatteryDisplayHold:
     current = {key: (value, age) for key, value, age in panel.fields}
     # The two climate loads must always refer to the same 0x090 frame.
     # Never fill a missing component from the preceding packet.
+    # A missing or invalid B13 must also clear the drivetrain reading immediately.
     eligible = current.keys() & (PASSIVE_CAN_SCALARS - PV5_CAN_CLIMATE_POWER_FIELDS)
+    eligible.discard(DRIVE_TEMP_FIELD)
     if panel.coolant_inlet_from_can:
       eligible.add('coolant_inlet_c')
     if new_packet:
