@@ -237,7 +237,12 @@ def maintain_library_once():
     from openpilot.common import pv5_live_switch as live
     if live.Path('/TICI').is_file() and live.eligible():
       live.reconcile()
-    return reconcile_retired(Params())
+    params = Params()
+    removed = reconcile_retired(params)
+    if live.Path('/TICI').is_file():
+      from openpilot.selfdrive.modeld.jetlink import pv5_ssd
+      pv5_ssd.fetch_one(params)
+    return removed
   return []
 
 

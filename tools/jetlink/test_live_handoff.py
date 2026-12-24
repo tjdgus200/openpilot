@@ -141,6 +141,20 @@ class TestPublication(TestCase):
   def run_frame(self):
     return self.model.run({}, {}, self.inputs, False)
 
+  def test_switch_notice_requires_a_valid_external_to_internal_publication(self):
+    self.run_frame()
+    self.assertIsNone(getattr(self.model, 'model_switch_internal_at', None))
+    self.model.live_output_published(False)
+    self.assertTrue(self.model.active)
+    self.assertIsNone(getattr(self.model, 'model_switch_internal_at', None))
+    self.run_frame()
+    self.model.live_output_published(True)
+    self.assertEqual(self.model.model_switch_internal_at, 10.02)
+    with patch.object(handoff.time, 'monotonic', return_value=10.09):
+      self.owner.publication = (self.req, 'internal')
+      self.model.live_output_published(True)
+      self.assertEqual(self.model.model_switch_internal_at, 10.02)
+
   def test_close_and_internal_ack_wait_for_publication(self):
     self.assertIs(self.run_frame(), self.output)
     self.assertTrue(self.model.active)
@@ -224,6 +238,85 @@ class TestPublication(TestCase):
     self.assertIs(self.run_frame(), self.output)
     self.assertEqual(self.actions, ['closed', 'failed'])
     self.assertIsNone(self.model.client)
+
+  def assert_candidate_reconnects(self, connection, prediction):
+    self.assertIsNone(self.model.client)
+    self.assertIsNone(self.owner.failed)
+    self.assertIsNone(self.owner.publication)
+    self.assertFalse(self.model.active)
+    self.assertAlmostEqual(self.model.next_join, 15.02)
+    with patch.object(self.model_module, 'ClientConnection', return_value=connection) as connect:
+      self.assertIs(self.run_frame(), self.output)
+      connect.assert_not_called()
+      with patch.object(handoff.time, 'monotonic', return_value=15.03):
+        self.owner.sm = controls(now=15.01)
+        self.owner.camera_eof = 15.01
+        self.assertIs(self.run_frame(), self.output)  # Install contract before first Jetson frame.
+        self.assertIs(self.run_frame(), prediction)
+        self.assertFalse(self.model.active)
+        self.assertTrue(self.model.live_output_admissible(True))
+        self.model.live_output_published(True)
+      connect.assert_called_once_with()
+    self.assertTrue(self.model.active)
+    self.assertEqual(self.actions[-1], 'active')
+
+  def test_ready_candidate_reconnects_after_ipc_handshake_timeout(self):
+    from concurrent.futures import Future
+    import numpy as np
+    from jetlink.spec import ModelSpec
+    from openpilot.common.big_model_catalog import model_spec
+
+    spec = ModelSpec.from_dict(model_spec('n16'))
+    client = self.candidate(spec)
+    connection = self.model.connection
+    client.infer = lambda *args, **kwargs: np.zeros(spec.output_nelem, np.float32)
+    prediction = {'plan': np.zeros((1, 33, 15))}
+    self.enterContext(patch.object(self.model_module, 'parse_outputs', return_value=prediction))
+    failed = Future()
+    failed.set_exception(TimeoutError('IPC HELLO timeout'))
+    self.model.connection = NS(future=failed)
+
+    self.assertIs(self.run_frame(), self.output)
+    self.assertEqual(self.actions, [])
+    self.assert_candidate_reconnects(connection, prediction)
+
+  def test_ready_candidate_reconnects_after_ipc_inference_disconnect(self):
+    from concurrent.futures import Future
+    import numpy as np
+    from jetlink.spec import ModelSpec
+    from openpilot.common.big_model_catalog import model_spec
+
+    spec = ModelSpec.from_dict(model_spec('n16'))
+    client = self.candidate(spec)
+    prediction = {'plan': np.zeros((1, 33, 15))}
+    self.enterContext(patch.object(self.model_module, 'parse_outputs', return_value=prediction))
+
+    def disconnected(*args, **kwargs):
+      raise ConnectionError('IPC disconnected')
+
+    client.infer = disconnected
+    self.assertIs(self.run_frame(), self.output)
+    self.assertIs(self.run_frame(), self.output)
+    self.assertEqual(self.actions, ['closed'])
+    connected = Future()
+    connected.set_result(NS(spec=spec, image_buffer=lambda: None, close=client.close,
+                            infer=lambda *args, **kwargs: np.zeros(spec.output_nelem, np.float32)))
+    self.assert_candidate_reconnects(NS(future=connected), prediction)
+
+  def test_ready_candidate_does_not_retry_invalid_inference_reply(self):
+    from jetlink.spec import ModelSpec
+    from openpilot.common.big_model_catalog import model_spec
+
+    client = self.candidate(ModelSpec.from_dict(model_spec('n16')))
+
+    def invalid(*args, **kwargs):
+      raise ValueError('nonfinite inference reply')
+
+    client.infer = invalid
+    self.assertIs(self.run_frame(), self.output)
+    self.assertIs(self.run_frame(), self.output)
+    self.assertEqual(self.actions, ['failed', 'closed'])
+    self.assertEqual(self.owner.failed, self.req['token'])
 
   def test_target_output_is_rejected_if_control_engages_during_inference(self):
     from jetlink.spec import ModelSpec

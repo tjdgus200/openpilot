@@ -41,14 +41,32 @@ const EN = {
   selection_saved: "Model selection saved",
   switch_pending: "Latest choice saved. Automatically retries when Jetson is ready, stopped in Park with driving assist off.",
   waiting_park: "Waiting for a full stop in Park with driving assist off",
+  ssd_count: "Jetson SSD · {ready}/{total} ONNX model files stored",
+  ssd_checking: "Checking files",
+  ssd_downloading: "Downloading a model file",
+  ssd_sending: "Sending a model file over USB",
+  ssd_space: "Insufficient SSD space",
+  ssd_busy: "Waiting for Jetson to finish another task",
+  ssd_error: "File preparation failed",
+  ssd_ready: "File check complete",
+  ssd_waiting: "Waiting to prepare files",
+  ssd_engine: "Jetson runs one model at a time. Preparing the engine on first load may take time.",
+  live_waiting_ssd: "Waiting for offroad download to the Jetson SSD, then automatic retry in Park with driving assist off.",
 };
 const V8_ID = "springbock-noo-v8";
-const LIVE_STATES = new Set(["requested", "waiting_control", "internal", "loading", "ready", "active", "failed", "unsupported"]);
+const LIVE_STATES = new Set(["requested", "waiting_control", "internal", "loading", "ready", "active", "failed", "waiting_ssd", "unsupported"]);
+const SSD_STATES = new Set(["checking", "downloading", "sending", "space", "busy", "error", "ready", "waiting"]);
 function t(key) { return typeof getUIText === "function" ? getUIText(`model_library_${key}`, EN[key]) : EN[key]; }
 function text(tag, value) { const e = document.createElement(tag); e.textContent = value; return e; }
 function liveSwitch(library) {
   const live = library?.live_switch;
   return live?.target === library?.selected && LIVE_STATES.has(live?.state) ? live : null;
+}
+function jetsonSsdProgress(ssd) {
+  if (!SSD_STATES.has(ssd?.state) || !Number.isSafeInteger(ssd.ready) || !Number.isSafeInteger(ssd.total)
+      || ssd.ready < 0 || ssd.total <= 0 || ssd.ready > ssd.total) return "";
+  const count = t("ssd_count").replace("{ready}", ssd.ready).replace("{total}", ssd.total);
+  return `${count} · ${t(`ssd_${ssd.state}`)}`;
 }
 function liveRunningModel(live, library) {
   if (!live?.active) return "";
@@ -136,9 +154,10 @@ export function renderLibrary(library, force = false) {
     effectiveName && `${t("external_boot")} · ${effectiveName}`, t("pending_apply"),
   ].filter(Boolean).join(" · ");
   const deviceStatus = [state, amount].filter(Boolean).join(" · ");
+  const ssdProgress = jetsonSsdProgress(library.jetson_ssd);
   const summaryLines = [
     runningStatus, internalBoot, next && (next !== current || library.internal_failed) && `${t("saved_internal")} · ${next}`,
-    liveText, pendingText, bootStatus, deviceStatus,
+    liveText, pendingText, bootStatus, deviceStatus, ssdProgress,
   ].filter(Boolean);
   root.querySelector(".model-library__summary").replaceChildren(
     text("strong", `${t("saved_external")} · ${selectedName}`),
@@ -150,7 +169,8 @@ export function renderLibrary(library, force = false) {
   const signature = JSON.stringify([library.models, library.selected, library.effective,
     library.effective_name, library.effective_noo, rebootRequired, switchPending, internal, library.internal_noo, current, next, internalBoot, internalReason,
     liveModels, liveEditor, !!live, t("title")]);
-  const liveStatus = [pendingText, liveText, runningStatus, deviceStatus].filter(Boolean).join("\n");
+  const liveStatus = [pendingText, liveText, runningStatus, deviceStatus, ssdProgress, ssdProgress && t("ssd_engine")]
+    .filter(Boolean).join("\n");
   const canRetry = !switchPending && live?.state === "failed" && live.reason !== "not_cached" && liveModels.includes(live.target);
   if (!force && editor.dataset.signature === signature) {
     const status = editor.querySelector(".model-library__live-status");

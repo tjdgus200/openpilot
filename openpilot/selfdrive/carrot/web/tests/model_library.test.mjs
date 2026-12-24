@@ -257,6 +257,44 @@ test('live status tracks the running model through external, internal, validatio
   assert.doesNotMatch(summaryText(root), /restart|reboot/i);
 });
 
+test('Jetson SSD progress updates the summary and dialog without rebuilding the picker', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { root, editor } = setupDocument();
+  renderLibrary(liveData);
+  const select = editor.querySelector('select');
+  const status = editor.querySelector('.model-library__live-status');
+  assert.equal(status.hidden, true);
+
+  const states = {
+    checking: 'Checking files', downloading: 'Downloading a model file', sending: 'Sending a model file over USB',
+    space: 'Insufficient SSD space', busy: 'Waiting for Jetson to finish another task', error: 'File preparation failed',
+    ready: 'File check complete', waiting: 'Waiting to prepare files',
+  };
+  for (const [state, explanation] of Object.entries(states)) {
+    const ready = state === 'waiting' ? 0 : state === 'ready' ? 9 : 3;
+    renderLibrary({ ...liveData, jetson_ssd: { ready, total: 9, state } });
+    const progress = `Jetson SSD · ${ready}/9 ONNX model files stored · ${explanation}`;
+    assert.equal(summaryText(root).includes(progress), true);
+    assert.equal(status.textContent.split('\n')[0], progress);
+    assert.match(status.textContent, /one model at a time.*first load may take time/);
+    assert.equal(status.hidden, false);
+    assert.equal(editor.querySelector('select'), select);
+  }
+
+  for (const ssd of [undefined, null, { ready: 3, total: 9 }, { ready: 3, total: 9, state: 'unknown' },
+    { ready: '3', total: 9, state: 'ready' }, { ready: -1, total: 9, state: 'checking' },
+    { ready: 10, total: 9, state: 'ready' }, { ready: 1.5, total: 9, state: 'checking' },
+    { ready: 0, total: 0, state: 'waiting' }]) {
+    renderLibrary({ ...liveData, jetson_ssd: { ready: 3, total: 9, state: 'sending' } });
+    renderLibrary({ ...liveData, jetson_ssd: ssd });
+    assert.doesNotMatch(summaryText(root), /Jetson SSD/);
+    assert.equal(status.textContent, '');
+    assert.equal(status.hidden, true);
+    assert.equal(editor.querySelector('select'), select);
+  }
+});
+
 test('live POST reports its state and retry submits the same selected model', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));
@@ -291,6 +329,9 @@ test('not cached and unsupported paths retain reboot guidance without guessing t
   const { root, editor } = setupDocument();
   renderLibrary({ ...liveData, live_switch: { target: 'flip-flop', state: 'failed', reason: 'not_cached' } });
   assert.match(summaryText(root), /missing from the SSD.*Reboot/);
+  renderLibrary({ ...liveData, live_switch: { target: 'flip-flop', state: 'waiting_ssd' } });
+  assert.match(summaryText(root), /offroad.*automatic retry/i);
+  assert.doesNotMatch(summaryText(root), /reboot|restart/i);
   assert.doesNotMatch(summaryText(root), /In use/);
   assert.equal(editor.querySelector('.model-library__live-retry').hidden, true);
   renderLibrary({ ...data, live_switch: { target: 'flip-flop', state: 'unsupported' } });
@@ -324,6 +365,12 @@ test('Korean translations display live status, confirmed model and failure reaso
     /마지막 선택을 저장했습니다.*P단.*주행 보조.*자동으로 다시 시도합니다.*Jetson에서 모델을 불러오지 못했습니다.*사용 중 · 내부 모델 CD210/s);
   renderLibrary({ ...liveData, live_switch: { target: 'flip-flop', state: 'waiting_control', deferred: true } });
   assert.match(editor.querySelector('.model-library__live-status').textContent, /P단 완전 정차와 주행 보조 해제 확인 대기 중/);
+  renderLibrary({ ...liveData, jetson_ssd: { ready: 3, total: 9, state: 'sending' } });
+  const ssdProgress = 'Jetson SSD에 모델 파일(ONNX) 3개 저장됨 · 전체 9개 · USB로 모델 파일 전송 중';
+  assert.ok(summaryText(root).includes(ssdProgress));
+  const dialogStatus = editor.querySelector('.model-library__live-status').textContent;
+  assert.equal(dialogStatus.split('\n')[0], ssdProgress);
+  assert.match(dialogStatus, /한 번에 모델 하나를 실행합니다.*처음 불러올 때 엔진 준비에 시간이 걸릴 수 있습니다/);
 });
 
 test('latest choice can be saved during a failed update and waits for safe automatic retry', async t => {

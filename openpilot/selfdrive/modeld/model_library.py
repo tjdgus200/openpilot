@@ -169,4 +169,7 @@ def status():
       result['internal_failed'] |= internal['state'] == 'fallback'
   from openpilot.common import pv5_live_switch
   pv5_live_switch.describe(result)
+  if pv5_live_switch.Path('/TICI').is_file():
+    from openpilot.selfdrive.modeld.jetlink import pv5_ssd
+    pv5_ssd.describe(result)
   return result

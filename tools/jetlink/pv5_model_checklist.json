@@ -11,6 +11,8 @@
         "tools/jetlink/test_pv5_live_engine.py",
         "tools/jetlink/test_pv5_queued_selection.py",
         "tools/jetlink/test_pv5_ssd_reuse.py",
+        "tools/jetlink/test_pv5_ssd_receiver.py",
+        "tools/jetlink/test_pv5_ssd_staging.py",
         "tools/jetlink/test_pv5_kr_v8_outputs.py",
         "openpilot/selfdrive/navigation/tests/test_pv5_n16_noo.py",
         "openpilot/selfdrive/navigation/tests/test_route_position.py",

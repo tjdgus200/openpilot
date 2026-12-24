@@ -117,7 +117,7 @@ def selection(key, *, defer_busy=False, status=None):
 
 
 @catalog.synchronized
-def reconcile(status=None):
+def reconcile(status=None, *, cached=None):
   """Run outside modeld. Retrying a rejected graph requires a new user pick."""
   target = desired()
   if target is None:
@@ -128,9 +128,15 @@ def reconcile(status=None):
     if item['state'] == 'loading':
       return
     if item['target'] == target:
-      if item['state'] != 'failed' or item['reason'] == 'not_cached':
+      if item['state'] != 'failed':
         return
-      if item['reason'] == 'disconnected':
+      if item['reason'] == 'not_cached':
+        # Only the USB owner's verified SSD completion for this exact target
+        # can rearm a miss. Use the normal deferred Park/standstill gates.
+        peer = status.get('peer')
+        if cached != target or not isinstance(peer, dict) or peer.get('pv5_ssd_v1') is not True:
+          return
+      elif item['reason'] == 'disconnected':
         # A stale ready snapshot from before the disconnect cannot rearm it.
         failed = evidence(item, ENGINE).get('updated')
         ready = status.get('updated')
@@ -241,6 +247,8 @@ def describe(result):
     result.update(switch_pending=True, reboot_required=False)
     return
   target, state, reason = item['target'], item['state'], item['reason']
+  if state == 'failed' and reason == 'not_cached' and source == item['source_commit'] and peer.get('pv5_ssd_v1') is True:
+    state = 'waiting_ssd'
   proof = evidence(item)
   if state == 'requested' and fresh(proof, .5) and proof.get('state') in ('waiting_control', 'internal'):
     state = proof['state']

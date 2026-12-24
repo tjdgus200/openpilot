@@ -18,6 +18,9 @@ MUTED = rl.Color(186, 193, 200, 255)
 BLUE = rl.Color(103, 204, 255, 255)
 AMBER = rl.Color(255, 205, 70, 255)
 TRACK = rl.Color(66, 76, 87, 255)
+MODEL_SWITCH_NOTICE = '모델 변경 중 콤마 내장 추론으로 전환됨'
+MODEL_SWITCH_NOTICE_SECONDS = 2.5
+MODEL_SWITCH_MAX_AGE = 3.0
 GRADE_COLORS = {
   'green': rl.Color(100, 225, 170, 255),
   'yellow': rl.Color(255, 205, 70, 255),
@@ -212,6 +215,8 @@ class Pv5DrivingFeedbackOverlay:
     self.popup_slide = DrivingPopupSlide()
     self._driving_notices = DrivingNoticeTracker()
     self._popup_started_frame = -1
+    self._model_switch_shown_at = 0.
+    self._model_switch_visible_until = 0.
     self.camera_texture = None  # Owned and unloaded by the existing gui_app texture cache.
     self.notice_texture = None
 
@@ -245,6 +250,7 @@ class Pv5DrivingFeedbackOverlay:
     if not self._pv5_started(ui_state):
       self.popup_slide.reset()
       self._driving_notices.reset()
+      self._model_switch_visible_until = 0.
       return
     now = time.monotonic()
     sm, started_frame = ui_state.sm, ui_state.started_frame
@@ -252,6 +258,7 @@ class Pv5DrivingFeedbackOverlay:
       self._popup_started_frame = started_frame
       self._driving_notices.reset()
       self.popup_slide.reset()
+      self._model_switch_visible_until = 0.
     # Confirmed cut-ins use selfdrived's silent radarCutin alert. Do not also
     # display continuously active risk/tracking/braking status as popups.
     events = tuple(e for e in driving_notice_events(sm, now, started_frame=started_frame) if not e.startswith('cutin'))
@@ -259,6 +266,7 @@ class Pv5DrivingFeedbackOverlay:
     if self.warning:
       self._driving_notices.update(events, now, blocked=True, lead_brake=braking)
       self.popup_slide.reset()
+      self._model_switch_visible_until = 0.
       return
     warning = pv5_steering_warning(sm, now, cp=ui_state.CP, started_frame=started_frame)
     deceleration = None if warning else sample_deceleration_popup(sm, started_frame, now, set_speed_kph)
@@ -269,7 +277,10 @@ class Pv5DrivingFeedbackOverlay:
     popup = self.popup_slide.update(now, warning=warning, notice=notice, curve_speed=curve_speed,
                                    deceleration=deceleration, decel_label=decel_label, lane_direction=direction)
     if popup is None:
+      if not self.compact:
+        self._draw_model_switch_notice(rect, font, ui_state, now)
       return
+    self._model_switch_visible_until = 0.
     text, warning, motion = popup.text, popup.warning, popup.motion
     dots = self.popup_slide.motion_dots(motion, now)
     camera = motion == 'camera'
@@ -325,3 +336,27 @@ class Pv5DrivingFeedbackOverlay:
       if clipping:
         rl.end_scissor_mode()
         rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
+
+  def _draw_model_switch_notice(self, rect, font, ui_state, now: float) -> None:
+    if now >= self._model_switch_visible_until:
+      snapshot = getattr(ui_state, 'jetlink_status_snapshot', None)
+      if snapshot is None:
+        return
+      # modeld reports a completed handoff. The latest record may already
+      # describe a subsequent Jetson session.
+      model = snapshot[1]
+      stamp = model.get('model_switch_internal_at')
+      updated = model.get('updated')
+      if (type(stamp) not in (int, float) or type(updated) not in (int, float)
+          or not max(self._model_switch_shown_at, ui_state.started_time, now - MODEL_SWITCH_MAX_AGE) < stamp <= updated <= now):
+        return
+      self._model_switch_shown_at = stamp
+      self._model_switch_visible_until = now + MODEL_SWITCH_NOTICE_SECONDS
+
+    scale = min(rect.width / 2100, rect.height / 1020)
+    width, height = 840 * scale, 78 * scale
+    x = rect.x + (rect.width - width) / 2
+    y = rect.y + .26 * rect.height
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .32, 8, rl.Color(21, 25, 32, 240))
+    draw_text_ui_style(MODEL_SWITCH_NOTICE, x + width / 2, y + height / 2, 35 * scale, rl.WHITE,
+                      font=font, border_width=0, shadow_offset=0, align='center', y_offset=0)

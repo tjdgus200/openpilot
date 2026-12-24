@@ -506,9 +506,11 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
   was_parked = None
   live_usb = (peer.get('carrot_host') == 'jetson' and session_mode() == 'usb'
               and peer.get('carrot_internal_update_v1') is True and Path('/TICI').is_file())
+  stager = None
   if live_usb:
     from openpilot.common import pv5_live_switch
-    from openpilot.selfdrive.modeld.jetlink import live_engine
+    from openpilot.selfdrive.modeld.jetlink import live_engine, pv5_ssd
+    stager = pv5_ssd.Stager.connect(peer)
     # HELLO predates ensure_engine and ten successful reset inferences.
     peer = dict(peer, loaded=spec.sha256)
   next_live_check = 0.
@@ -574,6 +576,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
     except TimeoutError:
       if not parked:
         library.idle(client, params)
+        if stager is not None:
+          stager.idle(client, params)
         if blinker is not None:
           blinker.send(client)
         if wifi is not None:

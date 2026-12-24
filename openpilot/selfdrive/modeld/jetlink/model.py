@@ -344,6 +344,7 @@ class JoiningModel:
   primed_noo = None
   camera_frame = None
   live_handoff = None
+  model_switch_internal_at = None
 
   def __init__(self, small, width, height):
     from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -415,6 +416,10 @@ class JoiningModel:
                               'compact_reply': self.spec.sha256 == PARALLAX_SHA or bool(getattr(self.client, 'project_output', False))}}
       if self.live_model_id is not None:
         record['live_model'] = self.live_model_id
+      # A fast Jetson return may occur between UI polls. Keep the original
+      # event time so the UI can expire/deduplicate it even after that return.
+      if self.model_switch_internal_at is not None and 0 <= now - self.model_switch_internal_at < 5.:
+        record['model_switch_internal_at'] = self.model_switch_internal_at
       if self.live_handoff is not None and not self.active:
         # The external spec stays selected even while the internal model runs.
         record['internal_model'] = getattr(self.small, 'pv5_internal_id', None)
@@ -488,6 +493,7 @@ class JoiningModel:
         self.client.close()
         self.client = None
         self.active = False
+        self.model_switch_internal_at = time.monotonic()
         self.next_join = self.next_status = 0.
         self.small_runs += 1
       if handoff.after_inference(request, ('requested', 'loading')):
@@ -655,15 +661,18 @@ class JoiningModel:
             self.client.pv5_live_model = request['target']
             self.next_status = 0.
       except Exception as exc:
+        transport_failed = self.connection is not None and isinstance(exc, OSError)
         if self.client is not None:
           self.client.close()
           self.client = None
         self.connection = None
         self.error = str(exc)
         self.next_join = time.monotonic() + 5
-        if live_candidate and stage == 'ready':
+        # A transient local connection error keeps the verified ready request.
+        if live_candidate and stage == 'ready' and not transport_failed:
           handoff.ack(request, 'failed')
     if self.client is not None and not defer_candidate:
+      transport_failed = False
       try:
         self.frame = (self.frame + 1) & 0xFFFFFFFF
         started = time.monotonic()
@@ -704,7 +713,11 @@ class JoiningModel:
         if lane_request and (getattr(self.client, 'lane_color_available', False)
                              or (lane_request[0] in (1, 2) and getattr(self.client, 'lane_review_available', False))):
           map_options['lane_review'] = lane_request
-        result = self.client.infer(images, self.packed, self.frame, self.reset, source_sof=self.source_sof, **map_options)
+        try:
+          result = self.client.infer(images, self.packed, self.frame, self.reset, source_sof=self.source_sof, **map_options)
+        except OSError:
+          transport_failed = True
+          raise
         replied = time.monotonic()
         if label_frame:
           marker.identify(self.frame, images)
@@ -756,7 +769,7 @@ class JoiningModel:
       except Exception as exc:
         cloudlog.exception('Jetlink failed; restoring local model')
         self.error = str(exc)
-        if live_candidate and stage == 'ready':
+        if live_candidate and stage == 'ready' and not transport_failed:
           handoff.ack(request, 'failed')
         self.client.close()
         self.client = None

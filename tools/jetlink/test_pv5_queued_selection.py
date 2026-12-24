@@ -102,6 +102,29 @@ class QueuedSelection(unittest.TestCase):
     catalog.select('springbok')
     self.assertNotEqual(live.request()['token'], new['token'])
 
+  def test_ssd_cache_miss_rearms_only_on_matching_negotiated_completion(self):
+    peer = self.ready()
+    catalog.select('springbok')
+    miss = live.request()
+    live.record(live.ENGINE, miss, 'failed', 'not_cached')
+    live.reconcile(cached='springbok')
+    self.assertEqual(live.request()['token'], miss['token'])
+    self.assertTrue(self.status()['reboot_required'])
+    peer['pv5_ssd_v1'] = True
+    self.ready(peer=peer)
+    self.assertFalse(self.status()['reboot_required'])
+    self.assertEqual(self.status()['live_switch']['state'], 'waiting_ssd')
+    live.reconcile(cached='impala')
+    self.assertEqual(live.request()['token'], miss['token'])
+    live.reconcile(cached='springbok')
+    retry = live.request()
+    self.assertNotEqual(retry['token'], miss['token'])
+    self.assertTrue(retry['deferred'])
+    self.assertEqual(retry['target'], 'springbok')
+    live.record(live.ENGINE, retry, 'failed', 'validation')
+    live.reconcile(cached='springbok')
+    self.assertEqual(live.request()['token'], retry['token'])
+
   def test_rollback_selects_new_release_at_next_idle_gate(self):
     from tools.jetlink import usb_release_client as usb, pv5_color_source
     from openpilot.common import jetlink_maintenance as maintenance

@@ -574,6 +574,68 @@ def test_comma_popup_draws_lane_change_only_after_start(monkeypatch):
     label.assert_not_called()
 
 
+def test_model_switch_notice_uses_completed_handoff_and_shows_once(monkeypatch):
+  overlay = Pv5DrivingFeedbackOverlay()
+  rect = rl.Rectangle(30, 30, 2100, 1020)
+  state = SimpleNamespace(CP=SimpleNamespace(carFingerprint='KIA_PV5', notCar=False),
+                          started=True, started_frame=10, started_time=95., sm=DrivingMessages())
+  now = 100.
+  link = {'updated': 90., 'state': 'loading'}
+  state.jetlink_status_snapshot = (link, {'updated': 99.95, 'active': False})
+  monkeypatch.setattr(feedback.time, 'monotonic', lambda: now)
+  monkeypatch.setattr(feedback.rl, 'draw_rectangle_rounded', lambda *_: None)
+
+  with patch.object(feedback, 'draw_text_ui_style') as label:
+    overlay.draw_popup(rect, None, state, None)
+    label.assert_not_called()
+
+    # The Jetson link can still be loading, or already report the next model.
+    state.jetlink_status_snapshot = (link, {'updated': 99.95, 'active': False, 'model_switch_internal_at': 99.8})
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_args.args[0] == feedback.MODEL_SWITCH_NOTICE
+    now = 100.2
+    state.jetlink_status_snapshot = ({'updated': now, 'state': 'ready'},
+                                     {'updated': now, 'active': True, 'model_switch_internal_at': 99.8})
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_count == 2
+
+    # A vehicle warning immediately supersedes the notice. Its end does not replay it.
+    overlay.warning = True
+    overlay.draw_popup(rect, None, state, None)
+    overlay.warning = False
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_count == 2
+
+    now = 101.
+    state.jetlink_status_snapshot = (link, {'updated': now, 'model_switch_internal_at': 100.9})
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_count == 3
+    now += feedback.MODEL_SWITCH_NOTICE_SECONDS
+    overlay.draw_popup(rect, None, state, None)
+    assert label.call_count == 3
+
+
+@pytest.mark.parametrize('stamp,updated,started_time,compact,fingerprint,not_car', [
+  (96.9, 100., 95., False, 'KIA_PV5', False),
+  (99.8, 100., 99.9, False, 'KIA_PV5', False),
+  (100.1, 100.2, 95., False, 'KIA_PV5', False),
+  (99.8, 99.7, 95., False, 'KIA_PV5', False),
+  ('99.8', 100., 95., False, 'KIA_PV5', False),
+  (99.8, 100., 95., True, 'KIA_PV5', False),
+  (99.8, 100., 95., False, 'OTHER', False),
+  (99.8, 100., 95., False, 'KIA_PV5', True),
+])
+def test_model_switch_notice_rejects_old_or_out_of_scope_events(monkeypatch, stamp, updated, started_time, compact, fingerprint, not_car):
+  overlay = Pv5DrivingFeedbackOverlay(compact=compact)
+  state = SimpleNamespace(CP=SimpleNamespace(carFingerprint=fingerprint, notCar=not_car),
+                          started=True, started_frame=10, started_time=started_time, sm=DrivingMessages(),
+                          jetlink_status_snapshot=({}, {'updated': updated, 'model_switch_internal_at': stamp}))
+  monkeypatch.setattr(feedback.time, 'monotonic', lambda: 100.)
+  with patch.object(feedback, 'draw_text_ui_style') as label:
+    overlay.draw_popup(rl.Rectangle(30, 30, 2100, 1020), None, state, None)
+    label.assert_not_called()
+
+
 @pytest.mark.parametrize('compact', [False, True])
 def test_manual_pv5_wheel_slip_draws_yellow_and_yields_to_vehicle_alert(monkeypatch, compact):
   sm = DrivingMessages()
