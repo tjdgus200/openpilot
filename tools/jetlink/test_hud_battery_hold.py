@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/carrot/cluster')]
-from cluster_battery import packet_from_metrics, remote_panel
+from cluster_battery import DRIVE_TEMP_FIELD, packet_from_metrics, remote_panel
 from hud_health import CanBatteryDisplayHold
 
 
@@ -13,6 +13,16 @@ def packet(received, values=None):
 
 def panel(snap):
   return remote_panel(snap, snap[0])
+
+
+def test_missing_drivetrain_reading_is_not_held_with_coolant():
+  hold = CanBatteryDisplayHold()
+  snap = packet(10., {DRIVE_TEMP_FIELD: (35., 10.), 'coolant_temp_b_c': (22., 10.)})
+  assert hold.update(panel(snap), snap, 10.).value(DRIVE_TEMP_FIELD) == 35.
+  snap = packet(10.05)
+  shown = hold.update(panel(snap), snap, 10.05)
+  assert shown.value(DRIVE_TEMP_FIELD) is None
+  assert shown.value('coolant_temp_b_c') == 22.
 
 
 def test_five_absent_packets_held_and_sixth_clears():

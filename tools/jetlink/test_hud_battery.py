@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(Path(__file__).parent), str(ROOT / 'openpilot/selfdrive/carrot/cluster')]
 import hud_battery as b
 import hud_protocol
-from cluster_battery import BatteryPanelData, DRIVE_COOLING_TEMP_FIELD, finite_number, packet_from_metrics, panel_from_wire, remote_panel
+from cluster_battery import BatteryPanelData, DRIVE_TEMP_FIELD, finite_number, packet_from_metrics, panel_from_wire, remote_panel
 from cluster_battery import battery_temperature_color
 from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, normalize_cluster_screen_mode
 from cluster_live import standby_state
@@ -167,7 +167,7 @@ def test_confirmed_heater_reading_is_independent_of_coolant_status():
     metrics = {'pack_heater_kw_est': (4.3, 100.)}
     heater = panel_from_wire(packet_from_metrics(metrics, 100.))
     assert heater.status == 'receiving' and heater.value('pack_heater_kw_est') == 4.3
-    metrics[DRIVE_COOLING_TEMP_FIELD] = (25.5, 100.)
+    metrics[DRIVE_TEMP_FIELD] = (25., 100.)
     mixed = panel_from_wire(packet_from_metrics(metrics, 100.))
     assert mixed.status == 'unverified' and mixed.value('pack_heater_kw_est') == 4.3
     assert renderer.panel_labels(mixed, 'ko')[mixed.status] == '일부 항목 실차 미검증'
