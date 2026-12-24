@@ -25,7 +25,7 @@ def pv5_manifest(key='n16'):
   value['model'].update(sha256=spec['sha256'], size=spec['nbytes'])
   value['profile'] = 'test-' + key
   value['source_commit'] = {'n16': 'a', 'flip-flop': 'b', 'ctv3m': 'c', 'light-speed': 'd', 'light-speed-2': 'e',
-                            'fairy-tale-v1-1': 'f', 'springbok': '7'}[key] * 40
+                            'fairy-tale-v1-1': 'f', 'springbok': '7', 'impala': '8'}[key] * 40
   return value
 
 
@@ -92,15 +92,15 @@ def test_model_choice_does_not_use_retired_or_arbitrary_paths(store):
       C.usb_release(key)
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala'])
 def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, monkeypatch, key):
   assert key not in C.available()  # Require our matching PV5 package, not an official host.
   with pytest.raises(ValueError, match='not available'):
     C.select(key)
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
-  for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'):
+  for model in ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala'):
     (C.USB_DIRECTORY / ('pv5-usb-' + model + '.json')).write_text(json.dumps(pv5_manifest(model)))
-  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'springbock', 'springbock-noo-v8'}
+  assert set(C.available()) == {'n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala', 'springbock', 'springbock-noo-v8'}
   assert C.freeze_boot() == 'n16'
   C.select(key)
   assert C.freeze_boot() == C.effective_id() == 'n16'
@@ -112,7 +112,7 @@ def test_pv5_model_requires_pv5_package_and_stays_frozen_until_reboot(store, mon
   assert C.effective_id() == key
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala'])
 @pytest.mark.parametrize('fault', ['model', 'source'])
 def test_pv5_model_rejects_other_models_package_and_duplicate_runtime_id(store, fault, key):
   C.USB_PIN.write_text(json.dumps(pv5_manifest()))
@@ -159,6 +159,23 @@ def test_springbok_is_pv5_jetson_only_and_uses_its_own_spec():
   assert entry['source_ref'] == 'commaai/openpilot@v1.0'
   assert entry['jetson_spec'] == 'springbok.json'
   assert C.model_spec('springbok')['sha256'] == '833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432'
+  assert entry['requires_pv5_usb'] is True and entry['pv5_only'] is True
+  assert 'egpu' not in entry and 'jetson_release' not in entry
+
+
+def test_impala_is_pv5_jetson_only_and_uses_its_own_spec():
+  entry = C.catalog()['impala']
+  assert entry['name'] == 'Impala'
+  assert entry['display_name'] == 'Impala (0468a55e)'
+  assert entry['source_ref'] == 'commaai/openpilot@d26b88a9f5e5634db05c3dc289284d67132e2e0a'
+  assert entry['jetson_spec'] == 'impala.json'
+  spec = C.model_spec('impala')
+  assert spec['sha256'] == '1c0b59d6b9e5a499cf491bdd7020303f30bd2b022a5fba68ca57d42f4cb2627d'
+  assert spec['nbytes'] == 764143646
+  assert spec['checkpoint'].endswith('/0468a55e-bf03-45c9-a32e-e5d05f42b412/24576')
+  reference = C.model_spec('springbok')
+  assert all(spec[field] == reference[field] for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'))
+  assert spec['sha256'] != reference['sha256']
   assert entry['requires_pv5_usb'] is True and entry['pv5_only'] is True
   assert 'egpu' not in entry and 'jetson_release' not in entry
 
@@ -300,7 +317,7 @@ def test_catalog_releases_are_signed_and_match_exact_onnx_contracts():
   from update_host import validate_manifest, verify_signature
   for key, entry in C.catalog().items():
     if entry.get('requires_pv5_usb'):
-      assert key in ('ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok') and 'jetson_release' not in entry
+      assert key in ('ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala') and 'jetson_release' not in entry
       continue  # USB owner policy is separate; never fabricate an official signature.
     release = json.loads((C.DIRECTORY / entry['jetson_release']).read_text())
     validate_manifest(release)
@@ -424,7 +441,7 @@ def test_fairy_tale_v1_1_uses_its_exact_checkpoint_and_operational_contract():
   assert all(pin[field] == reference[field] for field in ('input_shapes', 'output_shapes', 'output_slices', 'frame_skip'))
 
 
-@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+@pytest.mark.parametrize('key', ['ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala'])
 def test_missing_pv5_pin_does_not_fall_back_to_another_models_signed_host(store, key):
   import os
   import subprocess
@@ -492,7 +509,7 @@ assert C.effective_id() == 'n16'
   subprocess.run([sys.executable, '-P', '-c', code], env=dict(os.environ, PYTHONPATH=str(C.ROOT)), check=True)
 
 
-@pytest.mark.parametrize('key', ['n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok'])
+@pytest.mark.parametrize('key', ['n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'springbok', 'impala'])
 def test_published_pv5_selection_uses_frozen_models_own_usb_release(store, key):
   import os
   import subprocess
@@ -501,7 +518,7 @@ import sys
 from pathlib import Path
 from openpilot.common import big_model_catalog as C
 key=sys.argv[1]
-assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok', 'springbock', 'springbock-noo-v8'}
+assert set(C.available()) == {'n16','flip-flop','ctv3m','light-speed','light-speed-2','fairy-tale-v1-1','n16-kr-v8','springbok', 'impala', 'springbock', 'springbock-noo-v8'}
 C.select(key)
 assert C.freeze_boot() == key
 original=Path.is_file

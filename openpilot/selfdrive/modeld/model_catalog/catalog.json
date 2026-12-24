@@ -88,7 +88,7 @@
     "display_name": "CTV3M (bf3e3631b3)",
     "requires_pv5_usb": true,
     "source_ref": "bf3e3631b3f91d92a1020a5e0dd4298b93ff4244",
-    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/carrot-nav-pv5/openpilot/selfdrive/modeld/model_catalog/ctv3m-egpu.json",
+    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/456de6a7c4bce3aec8040fc7d9ee2f3b6187c403/openpilot/selfdrive/modeld/model_catalog/ctv3m-egpu.json",
     "egpu": {
       "model_id": "comma-ctv3m-bf3e3631-4937fc6f",
       "filename": "big_driving_tinygrad.pkl",
@@ -103,7 +103,7 @@
     "display_name": "Fairy Tale v1.1 (3f1a78e6)",
     "requires_pv5_usb": true,
     "source_ref": "be5faaedf153f7f1d1303d2b74f20b1b784605aa",
-    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/carrot-nav-pv5/openpilot/selfdrive/modeld/model_catalog/fairy-tale-v1-1-egpu.json",
+    "manifest_url": "https://raw.githubusercontent.com/tjdgus200/openpilot/456de6a7c4bce3aec8040fc7d9ee2f3b6187c403/openpilot/selfdrive/modeld/model_catalog/fairy-tale-v1-1-egpu.json",
     "egpu": {
       "model_id": "comma-fairy-tale-v1-1-be5faae-e62c2ae9",
       "filename": "big_driving_tinygrad.pkl",
@@ -141,5 +141,13 @@
     },
     "jetson_spec": "parallax.json",
     "jetson_release": "noo-release.json"
+  },
+  "impala": {
+    "name": "Impala",
+    "display_name": "Impala (0468a55e)",
+    "requires_pv5_usb": true,
+    "source_ref": "commaai/openpilot@d26b88a9f5e5634db05c3dc289284d67132e2e0a",
+    "jetson_spec": "impala.json",
+    "pv5_only": true
   }
 }

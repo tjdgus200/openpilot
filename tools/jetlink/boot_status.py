@@ -137,6 +137,7 @@ def model_name(sha):
     '909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8': 'Light speed v2',
     'be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7': 'Fairy Tale v1.1',
     '833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432': 'Springbok',
+    '1c0b59d6b9e5a499cf491bdd7020303f30bd2b022a5fba68ca57d42f4cb2627d': 'Impala',
   }.get(sha, '--') if isinstance(sha, str) else '--'
 
 
