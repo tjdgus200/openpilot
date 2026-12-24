@@ -22,7 +22,10 @@ PV5_CAN_CLIMATE_POWER_KEY = 'can_climate_power_estimates'
 PV5_CAN_CLIMATE_POWER_FIELDS = frozenset((PV5_COMPRESSOR_KW_FIELD, PV5_CABIN_PTC_KW_FIELD))
 # An older HUD bounds can_estimates to the original three power/SOC fields.
 COOLANT_TEMP_B_FIELD = 'coolant_temp_b_c'
-DRIVE_COOLING_TEMP_FIELD = 'drive_cooling_temp_c_est'
+DRIVE_TEMP_FIELD = 'drive_temp_c_est'
+# Model-paired Jetson painters import this symbol and look up the 'drive_cooling' label.
+# Only the Python interface is shared. Never decode a legacy coolant sample as B13.
+DRIVE_COOLING_TEMP_FIELD = DRIVE_TEMP_FIELD
 CAN_WIRE_GROUPS = {
     'can_estimates': CAN_POWER_SOC_ESTIMATES,
     PV5_CAN_REGEN_LIMIT_KEY: frozenset((PV5_CAN_REGEN_LIMIT_FIELD,)),
@@ -30,8 +33,8 @@ CAN_WIRE_GROUPS = {
     # Older v1 HUDs bound the legacy thermal bucket to its original two fields.
     PV5_CAN_CLIMATE_POWER_KEY: PV5_CAN_CLIMATE_POWER_FIELDS,
     'can_coolant_estimates': frozenset((COOLANT_TEMP_B_FIELD,)),
-    # Keep the existing one-field A/B-era bucket readable by older HUDs.
-    'can_drive_cooling_estimates': frozenset((DRIVE_COOLING_TEMP_FIELD,)),
+    # Separate wire key so mixed-version pairs leave this reading blank.
+    'can_drive_temp_estimates': frozenset((DRIVE_TEMP_FIELD,)),
 }
 CAN_WIRE_KEY = {name: key for key, names in CAN_WIRE_GROUPS.items() for name in names}
 PASSIVE_CAN_SCALARS = frozenset(CAN_WIRE_KEY)
@@ -51,7 +54,7 @@ LIMITS = {
     'cell_delta_mv': (0.0, 5000.0),
     'coolant_inlet_c': (-50.0, 130.0),  # Legacy wire key for temperature A.
     COOLANT_TEMP_B_FIELD: (0.0, 127.0),
-    DRIVE_COOLING_TEMP_FIELD: (0.1, 51.0),
+    DRIVE_TEMP_FIELD: (-41.0, 212.0),  # B13 codes 1..254, offset -42.
     'thermal_power_kw': (0.0, 100.0),
     # Raw unsigned encodings, with the all-ones value withheld.
     'compressor_rpm_est': (0, 65534),
@@ -126,6 +129,8 @@ def valid_value(name, value):
         return (isinstance(value, (list, tuple)) and len(value) == count
                 and any(v is not None for v in value)
                 and all(v is None or (finite_number(v) and low <= v <= high) for v in value))
+    if name == DRIVE_TEMP_FIELD and (not finite_number(value) or value % 1 != 0):
+        return False
     limits = LIMITS.get(name)
     return limits is not None and finite_number(value) and limits[0] <= value <= limits[1]
 
@@ -223,7 +228,7 @@ def panel_from_wire(record, elapsed_s=0.0):
         if coolant_inlet_from_can:
             # Older senders marked the confirmed passive inlet as unverified.
             pending.discard('coolant_inlet_c')
-        status = ('unverified' if any(name in pending or name == DRIVE_COOLING_TEMP_FIELD for name, _, _ in accepted)
+        status = ('unverified' if any(name in pending or name == DRIVE_TEMP_FIELD for name, _, _ in accepted)
                   else 'receiving')
     else:
         status = 'profile_required' if status == 'profile_required' else 'waiting'
@@ -577,7 +582,7 @@ def panel_labels(data, language='en'):
             'title': '배터리 종합', 'soc': '배터리 잔량', 'can_power': '전력 사용량', 'maximum': '최고 온도',
             'minimum': '최저 온도', 'spread': '온도차', 'consumption': '전체 소비 전력',
             'regeneration': '전체 회생 전력', 'coolant': '배터리 냉각수 온도',
-            'drive_cooling': '구동계 냉각 온도(추정)', 'charging_power': '배터리 충전 전력',
+            'drive_cooling': '구동계 온도', 'charging_power': '배터리 충전 전력',
             'compressor_raw': '컴프레서 원시값', 'pack_heater': '팩 히터',
             'thermal': '열관리 상태 · 소비 전력', 'charge80': '급속충전 80% 예상 시간', 'minutes': '분',
             'cells': '셀 전압차', 'waiting': '배터리 데이터 수신 대기',
@@ -591,7 +596,7 @@ def panel_labels(data, language='en'):
             'title': '电池信息', 'soc': '电池电量', 'can_power': '电池组功率', 'maximum': '最高温度',
             'minimum': '最低温度', 'spread': '温差', 'consumption': '总耗电功率',
             'regeneration': '总回收功率', 'coolant': '电池冷却液温度',
-            'drive_cooling': '驱动系统冷却温度（估算）', 'charging_power': '电池充电功率',
+            'drive_cooling': '驱动系统温度', 'charging_power': '电池充电功率',
             'compressor_raw': '压缩机原始值', 'pack_heater': '电池加热器',
             'thermal': '热管理状态 · 功率', 'charge80': '快充至80%预计时间', 'minutes': '分钟',
             'cells': '电芯电压差', 'waiting': '等待电池数据',
@@ -604,7 +609,7 @@ def panel_labels(data, language='en'):
         'title': 'Battery overview', 'soc': 'Battery SOC', 'can_power': 'Pack power usage', 'maximum': 'Maximum temp',
         'minimum': 'Minimum temp', 'spread': 'Spread', 'consumption': 'Total battery draw',
         'regeneration': 'Total regeneration', 'coolant': 'Battery coolant temp.',
-        'drive_cooling': 'Drive cooling (est.)', 'charging_power': 'Battery charge power',
+        'drive_cooling': 'Drivetrain temp', 'charging_power': 'Battery charge power',
         'compressor_raw': 'Raw compressor', 'pack_heater': 'Pack heater',
         'thermal': 'Thermal mode / electrical power', 'charge80': 'DC charge to 80% / estimate', 'minutes': 'min',
         'cells': 'Cell voltage spread', 'waiting': 'Waiting for battery data',
