@@ -106,5 +106,13 @@
     "source_ref": "commaai/openpilot@v1.0",
     "jetson_spec": "springbok.json",
     "pv5_only": true
+  },
+  "impala": {
+    "name": "Impala",
+    "display_name": "Impala (0468a55e)",
+    "requires_pv5_usb": true,
+    "source_ref": "commaai/openpilot@d26b88a9f5e5634db05c3dc289284d67132e2e0a",
+    "jetson_spec": "impala.json",
+    "pv5_only": true
   }
 }
