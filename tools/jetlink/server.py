@@ -31,6 +31,7 @@ from host_lpm import SessionLease
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 from blink_protocol import Host as BlinkerHost, CAPABILITY as BLINKER_CAPABILITY, BEGIN as BLINKER_BEGIN, ACK as BLINKER_ACK, DATA as BLINKER_DATA
 from wifi_protocol import CAPABILITY as WIFI_CAPABILITY, MESSAGE as WIFI_MESSAGE, receive as receive_wifi
+import pv5_ssd_receiver
 from model_library import CAPABILITY as LIBRARY_CAPABILITY, REQUEST as LIBRARY_REQUEST, RESPONSE as LIBRARY_RESPONSE, host_request as library_request
 from jetlink import protocol as P
 from jetlink import pv5_fast
@@ -149,6 +150,7 @@ class CarrotSession(Session):
     self.navi = HostForwarder() if sys.platform == 'linux' and self.usb_display else None
     self.hud_wifi = None
     self.last_model_request = 0.
+    self.ssd_receiver = None
     self.maintenance_hold = False
     self.power_lease = SessionLease(self.t.transport if isinstance(self.t, ReadAheadTransport) else self.t)
 
@@ -156,6 +158,7 @@ class CarrotSession(Session):
     self._lane_review.offer(frame, stamp, warped, slices, output, valid)
 
   def _reset(self, seq):
+    self._close_ssd_receiver()
     if getattr(self, '_lane_review', None) is not None:
       self._lane_review.invalidate()
     if getattr(self, 'labels', None) is not None:
@@ -163,6 +166,24 @@ class CarrotSession(Session):
     super()._reset(seq)
     if self.hud_inference_timing:
       self.host.frame_stats.samples.clear()
+
+  def _close_ssd_receiver(self):
+    receiver = getattr(self, 'ssd_receiver', None)
+    if receiver is not None:
+      receiver.close()
+      self.ssd_receiver = None
+
+  def _enable_ssd_receiver(self):
+    try:
+      from openpilot.common.jetson_model import read_spec
+      path = self.host.cache.models
+      if pv5_ssd_receiver.nvme_cache(path):
+        models = pv5_ssd_receiver.pinned_models()
+        installed = read_spec(ROOT)
+        if installed['sha256'] in models and installed['nbytes'] == models[installed['sha256']]:
+          self.ssd_receiver = pv5_ssd_receiver.Receiver(path, models, pv5_ssd_receiver.offroad_not_contradicted)
+    except (OSError, ImportError, ValueError, KeyError, TypeError, AttributeError):
+      self.ssd_receiver = None
 
   def _send_json(self, msg_type, seq, obj, flags=0):
     if msg_type == P.Msg.ENGINE_RESP and obj.get('state') == 'failed' and self.telemetry.health is not None:
@@ -192,6 +213,10 @@ class CarrotSession(Session):
         obj[PARK_UPDATE_CAPABILITY] = usb_connection(self.t) and supported()
         from park_update import INTERNAL_CAPABILITY
         obj[INTERNAL_CAPABILITY] = obj[PARK_UPDATE_CAPABILITY]
+        if obj[PARK_UPDATE_CAPABILITY]:
+          self._enable_ssd_receiver()
+          if self.ssd_receiver is not None:
+            obj[pv5_ssd_receiver.CAPABILITY] = True
         obj[request_chunks.CAPABILITY] = request_chunks.descriptor()
         obj['carrot_source_commit'] = (ROOT / 'SOURCE_COMMIT').read_text().strip()
         obj['carrot_boot_update_installed'] = Path('/opt/carrot-jetlink/boot-update-required').is_file()
@@ -229,6 +254,21 @@ class CarrotSession(Session):
       return
     if getattr(self, 'maintenance_hold', False):
       self._error(msg.seq, 'update_required', 'Native model owns inference during Jetson maintenance')
+      return
+    if msg.msg_type == pv5_ssd_receiver.REQUEST:
+      if msg.seq <= self.last_seq:
+        return
+      self.last_seq = msg.seq
+      receiver = getattr(self, 'ssd_receiver', None)
+      if receiver is None:
+        self._error(msg.seq, 'unsupported', 'PV5 SSD staging unavailable')
+        return
+      now = time.monotonic()
+      with self.host.lock:
+        busy = now - getattr(self.host, 'ssd_last_inference', 0.) < pv5_ssd_receiver.LEASE_SECONDS or (
+          self.host.job is not None and self.host.job.state == 'building')
+        result = receiver.handle(msg.payload, msg.received_ns / 1e9, busy)
+      self._send_json(pv5_ssd_receiver.RESPONSE, msg.seq, result)
       return
     if msg.msg_type == LIBRARY_REQUEST:
       if msg.seq <= self.last_seq:
@@ -379,6 +419,7 @@ class CarrotSession(Session):
 
   def _infer(self, loaded, msg):
     self.last_model_request = time.monotonic()
+    self.host.ssd_last_inference = self.last_model_request
     comparison = getattr(self, 'input_comparison', None)
     if comparison is not None:
       comparison.before(loaded)
@@ -469,6 +510,7 @@ class CarrotSession(Session):
     return flags, context
 
   def close(self):
+    self._close_ssd_receiver()
     if getattr(self, 'hud_inference_timing', False):
       pv5_fast.host_session(None)
     if getattr(self, '_lane_review', None) is not None:
