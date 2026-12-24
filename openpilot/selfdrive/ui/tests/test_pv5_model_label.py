@@ -62,6 +62,25 @@ def test_internal_fallback_requires_runtime_model_id(key, expected):
   assert label(records, usbgpu=True) is None
 
 
+@pytest.mark.parametrize('link_state', [None, 'waiting', 'loading', 'updating', 'retrying', 'ready', 'expired'])
+def test_internal_name_is_independent_of_jetson_connection(link_state):
+  link, runtime = snapshot('impala')
+  if link_state is None:
+    link = {}
+  elif link_state == 'expired':
+    link['updated'] = 17.
+  else:
+    link['state'] = link_state
+  # An external boot choice or a pending switch must not label an internal prediction.
+  runtime.update(active=False, internal_model='scarab', selected='springbok')
+  assert label((link, runtime)) == 'Scarab'
+  assert label((link, runtime), fresh=False) is None
+  runtime.update(internal_model='cd210')
+  assert label((link, runtime)) == 'CD210'
+  runtime['updated'] = 17.
+  assert label((link, runtime)) is None
+
+
 def test_waiting_for_candidate_keeps_the_last_runtime_identity():
   records = snapshot('n16')
   records[1]['selected'] = 'springbok'

@@ -8,6 +8,7 @@ import pyray as rl
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.carrot_param_cache import TimedSnapshotCache
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 from tools.jetlink.hud_rate import PARAM as HUD_RATE_PARAM, RATES as HUD_RATES, selection as hud_rate_selection  # noqa: TID251
 
 
@@ -45,6 +46,8 @@ DRIVING_HEADER_BASE_WIDTH = 1518
 DRIVING_HEADER_JETSON_OFFSET = 1190
 DRIVING_BAR_BG = rl.Color(17, 25, 35, 255)
 DRIVING_HEADER_BG = rl.Color(10, 17, 24, 200)
+DRIVING_MODEL_BG = rl.Color(22, 40, 56, 255)
+DRIVING_MODEL_BORDER = rl.Color(101, 154, 185, 255)
 CONTROL_ACTIVE_BG = rl.Color(16, 76, 58, 255)
 CONTROL_ACTIVE_BORDER = rl.Color(100, 193, 150, 255)
 CONTROL_INACTIVE_BG = rl.Color(79, 51, 39, 255)
@@ -281,6 +284,11 @@ def nav_badge_rect(rect):
                       (DRIVING_HEADER_WIDTH - DRIVING_HEADER_BASE_WIDTH) * scale, clock.height)
 
 
+def _header_label_size(font, text: str, size: float, max_width: float) -> float:
+  width = measure_text_cached(font, text, size).x
+  return size * max_width / width if width > max_width else size
+
+
 def render_driving_header(rect, font, clock: str, health, jetson_status: str, menu_available: bool,
                           nav_input_labels: tuple[str, str] | None = None, *, vehicle_voltage: str = "--",
                           model_label: str | None = None):
@@ -309,11 +317,21 @@ def render_driving_header(rect, font, clock: str, health, jetson_status: str, me
   text, color = JETSON_STATUS[jetson_status]
   rl.draw_rectangle_rec(rl.Rectangle(x, y - 14 * scale, 2 * scale, 28 * scale), DIVIDER)
   if model_label:
-    # Keep both rows inside the existing status cell, clear of NOO and the wheel.
-    center = x + (DRIVING_HEADER_BASE_WIDTH - DRIVING_HEADER_JETSON_OFFSET) * scale / 2
-    layout_label('젯슨', center - 64 * scale, y - 15 * scale, 24 * scale, font, MUTED)
-    layout_label(text, center + 35 * scale, y - 15 * scale, 24 * scale, font, color)
-    layout_label(model_label, center, y + 12 * scale, 22 * scale, font)
+    # Keep Jetson and the running model side by side in the existing header.
+    jetson_width = 116 * scale
+    jetson_center = x + jetson_width / 2
+    layout_label('젯슨', jetson_center, y - 13 * scale, 22 * scale, font, MUTED)
+    status_size = _header_label_size(font, text, 23 * scale, jetson_width - 12 * scale)
+    layout_label(text, jetson_center, y + 13 * scale, status_size, font, color)
+    model_x = x + jetson_width
+    model_width = clock_box.x + (DRIVING_HEADER_BASE_WIDTH - 6) * scale - model_x
+    model_box = rl.Rectangle(model_x, y - 28 * scale, model_width, 56 * scale)
+    rl.draw_rectangle_rounded(model_box, .30, 6, DRIVING_MODEL_BG)
+    rl.draw_rectangle_rounded_lines_ex(model_box, .30, 6, 2 * scale, DRIVING_MODEL_BORDER)
+    model_center = model_x + model_width / 2
+    layout_label('추론 모델', model_center, y - 17 * scale, 15 * scale, font, DRIVING_MODEL_BORDER)
+    name_size = _header_label_size(font, model_label, 26 * scale, model_width - 20 * scale)
+    layout_label(model_label, model_center, y + 10 * scale, name_size, font)
   else:
     layout_label('젯슨', x + 24 * scale, y, 37 * scale, font, MUTED, 'left_center')
     layout_label(text, x + 128 * scale, y, 37 * scale, font, color, 'left_center')

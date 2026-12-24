@@ -850,6 +850,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
       layout.calls.append('health')
 
   monkeypatch.setattr(driving, 'layout_label', record_label)
+  monkeypatch.setattr(driving, 'measure_text_cached', lambda _font, text, size: driving.rl.Vector2(len(text) * size * .75, size))
   monkeypatch.setattr(driving.rl, 'draw_rectangle_rec', record_rectangle)
   monkeypatch.setattr(driving.rl, 'draw_rectangle_gradient_v', lambda *args: gradients.append(args))
   monkeypatch.setattr(driving.rl, 'draw_line_ex', record_line)
@@ -921,6 +922,7 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert any(text == '12:05 PM' for text, *_ in labels)
   texts = [text for text, *_ in labels]
   assert ('Springbock • PV5' in texts) == (lat and page != 'parked')
+  assert ('추론 모델' in texts) == (lat and page != 'parked')
   if page == 'parked':
     assert not {'CPU', 'MEM', '칩', '차량 12V', '13.9 V', '젯슨', '제한속도', '100', '62'}.intersection(texts)
     return
@@ -972,13 +974,17 @@ def test_bottom_bar_draws_in_each_pv5_view(layout, device_health, monkeypatch, p
   assert voltage_align == 'center'
   jetson_labels = [label for label in labels if label[0] in ('젯슨', jetson_caption)]
   assert len(jetson_labels) == 2
-  for _, label_x, label_y, *_ in jetson_labels:
-    assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_WIDTH * scale
-    assert label_y == pytest.approx(content.y + (38 if lat else 53) * scale)
+  jetson_x = clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale
+  for text, label_x, label_y, *_ in jetson_labels:
+    assert jetson_x < label_x < clock_hit.x + driving.DRIVING_HEADER_BASE_WIDTH * scale
+    offset_y = (40 if text == '젯슨' else 66) if lat else 53
+    assert label_y == pytest.approx(content.y + offset_y * scale)
   if lat:
-    _, label_x, label_y, *_ = next(label for label in labels if label[0] == 'Springbock • PV5')
-    assert clock_hit.x + driving.DRIVING_HEADER_JETSON_OFFSET * scale < label_x < clock_hit.x + driving.DRIVING_HEADER_BASE_WIDTH * scale
-    assert label_y == pytest.approx(content.y + 65 * scale)
+    model_labels = [label for label in labels if label[0] in ('추론 모델', 'Springbock • PV5')]
+    assert len(model_labels) == 2
+    for text, label_x, label_y, *_ in model_labels:
+      assert max(label[1] for label in jetson_labels) < label_x < driving.nav_badge_rect(content).x
+      assert label_y == pytest.approx(content.y + (36 if text == '추론 모델' else 63) * scale)
   for text, fraction, delta_y in (('실제 속도', .032, 65), ('제한속도', .24, 65),
                                  ('조향', .4125, 71), ('가감속', .6595, 71), ('설정 속도', .886, 77)):
     _, label_x, label_y, *_ = next(label for label in labels if label[0] == text)
