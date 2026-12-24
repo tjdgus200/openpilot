@@ -18,6 +18,7 @@ from openpilot.common import pv5_live_switch as live
 
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2',
           'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
+B13_FAMILY = 'pv5-host-2064-e1261696ea8e592d419bb406cdd61bf519ba80059bac23af77041088ac68461f.json'
 HVAC_FAMILY = 'pv5-host-1855-5741b23880a0b5a0f4cc9602d84984cf9d236394a57fbb25711412b3073cceed.json'
 IMPALA_INDEX = 'pv5-host-366-0617099772f0a11426b4f4f19f22dc7e7ab2aa1895c347d248c0bc6ec510e59a.json'
 PRE_HVAC_FAMILY = 'pv5-host-1855-d9dfbcf31466dfd1f3d196360b551027500b5d1aebb8e4b3044ad59974a0aff0.json'
@@ -72,7 +73,7 @@ class LivePairingTest(unittest.TestCase):
     return value
 
   def test_all_production_pairs_can_activate_and_match_full_spec(self):
-    self.assertEqual(live.FAMILY, HVAC_FAMILY)
+    self.assertEqual(live.FAMILY, B13_FAMILY)
     self.assertEqual(set(live.pins()), set(MODELS))
     self.assertEqual(len({source for source, _ in live.pins().values()}), len(MODELS))
     self.assertEqual(len({sha for _, sha in live.pins().values()}), len(MODELS))
@@ -88,7 +89,7 @@ class LivePairingTest(unittest.TestCase):
         request = self.select(target)
         expected = ModelSpec.from_dict(catalog.model_spec(target))
         release = catalog.usb_release(target)
-        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], IMPALA_INDEX if target == 'impala' else HVAC_FAMILY)
+        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], B13_FAMILY)
         self.assertEqual(live.pins()[target], (release['source_commit'], expected.sha256))
         self.assertEqual((request['sha256'], expected.nbytes), (release['model']['sha256'], release['model']['size']))
         self.assertEqual(request['source_commit'], status['peer']['carrot_source_commit'])
@@ -141,19 +142,19 @@ class LivePairingTest(unittest.TestCase):
     self.assertIsNone(live.selection('flip-flop'))
     self.assertNotIn('live_switch_models', self.describe('flip-flop'))
 
-  def test_extension_and_original_indexes_cannot_be_exchanged(self):
+  def test_rejects_previous_hvac_and_impala_indexes(self):
     self.ready('n16')
     real_release = catalog.usb_release
 
-    def swapped(key):
+    def previous_release(key):
       value = real_release(key)
       if key not in ('springbok', 'impala'):
         return value
-      index = HVAC_FAMILY if key == 'impala' else IMPALA_INDEX
+      index = IMPALA_INDEX if key == 'impala' else HVAC_FAMILY
       prefix = value['bundle']['url'].rsplit('/', 1)[0]
       return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{index}'}}
 
-    with patch.object(catalog, 'usb_release', swapped):
+    with patch.object(catalog, 'usb_release', previous_release):
       live.pins.cache_clear()
       self.assertEqual(set(live.pins()), set(MODELS) - {'springbok', 'impala'})
       self.assertIsNone(live.selection('impala'))
