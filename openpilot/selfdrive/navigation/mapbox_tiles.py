@@ -24,6 +24,10 @@ def mapbox_access_token(params, *, pv5, raw=None):
   return token.strip() if pv5 else token
 
 
+class MapboxTransientError(OSError):
+  """A PV5 Mapbox request can be retried without discarding cached tiles."""
+
+
 class MapboxTiles:
   min_zoom, max_zoom = 0, 16
 
@@ -57,8 +61,13 @@ class MapboxTiles:
           if len(data) > MAX_TILE_BYTES:
             raise OSError('Map tile response exceeds limits')
         return data
-    except requests.RequestException:
+    except requests.RequestException as exc:
       # requests errors can contain the private access-token query string.
+      status = getattr(exc.response, "status_code", None) or 0
+      network_failure = (isinstance(exc, (requests.Timeout, requests.ConnectionError)) and
+                         not isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError)))
+      if self.pv5 and (500 <= status < 600 or (exc.response is None and network_failure)):
+        raise MapboxTransientError('Mapbox tiles unavailable') from None
       raise OSError('Mapbox tiles unavailable') from None
 
   def close(self):

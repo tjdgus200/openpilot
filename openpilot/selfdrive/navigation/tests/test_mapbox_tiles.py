@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import requests
 
-from openpilot.selfdrive.navigation.mapbox_tiles import MAX_TILE_BYTES, MapboxTiles, mapbox_access_token
+from openpilot.selfdrive.navigation.mapbox_tiles import MAX_TILE_BYTES, MapboxTiles, MapboxTransientError, mapbox_access_token
 from openpilot.selfdrive.navigation.renderer import road_style, MAJOR, MINOR, MapRenderer, Position
 from openpilot.selfdrive.navigation.tests.test_rendering import field, road_tile, varint
 from openpilot.selfdrive.navigation.vector_tile import decode_roads
@@ -80,9 +80,41 @@ def test_tile_failures_allow_retry(monkeypatch, status, body, error):
   replies = iter([(status, body), (200, road_tile())])
   monkeypatch.setattr(tiles.session, 'get', lambda *a, **kw: tile_response(*next(replies)))
   renderer = MapRenderer(tiles)
-  with pytest.raises(OSError, match=f'^{error}$'):
+  with pytest.raises(OSError, match=f'^{error}$') as exc:
     renderer.roads(0, 0)
+  assert isinstance(exc.value, MapboxTransientError) == (status == 500)
   assert len(renderer.roads(0, 0)[0]) > 0
+
+
+@pytest.mark.parametrize('pv5,status', [(True, 429), (True, 503), (False, 503)])
+def test_mapbox_http_retry_classification(monkeypatch, pv5, status):
+  tiles = MapboxTiles('pk.test', pv5=pv5)
+  monkeypatch.setattr(tiles.session, 'get', lambda *a, **kw: tile_response(status, b''))
+  with pytest.raises(OSError, match='^Mapbox tiles unavailable$') as exc:
+    tiles.get(15, 0, 0)
+  assert isinstance(exc.value, MapboxTransientError) == (pv5 and status == 503)
+
+
+def test_incomplete_http_response_does_not_mask_download_error(monkeypatch):
+  def fail(*args, **kwargs):
+    raise requests.RequestException('private', response=requests.Response())
+  monkeypatch.setattr(requests, 'Session', lambda: NS(get=fail))
+  with pytest.raises(OSError, match='^Mapbox tiles unavailable$') as exc:
+    MapboxTiles('secret', pv5=True).get(15, 0, 0)
+  assert not isinstance(exc.value, MapboxTransientError)
+
+
+@pytest.mark.parametrize('error,is_transient', [
+  (requests.Timeout, True), (requests.ConnectionError, True),
+  (requests.exceptions.SSLError, False), (requests.exceptions.ProxyError, False),
+])
+def test_pv5_mapbox_network_error_is_sanitized(monkeypatch, error, is_transient):
+  def fail(*args, **kwargs):
+    raise error('url?access_token=secret')
+  monkeypatch.setattr(requests, 'Session', lambda: NS(get=fail))
+  with pytest.raises(OSError, match='^Mapbox tiles unavailable$') as exc:
+    MapboxTiles('secret', pv5=True).get(15, 0, 0)
+  assert isinstance(exc.value, MapboxTransientError) == is_transient
 
 
 def test_invalid_mvt_is_not_an_empty_tile(monkeypatch):

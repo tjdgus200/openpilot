@@ -9,6 +9,7 @@ from openpilot.selfdrive.navigation.helpers import ParkedPosition
 from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
 from openpilot.selfdrive.navigation.local_tiles import PV5_BASEMAP_PATH, is_pv5, local_revision, open_local_basemap
 from openpilot.selfdrive.navigation.map_client import KR_V8_ID, live_map_frame_id
+from openpilot.selfdrive.navigation.mapbox_tiles import MapboxTransientError
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
@@ -332,6 +333,7 @@ def _pv5_main():
   rk = Ratekeeper(10., print_delay_threshold=None)
   route, tracker, archive, renderer = np.empty((0, 2)), None, None, None
   retry_at = next_render = next_preview = 0.
+  map_failures = 0
   was_ready = False
   route_id = 0
   pv5 = False
@@ -364,6 +366,7 @@ def _pv5_main():
           archive = renderer = None
           vehicle_route.reset()
           retry_at = next_render = 0.
+          map_failures = 0
           mapbox_token = token
           basemap_revision = revision
           tile_reason = 'tiles' if revision is None else 'local_tiles'
@@ -428,8 +431,20 @@ def _pv5_main():
             if use_vehicle_route and pose is None and vehicle_route.last_failure == 'tiles':
               reason = tile_reason
             if valid:
+              map_failures = 0
               image = result.image
+        except MapboxTransientError as exc:
+          map_failures += 1
+          delay, reset = map_retry_policy(exc, map_failures)
+          cloudlog.warning(f'mapsd: Mapbox tiles unavailable; retry in {delay:.0f} seconds')
+          if reset:
+            if archive is not None:
+              archive.close()
+            archive = renderer = None
+            vehicle_route.reset()
+          retry_at = time.monotonic() + delay
         except (OSError, ValueError, RuntimeError) as e:
+          map_failures = 0
           if isinstance(e, OfficialTilesAccessDenied):
             reason = tile_reason = 'tiles_access_denied'
             cloudlog.warning('mapsd: official map tiles access denied; retry in 30 seconds')

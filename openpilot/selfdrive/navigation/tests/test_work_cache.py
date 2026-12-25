@@ -123,7 +123,7 @@ def test_model_transitions_publish_loaded_layout_before_activation():
   (False, False, 'remote'), (True, False, 'remote'), (False, True, 'remote'),
   (True, True, 'local'), (True, True, 'corrupt'), (True, True, 'replaced'),
   (True, True, 'blank_local'), (True, True, 'blank_env_saved'),
-  (True, True, 'mapbox'), (True, True, 'other_car'), (True, True, 'unprovisioned'),
+  (True, True, 'mapbox'), (True, True, 'transient'), (True, True, 'other_car'), (True, True, 'unprovisioned'),
   (True, True, 'access_denied'), (True, False, 'vehicle'), (True, False, 'vehicle_other_car'),
 ])
 def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path, monkeypatch, nav, preview, provider):
@@ -155,7 +155,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     def update(self, _):
       self.recv_time['navInstructionCarrot'] = clock[0]
       # Loss of instruction must invalidate even between render deadlines.
-      self.valid['navInstructionCarrot'] = clock[0] < 11.8
+      self.valid['navInstructionCarrot'] = clock[0] < (16.2 if provider == 'transient' else 11.8)
 
   sm = SM(navInstructionCarrot=NS(),
           navRoute=NS(carrotRouteId=1, coordinates=[NS(longitude=0., latitude=0.), NS(longitude=0., latitude=.01)]))
@@ -182,7 +182,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
           replacement = basemap.with_suffix('.tmp')
           replacement.write_bytes(b'corrupt replacement')
           replacement.replace(basemap)
-      if self.frame >= 30:
+      if self.frame >= (75 if provider == 'transient' else 30):
         raise Finished
 
   class Renderer:
@@ -191,6 +191,8 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
 
     def render(self, position, route):
       rendered.append(clock[0])
+      if provider == 'transient' and len(rendered) < 3:
+        raise mapsd.MapboxTransientError('Mapbox tiles unavailable')
       return NS(valid=True, image=np.full((256, 256), 128, np.uint8))
 
   def open_remote():
@@ -211,7 +213,7 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
   monkeypatch.delenv('MAPBOX_TOKEN', raising=False)
   if provider in ('blank_local', 'blank_env_saved'):
     monkeypatch.setenv('MAPBOX_TOKEN', ' \t')
-  token = {'mapbox': 'fixture public token', 'blank_env_saved': '  fixture public token\n', 'blank_local': '  '}.get(provider, '')
+  token = {'mapbox': 'fixture public token', 'transient': 'fixture public token', 'blank_env_saved': '  fixture public token\n', 'blank_local': '  '}.get(provider, '')
   fingerprint = 'KIA_EV6' if provider in ('other_car', 'vehicle_other_car') else 'KIA_PV5'
   car_params = car.CarParams.new_message(brand='hyundai', carFingerprint=fingerprint).to_bytes()
 
@@ -274,7 +276,12 @@ def test_mapsd_loop_preserves_model_frames_and_encodes_only_for_preview(tmp_path
     assert all(args[1] == bytes(65536) for args in sent)
   elif nav:
     assert any(args[1] == bytes([128]) * 65536 for args in sent)
-  assert len(warnings) == int(provider in ('corrupt', 'replaced', 'access_denied'))
+  if provider == 'transient':
+    assert rendered[:3] == pytest.approx([10., 12., 16.], abs=.1)
+    assert [warning.rsplit(' ', 2)[-2] for warning in warnings] == ['2', '4']
+    assert all(args[1] == bytes(65536) for args in sent if args[-1] < 16_000_000_000)
+  else:
+    assert len(warnings) == int(provider in ('corrupt', 'replaced', 'access_denied'))
   assert ('CarParams' in param_reads) == (basemap.exists() or bool(token))
   if provider == 'replaced':
     assert all(args[1] == bytes(65536) for args in sent if args[-1] >= 11_000_000_000)
