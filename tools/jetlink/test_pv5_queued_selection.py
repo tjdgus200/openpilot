@@ -248,7 +248,8 @@ class QueuedSelection(unittest.TestCase):
     catalog.select('springbok')
     self.enterContext(patch('openpilot.common.jetson_model.selected_release', return_value=self.impala))
     self.enterContext(patch.object(contracts, 'JETSON_SPEC', ModelSpec.from_dict(catalog.model_spec('impala'))))
-    for source in ('45fe5fedf3a85891d022f7dda53108bf69e6209e', 'c6d7dde63826c26b52294617ecf7dfc37d531cff'):
+    for source in ('45fe5fedf3a85891d022f7dda53108bf69e6209e', 'c6d7dde63826c26b52294617ecf7dfc37d531cff',
+                   'f1831d759806c742a16d257c954fa4bce3b1fa0a'):
       with self.subTest(source=source):
         peer = dict(carrot_host='jetson', carrot_park_update_v1=True, carrot_internal_update_v1=True,
                     carrot_source_commit=source)

@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # SSD receiver release before the Park extraction fix.
+  '11f546e4ca5b421275d633f9cc24534b866c0c6d': 'impala',
+  'a4a1a2267909887d0d8cd9331b7cce46ce091dc9': 'n16',
+  'f1831d759806c742a16d257c954fa4bce3b1fa0a': 'springbok',
+  'd2edf7c5c0958323a884022e210320b746dda636': 'ctv3m',
+  '1887361f90ea7153213245dc013fb25195d951ea': 'fairy-tale-v1-1',
+  '65e9e60e69359e22a6d7fdfaa00d342d96c6433d': 'light-speed',
+  '0fc88d63220781fdde26878465c995a96aae7a92': 'light-speed-2',
+  'eca4d46de6e4815e1f2328a4db0bbc6f8dafe2e1': 'flip-flop',
+  'e54a8fa48c29bc83d7d3c805e11b2669dd0c6354': 'n16-kr-v8',
   # Earlier PV5 release.
   '728270602ebfdd197aeb1e610f4bfa2c620e9be2': 'n16',
   '035c6027bec0fd1a69fae84bef015dfe7ef6cb45': 'flip-flop',

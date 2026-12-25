@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-n16-kr-v8-20261224-e54a8f-ab2d04",
-  "source_commit": "e54a8fa48c29bc83d7d3c805e11b2669dd0c6354",
+  "profile": "jetson-pv5-hud-n16-kr-v8-20261225-5053bc-fcb9aa",
+  "source_commit": "5053bc698a10cca75ae7ca68e11eb666b0aa8e7a",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "sha256": "ab2d04cb765c0f2dd4e2fcc06a6396e0c29647649cfcd30b7f65e3b705390f9b",
-    "size": 70865650,
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261224-ssd-6d7c997b7f/pv5-host-2064-6d7c997b7f61de41694782d3a799ba1f8c5d0af4c8d185f8cedc4fd407db4657.json"
+    "sha256": "fcb9aa42feac8b94b267ecc1dedc2b9720c0799f01b172c7d35fc6e7ad6bbefb",
+    "size": 70864536,
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261225-park-hud-18b14cec1b/pv5-host-2064-18b14cec1bf7d843a9229c94ab8b647245ca7837acfb7fbf8af8424294c3ea91.json"
   },
   "model": {
     "url": "https://raw.githubusercontent.com/bin9208/jetlink/af6e1411efbd6b182a9a1b9195c1f5bb9f9e9a32/JetlinkKit/Sources/JetlinkRegistry/Registry.swift",

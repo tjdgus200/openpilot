@@ -17,8 +17,8 @@ REQUEST = 'pv5-jetson-pick.json'
 PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
 HOST = 'pv5-jetson-host.json'
-# Bind all nine models to the reviewed SSD receiver index, including its size and digest.
-FAMILY = 'pv5-host-2064-6d7c997b7f61de41694782d3a799ba1f8c5d0af4c8d185f8cedc4fd407db4657.json'
+# Bind all nine models to the reviewed Park and HUD index, including its size and digest.
+FAMILY = 'pv5-host-2064-18b14cec1bf7d843a9229c94ab8b647245ca7837acfb7fbf8af8424294c3ea91.json'
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
 
 
