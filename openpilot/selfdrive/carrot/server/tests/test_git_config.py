@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from openpilot.selfdrive.carrot.server.services import git_config
 from openpilot.selfdrive.carrot.server.services.git_config import prepare_git_pull, repair_git_config
 
 
@@ -161,14 +162,14 @@ def test_detached_head_remains_detached(tmp_path):
 def test_fetch_failure_does_not_reconnect_upstream(tmp_path, monkeypatch):
   _, _, device = checkout(tmp_path)
   git(device, "config", "branch.carrot-wip.merge", "refs/heads/deleted")
-  real_run = subprocess.run
+  real_run = git_config.run_git
 
-  def fail_fetch(argv, **kwargs):
-    if argv[:2] == ["git", "fetch"]:
-      return subprocess.CompletedProcess(argv, 1, "", "fetch failed")
-    return real_run(argv, **kwargs)
+  def fail_fetch(args, **kwargs):
+    if args[0] == "fetch":
+      return subprocess.CompletedProcess(["git", *args], 1, "", "fetch failed")
+    return real_run(args, **kwargs)
 
-  monkeypatch.setattr(subprocess, "run", fail_fetch)
+  monkeypatch.setattr(git_config, "run_git", fail_fetch)
   rc, output = repair_git_config(str(device))
   assert rc != 0
   assert "fetch failed" in output
@@ -203,6 +204,7 @@ def web_dispatcher(tmp_path, monkeypatch):
   monkeypatch.setattr(dispatcher, "write_git_pull_time", lambda: None)
   monkeypatch.setattr(dispatcher, "clear_recovered_git_ref_error", lambda: None)
   real_run = subprocess.run
+  real_run_git = git_config.run_git
   commands = []
 
   def run(argv, **kwargs):
@@ -210,6 +212,12 @@ def web_dispatcher(tmp_path, monkeypatch):
       kwargs["cwd"] = str(device)
       commands.append(argv)
     return real_run(argv, **kwargs)
+
+  def run_git(args, *, cwd, timeout):
+    if cwd == "/data/openpilot":
+      cwd = str(device)
+      commands.append(["git", *args])
+    return real_run_git(args, cwd=cwd, timeout=timeout)
 
   async def capture(argv, *, cwd, **kwargs):
     result = run(argv, cwd=cwd, timeout=kwargs["timeout"], capture_output=True, text=True)
@@ -221,6 +229,7 @@ def web_dispatcher(tmp_path, monkeypatch):
     return rc
 
   monkeypatch.setattr(subprocess, "run", run)
+  monkeypatch.setattr(git_config, "run_git", run_git)
   monkeypatch.setattr(dispatcher.jobs, "capture_exec", capture)
   monkeypatch.setattr(dispatcher.jobs, "stream_exec", stream)
   return dispatcher, device, commands
@@ -475,14 +484,14 @@ def test_duplicate_tracking_is_not_repaired_before_successful_fetch(tmp_path, mo
   add_other_model(device)
   git(device, "config", "--add", "branch.carrot-wip.merge", "refs/heads/carrot-other")
   before = (device / ".git/config").read_bytes()
-  original = subprocess.run
+  original = git_config.run_git
 
   def fail_fetch(args, **kwargs):
-    if args[:2] == ["git", "fetch"]:
-      return subprocess.CompletedProcess(args, 1, "", "offline")
+    if args[0] == "fetch":
+      return subprocess.CompletedProcess(["git", *args], 1, "", "offline")
     return original(args, **kwargs)
 
-  monkeypatch.setattr(subprocess, "run", fail_fetch)
+  monkeypatch.setattr(git_config, "run_git", fail_fetch)
   rc, output, target = prepare_git_pull(str(device))
   assert rc != 0 and not target, output
   assert (device / ".git/config").read_bytes() == before

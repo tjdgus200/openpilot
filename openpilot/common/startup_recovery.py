@@ -3,11 +3,10 @@ import os
 import re
 from collections import deque
 from pathlib import Path
-import subprocess
 import threading
 import time
 
-from openpilot.common.repo_update import child_lock_kwargs, recover_stale_index_lock, repo_lock
+from openpilot.common.repo_update import recover_stale_index_lock, repo_lock, run_git
 from openpilot.common.reboot import reboot_device
 from openpilot.common.rebuild_request import request_full_rebuild
 from openpilot.selfdrive.carrot.server.services.git_config import prepare_git_pull
@@ -57,8 +56,7 @@ def capture_startup_output(source, destination, log_path: Path):
 
 def pull_current_branch(repo: Path) -> tuple[str, bool]:
   def git(*args):
-    result = subprocess.run(['git', *args], cwd=repo, capture_output=True, text=True,
-                            encoding='utf-8', errors='replace', timeout=180, **child_lock_kwargs())
+    result = run_git(args, cwd=repo, timeout=180)
     if result.returncode:
       raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Git failed')
     return result.stdout.strip()

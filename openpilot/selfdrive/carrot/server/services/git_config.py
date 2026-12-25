@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import subprocess
 
-from openpilot.common.repo_update import child_lock_kwargs
+from openpilot.common.repo_update import child_lock_kwargs, run_git
 
 
 class GitConfigError(Exception):
@@ -20,9 +20,7 @@ def repair_git_config(repo_dir: str, *, remote: str | None = None, repair_upstre
   messages: list[str] = []
 
   def git(*args: str, allowed: tuple[int, ...] = (0,), timeout: float = 15.0) -> str:
-    proc = subprocess.run(
-      ["git", *args], cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **child_lock_kwargs(),
-    )
+    proc = run_git(args, cwd=repo_dir, timeout=timeout)
     output = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
     if proc.returncode not in allowed:
       raise GitConfigError(output or f"git {args[0]} failed ({proc.returncode})")
@@ -143,10 +141,7 @@ def prepare_git_pull(repo_dir: str) -> tuple[int, str, str]:
   if rc:
     return rc, output, ""
   try:
-    proc = subprocess.run(
-      ["git", "rev-parse", "--verify", "@{upstream}^{commit}"], cwd=repo_dir,
-      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, **child_lock_kwargs(),
-    )
+    proc = run_git(["rev-parse", "--verify", "@{upstream}^{commit}"], cwd=repo_dir, timeout=15)
     if proc.returncode:
       return proc.returncode, output + "\n" + proc.stderr.strip(), ""
     return 0, output, proc.stdout.strip()
@@ -156,10 +151,7 @@ def prepare_git_pull(repo_dir: str) -> tuple[int, str, str]:
 
 def _branch_git(repo_dir: str, *args: str, allowed: tuple[int, ...] = (0,), timeout: int = 30) -> subprocess.CompletedProcess:
   try:
-    result = subprocess.run(
-      ["git", *args], cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
-      timeout=timeout, **child_lock_kwargs(),
-    )
+    result = run_git(args, cwd=repo_dir, timeout=timeout)
   except (OSError, subprocess.TimeoutExpired) as exc:
     raise GitConfigError(str(exc)) from exc
   if result.returncode not in allowed:

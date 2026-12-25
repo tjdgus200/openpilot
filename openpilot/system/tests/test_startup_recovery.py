@@ -3,9 +3,11 @@ import os
 import io
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +49,70 @@ def test_update_current_branch_then_request_reboot(checkouts):
   assert calls == [target] and update.state == ('rebooting', target[:10])
   assert (device / 'source.txt').read_text() == 'fixed\n'
   assert git(device, 'branch', '--show-current') == 'main'
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux Git process groups and /proc status')
+def test_fast_forward_timeout_releases_index_lock_and_stops_filter(checkouts, monkeypatch):
+  device, target = checkouts
+  old = git(device, 'rev-parse', 'HEAD')
+  (device / '.git/info/attributes').write_text('source.txt filter=slow\n')
+  marker = device / '.git/filter-started'
+  script = '''import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(".git/filter-started").write_text(f"{os.getpid()} {os.getpgrp()} {Path('.git/index.lock').exists()}")
+time.sleep(15)
+'''
+  git(device, 'config', 'filter.slow.smudge', shlex.join([sys.executable, '-c', script]))
+  real_run_git = startup_recovery.run_git
+
+  def short_merge(args, *, cwd, timeout):
+    return real_run_git(args, cwd=cwd, timeout=1 if args[0] == 'merge' else timeout)
+
+  monkeypatch.setattr(startup_recovery, 'run_git', short_merge)
+  reboots = []
+  update = startup_recovery.RecoveryUpdate(device, reboot=lambda: reboots.append(True))
+  update._run()
+  pid, pgid, held_index_lock = marker.read_text().split()
+  pid, pgid = int(pid), int(pgid)
+  assert pgid != os.getpgrp()
+  proc_stat = Path(f'/proc/{pid}/stat')
+
+  def filter_running():
+    try:
+      state, _, actual_group, *_ = proc_stat.read_text().rsplit(') ', 1)[1].split()
+      return state != 'Z' and int(actual_group) == pgid
+    except FileNotFoundError:
+      return False
+
+  try:
+    assert held_index_lock == 'True'
+    assert update.state[0] == 'failed' and 'timed out' in update.state[1]
+    assert not reboots
+    assert not (device / '.git/index.lock').exists()
+    assert git(device, 'rev-parse', 'HEAD') == old
+    deadline = time.monotonic() + 1
+    while filter_running() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert not filter_running()
+  finally:
+    if filter_running():
+      try:
+        os.killpg(pgid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+
+  git(device, 'config', '--unset', 'filter.slow.smudge')
+  # Git can remove the old file before it calls the smudge filter. Recovery
+  # must refuse any partial worktree until it is repaired by the operator.
+  if git(device, 'status', '--porcelain', '--untracked-files=no'):
+    update._run()
+    assert update.state[0] == 'failed' and 'Local changes found' in update.state[1]
+    assert not reboots
+    git(device, 'restore', '--', 'source.txt')
+  update._run()
+  assert reboots == [True] and update.state == ('rebooting', target[:10])
+  assert git(device, 'rev-parse', 'HEAD') == target
 
 
 @pytest.mark.parametrize('reason', ['dirty', 'diverged', 'network', 'busy', 'reboot'])
@@ -229,9 +295,11 @@ def test_manager_thread_failure_reaches_launcher_after_cleanup():
               if isinstance(node, ast.FunctionDef) and node.name == 'main')
   calls = []
   status = object()
+  prep = SimpleNamespace(close=lambda: calls.append('close'))
 
-  def crash(update_status):
+  def crash(update_status, internal_prep):
     assert update_status is status
+    assert internal_prep is prep
     raise RuntimeError('startup process failed')
 
   env = {
@@ -240,6 +308,7 @@ def test_manager_thread_failure_reaches_launcher_after_cleanup():
     'release_boot_lock': lambda: calls.append('release'),
     'os': SimpleNamespace(getenv=lambda name: None),
     'signal': SimpleNamespace(SIGTERM=None, signal=lambda *_: None),
+    'InternalModelPrep': lambda: prep,
     'manager_thread': crash,
     'traceback': SimpleNamespace(print_exc=lambda: None),
     'sentry': SimpleNamespace(capture_exception=lambda: calls.append('report')),
@@ -249,7 +318,7 @@ def test_manager_thread_failure_reaches_launcher_after_cleanup():
   exec(compile(ast.Module(body=[main], type_ignores=[]), str(path), 'exec'), env)
   with pytest.raises(RuntimeError, match='startup process failed'):
     env['main']()
-  assert calls == ['release', 'report', 'cleanup']
+  assert calls == ['release', 'report', 'close', 'cleanup']
 
 
 def test_startup_capture_is_bounded_and_keeps_the_last_error(tmp_path):

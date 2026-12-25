@@ -6,10 +6,12 @@ flock ownership, unlike a sentinel file, is released when its owner exits.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from collections.abc import Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import time
@@ -37,6 +39,35 @@ def _flock(fd: int, *, unlock: bool = False) -> None:
 def child_lock_kwargs() -> dict:
   fd = _lock_fd.get()
   return {"pass_fds": (fd,)} if fd is not None and os.name != "nt" else {}
+
+
+def run_git(args: Sequence[str], *, cwd: Path | str, timeout: float) -> subprocess.CompletedProcess[str]:
+  """Capture a synchronous Git command and let it clean up its own locks."""
+  command = ["git", *args]
+  capture = {"cwd": cwd, "text": True, "encoding": "utf-8", "errors": "replace"}
+  if os.name == "nt":
+    return subprocess.run(command, capture_output=True, timeout=timeout, **capture)
+
+  with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                        **capture, **child_lock_kwargs()) as proc:
+    try:
+      stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+      # Leave the group leader unreaped until after both signals so its ID
+      # cannot be reused as another process group. Git's SIGTERM handler
+      # removes its lock files, while helpers may ignore SIGTERM.
+      try:
+        with suppress(ProcessLookupError):
+          os.killpg(proc.pid, signal.SIGTERM)
+        time.sleep(1)
+      finally:
+        with suppress(ProcessLookupError):
+          os.killpg(proc.pid, signal.SIGKILL)
+      raise
+    except BaseException:
+      proc.kill()
+      raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 @contextmanager
