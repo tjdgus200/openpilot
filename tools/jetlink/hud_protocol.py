@@ -1010,8 +1010,10 @@ def read_snapshot():
   global _cached_snapshot, _next_snapshot_read, _snapshot_signature
   now = time.monotonic()
   if now < _next_snapshot_read:
-    # A cache hit must not extend the original vehicle-data lifetime.
-    return _cached_snapshot if _cached_snapshot and 0 <= now - _cached_snapshot[0] < .5 else None
+    if _cached_snapshot is None or 0 <= now - _cached_snapshot[0] < .5:
+      return _cached_snapshot
+    # A newer packet can already be on disk when the cached one expires.
+    # Recheck once at expiry without extending the old packet's lifetime.
   _next_snapshot_read = now + .02
   try:
     with HUD_PACKET.open('rb') as f:
