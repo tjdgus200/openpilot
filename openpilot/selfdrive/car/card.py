@@ -13,7 +13,7 @@ from openpilot.common.pv5_charge_display import ChargeInputObserver, charge_sour
 from openpilot.common.pv5_parked_dashcam import supported_for as parked_dashcam_supported_for
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
-from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
+from openpilot.common.runtime_diagnostics import PhaseTiming, RuntimeDiagnostics
 from opendbc.can.native import BACKEND as CAN_BACKEND
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
 
@@ -209,7 +209,9 @@ class Car:
     self.card_diag_stage_current = dict.fromkeys(self.card_diag_stage_names, 0)
     self.card_diag_stage_sum_us = dict.fromkeys(self.card_diag_stage_names, 0)
     self.card_diag_stage_max_us = dict.fromkeys(self.card_diag_stage_names, 0)
-    self.runtime_diagnostics = RuntimeDiagnostics('card', cloudlog.event, peak_metric='state_tail_ms')
+    self.pv5_apply_diagnostics = PERF_DIAGNOSTICS and self.pv5_xiaoge_lane
+    self.runtime_diagnostics = RuntimeDiagnostics('card', cloudlog.event, peak_metric='state_tail_ms',
+                                                  peak_metrics=('apply_ms',) if self.pv5_apply_diagnostics else ())
 
   def _log_tesla_signals(self, CS, now: int) -> None:
     changed = self.tesla_signals.status != self.tesla_signal_status
@@ -423,10 +425,16 @@ class Car:
       # send car controls over can
       if PERF_DIAGNOSTICS:
         apply_start_ns = time.monotonic_ns()
+        if self.pv5_apply_diagnostics:
+          apply_timing = PhaseTiming()
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       model_v2 = self.sm['modelV2'] if self.sm.valid['modelV2'] and self.sm.alive['modelV2'] else None
       radar_state = self.sm['radarState'] if self.sm.valid['radarState'] and self.sm.alive['radarState'] else None
+      if PERF_DIAGNOSTICS and self.pv5_apply_diagnostics:
+        apply_timing.mark('apply_inputs')
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2, radar_state)
+      if PERF_DIAGNOSTICS and self.pv5_apply_diagnostics:
+        apply_timing.mark('apply_controller')
       if self.tesla_signals is not None and self.tesla_signals.configured:
         fresh = all(self.sm.seen[s] and self.sm.alive[s] and self.sm.valid[s] and
                     0 <= time.monotonic() - self.sm.recv_time[s] <= 0.2 for s in ('carControl', 'modelV2'))
@@ -434,11 +442,16 @@ class Car:
         can_sends.extend(self.tesla_signals.update(CS, CC, self.sm['modelV2'].meta, fresh, signal_now))
       if PERF_DIAGNOSTICS:
         apply_done_ns = time.monotonic_ns()
+        if self.pv5_apply_diagnostics:
+          apply_timing.mark('apply_signals')
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       sendcan_done_ns = time.monotonic_ns()
 
       process_us = (sendcan_done_ns - self.card_diag_recv_ns) // 1000
       if PERF_DIAGNOSTICS:
+        if self.pv5_apply_diagnostics:
+          apply_timing.mark('apply_sendcan')
+          self.apply_detail = apply_timing.metrics
         self.card_diag_stage_current['apply'] = (apply_done_ns - apply_start_ns) // 1000
         self.card_diag_stage_current['sendcan'] = (sendcan_done_ns - apply_done_ns) // 1000
         self.card_diag_stage_current['total'] = process_us
@@ -490,6 +503,8 @@ class Car:
   def step(self):
     if self.runtime_diagnostics.enabled:
       cpu_start = time.thread_time()
+      if self.pv5_apply_diagnostics:
+        self.apply_detail = {}
     CS = self.state_update()
 
     if self.cruise_main_toggle.update(CS.buttonEvents, self.sm['carControl'].enabled):
@@ -516,13 +531,21 @@ class Car:
     self.CS_prev = CS
     if self.runtime_diagnostics.enabled:
       cruise_frame = self.v_cruise_helper.frame
-      self.runtime_diagnostics.record(
-        context={'can_backend': CAN_BACKEND, 'cruise_frame': cruise_frame,
+      context = {'can_backend': CAN_BACKEND, 'cruise_frame': cruise_frame,
                  'cruise_params_refreshed': (cruise_frame - 1) % 10 == 0,
-                 'state_receive_mono_ns': self.card_diag_recv_ns},
-        work_ms=(time.monotonic_ns() - self.card_diag_recv_ns) / 1e6,
-        thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
-        **{f'{name}_ms': value / 1000 for name, value in self.card_diag_stage_current.items()},
+                 'state_receive_mono_ns': self.card_diag_recv_ns}
+      work_ms = (time.monotonic_ns() - self.card_diag_recv_ns) / 1e6
+      thread_cpu_ms = (time.thread_time() - cpu_start) * 1000
+      stage_metrics = {f'{name}_ms': value / 1000 for name, value in self.card_diag_stage_current.items()}
+      if self.pv5_apply_diagnostics:
+        if self.apply_detail:
+          stage_metrics.update(self.apply_detail)
+        else:
+          for name in ('apply_ms', 'sendcan_ms', 'total_ms'):
+            stage_metrics.pop(name, None)
+      self.runtime_diagnostics.record(
+        context=context, work_ms=work_ms, thread_cpu_ms=thread_cpu_ms,
+        **stage_metrics,
         **self.v_cruise_helper.runtime_timing,
       )
 

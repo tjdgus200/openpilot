@@ -80,8 +80,9 @@ def test_disabled_cruise_keeps_command_path_without_timing(full_helper, monkeypa
   assert helper.command_timing is command_timing and not command_timing
 
 
+@pytest.mark.parametrize('pv5', [False, True])
 @pytest.mark.parametrize('frame,refreshed', [(None, False), (1, True), (2, False), (11, True)])
-def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
+def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed, pv5):
   # Execute the complete production step, isolating its platform-specific imports
   # and IPC. Its call to RuntimeDiagnostics and the logger are exercised together.
   path = Path(cruise.__file__).with_name('card.py')
@@ -104,9 +105,9 @@ def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
     state_update=lambda: state, state_publish=lambda cs: None,
     cruise_main_toggle=SimpleNamespace(update=lambda *a: False), CP=SimpleNamespace(passive=True),
     sm=Inputs(carControl=SimpleNamespace(enabled=True), onroadEvents=[]),
-    card_diag_recv_ns=923_000_000, card_diag_stage_current={'state_tail': 71409},
+    card_diag_recv_ns=923_000_000, card_diag_stage_current={'state_tail': 71409, 'apply': 8123},
     v_cruise_helper=SimpleNamespace(frame=frame, runtime_timing={'cruise_params_ms': 70., 'cruise_params_cpu_ms': 1.}),
-    runtime_diagnostics=timing,
+    runtime_diagnostics=timing, pv5_apply_diagnostics=enabled and pv5, apply_detail={'apply_controller_ms': 111.},
   )
   namespace['step'](car)
   assert car.initialized_prev and car.CS_prev is state
@@ -117,5 +118,10 @@ def test_card_step_publishes_correlated_cruise_measurement(frame, refreshed):
   assert peak['context'] == {'can_backend': 'test', 'cruise_frame': frame,
                              'cruise_params_refreshed': refreshed, 'state_receive_mono_ns': 923_000_000}
   assert peak['metrics']['state_tail_ms'] == 71.409
+  if pv5:
+    assert 'apply_ms' not in peak['metrics']
+  else:
+    assert peak['metrics']['apply_ms'] == 8.123
+  assert 'apply_controller_ms' not in peak['metrics']
   assert peak['metrics']['cruise_params_ms'] == 70.
   assert peak['metrics']['cruise_params_cpu_ms'] == 1.
