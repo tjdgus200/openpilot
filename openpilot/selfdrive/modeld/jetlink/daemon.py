@@ -79,6 +79,7 @@ def publish_hud(client, publisher, *, include_media=True, parked_only=False, off
              'display_media_send_ms': 0., 'display_hud_bytes': 0, 'display_media_bytes': 0}
   if publisher is not None and (admit is None or admit()):
     started = time.monotonic()
+    last_sent = getattr(publisher, 'last_sent', None)
     try:
       packet = publisher.packet()
     except Exception:
@@ -88,9 +89,14 @@ def publish_hud(client, publisher, *, include_media=True, parked_only=False, off
       return metrics  # Never send a pending road snapshot after entry.
     ready = time.monotonic()
     metrics['display_snapshot_read_ms'] = (ready - started) * 1000
-    if packet and ((admit_send or admit) is None or (admit_send or admit)()):
-      client.t.send(HUD_MESSAGE, client._next_seq(), [packet])
-      metrics['display_hud_bytes'] = len(packet)
+    if packet:
+      if (admit_send or admit) is None or (admit_send or admit)():
+        client.t.send(HUD_MESSAGE, client._next_seq(), [packet])
+        metrics['display_hud_bytes'] = len(packet)
+      elif last_sent is not None:
+        # Reading consumes the timestamp. If no write started, let the next idle
+        # window re-read the latest snapshot using the normal freshness checks.
+        publisher.last_sent = last_sent
     sent = time.monotonic()
     metrics['display_hud_send_ms'] = (sent - ready) * 1000
     # At most one small fragment per call. No video

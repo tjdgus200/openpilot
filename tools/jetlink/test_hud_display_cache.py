@@ -29,6 +29,20 @@ def reader(tmp_path, monkeypatch):
   return clock, write
 
 
+def test_new_packet_at_cache_expiry_is_visible_without_a_waiting_frame(reader):
+  clock, write = reader
+  write({'version': 1, 'serial': 1}, stamp=10.)
+  clock[0] = 10.490
+  assert protocol.read_snapshot()[1]['serial'] == 1
+  write({'version': 1, 'serial': 2}, stamp=10.495)
+  clock[0] = 10.501  # Old packet expired inside the 20ms polling interval.
+  assert protocol.read_snapshot() == (10.495, {'version': 1, 'serial': 2})
+  clock[0] = 10.994
+  assert protocol.read_snapshot()[1]['serial'] == 2
+  clock[0] = 10.996
+  assert protocol.read_snapshot() is None
+
+
 def test_one_json_parse_for_unchanged_atomic_packet(reader, monkeypatch):
   clock, write = reader
   write({'version': 1, 'params': {}})
