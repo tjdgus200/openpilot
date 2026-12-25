@@ -69,6 +69,29 @@ def verify_assets(record):
       raise ValueError('Local experiment asset is missing or corrupt: ' + name)
 
 
+def repair_pv5_runtime_access(release):
+  # Older hosts omitted the two directory headers. Park's 077 umask
+  # left them root-only, and retries reuse the already extracted tree.
+  # Walk only fixed paths in a verified release, never links or cache data.
+  flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+  fd = os.open(release, flags)
+  try:
+    for part in ('tools', 'pv5_radar_labels', 'runtime', 'notices'):
+      try:
+        child = os.open(part, flags, dir_fd=fd)
+      except FileNotFoundError:
+        return  # Older packages may have no optional radar labels.
+      os.close(fd)
+      fd = child
+      info = os.fstat(fd)
+      if info.st_uid != 0 or info.st_mode & 0o002 or (info.st_gid != 0 and info.st_mode & 0o020):
+        raise ValueError('Untrusted PV5 runtime directory')
+      if part in ('runtime', 'notices') and stat.S_IMODE(info.st_mode) == 0o700:
+        os.fchmod(fd, 0o755)
+  finally:
+    os.close(fd)
+
+
 def stage(root, selection, progress=None):
   """Prepare a registered host/model using local files, preserving current."""
   import update_host as update
@@ -93,6 +116,8 @@ def stage(root, selection, progress=None):
   if (release / '.bundle-sha256').read_text() != record['bundle']['sha256']:
     raise ValueError('Existing local release has a different identity')
   update.check_bundle(release, record)
+  if selection['profile'].startswith('jetson-pv5-hud-'):
+    repair_pv5_runtime_access(release)
   models = root / 'cache/models'
   models.mkdir(parents=True, exist_ok=True)
   destination = models / (record['model']['sha256'][:16] + '.onnx')
