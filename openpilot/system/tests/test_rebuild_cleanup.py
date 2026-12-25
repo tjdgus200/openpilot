@@ -28,15 +28,176 @@ class RebuildCleanupTests(unittest.TestCase):
     self.functions = source[source.index('BUILD_STATE_RESET=0'):source.index('function start_manager {')]
     self.functions = self.functions.replace('/data/', str(self.root) + '/')
 
-  def shell(self, command, mocks='', real_git=False):
+  def shell(self, command, mocks='', real_git=False, cache=None):
     # Only temporary paths are used. Never invoke SCons, sudo, or reboot.
     script = self.functions + '\nDIR=' + str(self.repo) + '''
 FORCE_REBUILD=0
 sudo() { return 1; }
 timeout() { echo simulated-clean; return 2; }
 ''' + ('' if real_git else 'git() { echo test-head; }\n') + mocks + '\n' + command
-    return subprocess.run(['bash', '-c', script], env=dict(os.environ, SCONS_CACHE_DIR=str(self.cache)),
+    return subprocess.run(['bash', '-c', script], env=dict(os.environ, SCONS_CACHE_DIR=str(self.cache if cache is None else cache)),
                           capture_output=True, text=True, timeout=5)
+
+  @property
+  def pv5_marker(self):
+    return self.root / 'carrot_pv5_build.inprogress'
+
+  def test_pv5_recovery_preserves_first_cutoff_until_verified_completion(self):
+    self.request.unlink()
+    self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request')
+    original_cutoff = self.pv5_marker.stat().st_mtime_ns
+    time.sleep(0.05)
+    (self.cache / 'new-entry').touch()
+    for _ in range(2):
+      r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request; rc=$?; echo "rc=$rc reset=$FORCE_REBUILD"',
+                     'timeout() { return 0; }')
+      self.assertIn('rc=0 reset=1', r.stdout, r.stderr)
+      self.assertEqual(self.pv5_marker.stat().st_mtime_ns, original_cutoff)
+      self.assertTrue((self.cache / 'entry').exists())
+      self.assertFalse((self.cache / 'new-entry').exists())
+      self.assertFalse(self.request.exists())
+    self.assertEqual(self.shell('finish_pv5_build_recovery').returncode, 0)
+    self.assertFalse(self.pv5_marker.exists())
+
+  def test_pv5_recovery_clean_failure_uses_full_reset(self):
+    self.request.unlink()
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertFalse(self.cache.exists())
+    self.assertTrue(self.pv5_marker.exists())
+    self.assertFalse(self.request.exists())
+
+  def test_pv5_recovery_future_cutoff_uses_full_reset(self):
+    self.request.unlink()
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    future = time.time() + 3600
+    os.utime(self.pv5_marker, (future, future))
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request', 'timeout() { return 0; }')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertFalse(self.cache.exists())
+    self.assertTrue(self.pv5_marker.exists())
+
+  def test_pv5_recovery_failed_sync_keeps_marker(self):
+    self.pv5_marker.touch()
+    r = self.shell('finish_pv5_build_recovery', 'sync() { return 1; }')
+    self.assertNotEqual(r.returncode, 0)
+    self.assertTrue(self.pv5_marker.exists())
+
+  def test_pre_v2_pv5_marker_uses_full_cleanup(self):
+    self.request.unlink()
+    self.pv5_marker.touch()
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request', 'timeout() { return 0; }')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertFalse(self.cache.exists())
+    self.assertTrue(self.pv5_marker.exists())
+
+  def test_pv5_explicit_rebuild_with_modern_marker_discards_the_whole_cache(self):
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request', 'timeout() { return 0; }')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertFalse(self.cache.exists())
+    self.assertTrue(self.pv5_marker.exists())
+
+  def test_pv5_full_rebuild_cleans_outputs_without_pointing_scons_at_real_cache(self):
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    mocks = 'timeout() { echo "clean-cache=$SCONS_CACHE_DIR"; [ "$SCONS_CACHE_DIR" != "$TEST_REAL_CACHE" ]; }'
+    r = self.shell(f'TEST_REAL_CACHE="{self.cache}"; PV5_BUILD_RECOVERY=1; consume_rebuild_request', mocks)
+    self.assertEqual(r.returncode, 0, r.stderr)
+    log = self.log.read_text()
+    self.assertIn(f'clean-cache={self.cache}.clean.', log)
+    self.assertNotIn(f'clean-cache={self.cache}\n', log)
+    self.assertFalse(self.cache.exists())
+    self.assertFalse(self.request.exists())
+
+  def test_pv5_recovery_clean_cannot_delete_the_protected_cache(self):
+    self.request.unlink()
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    (self.cache / 'entry.tmpZ').touch()
+    mocks = 'timeout() { [ "$SCONS_CACHE_DIR" != "$TEST_REAL_CACHE" ] && rm -rf "$SCONS_CACHE_DIR"; }'
+    r = self.shell(f'TEST_REAL_CACHE="{self.cache}"; PV5_BUILD_RECOVERY=1; consume_rebuild_request', mocks)
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertTrue((self.cache / 'entry').exists())
+    self.assertFalse((self.cache / 'entry.tmpZ').exists())
+    self.assertFalse(list(self.cache.parent.glob('*.clean.*')))
+
+  def test_busy_pv5_cache_recovery_keeps_both_markers_and_outputs(self):
+    self.request.unlink()
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request', 'flock() { return 1; }')
+    self.assertNotEqual(r.returncode, 0)
+    self.assertTrue(self.pv5_marker.exists())
+    self.assertTrue(self.request.exists())
+    self.assertTrue((self.cache / 'entry').exists())
+    self.assertTrue((self.repo / 'prebuilt').exists())
+
+  def test_pv5_unsafe_cache_path_never_enters_full_rebuild(self):
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    linked = self.root / 'linked'
+    linked.mkdir()
+    (linked / 'scons_cache').symlink_to(self.cache, target_is_directory=True)
+    alias = self.root / 'alias'
+    alias.symlink_to(self.root, target_is_directory=True)
+    for path in (str(self.cache) + '/', self.root, 'scons_cache', linked / 'scons_cache', alias / 'scons_cache'):
+      with self.subTest(path=path):
+        r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request',
+                       'timeout() { echo unexpected-clean; return 0; }', cache=path)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('no build cleanup performed', r.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertTrue(self.request.exists())
+        self.assertTrue((self.cache / 'entry').exists())
+        self.assertTrue((self.repo / 'prebuilt').exists())
+
+  def test_pv5_normal_start_with_custom_cache_never_purges_it(self):
+    self.request.unlink()
+    custom = self.root / 'custom'
+    custom.mkdir()
+    (custom / 'config.lock').touch()
+    r = self.shell('PV5_BUILD_RECOVERY=unmanaged; heal_scons_cache && consume_rebuild_request', cache=custom)
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertTrue((custom / 'config.lock').exists())
+    self.assertFalse(self.pv5_marker.exists())
+    self.request.touch()
+    r = self.shell('PV5_BUILD_RECOVERY=unmanaged; consume_rebuild_request', cache=custom)
+    self.assertNotEqual(r.returncode, 0)
+    self.assertTrue(self.request.exists())
+    self.assertTrue((custom / 'config.lock').exists())
+
+  def test_pv5_first_marker_sync_failure_warns_without_aborting(self):
+    self.request.unlink()
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request', 'sync() { return 1; }')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertIn('Cannot arm PV5 build recovery marker', r.stderr)
+    self.assertTrue((self.cache / 'entry').exists())
+
+  def test_pv5_symlink_marker_cannot_overwrite_its_target(self):
+    self.request.unlink()
+    outside = self.root / 'not-a-marker'
+    outside.write_text('unchanged')
+    self.pv5_marker.symlink_to(outside)
+    r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request && finish_pv5_build_recovery')
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertTrue(self.pv5_marker.is_symlink())
+    self.assertEqual(outside.read_text(), 'unchanged')
+    self.assertFalse(self.request.exists())
+    self.assertTrue((self.cache / 'entry').exists())
+
+  def test_pv5_symlink_rebuild_log_or_request_cannot_be_overwritten(self):
+    self.pv5_marker.write_text('pv5-build-v2\n')
+    outside = self.root / 'outside'
+    outside.write_text('unchanged')
+    for path in (self.log, self.request):
+      with self.subTest(path=path):
+        path.unlink(missing_ok=True)
+        path.symlink_to(outside)
+        r = self.shell('PV5_BUILD_RECOVERY=1; consume_rebuild_request')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('no build cleanup performed', r.stderr)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(outside.read_text(), 'unchanged')
+        self.assertTrue((self.cache / 'entry').exists())
+        path.unlink()
 
   def test_cleanup_success_despite_scons_failure(self):
     r = self.shell('consume_rebuild_request')

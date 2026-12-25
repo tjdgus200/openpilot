@@ -476,7 +476,11 @@ function remove_build_state {
 }
 
 function reset_build_state {
-  with_cache_guard remove_build_state || return 1
+  if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
+    with_cache_guard reset_pv5_build_state || return 1
+  else
+    with_cache_guard remove_build_state || return 1
+  fi
   BUILD_STATE_RESET=1
   FORCE_REBUILD=1
 }
@@ -486,6 +490,9 @@ function reset_build_state {
 # no cooperating build is using the cache: remove a leftover config.lock
 # or discard an unusable cache. Builds that bypass the guard are not protected.
 function repair_scons_cache {
+  if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
+    validate_pv5_cache_path || return 1
+  fi
   if [ ! -L "$SCONS_CACHE" ] && [ -e "$SCONS_CACHE/config.lock" ] && ! rm -f "$SCONS_CACHE/config.lock"; then
     sudo -n rm -f "$SCONS_CACHE/config.lock"
   fi
@@ -504,7 +511,15 @@ function repair_scons_cache {
   fi
 }
 
+function pv5_unmanaged_cache_idle {
+  # Explicit custom caches are not necessarily dedicated to this checkout.
+  # A normal start needs no purge. Never consume pending recovery requests here.
+  [ -n "$SCONS_CACHE" ] && [ ! -e "$PV5_BUILD_MARKER" ] && [ ! -L "$PV5_BUILD_MARKER" ] &&
+    [ ! -e "$REBUILD_REQUEST" ] && [ ! -L "$REBUILD_REQUEST" ]
+}
+
 function heal_scons_cache {
+  [ "$PV5_BUILD_RECOVERY" != unmanaged ] || return 0
   local rc=0
   with_cache_guard repair_scons_cache || rc=$?
   if [ "$rc" = 75 ]; then
@@ -522,13 +537,111 @@ REBUILD_LOG="/data/rebuild_all.last.log"
 PV5_BUILD_MARKER="/data/carrot_pv5_build.inprogress"
 PV5_BUILD_RECOVERY=0
 
+# Automatic PV5 recovery accepts only canonical dedicated cache directories.
+# Checking the final path with realpath also rejects linked ancestors and
+# trailing separators, which otherwise disagree with SCons' guard path.
+function validate_pv5_cache_path {
+  local canonical repo
+  [[ "$SCONS_CACHE" = /*/scons_cache ]] || return 1
+  canonical="$(realpath -m -- "$SCONS_CACHE")" && [ "$canonical" = "$SCONS_CACHE" ] || return 1
+  repo="$(realpath -m -- "$DIR")" || return 1
+  case "$SCONS_CACHE/" in "$repo/"*) return 1 ;; esac
+  case "$repo/" in "$SCONS_CACHE/"*) return 1 ;; esac
+  [ ! -L "$SCONS_CACHE" ] && [ ! -L "$SCONS_CACHE_GUARD" ] || return 1
+  [ ! -e "$SCONS_CACHE" ] || [ -d "$SCONS_CACHE" ]
+}
+
+# The caller holds the real cache guard. Give the clean its own directory since
+# SConstruct registers its cache directory among the outputs to remove.
+function clean_pv5_build_outputs {
+  local scratch result=0
+  scratch="$(mktemp -d "${SCONS_CACHE}.clean.XXXXXXXX")" || return 1
+  (cd "$DIR" && unset SCONS_CACHE_LOCK_FD && SCONS_CACHE_DIR="$scratch/cache" timeout -k 15s 600 scons -c) || result=$?
+  rm -rf -- "$scratch" || return 1
+  [ "$result" = 0 ] || return 1
+}
+
+function reset_pv5_build_state {
+  validate_pv5_cache_path || return 1
+  if ! clean_pv5_build_outputs; then
+    echo "scons -c failed; continuing with state/cache reset"
+  fi
+  remove_build_state
+}
+
+function clean_and_prune_pv5_build_state {
+  local cutoff now
+  validate_pv5_cache_path || return 1
+  cutoff="$(stat -c %Y "$PV5_BUILD_MARKER")" && now="$(date +%s)" &&
+    [ "$cutoff" -le "$now" ] || return 1
+  if [ -e "$SCONS_CACHE" ] || [ -L "$SCONS_CACHE" ]; then
+    [ -d "$SCONS_CACHE" ] && [ ! -L "$SCONS_CACHE" ] || return 1
+  fi
+  clean_pv5_build_outputs || return 1
+
+  if [ -d "$SCONS_CACHE" ]; then
+    find "$SCONS_CACHE" -xdev -mindepth 1 ! -type d \( -cnewer "$PV5_BUILD_MARKER" -o -name '*.tmp*' \) -delete || return 1
+  fi
+  rm -f -- "$DIR/.sconsign.dblite" "$DIR/prebuilt" || return 1
+  [ ! -e "$DIR/.sconsign.dblite" ] && [ ! -L "$DIR/.sconsign.dblite" ] &&
+    [ ! -e "$DIR/prebuilt" ] && [ ! -L "$DIR/prebuilt" ]
+}
+
+function recover_pv5_build_state {
+  with_cache_guard clean_and_prune_pv5_build_state || return 1
+  BUILD_STATE_RESET=1
+  FORCE_REBUILD=1
+  echo "Interrupted PV5 build: cleared generated state and kept older cache entries"
+}
+
+function finish_pv5_build_recovery {
+  [ ! -L "$PV5_BUILD_MARKER" ] && [ -f "$PV5_BUILD_MARKER" ] || return 0
+  # Keep the first cutoff across repeated interruptions. Flush all build output
+  # filesystems before removing the marker, after the native Params check.
+  if ! sync -f "$DIR" || { [ -d "$SCONS_CACHE" ] && ! sync -f "$SCONS_CACHE"; }; then
+    echo "Cannot flush PV5 build outputs; retaining build recovery marker" >&2
+    return 1
+  fi
+  rm -f "$PV5_BUILD_MARKER"
+}
+
 function consume_rebuild_request {
+  if [ "$PV5_BUILD_RECOVERY" = unmanaged ]; then
+    pv5_unmanaged_cache_idle
+    return $?
+  fi
   if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
-    if [ -f "$PV5_BUILD_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
-      echo "Previous PV5 build did not finish; requesting Rebuild All"
-      echo "interrupted PV5 build" > "$REBUILD_REQUEST" || return 1
+    if ! validate_pv5_cache_path; then
+      echo "Unsafe PV5 SCons cache path; no build cleanup performed: $SCONS_CACHE" >&2
+      return 1
     fi
-    : > "$PV5_BUILD_MARKER" && sync -f "$PV5_BUILD_MARKER" || echo "Cannot arm PV5 build recovery marker"
+    if [ -L "$REBUILD_LOG" ] || [ -L "$REBUILD_REQUEST" ]; then
+      echo "PV5 build recovery log or request is a symlink; no build cleanup performed" >&2
+      return 1
+    fi
+    if [ -L "$PV5_BUILD_MARKER" ] || { [ -e "$PV5_BUILD_MARKER" ] && [ ! -f "$PV5_BUILD_MARKER" ]; }; then
+      echo "Cannot arm PV5 build recovery marker" >&2
+      [ ! -f "$REBUILD_REQUEST" ]
+      return $?
+    fi
+    if [ -f "$PV5_BUILD_MARKER" ]; then
+      if [ ! -f "$REBUILD_REQUEST" ]; then
+        # An empty marker from an earlier launcher needs full cleanup. The old
+        # launcher could advance that timestamp before cleaning the cache.
+        if [ ! -L "$PV5_BUILD_MARKER" ] && [ "$(cat "$PV5_BUILD_MARKER")" = pv5-build-v2 ] &&
+           recover_pv5_build_state > "$REBUILD_LOG" 2>&1; then
+          return 0
+        fi
+        echo "Previous PV5 build did not finish; requesting Rebuild All"
+        (set -o noclobber; printf '%s\n' "interrupted PV5 build" > "$REBUILD_REQUEST") &&
+          sync -f "$REBUILD_REQUEST" || return 1
+      fi
+    else
+      if ! (set -o noclobber; printf '%s\n' pv5-build-v2 > "$PV5_BUILD_MARKER") ||
+         ! sync -f "$PV5_BUILD_MARKER"; then
+        echo "Cannot arm PV5 build recovery marker" >&2
+      fi
+    fi
   fi
   [ -f "$REBUILD_REQUEST" ] || return 0
   # Keep the request if cleanup fails or is interrupted. This function never
@@ -538,7 +651,7 @@ function consume_rebuild_request {
     date
     # Best effort: removes generated outputs. It must not gate the reset below,
     # because the environment it needs may be exactly what is broken.
-    if ! (cd "$DIR" && timeout 600 scons -c); then
+    if [ "$PV5_BUILD_RECOVERY" != "1" ] && ! (cd "$DIR" && timeout 600 scons -c); then
       echo "scons -c failed; continuing with state/cache reset"
     fi
     if ! reset_build_state; then
@@ -732,16 +845,25 @@ function launch {
     show_startup_failure "Runtime dependency installation failed"
   fi
 
+  # Identify PV5 before cache repair, which can remove an unusable cache.
+  if python3 "$DIR/openpilot/system/manager/pv5_build_recovery.py"; then
+    PV5_BUILD_RECOVERY=1
+    if ! validate_pv5_cache_path; then
+      if ! pv5_unmanaged_cache_idle; then
+        show_startup_failure "PV5 SCons cache path is unsafe for recovery: $SCONS_CACHE"
+        return 1
+      fi
+      echo "Custom SCons cache: skipping automatic PV5 cache maintenance"
+      PV5_BUILD_RECOVERY=unmanaged
+    fi
+  fi
+
   # A Rebuild All request and an unusable SCons cache must be handled before the
   # Params build, which shares /data/scons_cache; otherwise a failure there would
   # keep them pending.
   if ! heal_scons_cache; then
     show_startup_failure "SCons cache is unusable and could not be removed: /data/scons_cache"
     return 1
-  fi
-  # Maintenance uses the last identified PV5. Unknown/other cars keep their original startup behavior.
-  if python3 "$DIR/openpilot/system/manager/pv5_build_recovery.py"; then
-    PV5_BUILD_RECOVERY=1
   fi
   if ! consume_rebuild_request; then
     show_startup_failure "Rebuild All cleanup failed; see /data/rebuild_all.last.log"
@@ -801,7 +923,7 @@ function launch {
     show_startup_failure "Native Params do not match this checkout"
   fi
   if [ "$PV5_BUILD_RECOVERY" = "1" ]; then
-    rm -f "$PV5_BUILD_MARKER"
+    finish_pv5_build_recovery || true
   fi
   if [ -f /AGNOS ]; then
     # Native alternatives are prepared before driving processes start. The

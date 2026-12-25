@@ -122,7 +122,7 @@ def test_launcher_marker_and_existing_explicit_rebuild_requests(tmp_path, pv5, i
     request.touch()
   script = (f"PV5_BUILD_RECOVERY={int(pv5)}\nREBUILD_REQUEST={shlex.quote(str(request))}\n" +
             f"PV5_BUILD_MARKER={shlex.quote(str(marker))}\nREBUILD_LOG={shlex.quote(str(log))}\n" +
-            'DIR=/unused\nreset_build_state() { echo repaired; }\nscons() { return 0; }\n' +
+            'DIR=/unused\nvalidate_pv5_cache_path() { return 0; }\nreset_build_state() { echo repaired; }\nscons() { return 0; }\n' +
             function + "\nconsume_rebuild_request\n")
   result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=5)
   assert result.returncode == 0, result.stderr
@@ -131,7 +131,7 @@ def test_launcher_marker_and_existing_explicit_rebuild_requests(tmp_path, pv5, i
   assert not request.exists()
   check_at = source.index('run_startup_command python3 "$DIR/openpilot/system/manager/params_check.py"',
                           source.index('run_startup_command ./build.py'))
-  assert source.index('rm -f "$PV5_BUILD_MARKER"') > check_at
+  assert source.index('finish_pv5_build_recovery || true') > check_at
 
 
 def test_marker_is_retained_when_cleanup_fails(tmp_path):
@@ -141,7 +141,7 @@ def test_marker_is_retained_when_cleanup_fails(tmp_path):
   marker.touch()
   script = (f"PV5_BUILD_RECOVERY=1\nPV5_BUILD_MARKER={shlex.quote(str(marker))}\n" +
             f"REBUILD_REQUEST={shlex.quote(str(request))}\nREBUILD_LOG={shlex.quote(str(tmp_path / 'log'))}\n" +
-            'DIR=/unused\nreset_build_state() { return 1; }\nscons() { return 0; }\n' +
+            'DIR=/unused\nvalidate_pv5_cache_path() { return 0; }\nreset_build_state() { return 1; }\nscons() { return 0; }\n' +
             function + "\nconsume_rebuild_request\n")
   result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=5)
   assert result.returncode != 0
