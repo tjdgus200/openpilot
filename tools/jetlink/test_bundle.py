@@ -98,3 +98,36 @@ def test_pv5_bundle_includes_owner_weight_only_when_explicit(tmp_path, monkeypat
       assert (bundle.LANE_MODEL_MEMBER in archive.getnames()) == private
       if private:
         assert archive.extractfile(bundle.LANE_MODEL_MEMBER).read() == private_input.read_bytes()
+        assert archive.getmember('tools/jetlink/private_lane_model').mode == 0o755
+
+
+def test_pv5_runtime_directories_survive_private_park_umask(tmp_path):
+  import os
+  import stat
+
+  assets = {'radar-label-worker': (b'worker', 0o755),
+            'notices/provenance.json': (b'{"source_sha256": {}}', 0o644),
+            'notices/nested/LICENSE': (b'notice', 0o644)}
+  output = tmp_path / 'candidate.tar.gz'
+  with tarfile.open(output, 'w:gz') as target:
+    bundle.export_radar_runtime(target, target, assets)
+  with tarfile.open(output) as archive:
+    names = archive.getnames()
+    assert len(names) == len(set(names))
+    for name in ('tools', 'tools/pv5_radar_labels', bundle.RADAR_RUNTIME_DIR,
+                 bundle.RADAR_RUNTIME_DIR + '/notices', bundle.RADAR_RUNTIME_DIR + '/notices/nested'):
+      member = archive.getmember(name)
+      assert member.isdir() and member.mode == 0o755 and (member.uid, member.gid) == (0, 0)
+    if os.name == 'posix':
+      old = os.umask(0o077)
+      try:
+        from finalize_sd_image import extract_bundle
+        extract_bundle(output, tmp_path / 'host')
+      finally:
+        os.umask(old)
+      root = tmp_path / 'host' / bundle.RADAR_RUNTIME_DIR
+      for directory in (root, root / 'notices', root / 'notices/nested'):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+      for name, (data, mode) in assets.items():
+        assert (root / name).read_bytes() == data
+        assert stat.S_IMODE((root / name).stat().st_mode) == mode

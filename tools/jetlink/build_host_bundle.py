@@ -3,7 +3,7 @@ import argparse
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 import subprocess
 import sys
@@ -97,6 +97,22 @@ def radar_runtime_members(directory):
   return members
 
 
+def add_asset_directories(archive, paths):
+  # Park extraction runs with umask 077. Only explicit tar directory records
+  # restore traversal for the unprivileged probe. Never change the global mask.
+  existing = {m.name: m for m in archive.getmembers()}
+  parents = {p.as_posix() for name in paths for p in PurePosixPath(name).parents if p.parts}
+  for name in sorted(parents):
+    if name in existing:
+      if not existing[name].isdir() or not existing[name].mode & 0o001:
+        raise ValueError(f'Inaccessible host directory: {name}')
+      continue
+    entry = tarfile.TarInfo(name)
+    entry.type = tarfile.DIRTYPE
+    entry.mode = 0o755
+    archive.addfile(entry)
+
+
 def add_bytes(archive, name, data, mode=0o644):
   member = tarfile.TarInfo(name)
   member.size = len(data)
@@ -114,6 +130,7 @@ def export_radar_runtime(source, target, members):
       record = source.extractfile(f'{native_source}/{name}')
       if record is None or hashlib.sha256(record.read()).hexdigest() != sha256:
         raise ValueError(f'Native source differs from build provenance: {name}')
+  add_asset_directories(target, (f'{RADAR_RUNTIME_DIR}/{name}' for name in members))
   for name, (data, mode) in members.items():
     add_bytes(target, f'{RADAR_RUNTIME_DIR}/{name}', data, mode)
 
@@ -208,6 +225,7 @@ def main():
         target.addfile(entry, io.BytesIO(data))
     export_radar_runtime(source, target, runtime)
     if lane_model is not None:
+      add_asset_directories(target, [LANE_MODEL_MEMBER])
       add_bytes(target, LANE_MODEL_MEMBER, lane_model)
     add_bytes(target, 'SOURCE_COMMIT', commit)
   sha = hashlib.sha256()

@@ -208,3 +208,44 @@ def test_client_selects_local_profile_and_stock_manifest_still_verifies(tmp_path
   with pytest.raises(ConnectionError, match='reconnecting'):
     startup.wait_for_boot_update(client, peer, None, lambda: True, lambda *a, **k: None)
   assert calls == [selection]
+
+
+@pytest.mark.parametrize('state', ['private', 'normal', 'symlink'])
+def test_pv5_retry_reuses_only_trusted_runtime_directories(env, monkeypatch, state):
+  # The first extraction may have run under Park's private umask. A retry
+  # validates the same bundle but skips extraction of its existing tree.
+  selection = {**env.selection, 'profile': 'jetson-pv5-hud-impala-fixture'}
+  release = env.root / 'releases' / ('b' * 40)
+  release.mkdir()
+  (release / 'SOURCE_COMMIT').write_text(release.name)
+  spec = release / 'openpilot/selfdrive/modeld/jetlink/jetson_model.json'
+  spec.parent.mkdir(parents=True)
+  spec.write_text(json.dumps({'sha256': selection['model']['sha256'], 'nbytes': selection['model']['size']}))
+  (release / '.bundle-sha256').write_text('f' * 64)
+  record = dict(source_commit=release.name, bundle={'sha256': 'f' * 64}, model=selection['model'],
+                directory=env.temporary, storage_format=1)
+  monkeypatch.setattr(local, 'resolve', lambda *args: record)
+  monkeypatch.setattr(local, 'verify_assets', lambda item: None)
+  original = env.root / 'cache/last-loaded.json'
+  runtime = release / 'tools/pv5_radar_labels/runtime'
+  runtime.parent.mkdir(parents=True)
+  unrelated = env.temporary / 'unrelated'
+  unrelated.mkdir(mode=0o700)
+  if state == 'symlink':
+    runtime.symlink_to(unrelated)
+    with pytest.raises((ValueError, OSError)):
+      local.stage(env.root, selection)
+    assert not (env.root / 'updates/pending.json').exists()
+  else:
+    (runtime / 'notices').mkdir(parents=True)
+    marker = runtime / 'notices/provenance.json'
+    marker.write_bytes(b'{}')
+    for path in (runtime, marker.parent):
+      path.chmod(0o700 if state == 'private' else 0o755)
+    local.stage(env.root, selection)
+    assert all(path.stat().st_mode & 0o777 == 0o755 for path in (runtime, marker.parent))
+    assert marker.read_bytes() == b'{}'
+    assert json.loads((env.root / 'updates/pending.json').read_text()) == selection
+  assert unrelated.stat().st_mode & 0o777 == 0o700
+  assert original.read_text() == 'original-model'
+  assert (env.root / 'current').resolve() == env.previous

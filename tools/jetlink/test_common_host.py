@@ -188,3 +188,27 @@ def test_display_snapshot_requires_fresh_native_publisher(monkeypatch):
                    (8.69, {'pv5_display_rust': True}), (10., {'pv5_display_rust': True}), None]:
     hud.select_display_kernels(snapshot)
   assert calls == [False, False, False, True, False, False, False]
+
+
+@pytest.mark.parametrize('bad_mode', [None, 0o700])
+def test_split_rejects_pv5_runtime_inaccessible_to_probe(tmp_path, bad_mode):
+  sources = {}
+  for key in ('one', 'two'):
+    host = tmp_path / key / 'input.tar.gz'
+    host.parent.mkdir()
+    sources[key] = host
+    with tarfile.open(host, 'w:gz') as tar:
+      for name in ('tools', 'tools/pv5_radar_labels', 'tools/pv5_radar_labels/runtime', 'tools/pv5_radar_labels/runtime/notices'):
+        if name.endswith('/notices') and bad_mode is None:
+          continue
+        item = tarfile.TarInfo(name)
+        item.type = tarfile.DIRTYPE
+        item.mode = bad_mode if name.endswith('/notices') else 0o755
+        tar.addfile(item)
+      for name, data in [('SOURCE_COMMIT', key.encode()), ('tools/pv5_radar_labels/runtime/notices/provenance.json', b'{}')]:
+        item = tarfile.TarInfo(name)
+        item.size = len(data)
+        tar.addfile(item, io.BytesIO(data))
+  with pytest.raises(ValueError, match='directory'):
+    builder.split(sources, tmp_path / 'parts')
+  assert not (tmp_path / 'parts').exists()

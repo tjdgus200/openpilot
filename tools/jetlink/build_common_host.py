@@ -36,6 +36,18 @@ def record(member, data):
   return member.tobuf(format=tarfile.PAX_FORMAT) + data + bytes(-len(data) % tarfile.BLOCKSIZE)
 
 
+def check_pv5_directories(entries):
+  # A repack can bypass the full host exporter. Refuse to publish a host
+  # which depends on the installer's umask to make its probe imports work.
+  if 'tools/pv5_radar_labels/runtime/notices/provenance.json' not in entries:
+    return
+  parents = {p.as_posix() for name in entries for p in PurePosixPath(name).parents if p.parts}
+  for name in sorted(parents):
+    item = entries.get(name)
+    if item is None or item[1] != tarfile.DIRTYPE or not item[0] & 0o001:
+      raise ValueError(f'Missing or inaccessible PV5 host directory: {name}')
+
+
 def split(inputs, output):
   """Each input is a complete audited tar.gz. Do not concatenate complete tar archives."""
   if len(inputs) < 2 or not all(re.fullmatch('[a-z0-9-]{1,48}', key) for key in inputs):
@@ -43,6 +55,7 @@ def split(inputs, output):
   common = None
   for path in inputs.values():
     entries = inventory(path)
+    check_pv5_directories(entries)
     common = entries if common is None else {k: v for k, v in common.items() if entries.get(k) == v}
   if not common or 'SOURCE_COMMIT' in common:
     raise ValueError('Missing common files or duplicate source identity')
