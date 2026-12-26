@@ -14,12 +14,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from openpilot.system.pv5_incidents.core import HEX40, MAX_AGE, MAX_BODY, MAX_COUNT, authenticated, encode, validate_batch
+from openpilot.system.pv5_incidents.core import HEX40, HEX64, MAX_AGE, MAX_BODY, MAX_COUNT, authenticated, encode, validate_batch
 
 from openpilot.system.pv5_incidents.priority import reportable
 
 
 MEMORY_MATCH_SECONDS = 5
+ARCHIVE_MIN_AGE = 7 * 86400
+ARCHIVE_LIMIT = 128
 
 
 def nearby_memory(db, fact, last, now):
@@ -58,6 +60,10 @@ class Inbox:
           lease_until INTEGER DEFAULT 0, lost INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS reports(digest TEXT PRIMARY KEY, summary TEXT, stamp INTEGER, receipt TEXT);
         CREATE TABLE IF NOT EXISTS memory_snapshots(id TEXT PRIMARY KEY, stamp INTEGER, fact TEXT);
+        CREATE TABLE IF NOT EXISTS archived_incidents(
+          digest TEXT, fact TEXT, total INTEGER, first INTEGER, last INTEGER,
+          notified INTEGER, report_count INTEGER, report_time INTEGER,
+          lease_until INTEGER, lost INTEGER, PRIMARY KEY(digest,last));
       ''')
 
   @contextmanager
@@ -99,6 +105,9 @@ class Inbox:
           continue
         fact = encode(row['fact']).decode()
         digest = hashlib.sha256(fact.encode()).hexdigest()
+        if db.execute('SELECT 1 FROM archived_incidents WHERE digest=? AND last>=? LIMIT 1',
+                      (digest, row['last'])).fetchone():
+          continue  # An archived observation must not reopen as a new incident.
         found = db.execute('SELECT * FROM incidents WHERE digest=?', (digest,)).fetchone()
         if not found:
           if db.execute('SELECT count(*) FROM incidents').fetchone()[0] >= 64:
@@ -120,6 +129,33 @@ class Inbox:
         db.execute('INSERT OR REPLACE INTO seen VALUES(?,?,?,?)', (row['id'], row['revision'], row['count'], now))
       db.execute('DELETE FROM seen WHERE id NOT IN (SELECT id FROM seen ORDER BY stamp DESC LIMIT 512)')
     return {'accepted': hashlib.sha256(data).hexdigest()}
+
+  def archive_stale(self, digests, now):
+    """Move selected records after verifying external delivery state separately."""
+    if (not isinstance(digests, (list, tuple)) or not 1 <= len(digests) <= 64
+        or any(not isinstance(d, str) or not HEX64.fullmatch(d) for d in digests)
+        or len(set(digests)) != len(digests)):
+      raise ValueError('invalid_archive_ids')
+    with self.open() as db:
+      db.execute('BEGIN IMMEDIATE')
+      if db.execute('SELECT count(*) FROM archived_incidents').fetchone()[0] + len(digests) > ARCHIVE_LIMIT:
+        raise ValueError('archive_full')
+      placeholders = ','.join('?' for _ in digests)
+      moved = db.execute(f'''INSERT INTO archived_incidents
+        (digest,fact,total,first,last,notified,report_count,report_time,lease_until,lost)
+        SELECT digest,fact,total,first,last,notified,report_count,report_time,lease_until,lost FROM incidents
+        WHERE digest IN ({placeholders}) AND last<=? AND report_count=0 AND report_time=0 AND notified=0 AND lease_until=0
+        AND NOT EXISTS (SELECT 1 FROM reports WHERE reports.digest=incidents.digest)''',
+        (*digests, now - ARCHIVE_MIN_AGE))
+      if moved.rowcount != len(digests):
+        raise ValueError('archive_ineligible')
+      db.executemany('DELETE FROM incidents WHERE digest=?', [(d,) for d in digests])
+    return len(digests)
+
+  def archived(self):
+    with self.open() as db:
+      rows = db.execute('SELECT * FROM archived_incidents ORDER BY first, digest, last').fetchall()
+      return [{**dict(row), 'fact': json.loads(row['fact'])} for row in rows]
 
   def memory(self):
     with self.open() as db:
@@ -228,7 +264,8 @@ def handler(ingress):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--config', type=Path, required=True)
-  parser.add_argument('action', choices=('serve', 'pending', 'notify', 'notified', 'complete', 'report', 'memory'))
+  parser.add_argument('action', choices=('serve', 'pending', 'notify', 'notified', 'complete', 'report', 'memory',
+                                         'archive', 'archived'))
   parser.add_argument('--claim', action='store_true')
   parser.add_argument('--summary-file', type=Path)
   parser.add_argument('--digest')
@@ -262,6 +299,13 @@ def main():
     print(json.dumps({'pending': inbox.pending(int(time.time()), args.claim)}))
   elif args.action == 'memory':
     print(json.dumps({'memory': inbox.memory()}))
+  elif args.action == 'archive':
+    data = sys.stdin.buffer.read(8193)
+    if len(data) > 8192:
+      raise ValueError('too_large')
+    print(json.dumps({'archived': inbox.archive_stale(json.loads(data), int(time.time()))}))
+  elif args.action == 'archived':
+    print(json.dumps({'archived': inbox.archived()}))
   elif args.action == 'notify':
     print(json.dumps({'pending': inbox.notifications()}))
   elif args.action == 'notified':

@@ -149,7 +149,7 @@ def test_tmux_capture_failure_still_persists_exit(tmp_path, monkeypatch):
   assert json.loads((tmp_path / '1-2-1.json').read_text())['event']['exitcode'] == -int(signal.SIGABRT)
 
 
-def test_launcher_prints_exception_before_sentry(capsys):
+def test_launcher_prints_exception_before_sentry(capsys, monkeypatch):
   source = Path(crash.__file__).with_name('process.py')
   definition = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'launcher')
 
@@ -161,7 +161,10 @@ def test_launcher_prints_exception_before_sentry(capsys):
     raise OSError('sentry unavailable')
 
   ns = {'enable_fault_handler': lambda: None, 'traceback': traceback,
-        'importlib': SimpleNamespace(import_module=fail_import), 'sentry': SimpleNamespace(capture_exception=sentry_failure)}
+        'importlib': SimpleNamespace(import_module=fail_import)}
+  import openpilot.system
+  monkeypatch.setattr(openpilot.system, 'sentry', SimpleNamespace(capture_exception=sentry_failure, set_tag=lambda *_: None),
+                      raising=False)
   exec(compile(ast.Module(body=[definition], type_ignores=[]), str(source), 'exec'), ns)
   with pytest.raises(OSError, match='sentry unavailable'):
     ns['launcher']('test_worker', 'worker')

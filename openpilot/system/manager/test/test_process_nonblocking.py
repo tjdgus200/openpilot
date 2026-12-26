@@ -221,6 +221,7 @@ def test_manager_reports_pending_required_restart_as_invalid(wanted):
         'ParkTelemetry': lambda: SimpleNamespace(active=False, watching=False, update=lambda *_: False),
         'ParkViewAdmission': ParkViewAdmission, 'ParkInferenceHandoff': ParkInferenceHandoff, 'ParkDriveWake': ParkDriveWake,
         # Manager now owns a park-camera retry gate; no park lease is admitted here.
+        'ParkMemoryEvidence': lambda *_: Mock(), '_park_camera_device_fresh': lambda *_: False,
         'ParkCameraRetryGate': lambda: SimpleNamespace(defer=lambda *_: False),
         'write_onroad_params': lambda *_: None, 'managed_processes': {'owned': p},
         'park_camera_admitted': lambda *_: False,

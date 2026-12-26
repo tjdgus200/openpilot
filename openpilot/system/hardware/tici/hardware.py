@@ -14,7 +14,6 @@ from openpilot.common.gpio import gpio_set, gpio_init, get_irqs_for_action
 from openpilot.system.hardware.base import HardwareBase, LPABase, ThermalConfig, ThermalZone
 from openpilot.system.hardware.pv5_park_cores import ParkCores
 from openpilot.system.hardware.tici import iwlist
-from openpilot.system.hardware.tici.lpa import TiciLPA
 from openpilot.system.hardware.tici.pins import GPIO
 from openpilot.system.hardware.tici.amplifier import Amplifier
 
@@ -228,6 +227,8 @@ class Tici(HardwareBase):
     }
 
   def get_sim_lpa(self) -> LPABase:
+    # Keep the eSIM HTTP/serial client out of every hardware consumer.
+    from openpilot.system.hardware.tici.lpa import TiciLPA
     return TiciLPA()
 
   def get_imei(self, slot):

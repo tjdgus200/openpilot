@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import datetime
 import importlib
 import os
@@ -7,37 +9,42 @@ import sys
 import time
 import traceback
 
-from openpilot.cereal import log
-import openpilot.cereal.messaging as messaging
-import openpilot.system.sentry as sentry
-from openpilot.common.utils import atomic_write
-from openpilot.common.basedir import BASEDIR
-from openpilot.common.params import Params, ParamKeyFlag
-from openpilot.common.atc_params import migrate_atc_params
-from openpilot.common.lateral_geometry_params import migrate_lateral_geometry_params
-from openpilot.common.pv5_steer_recovery_params import migrate_recovery_mode
-from openpilot.common.stopping_params import get_stopping_speed
-from openpilot.common.repo_update import release_boot_lock
-from openpilot.common.text_window import TextWindow
-from openpilot.system.hardware import HARDWARE
-from openpilot.system.manager.camera_config import configure_wide_camera
-from openpilot.system.manager.internal_model_prep import InternalModelPrep
-from openpilot.selfdrive.monitoring.config import configure_monitoring
-from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
-from openpilot.system.manager.park_telemetry import (PARK_CAMERA_BUFFER_CONSUMERS, PARK_DASHBOARD_STOP, PARK_TELEMETRY_STOP,
-                                                     ParkDriveWake, ParkInferenceHandoff, ParkTelemetry)
-from openpilot.system.manager.park_view import ParkViewAdmission
-from openpilot.system.parkview.admission import ParkViewAdmissionLease
-from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
-from openpilot.system.parkview.config import configured as park_view_configured
-from openpilot.system.manager.process import PythonProcess, ensure_running
-from openpilot.system.manager.process_config import managed_processes
-from openpilot.system.manager.update_status import UpdateStatus
-from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
-from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
-from openpilot.common.swaglog import cloudlog, add_file_handler
-from openpilot.system.version import get_build_metadata
-from openpilot.system.hardware.hw import Paths
+# multiprocessing spawn executes this script under __mp_main__ before loading
+# the importable worker target. Do not construct another process registry or
+# import registration, update, device setup and manager-only clients there.
+if __name__ != '__mp_main__':
+  from openpilot.cereal import log
+  import openpilot.cereal.messaging as messaging
+  import openpilot.system.sentry as sentry
+  from openpilot.common.utils import atomic_write
+  from openpilot.common.basedir import BASEDIR
+  from openpilot.common.params import Params, ParamKeyFlag
+  from openpilot.common.atc_params import migrate_atc_params
+  from openpilot.common.lateral_geometry_params import migrate_lateral_geometry_params
+  from openpilot.common.pv5_steer_recovery_params import migrate_recovery_mode
+  from openpilot.common.stopping_params import get_stopping_speed
+  from openpilot.common.repo_update import release_boot_lock
+  from openpilot.common.text_window import TextWindow
+  from openpilot.system.hardware import HARDWARE
+  from openpilot.system.manager.camera_config import configure_wide_camera
+  from openpilot.system.manager.internal_model_prep import InternalModelPrep
+  from openpilot.selfdrive.monitoring.config import configure_monitoring
+  from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params, save_bootlog
+  from openpilot.system.manager.park_telemetry import (PARK_CAMERA_BUFFER_CONSUMERS, PARK_DASHBOARD_STOP, PARK_TELEMETRY_STOP,
+                                                       ParkDriveWake, ParkInferenceHandoff, ParkTelemetry)
+  from openpilot.system.manager.park_view import ParkViewAdmission
+  from openpilot.system.manager.park_memory import ParkMemoryEvidence
+  from openpilot.system.parkview.admission import ParkViewAdmissionLease
+  from openpilot.system.parkview.camera import camera_lease_lens, clear_camera_lease
+  from openpilot.system.parkview.config import configured as park_view_configured
+  from openpilot.system.manager.process import PythonProcess, ensure_running
+  from openpilot.system.manager.process_config import managed_processes
+  from openpilot.system.manager.update_status import UpdateStatus
+  from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
+  from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
+  from openpilot.common.swaglog import cloudlog, add_file_handler
+  from openpilot.system.version import get_build_metadata
+  from openpilot.system.hardware.hw import Paths
 
 def set_default_params():
   params = Params()
@@ -336,6 +343,7 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
   park_telemetry = ParkTelemetry()
   handoff = ParkInferenceHandoff()
   drive_wake = ParkDriveWake()
+  park_memory = ParkMemoryEvidence(cloudlog.event)
   park_camera_retry = ParkCameraRetryGate()
   park_view = managed_processes.get('pv5_park_view')
   supervise_park_view = park_view is not None and park_view.enabled and park_view.name not in ignore
@@ -383,6 +391,10 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
     was_park_telemetry = park_telemetry.active
     telemetry_only = park_telemetry.update(sm, params, now_ns)
     parked = parked_offroad or telemetry_only
+    if (supervise_due or telemetry_only != was_park_telemetry) and _park_camera_device_fresh(device_valid, device_log_ns, now_ns):
+      park_memory.observe(managed_processes, now_ns, device_log_ns, started=started, parked_offroad=parked_offroad,
+                          telemetry_only=telemetry_only, wake_preparing=drive_wake.preparing,
+                          memory_usage_percent=device.memoryUsagePercent)
     park_view_allowed = False
     view_deferred = False
     if supervise_park_view and (view_admission.watching or watch_park_view or supervise_due):
@@ -479,7 +491,12 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
       if entering_park_offroad:
         for process in managed_processes.values():
           if isinstance(process, PythonProcess) and process.proc is not None:
-            process.spawn_on_next_start()
+            # Keep the existing fresh-interpreter policy for retained owners
+            # without tagging a later unrelated crash as a cold Park return.
+            retiring = (process.name in PARK_TELEMETRY_STOP or process.name in PARK_DASHBOARD_STOP
+                        or process.name in ('card', 'controlsd', 'selfdrived', 'sensord', 'soundd',
+                                            'calibrationd', 'torqued', 'paramsd', 'lagd', 'ubloxd', 'pigeond'))
+            process.spawn_on_next_start(park_wake=retiring)
     if parked_offroad or telemetry_only:
       not_run = _park_camera_not_run(base_not_run, parked_offroad, telemetry_only, park_camera_lens,
                                      retain_full_camera, keep_full_telemetry_camera)
@@ -497,6 +514,7 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
     # hardwared has not yet completed the dashboard transition.
     wake_hold = drive_wake.update(sm, parked, now_ns)
     only_if_running += wake_hold
+    only_if_running += drive_wake.optional_hold(sm, parked, now_ns, wake_hold)
     only_if_running += handoff.supervise(managed_processes, parked, started, park_view_retiring, memory_ready,
                                          device_log_ns, now_ns, defer_dm='dmonitoringmodeld' in wake_hold)
     if park_camera_requested and not park_camera_blocked_by_existing_gate:
@@ -512,7 +530,7 @@ def manager_thread(update_status: UpdateStatus, internal_prep=None) -> None:
         # A cold wake happens after the manager's IPC threads are live.
         for process in managed_processes.values():
           if process.name in PARK_TELEMETRY_STOP and isinstance(process, PythonProcess):
-            process.spawn_on_next_start()
+            process.spawn_on_next_start(park_wake=True)
     # The local exception still respects p.enabled and not_run (including BLOCK).
     desired = ensure_running_with_park_camera(started, params, sm['carParams'], not_run,
                                               ('dmonitoringd',) if parked_offroad else (), park_camera_lens,

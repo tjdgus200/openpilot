@@ -184,6 +184,13 @@ _WAKE_EXTRAS = ('carrot_vision_encoderd', 'carrot_webrtcd', 'carrot_cluster', 'x
                 'feedbackd', 'cweb_push', 'navd', 'mapsd', 'statsd', 'tombstoned', 'deleter')
 
 
+# After the first fresh model output, spread optional cold launches over
+# later device observations. A new request never retires an existing owner.
+_WAKE_LAST = ('feedbackd', 'statsd', 'cweb_push')
+_WAKE_LATE = ('mapsd', *_WAKE_LAST)
+_EXTRA_STAGE_TIMEOUT_NS = 5_000_000_000
+
+
 class ParkDriveWake:
   """Sequence only a cold dashboard exit. Existing controls own all admission checks."""
   def __init__(self):
@@ -191,6 +198,37 @@ class ParkDriveWake:
     self._camera_after = 0
     self._session = 0
     self.preparing = False
+    self._optional_since = None
+    self._maps_released = None
+
+  def optional_hold(self, sm, parked, now_ns, wake_hold):
+    """Only delay launches already deferred by the Park wake sequence."""
+    device = sm['deviceState']
+    if parked or not device.started:
+      self._optional_since = None
+      self._maps_released = None
+      return ()
+    if 'mapsd' in wake_hold:
+      self._optional_since = 0
+      self._maps_released = None
+      return ()
+    if self._optional_since is None:
+      return ()
+    if not self._optional_since:
+      self._optional_since = now_ns
+    stamp = sm.logMonoTime['deviceState']
+    fresh = sm.valid['deviceState'] and 0 < stamp <= now_ns < stamp + _DEVICE_FRESH_NS
+    # Incomplete readiness or high pressure delays only the optional stage.
+    # Bound both deferrals even when subsequent memory samples are absent.
+    ready = fresh and not self.preparing and 0 < device.memoryUsagePercent <= 90
+    if self._maps_released is None:
+      if now_ns - self._optional_since < _EXTRA_STAGE_TIMEOUT_NS and not (ready and stamp > self._optional_since):
+        return _WAKE_LATE
+      self._maps_released = now_ns
+    if now_ns - self._maps_released < _EXTRA_STAGE_TIMEOUT_NS and not (ready and stamp > self._maps_released):
+      return _WAKE_LAST
+    self._optional_since = self._maps_released = None
+    return ()
 
   def update(self, sm, parked, now_ns, boot_ns=None):
     device = sm['deviceState']

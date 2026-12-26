@@ -1,6 +1,7 @@
 import importlib
 import os
 import signal
+import sys
 import time
 import subprocess
 import traceback
@@ -12,15 +13,15 @@ from setproctitle import setproctitle
 
 from openpilot.cereal import car, log
 import openpilot.cereal.messaging as messaging
-import openpilot.system.sentry as sentry
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.manager.process_crash import enable_fault_handler, flush_crash_reports, report_process_exit
 
 
-def launcher(proc: str, name: str) -> None:
+def launcher(proc: str, name: str, *, park_wake: bool = False) -> None:
   enable_fault_handler()
+  sentry = None
   try:
     # import the process
     mod = importlib.import_module(proc)
@@ -33,7 +34,11 @@ def launcher(proc: str, name: str) -> None:
 
     # add daemon name tag to logs
     cloudlog.bind(daemon=name)
-    sentry.set_tag("daemon", name)
+    # A clean Park worker has no inherited Sentry client. With Connect off,
+    # defer its SDK and registration stack until a fault actually needs it.
+    if not park_wake or os.getenv("COMMA_CONNECT_ENABLED") == "1" or "openpilot.system.sentry" in sys.modules:
+      from openpilot.system import sentry
+      sentry.set_tag("daemon", name)
 
     # exec the process
     mod.main()
@@ -44,6 +49,9 @@ def launcher(proc: str, name: str) -> None:
     traceback.print_exc()
     # can't install the crash handler because sys.excepthook doesn't play nice
     # with threads, so catch it here.
+    if sentry is None:
+      from openpilot.system import sentry
+      sentry.set_tag("daemon", name)
     sentry.capture_exception()
     raise
 
@@ -201,6 +209,7 @@ class PythonProcess(ManagerProcess):
     self.launcher = launcher
     self.process_factory = get_context('spawn').Process if spawn else Process
     self._spawn_next = False
+    self._park_wake = False
     self.restart_if_crash = restart_if_crash
 
   def prepare(self) -> None:
@@ -211,8 +220,9 @@ class PythonProcess(ManagerProcess):
       except Exception as e:
         print(f"failed to import {self.module}: {e}")
 
-  def spawn_on_next_start(self) -> None:
+  def spawn_on_next_start(self, *, park_wake=False) -> None:
     self._spawn_next = True
+    self._park_wake = park_wake
 
   def start(self) -> None:
     # Reap the previous child before restarting, without stalling supervision.
@@ -228,9 +238,11 @@ class PythonProcess(ManagerProcess):
 
     cloudlog.info(f"starting python {self.module}")
     factory = get_context('spawn').Process if self._spawn_next else self.process_factory
-    self.proc = factory(name=name, target=self.launcher, args=(self.module, self.name))
+    options = {'kwargs': {'park_wake': True}} if self._park_wake and self.launcher is launcher else {}
+    self.proc = factory(name=name, target=self.launcher, args=(self.module, self.name), **options)
     self.proc.start()
     self._spawn_next = False
+    self._park_wake = False
     self.shutting_down = False
 
 
