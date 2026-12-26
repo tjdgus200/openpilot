@@ -579,10 +579,11 @@ def main(demo=False):
     if frame % ModelConstants.MODEL_RUN_FREQ == 1:
       crops = daylight75_crops(params, main_wide_camera, use_extra_client)
       # Keep the internal fallback ready while an external model is active.
+      # Scarab and K-model perform the warp in an isolated worker without a Y75 hook.
       if hasattr(small_model, 'update_daylight75'):
         small_model.update_daylight75(crops)
-      elif small_model is not None:
-        small_model.internal_daylight.set_crops(crops)
+      elif (daylight := getattr(small_model, 'internal_daylight', None)) is not None:
+        daylight.set_crops(crops)
       if model is not small_model and hasattr(model, 'update_daylight75'):
         model.update_daylight75(crops)
     if frame % 100 == 0:
