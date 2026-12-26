@@ -452,3 +452,24 @@ test('known internal failure details are localized and unknown backend values st
   assert.doesNotMatch(summaryText(root), /private-data/);
   assert.ok(editor.children.every(e => !e.textContent?.includes('compilation failed') && !e.textContent?.includes('private-data')));
 });
+
+
+test('a saved selection is not rolled back when status is temporarily unavailable', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, CarrotEgpuModel: globalThis.CarrotEgpuModel,
+    showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const messages = [];
+  let reads = 0;
+  globalThis.CarrotEgpuModel = { refresh() { reads++; } };
+  globalThis.showAppToast = message => messages.push(message);
+  globalThis.postJson = async () => ({ ok: true, status_pending: true, library: null });
+  renderLibrary(data, true);
+  const select = editor.querySelector('select');
+  select.value = 'n16';
+  await select.events.change();
+  assert.equal(editor.querySelector('select').value, 'n16');
+  assert.equal(select.disabled, false);
+  assert.equal(reads, 1);
+  assert.match(messages[0], /saved.*checking/i);
+});

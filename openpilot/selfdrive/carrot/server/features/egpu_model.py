@@ -224,9 +224,18 @@ async def api_library(request: web.Request) -> web.Response:
     if not isinstance(action, str) or action not in selectors or not isinstance(key, str):
       raise ValueError('unknown model action')
     await asyncio.to_thread(selectors[action], key)
-    return web.json_response({'ok': True, 'library': await asyncio.to_thread(library.status)})
   except (ValueError, OSError) as exc:
     return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+
+  # Persistence succeeded. A transient read error must not undo the selection
+  # in the PV5 picker or claim that the requested model is already running.
+  try:
+    status = await asyncio.to_thread(library.status)
+  except (ValueError, OSError) as exc:
+    if await asyncio.to_thread(catalog.last_vehicle_is_pv5):
+      return web.json_response({'ok': True, 'status_pending': True, 'library': None})
+    return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+  return web.json_response({'ok': True, 'library': status})
 
 
 def maintain_library_once():

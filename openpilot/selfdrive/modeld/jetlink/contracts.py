@@ -1,4 +1,5 @@
 """Validate remote driving graphs before allocating IPC or parsing their outputs."""
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -94,15 +95,26 @@ def validate_model_spec(spec):
   return spec
 
 
-def model_name(spec):
+def model_name(spec, *, cache_catalog=False):
   from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
   if spec.sha256 == PARALLAX_SHA:
     return 'Springbock NOO v8 / Parallax V4.2.14' if px.V8 else 'Springbock + Parallax V4.2.14'
+  if cache_catalog:
+    return _cached_catalog_model_name(spec.sha256)
+  return _catalog_model_name(spec.sha256)
+
+
+def _catalog_model_name(sha256):
   from openpilot.common.big_model_catalog import catalog, model_spec
   for key, entry in catalog().items():
-    if entry.get('retired') is not True and spec.sha256 == model_spec(key)['sha256']:
+    if entry.get('retired') is not True and sha256 == model_spec(key)['sha256']:
       return entry.get('display_name', entry['name'])
-  return 'Cinque v2' if spec.sha256 == DEFAULT_SPEC.sha256 else f'App model {spec.sha256[:12]}'
+  return 'Cinque v2' if sha256 == DEFAULT_SPEC.sha256 else f'App model {sha256[:12]}'
+
+
+# The catalog and labels belong to this checkout. Keep only the current PV5
+# model identity; Parallax labels are evaluated before this cache.
+_cached_catalog_model_name = lru_cache(maxsize=1)(_catalog_model_name)
 
 
 def parse_outputs(parser, spec, result, *, kr_projected=False):

@@ -303,6 +303,7 @@ class GuiApplication:
     self._set_log_callback()
 
     self._fonts: dict[FontWeight, rl.Font] = {}
+    self._unifont_pending = False
     self._width = width if width is not None else GuiApplication._default_width()
     self._height = height if height is not None else GuiApplication._default_height()
 
@@ -528,7 +529,8 @@ class GuiApplication:
   def request_close(self):
     self._window_close_requested = True
 
-  def init_window(self, title: str, fps: int = _DEFAULT_FPS, font_weights: Iterable[FontWeight] | None = None):
+  def init_window(self, title: str, fps: int = _DEFAULT_FPS, font_weights: Iterable[FontWeight] | None = None, *,
+                  defer_unifont: bool = False):
     with self._startup_profile_context():
       self._closing = False
       def _close(sig, frame):
@@ -593,7 +595,7 @@ class GuiApplication:
       rl.set_target_fps(0 if OFFSCREEN else fps)
 
       self._target_fps = self._active_target_fps = fps
-      self._load_fonts(font_weights)
+      self._load_fonts(font_weights, defer_unifont=defer_unifont)
       self._patch_text_functions()
       self._patch_scissor_mode()
       if BURN_IN_MODE and self._burn_in_shader is None:
@@ -890,6 +892,7 @@ class GuiApplication:
     for font in self._fonts.values():
       rl.unload_font(font)
     self._fonts = {}
+    self._unifont_pending = False
 
     if self._render_texture is not None:
       rl.unload_render_texture(self._render_texture)
@@ -1030,6 +1033,9 @@ class GuiApplication:
       pass
 
   def font(self, font_weight: FontWeight = FontWeight.NORMAL) -> rl.Font:
+    if font_weight == FontWeight.UNIFONT and self._unifont_pending:
+      self._load_font(font_weight)
+      self._unifont_pending = False
     return self._fonts[font_weight]
 
   def has_font(self, font_weight: FontWeight) -> bool:
@@ -1043,22 +1049,28 @@ class GuiApplication:
   def height(self):
     return self._height
 
-  def _load_fonts(self, font_weights: Iterable[FontWeight] | None = None):
+  def _load_fonts(self, font_weights: Iterable[FontWeight] | None = None, *, defer_unifont: bool = False):
     # Bootstrap UIs run before SCons has generated the large multilingual font
     # atlases. Let them load only the small set they actually render.
     weights = tuple(FontWeight) if font_weights is None else tuple(dict.fromkeys((FontWeight.NORMAL, *font_weights)))
+    # Only the language picker needs this atlas. Keep restricted boot UIs restricted.
+    self._unifont_pending = defer_unifont and FontWeight.UNIFONT in weights
     for fw in weights:
-      fnt_path = FONT_DIR / fw
-      font_path = self._resolve_font_path(fnt_path)
-      if font_path != fnt_path:
-        cloudlog.warning(f"Font atlas missing, loading source font instead: {font_path}")
+      if fw != FontWeight.UNIFONT or not self._unifont_pending:
+        self._load_font(fw)
 
-      font = self._load_font_path(font_path, fw)
-      if fw != FontWeight.UNIFONT and self._font_texture_valid(font):
-        rl.gen_texture_mipmaps(font.texture)
-        rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
+  def _load_font(self, fw: FontWeight):
+    fnt_path = FONT_DIR / fw
+    font_path = self._resolve_font_path(fnt_path)
+    if font_path != fnt_path:
+      cloudlog.warning(f"Font atlas missing, loading source font instead: {font_path}")
 
-      self._fonts[fw] = font
+    font = self._load_font_path(font_path, fw)
+    if fw != FontWeight.UNIFONT and self._font_texture_valid(font):
+      rl.gen_texture_mipmaps(font.texture)
+      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
+
+    self._fonts[fw] = font
 
   def _resolve_font_path(self, fnt_path: Path) -> Path:
     if fnt_path.exists():

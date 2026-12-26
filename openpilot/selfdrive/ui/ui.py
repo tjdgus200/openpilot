@@ -35,7 +35,7 @@ def main():
   cp = ui_state.CP
   if c3 and cp is not None and not cp.notCar and cp.carFingerprint == 'KIA_PV5':
     # The boot spinner explicitly loads this atlas in its separate process.
-    gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD))
+    gui_app.init_window("UI", font_weights=tuple(weight for weight in FontWeight if weight != FontWeight.PRETENDARD), defer_unifont=True)
   else:
     gui_app.init_window("UI")
   # Import only the selected display tree. The unselected UI implementation

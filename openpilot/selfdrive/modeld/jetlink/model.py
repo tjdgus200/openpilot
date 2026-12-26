@@ -404,7 +404,7 @@ class JoiningModel:
                             not (cc.enabled or cc.latActive or cc.longActive or sd.enabled or sd.active))
     if now >= self.next_status:
       self.ready = state().get('state') == 'ready'
-      record = {'active': self.active, 'ready': self.ready, 'model': model_name(self.spec), 'sha256': self.spec.sha256,
+      record = {'active': self.active, 'ready': self.ready, 'model': model_name(self.spec, cache_catalog=self.live_handoff is not None), 'sha256': self.spec.sha256,
                 'nav_model': 'nav_map' in self.spec.input_shapes or (px.V8 and self.spec.sha256 == PARALLAX_SHA),
                 'rust': pv5_fast.activity(),
                 'error': self.error, 'updated': now, 'warp_preparing': self.preparation is not None or self.priming is not None,
@@ -727,7 +727,7 @@ class JoiningModel:
         if not self.active and not live_candidate:
           timings = getattr(self.warp, 'timings', (0., 0., 0.))
           cloudlog.warning('Jetlink active: %s %s camera=%s prepare/submit/read/roundtrip ms %.2f/%.2f/%.2f/%.2f',
-                           model_name(self.spec), self.spec.sha256, self.camera_frame, *(v*1000 for v in timings), (replied-warped)*1000)
+                           model_name(self.spec, cache_catalog=self.live_handoff is not None), self.spec.sha256, self.camera_frame, *(v*1000 for v in timings), (replied-warped)*1000)
           self.active = True
           self.error = ''
           self.next_status = 0

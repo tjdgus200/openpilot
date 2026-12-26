@@ -23,6 +23,7 @@ window.CarrotTranslations.register("zh", {
     assistant_settings_enable: "允许读取和修改设置值",
     assistant_settings_help: "手机语音直接在当前 Carrot Web 读写设置。请在停车并退出驾驶辅助后首次授权。若使用 ChatGPT，还需在 ChatGPT 连接中授权，当前值和结果会发送到 ChatGPT 和中继服务。",
     assistant_help: "连接账户后可搜索、解释和打开设置。读取及修改当前值需要在此设备和 ChatGPT 连接中另行授权。",
+    model_library_status_pending: "已保存选择，正在重新检查应用状态。",
     model_library_change: "更换模型",
     model_library_close: "关闭",
     model_library_pending_apply: "重启后应用",

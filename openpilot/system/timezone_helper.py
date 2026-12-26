@@ -36,7 +36,7 @@ def current_source(params: Params | None = None) -> str:
   return params.get("TimezoneSource") or ""
 
 
-def apply_timezone(tz: str, source: str, params: Params | None = None) -> bool:
+def apply_timezone(tz: str, source: str, params: Params | None = None, *, skip_unchanged: bool = False) -> bool:
   """tz(IANA 이름)를 적용. source 우선순위가 기존보다 낮으면 무시(다운그레이드 방지)."""
   params = params or Params()
   cur = current_source(params)
@@ -44,10 +44,13 @@ def apply_timezone(tz: str, source: str, params: Params | None = None) -> bool:
     return False  # 더 신뢰도 높은 출처가 이미 설정함 -> 유지
 
   try:
-    install_zone(tz)
+    changed = install_zone(tz)
   except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
     cloudlog.exception("timezone: failed to install timezone")
     return False
+
+  if skip_unchanged and not changed and cur == source and params.get("TimezoneName") == tz:
+    return True
 
   params.put("TimezoneName", tz)
   params.put("TimezoneSource", source)

@@ -58,6 +58,7 @@ window.CarrotTranslations.register("en", {
     assistant_error: "Connection failed. Check internet access and try again.",
     assistant_copied: "Copied",
     assistant_copy_manual: "Automatic copy was blocked. Long-press the message, select all, then Copy.",
+    model_library_status_pending: "Selection saved. Checking status again.",
     model_library_change: "Change model",
     model_library_close: "Close",
     model_library_pending_apply: "Apply after restart",

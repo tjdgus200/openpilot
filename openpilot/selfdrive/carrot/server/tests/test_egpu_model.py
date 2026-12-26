@@ -464,3 +464,50 @@ def test_model_library_does_not_report_an_unscanned_cache_as_empty(monkeypatch):
   monkeypatch.setattr(model_library, 'paths', lambda key: [key])
   monkeypatch.setattr(model_library, 'unique_bytes', lambda paths: 77)
   assert model_library.cached_bytes('n16') == 77
+
+
+@pytest.mark.parametrize("kind,key", [("select_internal", "scarab"), ("select", "flip-flop")])
+@pytest.mark.parametrize("error", [OSError, ValueError])
+@pytest.mark.parametrize("pv5", [True, False])
+def test_pv5_status_after_durable_selection(feature, monkeypatch, tmp_path, kind, key, error, pv5):
+  from openpilot.common import big_model_catalog as catalog
+  from openpilot.selfdrive.modeld import model_library, pv5_internal_model
+  monkeypatch.setenv("CARROT_BIG_MODEL_DIR", str(tmp_path))
+  monkeypatch.setattr(catalog, "last_vehicle_is_pv5", lambda: pv5)
+  monkeypatch.setattr(pv5_internal_model, "available", lambda: False)
+
+  class Request:
+    async def json(self):
+      return {"action": kind, "model": key}
+
+  def fail():
+    raise error("cannot read status")
+
+  monkeypatch.setattr(model_library, "status", fail)
+  response = asyncio.run(feature.api_library(Request()))
+  saved = catalog.internal_id(pending=True) if kind == "select_internal" else catalog.preferences()["selected"]
+  assert saved == key
+  if pv5:
+    assert response.status == 200
+    assert json.loads(response.body) == {"ok": True, "status_pending": True, "library": None}
+  else:
+    assert response.status == 409
+
+
+def test_pv5_save_error_never_returns_pending(feature, monkeypatch):
+  from openpilot.common import big_model_catalog as catalog
+  from openpilot.selfdrive.modeld import model_library
+
+  class Request:
+    async def json(self):
+      return {"action": "select", "model": "flip-flop"}
+
+  def fail(_key):
+    raise OSError("cannot save")
+
+  monkeypatch.setattr(catalog, "last_vehicle_is_pv5", lambda: True)
+  monkeypatch.setattr(catalog, "select", fail)
+  monkeypatch.setattr(model_library, "status", lambda: pytest.fail("status after failed save"))
+  response = asyncio.run(feature.api_library(Request()))
+  assert response.status == 409
+  assert json.loads(response.body) == {"ok": False, "error": "cannot save"}

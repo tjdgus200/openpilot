@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import traceback
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiohttp import web
@@ -285,6 +286,35 @@ async def run_tool_job(job: Dict[str, Any]) -> None:
                 error=str(exc), error_code="GIT_BUSY" if busy else "GIT_PRECHECK_FAILED")
 
 
+def _pv5_manual_pull() -> bool:
+  from openpilot.selfdrive.navigation.local_tiles import MAX_CAR_PARAMS_BYTES, is_pv5
+
+  try:
+    with Path("/data/params/d/CarParamsPersistent").open("rb") as stream:
+      return is_pv5(stream.read(MAX_CAR_PARAMS_BYTES + 1))
+  except OSError:
+    return False
+
+
+async def _check_pv5_pull_history(repo_dir: str, target: str) -> tuple[int, str, str]:
+  rc, output = await jobs.capture_exec(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=repo_dir, timeout=10)
+  head = output.strip() if rc == 0 else ""
+  if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+    return rc or 1, "Cannot verify the local commit. Pull stopped before reset.", ""
+  if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target):
+    return 1, "Cannot verify the selected update commit. Pull stopped before reset.", ""
+  if head == target:
+    return 0, "", head
+
+  rc, _ = await jobs.capture_exec(["git", "merge-base", "--is-ancestor", head, target], cwd=repo_dir, timeout=30)
+  if rc == 1:
+    # A local branch ahead of the selected update also permits --ff-only.
+    rc, _ = await jobs.capture_exec(["git", "merge-base", "--is-ancestor", target, head], cwd=repo_dir, timeout=30)
+  if rc:
+    return rc, "The checked commits do not permit a verified fast-forward. Pull stopped before reset.", ""
+  return 0, "", head
+
+
 async def _run_tool_job(job: Dict[str, Any]) -> None:
   action = normalize_action(job.get("action"))
   body = job.get("payload") or {}
@@ -303,6 +333,14 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
       if rc_config:
         jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc_config))
         return
+      before_head = ""
+      protect_history = _pv5_manual_pull()
+      if protect_history:
+        rc_history, detail, before_head = await _check_pv5_pull_history(repo_dir, target_head)
+        if rc_history:
+          jobs.append(job, detail + "\n")
+          jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc_history))
+          return
       jobs.progress(job, message="git reset --hard", current=1, total=2)
       jobs.append(job, "$ git reset --hard\n")
       rc_reset = await jobs.stream_exec(job, ["git", "reset", "--hard"], cwd=repo_dir, timeout=120)
@@ -310,8 +348,9 @@ async def _run_tool_job(job: Dict[str, Any]) -> None:
         jobs.finish(job, ok=False, result=jobs.result_from_log(job, rc_reset))
         return
 
-      rc_before, before_out = await jobs.capture_exec(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=10)
-      before_head = before_out.strip() if rc_before == 0 else ""
+      if not protect_history:
+        rc_before, before_out = await jobs.capture_exec(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=10)
+        before_head = before_out.strip() if rc_before == 0 else ""
       jobs.append(job, "\n$ git pull\n")
       jobs.progress(job, message="git pull", current=2, total=2)
       rc = await jobs.stream_exec(job, ["git", "merge", "--ff-only", target_head], cwd=repo_dir, timeout=180)

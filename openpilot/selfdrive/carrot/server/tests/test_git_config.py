@@ -827,3 +827,36 @@ def test_shallow_sync_requires_remote_but_general_repair_accepts_local_config(tm
   assert repair_git_config(str(device))[0] == 0
   assert (device / ".git/config").read_bytes() == config
   assert git(device, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("scenario", ["diverged", "timeout", "fast_forward", "other_car"])
+def test_pv5_manual_pull_checks_history_before_reset(web_dispatcher, monkeypatch, scenario):
+  dispatcher, device, commands = web_dispatcher
+  monkeypatch.setattr(dispatcher, "_pv5_manual_pull", lambda: scenario != "other_car", raising=False)
+  if scenario in ("diverged", "other_car"):
+    git(device, "-c", "user.name=Local", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "local")
+  if scenario == "timeout":
+    capture = dispatcher.jobs.capture_exec
+
+    async def slow_check(command, **kwargs):
+      if command[1] == "merge-base":
+        return 124, "timeout"
+      return await capture(command, **kwargs)
+
+    monkeypatch.setattr(dispatcher.jobs, "capture_exec", slow_check)
+  head = git(device, "rev-parse", "HEAD")
+  version = device / "version.txt"
+  version.write_text("staged\n")
+  git(device, "add", "version.txt")
+  index = git(device, "write-tree")
+  version.write_text("unstaged\n")
+  result = dispatch(dispatcher, "job", "git_pull")
+  reset = ["git", "reset", "--hard"] in commands
+  if scenario == "fast_forward":
+    assert result["ok"] and reset and version.read_text() == "new\n"
+  elif scenario == "other_car":
+    assert not result["ok"] and reset and version.read_text() == "old\n"
+  else:
+    assert not result["ok"] and not reset
+    assert git(device, "rev-parse", "HEAD") == head
+    assert git(device, "write-tree") == index and version.read_text() == "unstaged\n"

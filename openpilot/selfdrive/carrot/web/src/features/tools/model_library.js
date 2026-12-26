@@ -38,6 +38,7 @@ const EN = {
   live_reason_validation: "Jetson inference checks failed",
   live_reason_disconnected: "Jetson connection lost",
   live_reason_internal_failed: "Could not switch to the comma internal model",
+  status_pending: "Selection saved. Checking status again.",
   selection_saved: "Model selection saved",
   switch_pending: "Latest choice saved. Automatically retries when Jetson is ready, stopped in Park with driving assist off.",
   waiting_park: "Waiting for a full stop in Park with driving assist off",
@@ -82,10 +83,11 @@ function liveRunningModel(live, library) {
 async function action(kind, model) {
   try {
     const response = await postJson("/api/egpu/model/library", { action: kind, model });
-    renderLibrary(response.library, true);
+    if (!response.status_pending) renderLibrary(response.library, true);
     if (typeof showAppToast === "function") {
       const state = liveSwitch(response.library)?.state;
-      const key = kind === "select_internal" ? "internal_saved"
+      const key = response.status_pending ? "status_pending"
+        : kind === "select_internal" ? "internal_saved"
         : response.library?.switch_pending === true ? "switch_pending"
         : response.library?.reboot_required ? "saved"
         : state ? `live_${state}` : "selection_saved";

@@ -58,6 +58,7 @@ window.CarrotTranslations.register("ko", {
     assistant_error: "연결에 실패했습니다. 인터넷을 확인하고 다시 시도하세요.",
     assistant_copied: "복사했습니다",
     assistant_copy_manual: "자동 복사가 차단됐습니다. 코드를 길게 누르고 전체 선택 → 복사를 눌러 주세요.",
+    model_library_status_pending: "선택을 저장했습니다. 적용 상태를 다시 확인하고 있습니다.",
     model_library_change: "모델 변경",
     model_library_close: "닫기",
     model_library_pending_apply: "재부팅 후 적용",
