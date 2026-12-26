@@ -444,7 +444,8 @@ async function presentSettingsEntry(catalog, options = {}) {
 
 function loadSettings(options = {}) {
   if (settingsEntryViewPromise) return settingsEntryViewPromise;
-  const force = options.force === true;
+  // A snapshot loaded before fingerprinting may contain shared camera settings.
+  const force = options.force === true || SETTINGS?.camera_vehicle_scope === "unknown";
   const animateOnEnter = options.animateOnEnter === true;
   const reusePreparedData = Boolean(SETTINGS) && !force;
   if (!reusePreparedData) scheduleSettingInitialLoadingState();

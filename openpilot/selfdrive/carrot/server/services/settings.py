@@ -24,6 +24,7 @@ settings_cache: dict = {
   "by_name": None,     # {name: param}
   "groups_list": None, # [{group, egroup, count}, ...]
   "categories": None,  # 대>중>소 트리 ([{id,ko,en,zh,groups:[...]}]) or None when no "menu"
+  "pv5_camera_parts": None,  # catalog without camera correction settings for real PV5
 }
 
 
@@ -58,9 +59,38 @@ def _current_car_params_identity(params=None) -> tuple[str, str, bool, bool] | N
     return None
 
 
-def current_is_pv5(params=None) -> bool:
-  identity = _current_car_params_identity(params)
+_PV5_DISABLED_CAMERA_SETTINGS = frozenset({
+  "CameraYawTrimDeg", "ModelRoadDaylight75", "ModelWideRoadDaylight75", "ShowModelDaylight75",
+})
+_RETIRED_CAMERA_SETTINGS = frozenset({
+  "Pv5WideModelFov", "Pv5WideModelDown", "Pv5FovPreviewPitch", "Pv5CameraFovPreview",
+  "Pv5ModelFovExposure", "Pv5RoadExposureAssist", "Pv5WideExposureAssist",
+  "Pv5RoadLaneExposure", "Pv5WideLaneExposure",
+})
+
+
+def _is_pv5(identity) -> bool:
   return identity is not None and identity[:3] == ("hyundai", "KIA_PV5", False)
+
+
+def current_is_pv5(params=None) -> bool:
+  return _is_pv5(_current_car_params_identity(params))
+
+
+def current_vehicle_camera_scope() -> str:
+  identity = _current_car_params_identity()
+  if identity is None or not all(identity[:2]):
+    return "unknown"
+  return "pv5" if _is_pv5(identity) else "other"
+
+
+def unavailable_camera_settings(names, params=None) -> frozenset[str]:
+  """Exclude retired keys and real-PV5 corrections from stale setting requests."""
+  hidden = _RETIRED_CAMERA_SETTINGS.intersection(names)
+  shared = _PV5_DISABLED_CAMERA_SETTINGS.intersection(names)
+  if shared and current_is_pv5(params):
+    hidden |= shared
+  return hidden
 
 
 def current_is_pv5_on_c3(params=None) -> bool:
@@ -248,6 +278,8 @@ def filter_settings_catalog_for_brand(
       for hidden_brand in item.get("hidden_brands", [])
     }
   }
+  if pv5:
+    hidden_names.update(_PV5_DISABLED_CAMERA_SETTINGS)
   if pv5 and normalized_brand == "hyundai":
     hidden_names.update(item["name"] for items in groups.values() for item in items
                         if item.get("name") in STOCK_ROUTE_CONTROLS)
@@ -368,7 +400,9 @@ def get_settings_cached() -> Tuple[Dict[str, Any], Dict[str, list], Dict[str, Di
   mtime = int(st.st_mtime)
   if settings_cache["data"] is None or settings_cache["mtime"] != mtime:
     data = read_settings_file(path)
+    data["params"] = [item for item in data.get("params", []) if item.get("name") not in _RETIRED_CAMERA_SETTINGS]
     groups, by_name, groups_list = group_index(data)
+    pv5_data = {**data, "params": [item for item in data["params"] if item.get("name") not in _PV5_DISABLED_CAMERA_SETTINGS]}
     settings_cache.update({
       "mtime": mtime,
       "data": data,
@@ -376,12 +410,14 @@ def get_settings_cached() -> Tuple[Dict[str, Any], Dict[str, list], Dict[str, Di
       "by_name": by_name,
       "groups_list": groups_list,
       "categories": build_menu_categories(data, by_name),
+      "pv5_camera_parts": (pv5_data, *group_index(pv5_data)),
     })
-  parts = with_vehicle_gap_limits((
+  identity = _current_car_params_identity()
+  parts = settings_cache["pv5_camera_parts"] if _is_pv5(identity) else (
     settings_cache["data"],
     settings_cache["groups"],
     settings_cache["by_name"],
     settings_cache["groups_list"],
-  ), current_max_gap_levels())
-  identity = _current_car_params_identity()
+  )
+  parts = with_vehicle_gap_limits(parts, current_max_gap_levels())
   return with_vehicle_lateral_mode(with_vehicle_longitudinal_mode(parts, identity), identity)

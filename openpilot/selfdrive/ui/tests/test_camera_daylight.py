@@ -42,7 +42,8 @@ def fixture():
   shader = env["Daylight75Shader"]("vertex", "\n#version 300 es\nfragment")
   return NS(exponent=env["daylight75_exponent"], shader=shader, init_shader=env["Daylight75Shader"],
             updates=updates, starts=starts, loaded=loaded, unloaded=unloaded, rl=rl,
-            state=NS(started=True, started_frame=40, sm=ModelSubscriber(), show_model_daylight75=True), camera_eof=19_980_000_000)
+            state=NS(started=True, started_frame=40, sm=ModelSubscriber(), show_model_daylight75=True,
+                     CP=NS(carFingerprint="OTHER", notCar=False)), camera_eof=19_980_000_000)
 
 
 def test_selected_physical_camera(fixture):
@@ -51,6 +52,25 @@ def test_selected_physical_camera(fixture):
   assert f.exponent(f.state, Stream.VISION_STREAM_WIDE_ROAD, f.camera_eof) == 0.75
   assert f.exponent(f.state, Stream.VISION_STREAM_DRIVER, f.camera_eof) == 0.0
   assert f.exponent(f.state, 999, f.camera_eof) == 0.0
+
+
+@pytest.mark.parametrize("stream", [Stream.VISION_STREAM_ROAD, Stream.VISION_STREAM_WIDE_ROAD])
+def test_stale_enabled_setting_and_fresh_metadata_do_not_apply_to_pv5(fixture, stream):
+  f = fixture
+  assert f.shader.begin(f.state, stream, f.camera_eof)
+  f.state.CP.carFingerprint = "KIA_PV5"
+  assert f.exponent(f.state, stream, f.camera_eof) == 0.0
+  assert not f.shader.begin(f.state, stream, f.camera_eof)
+  assert f.starts == [1]
+  assert len(f.updates) == 1
+
+
+@pytest.mark.parametrize("cp", [None, NS(carFingerprint="KIA_PV5", notCar=True)])
+def test_unknown_and_simulated_identity_keep_existing_rendering(fixture, cp):
+  f = fixture
+  f.state.CP = cp
+  assert f.exponent(f.state, Stream.VISION_STREAM_ROAD, f.camera_eof) == 0.5
+  assert f.exponent(f.state, Stream.VISION_STREAM_WIDE_ROAD, f.camera_eof) == 0.75
 
 
 @pytest.mark.parametrize("value", [0., 1., 1.1, -0.5, 0.01, float("nan"), float("inf")])

@@ -28,7 +28,7 @@ def screen():
   namespace = {
     "CameraBase": CameraBase, "ui_state": state, "rl": rl, "SIDE_PANEL_WIDTH": 80, "ROAD_CAM": 0, "WIDE_CAM": 1,
     "time": SimpleNamespace(monotonic=lambda: 100.0),
-    "gui_app": SimpleNamespace(is_recording=lambda: False), "messaging": Mock(),
+    "gui_app": SimpleNamespace(is_recording=lambda: False), "messaging": Mock(), "render_dashboard": Mock(),
     "native_draw": SimpleNamespace(active=lambda: False),
     "native_geometry": SimpleNamespace(active=lambda: False),
     "native_text": SimpleNamespace(active=lambda: False),
@@ -43,7 +43,6 @@ def screen():
   view.available_streams = {0, 1}
   view._switching = False
   view.switch_stream = Mock()
-  view._fov_preview = SimpleNamespace(active=False, wide=True, update=Mock())
   view.rect = SimpleNamespace(x=0, y=0, width=540, height=960)
   view._fade_texture = object()
   view._plot_mode = 0
@@ -106,24 +105,23 @@ def test_render_combinations_preserve_alerts_and_cluster_preference(screen, mode
   view._alert_renderer.render.assert_called_once()
   view._driver_state_renderer.draw_onroad.assert_called_once()
 
-def test_stopped_fov_preview_restores_camera_and_keeps_alerts(screen):
+@pytest.mark.parametrize("saved_preview", [False, True])
+def test_stopped_pv5_uses_normal_calibration_and_respects_cluster_view(screen, saved_preview):
   view, state, _ = screen
+  state.CP = SimpleNamespace(carFingerprint="KIA_PV5", notCar=False)
+  state.sm["carState"] = SimpleNamespace(vEgo=0.0, vEgoRaw=0.0, canValid=True, canTimeout=False)
+  state.params = SimpleNamespace(get_bool={"Pv5CameraFovPreview": saved_preview}.get)
+
+  view._render(view.rect)
+  view._switch_stream_if_needed.assert_called_once_with(state.sm)
+  view._update_calibration.assert_called_once()
+  view.camera.assert_called_once()
+  view._model_renderer.render.assert_called_once()
+  view.switch_stream.assert_not_called()
+
   view.set_cluster_hud_connected(True)
   state.show_model_view = 3
-  view._fov_preview.active = True
   view._render(view.rect)
-  view.switch_stream.assert_called_once_with(1)
-  view.camera.assert_called_once()
-  view._model_renderer.render.assert_not_called()
-  view._alert_renderer.render.assert_called_once()
-  view._fov_preview.wide = False
-  view._render(view.rect)
-  assert view.switch_stream.call_args.args == (0,)
-  assert view.camera.call_count == 2
-
-  view._switching = True
-  view._fov_preview.update.side_effect = lambda *_: setattr(view._fov_preview, "active", False)
-  view._render(view.rect)
-  assert view.switch_stream.call_args.args == (view.stream_type,)
-  assert view.camera.call_count == 2
-  assert view._alert_renderer.render.call_count == 3
+  assert view.camera.call_count == 1
+  assert view._model_renderer.render.call_count == 1
+  assert view._alert_renderer.render.call_count == 2

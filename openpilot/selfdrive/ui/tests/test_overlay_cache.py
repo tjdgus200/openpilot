@@ -42,14 +42,15 @@ def road_view(layer_env):
   source = Path(__file__).parents[1] / 'onroad/augmented_road_view.py'
   tree = ast.parse(source.read_text(encoding='utf-8'))
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AugmentedRoadView')
-  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources', '_release_dual_camera', '_draw_suppressed_camera')
+  methods = ('set_cluster_hud_connected', '_render', '_use_pv5_layout', '_sync_view_resources', '_release_dual_camera',
+             '_draw_suppressed_camera', 'quick_settings_visible')
   cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
 
   class CameraView:
     def _render(self, rect):
       self.camera(rect)
 
-  ui = SimpleNamespace(started=True, CP=None, sm={})
+  ui = SimpleNamespace(started=True, started_frame=1, started_time=0., CP=None, sm={})
   app.is_recording = lambda: False
   namespace = {'CameraView': CameraView, 'ui_state': ui, 'gui_app': app, 'rl': rl, 'time': SimpleNamespace(monotonic=lambda: clock.now),
                'ROAD_CAM': 0, 'WIDE_CAM': 1, 'UI_BORDER_SIZE': 12, 'render_dashboard': Mock(), 'messaging': Mock(),
@@ -59,6 +60,7 @@ def road_view(layer_env):
   for name in ('camera', '_refresh_plot_mode', '_switch_stream_if_needed', '_update_calibration', '_draw_border_carrot',
                'alert_renderer', 'driver_state_renderer', '_pm', '_overlay_state', 'client'):
     setattr(view, name, Mock())
+  view.alert_renderer.get_alert.return_value = None
   view.stream_type = 0
   view.available_streams = {0, 1}
   view._suppress_camera_for_cluster = False
@@ -67,8 +69,10 @@ def road_view(layer_env):
   view._pv5_comma_device = view._active_pv5_session = False
   view._pv5_nav = view._pv5_road = view._pv5_wide_camera = None
   view._dual_camera_active = False
-  view._pv5_layout = SimpleNamespace(solid_bottom_bar=False)
-  view._fov_preview = SimpleNamespace(active=False, update=Mock())
+  view._pv5_layout = SimpleNamespace(model_nav_labels=None)
+  view._pv5_model_nav = SimpleNamespace(preview_visible=False, update=Mock(return_value=None))
+  view._quick_available = False
+  view._quick_settings = None
   view._render_diagnostics = SimpleNamespace(enabled=False, start=Mock(), finish=Mock(), call=lambda _, draw, *args: draw(*args))
   view._plot_mode = 0
   view.model_renderer = SimpleNamespace(_overlay=module.OverlayLayer(0))

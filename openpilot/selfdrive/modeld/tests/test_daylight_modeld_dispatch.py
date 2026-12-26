@@ -16,12 +16,12 @@ def daylight_poll():
   tree = ast.parse(source.read_text(encoding='utf-8'))
   main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
   poll = next(node for node in ast.walk(main) if isinstance(node, ast.If)
-              and ast.unparse(node.test) == 'frame % ModelConstants.MODEL_RUN_FREQ == 1')
+              and 'frame % ModelConstants.MODEL_RUN_FREQ == 1' in ast.unparse(node.test))
   code = compile(ast.Module(body=[poll], type_ignores=[]), str(source), 'exec')
 
-  def run(small_model, model, enabled, frame=1):
+  def run(small_model, model, enabled, frame=1, pv5=False):
     settings = {'ModelRoadDaylight75': enabled[0], 'ModelWideRoadDaylight75': enabled[1]}
-    exec(code, dict(frame=frame, ModelConstants=ModelConstants, daylight75_crops=daylight75_crops,
+    exec(code, dict(frame=frame, pv5_lane_source=pv5, ModelConstants=ModelConstants, daylight75_crops=daylight75_crops,
                     params=SimpleNamespace(get_bool=settings.__getitem__), main_wide_camera=False,
                     use_extra_client=True, small_model=small_model, model=model))
 
@@ -61,3 +61,13 @@ def test_supported_crop_updates_are_preserved(daylight_poll, backend, wrapped):
   daylight_poll(small, active, (False, False))
   assert internal == [(True, False), (False, False)]
   assert external == (internal if wrapped else [])
+
+
+@pytest.mark.parametrize('frame', [1, 2, 21, 41, 101])
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_pv5_does_not_dispatch_saved_brightness_settings(daylight_poll, frame, wrapped):
+  calls = []
+  small = SimpleNamespace(internal_daylight=SimpleNamespace(set_crops=calls.append))
+  active = SimpleNamespace(update_daylight75=calls.append) if wrapped else small
+  daylight_poll(small, active, (True, True), frame=frame, pv5=True)
+  assert not calls

@@ -188,7 +188,7 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 | Section | Parameters | Purpose |
 |---|---|---|
 | ONNX Lane and BSD | `ShareData`, `OnnxBsdEnabled`, `OnnxLaneThreshold`, `OnnxLaneIntervalMs`, `OnnxBsdThreshold`, `OnnxBsdSmoothingMs`, `OnnxBsdIntervalMs` | Lane-type detection plus separately controlled camera BSD and tuning |
-| Centering | `PathOffset`, `CameraYawTrimDeg` | Path position and camera-yaw trim |
+| Centering | `PathOffset`, `CameraYawTrimDeg` | Path position. Camera yaw trim is unavailable on the PV5. |
 | Steering feel | `SteerActuatorDelay`, `CenterToFrontRatio`, `LatSmoothSec`, `LatSuspendAngleDeg`, `CustomSR`, `SteerRatioRate` | Timing, CG ratio, smoothing, suspension angle, and steering ratio |
 | [Lane changes](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeBsd`, `LaneLineCheck` | Right ATC applies `LaneLineCheck` to newly opened lanes on repeat changes after confirming the previous crossing |
 | Lane mode | `LatMpcPathCost`, `LatMpcMotionCost`, `LatMpcAccelCost`, `LatMpcJerkCost`, `LatMpcSteeringRateCost`, `LatMpcInputOffset`, `UseLaneLineSpeed`, `UseLaneLineCurveSpeed`, `AdjustLaneOffset` | Lane-mode MPC weights and lane-line conditions |
@@ -714,77 +714,13 @@ are unchanged. This changes authority recovery only, without lane-departure pred
 or target-angle correction. Physical vehicle response and benefit are unvalidated.
 
 
-## PV5 camera and exposure
+## PV5 camera and lane height correction
 
-Open **Settings → PV5 → Camera & Exposure** in Carrot Web. Model input/exposure settings
-and area previews are grouped separately. `Pv5ModelFovExposure` is experimental and defaults
-to Off. Choose **Off / Narrow + wide / Narrow only / Wide only**. Each selected C3/C3X camera
-meters a 64×36 grid in its calibrated model input and retains the existing exposure/gain controller.
-Unselected cameras keep stock automatic exposure. Previously enabled settings retain Narrow + wide.
-Missing/stale information, unsupported
-configurations, excessive clipping and invalid brightness fall back to stock metering.
-`STOCK` labels stock metering; `FOV` labels the model-region metering actually used.
-Night perception benefits and physical-device latency are unverified.
+**Lane Height Correction** is the only optional PV5 camera correction. It defaults to off and retains your previous selection.
+Changes made while stationary take effect on the next drive. When enabled, it uses an assumed lens height of 1.68 m
+to adjust published lane lines and road edges. This can affect lane departure warnings and lane change decisions.
+It leaves the camera angles and the model's field of view unchanged.
 
-**Narrow road/contrast exposure assist** (`Pv5RoadExposureAssist`) and **Wide road/contrast
-exposure assist** (`Pv5WideExposureAssist`) are separate, default-OFF experiments in the
-same model input/exposure group. Each combines road-weighted model-region metering with
-bounded regional shadow/highlight feedback, reusing existing samples. ON overrides the
-selected lens to assisted FOV metering; OFF returns that lens to the selection above.
-The other lens is unchanged. These options apply only to the supported PV5 C3/C3X setup,
-retain the qualification/fallback rules below and add no model inference. Exposure can
-change model predictions; neither better recognition nor unchanged device timing is proven.
-The bounded correction is smoothed rather than probing with a sudden exposure change.
-To retry an assist lockout, turn that lens's assist OFF for one second, then ON again.
-See the [implementation and PC validation record](../../pv5_exposure_assist_20261109.md).
-
-**Narrow/Wide Lane-Centered Metering Box** (`Pv5RoadLaneExposure`, `Pv5WideLaneExposure`)
-are independent default-OFF options. Existing lane geometry estimates the lane center
-15–35m ahead, and the **entire metering rectangle translates horizontally** toward it.
-Its width, height and vertical position remain fixed, as do model FOV/crop/tensor size.
-Dark pixels and lane-line luminance do not locate the box. There are no lane-interior-only
-extra sample weights.
-
-| Settings for this lens | Base region to translate | OFF or lost lane geometry |
-|---|---|---|
-| Road/contrast assist ON | Existing assisted FOV box | Original position of the saved assist |
-| Assist OFF, FOV selected | Existing uniform FOV box | Original position of saved FOV metering |
-| Neither selected | Original stock AE box | Original stock AE region |
-
-Lower saved options are never overwritten. Weak/stale geometry or lane-changing returns
-the box smoothly to its original position. Valid geometry must qualify for0.5 seconds
-before moving again. Explicit OFF clears motion. Common geometry/calibration faults
-immediately select stock; existing two-second qualification and repeated-fault latch remain.
-There is no fixed travel cap: the complete box stops at the image edge, even when the
-geometric lane center lies beyond the image. Sampling stays within the image. The existing
-slew limit of64 model-pixel equivalents/s remains; larger travel also takes longer to return. The whole translated box is compared to its original
-position, with a +/-0.125-stop metering delta and +/-0.375 total auxiliary bound plus
-smoothing. A dark road does not trigger a sudden brightness increase; clipped regions
-suppress additional brightening. These do not guarantee physical shutter/gain bounds or
-perception improvement. Stock-base mode also applies only a bounded difference relative
-to original metering. Sample reads and small CPU work are added; no extra inference runs.
-Preview is independent and the purple metering outline shows the actual translated box.
-See the [implementation and validation record](../../pv5_lane_exposure_20261109.md).
-
-Initial entry and recovery require two continuous seconds of valid metering. Invalid input
-immediately selects stock metering. Three actual fallbacks within a rolling 30 seconds keep
-that camera on stock metering. To retry, exclude that camera for one second then select it again, or reboot.
-The other camera's active, warmup and failure-latch state is retained.
-The existing exposure/gain response and source expiry limits remain unchanged. Changing the
-yaw trim still requires a reboot.
-
-`Pv5CameraFovPreview` alternates the two cameras every two seconds at any speed when ON.
-OFF retains the stopped-only preview. Cyan outlines show model input; purple shows metering.
-A dashed purple outline distinguishes coincident regions. Safety alerts retain priority.
-The line below exposure information shows the current camera's recovery progress or stock-metering
-reason, including expired calibration, clipped geometry and repeated-failure lockout. It appears
-only in the existing preview, updates at most twice per second and clears stale or previous-lens
-reasons. No extra switch is needed. Existing vehicle/speed/calibration gates still close the preview
-and hide this line when preview admission fails.
-`Pv5WideModelDown` is under **PV5 → Camera & Exposure → Model Input & Exposure → Wide Model View Down**.
-The wide preview's cyan label always shows the decoded angle, including `DOWN 0.0°`. Typed integer and legacy byte/string settings use the same decoding in the preview and model input; invalid values restore 0°.
-Default0; range0..100 in0.1° units (10=1° down, 100=10° down). It changes the actual virtual wide input, cyan footprint and enabled wide FOV metering.
-Narrow input, stored calibration and tensor sizes stay unchanged. The shared comma/Jetson/eGPU preprocessing updates in about0.25s.
-Perception and vehicle commands may differ; physical safety/improvement are unvalidated. Set0 to restore the previous input.
-The yellow `Pv5FovPreviewPitch` comparison remains display-only and changes neither model input
-nor exposure geometry. Metering camera selection and preview are independent. See the [design record](../../pv5_fov_exposure_20261108.md).
+Both front cameras use standard input geometry and automatic exposure. PV5 ignores saved wide field of view, downward
+pitch, manual yaw trim, exposure assist, lane metering, model brightness corrections and related previews.
+Automatic calibration and the steering zero check remain active.

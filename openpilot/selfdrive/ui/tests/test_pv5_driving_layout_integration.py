@@ -140,7 +140,6 @@ def layout(monkeypatch):
   hud.render = draw_hud
   hud.set_clean_layout = set_clean_layout
   hud.set_driving_feedback_mode = paint.record('feedback')
-  preview = SimpleNamespace(active=False, wide=False, update=lambda *a, **kwargs: None)
   stubs = {
     'openpilot.common.params': SimpleNamespace(UnknownKeyName=KeyError, Params=object),
     'msgq.visionipc': SimpleNamespace(VisionStreamType=streams),
@@ -154,7 +153,6 @@ def layout(monkeypatch):
     'openpilot.selfdrive.ui.render_diagnostics': SimpleNamespace(RenderDiagnostics=lambda _: paint),
     'openpilot.selfdrive.ui.overlay_state': SimpleNamespace(OverlayState=lambda: SimpleNamespace(update=paint.record('overlay'))),
     'openpilot.selfdrive.ui.onroad.cameraview': SimpleNamespace(CameraView=CameraView),
-    'openpilot.selfdrive.ui.onroad.stopped_fov_preview': SimpleNamespace(StoppedFovPreview=lambda: preview),
   }
   driver = SimpleNamespace(draw_onroad=paint.record('driver'))
   for name, stub in stubs.items():
@@ -221,7 +219,7 @@ def layout(monkeypatch):
   monkeypatch.setattr(view._pv5_layout, 'draw_summary', render_summary)
   rect = module.rl.Rectangle(0., 0., 2160., 1080.)
   view.rect = rect
-  return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect, preview=preview,
+  return SimpleNamespace(module=module, state=state, clock=clock, calls=paint.calls, view=view, rect=rect,
                          subscriptions=subscriptions, map_services=nav.MAP_SERVICES, road_instances=road_instances,
                          road_rects=road_rects, camera_rects=camera_rects, hud_rects=hud_rects,
                          params=params, driving=driving, hud=hud, driver=driver, missing_streams=missing_streams)
@@ -1194,7 +1192,7 @@ def test_info_bar_only_keeps_alerts_and_never_opens_background_views(layout, gea
   assert 'camera' in layout.calls and 'model' in layout.calls
   tap_view(layout, modes.INFO_BAR)
   assert layout.params['Pv5CommaDrivingView'] == 5
-  layout.preview.active = True  # Even an explicit FOV preview cannot cover the info bar.
+  layout.params['Pv5CameraFovPreview'] = True
   layout.state.parked_dashcam_active = dashcam
   sample(layout, speed=0.0, gear=gear)
   alert = layout.state.sm['selfdriveState']
@@ -1214,7 +1212,6 @@ def test_info_bar_only_keeps_alerts_and_never_opens_background_views(layout, gea
   assert not layout.road_instances and not layout.subscriptions
 
   alert.alertSize = 'none'
-  layout.preview.active = False
   view._render(layout.rect)
   assert 'selector' not in layout.calls
   open_view_menu(layout)
@@ -1562,7 +1559,7 @@ def test_web_dual_camera_releases_on_park_and_handles_a_missing_feed(layout):
   assert layout.calls.count('camera') == 2 and layout.params[key] == 4
 
 
-def test_split_camera_suppression_and_fov_preview_keep_selection(layout):
+def test_split_camera_suppression_keeps_selection(layout):
   view, module = layout.view, layout.module
   view._render(layout.rect)
   tap_view(layout, module.DrivingView.SPLIT)
@@ -1576,14 +1573,6 @@ def test_split_camera_suppression_and_fov_preview_keep_selection(layout):
   assert 'camera' not in layout.calls and road() is not None
   assert len(layout.road_instances) == 1
 
-  layout.preview.active = layout.preview.wide = True
-  view._render(layout.rect)
-  _, stream, fit_frame = layout.camera_rects[-1]
-  assert stream == module.WIDE_CAM and not fit_frame
-  assert {'model', 'road', 'selector'}.isdisjoint(layout.calls)
-  assert road() is None
-
-  layout.preview.active = False
   view.set_cluster_hud_connected(True, show_camera=True)
   view._render(layout.rect)
   _, stream, fit_frame = layout.camera_rects[-1]
@@ -1636,7 +1625,7 @@ def test_selector_requires_release_on_same_button_and_leaves_other_taps_alone(la
   assert 'click' in layout.calls
 
 
-@pytest.mark.parametrize('end', ['selection', 'outside', 'timeout', 'alert', 'preview'])
+@pytest.mark.parametrize('end', ['selection', 'outside', 'timeout', 'alert'])
 def test_clock_menu_is_opt_in_and_closes_on_invalidation(layout, end):
   view, selector = layout.view, layout.view._pv5_layout
   view._render(layout.rect)
@@ -1662,8 +1651,6 @@ def test_clock_menu_is_opt_in_and_closes_on_invalidation(layout, end):
   elif end == 'alert':
     layout.state.sm['selfdriveState'].alertStatus = 'critical'
     layout.state.sm['selfdriveState'].alertSize = 'full'
-  else:
-    layout.preview.active = layout.preview.wide = True
 
   view._render(layout.rect)
   assert 'selector' not in layout.calls and not selector.menu_open(layout.clock.now)
@@ -1793,36 +1780,27 @@ def test_other_car_and_not_car_keep_the_camera_and_overlays(layout, fingerprint,
   assert 'selector' not in layout.calls and not reads
 
 
-def test_stopped_fov_preview_overrides_a_selected_map(layout):
+def test_stale_fov_preview_setting_keeps_selected_map_at_standstill(layout):
   layout.view._render(layout.rect)
   tap_view(layout, layout.module.DrivingView.MAP)
-  layout.preview.active = layout.preview.wide = True
+  layout.params['Pv5CameraFovPreview'] = True
+  sample(layout, speed=0., standstill=True)
   layout.view.set_cluster_hud_connected(True)
   layout.view._render(layout.rect)
-  assert 'camera' in layout.calls
-  assert layout.view.stream_type == layout.module.WIDE_CAM
-  assert 'hud' in layout.calls
-  assert {'selector', 'model', 'map', 'summary'}.isdisjoint(layout.calls)
+  assert {'hud', 'map'} <= set(layout.calls)
+  assert {'camera', 'model', 'summary'}.isdisjoint(layout.calls)
 
 
-@pytest.mark.parametrize('gear,blocking,age,summary', [
-  ('park', True, 0.0, True),
-  ('park', True, 0.3, False),
-  ('park', False, 0.0, False),
-  ('drive', True, 0.0, False),
-])
-def test_fov_preview_yields_only_to_fresh_park_transition_summary(layout, gear, blocking, age, summary):
-  layout.preview.active = layout.preview.wide = True
+@pytest.mark.parametrize('gear', ['drive', 'park'])
+def test_stopped_pv5_keeps_regular_camera_or_park_summary(layout, gear):
+  layout.params['Pv5CameraFovPreview'] = True
   sample(layout, speed=0., gear=gear, standstill=True)
   layout.view._render(layout.rect)
-  sample(layout, time=100.4, speed=0., gear=gear, standstill=True)
-  sm = layout.state.sm
-  sm['selfdriveState'].parkedDashcamBlocking = blocking
-  sm.recv_time['selfdriveState'] = layout.clock.now - age
-  sm.logMonoTime['selfdriveState'] = round((sm.recv_time['selfdriveState'] - .001) * 1e9)
-  layout.view._render(layout.rect)
+  summary = gear == 'park'
   assert ('summary' in layout.calls) is summary
   assert ('camera' in layout.calls) is not summary
+  assert ('calibration' in layout.calls) is not summary
+  assert layout.view.stream_type == layout.module.ROAD_CAM
 
 
 def test_app_pacing_returns_to_default_and_preserves_recording(monkeypatch):

@@ -437,7 +437,6 @@ class Pv5DrivingLayout:
     self.parked = False
     self.charge_parked = False
     self.stats = (None, 0, None)
-    self.park_summary_priority = False
     self.model_nav_labels = None
 
   @property
@@ -463,7 +462,6 @@ class Pv5DrivingLayout:
     self._selection.refresh(now)
     self.stats = self._trip.update(frame, state.started_time, now, state.sm)
     car_state = fresh_sample(state.sm, 'carState', frame, now, CAR_STATE_AGE)
-    self.park_summary_priority = False
     self.charge_parked = getattr(state, 'charge_dashcam_active', False)
     self.parked = getattr(state, 'parked_dashcam_active', False) or self.charge_parked
     if self.parked:
@@ -474,9 +472,6 @@ class Pv5DrivingLayout:
       return DrivingView.INFO_BAR
     if (car_state is not None and car_state.gearShifter == 'park' and car_state.canValid and not car_state.canTimeout
         and math.isfinite(car_state.vEgoRaw) and math.isfinite(car_state.vEgo)):
-      # Follow the same Park transition that controls inference and brightness.
-      selfdrive = fresh_sample(state.sm, 'selfdriveState', frame, now, CAR_STATE_AGE)
-      self.park_summary_priority = selfdrive is not None and selfdrive.parkedDashcamBlocking
       return DrivingView.SUMMARY
     return self.selected
 

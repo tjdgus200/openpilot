@@ -15,7 +15,7 @@ from jetlink.spec import ModelSpec
 from openpilot.cereal import log
 from openpilot.common import big_model_catalog as catalog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
-from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, WIDE_MODEL_DOWN_MAX, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
+from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.modeld.tests.test_blendful import frame as blendful_frame
 from openpilot.selfdrive.modeld.fill_model_msg import PublishState, fill_model_msg
 from openpilot.selfdrive.modeld.jetlink.contracts import parse_outputs
@@ -38,14 +38,9 @@ def fov_loop():
   def assignment(node, name):
     return isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
   loop = next(n for n in ast.walk(main) if isinstance(n, ast.While) and
-              any(assignment(child, 'wide_fov_changed') for child in n.body))
-  start = next(i for i, n in enumerate(loop.body) if assignment(n, 'wide_fov_changed'))
-  # Stop after the actual FOV transform block. Parked recording now inserts
-  # a loop-level continue before traffic_convention; it is not FOV code.
-  [end] = [i + 1 for i, n in enumerate(loop.body) if isinstance(n, ast.If)
-           and isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.Or)
-           and all(isinstance(v, ast.Name) for v in n.test.values)
-           and [v.id for v in n.test.values] == ['calibration_updated', 'wide_fov_changed']]
+              any(assignment(child, 'calibration_updated') for child in n.body))
+  start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.If) and ast.unparse(n.test).startswith('loop_start >= '))
+  end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.If) and ast.unparse(n.test) == 'parked_pm is not None')
   assert start < end
   transforms = next(n for n in loop.body if assignment(n, 'transforms'))
   return compile(ast.Module(body=[*loop.body[start:end], transforms], type_ignores=[]), str(path), 'exec')
@@ -54,7 +49,7 @@ def fov_loop():
 @pytest.mark.parametrize('selection', range(5))
 @pytest.mark.parametrize('moving', [False, True])
 @pytest.mark.parametrize('down', [0, 10, 30, 50, 100, b'10', '100'])
-def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selection, moving, down, monkeypatch):
+def test_each_model_receives_stock_geometry_despite_retired_settings(model_spec, selection, moving, down, monkeypatch):
   sm = type('Messages', (dict,), {})(
     liveCalibration=NS(rpyCalib=[.01, -.02, .005], calStatus=log.LiveCalibrationData.Status.calibrated),
     deviceState=NS(deviceType='tici'), roadCameraState=NS(sensor='os04c10'),
@@ -62,32 +57,26 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
   sm.updated, sm.seen = {'liveCalibration': True}, {'roadCameraState': True, 'deviceState': True}
   setting = {'Pv5WideModelFov': 0, 'Pv5WideModelDown': 0}
   namespace = dict(np=np, log=log, DEVICE_CAMERAS=DEVICE_CAMERAS, get_warp_matrix=get_warp_matrix,
-                   wider_model_warp=wider_model_warp, WIDE_MODEL_FOV_CHOICES=WIDE_MODEL_FOV_CHOICES,
-                   wide_model_pitch=wide_model_pitch, parse_wide_model_down=parse_wide_model_down, WIDE_MODEL_DOWN_MAX=WIDE_MODEL_DOWN_MAX,
-                   CP=NS(carFingerprint='KIA_PV5', notCar=False), wide_model_down=0,
-                   sm=sm, DH=NS(pv5_oem_lane_check=True),
-                   params=NS(get_int=setting.__getitem__, get=setting.__getitem__, get_bool=lambda _: False),
-                   loop_start=100., next_wide_fov_poll=0.,
-                   wide_fov_index=0, camera_yaw_trim_deg=0., main_wide_camera=False, use_extra_client=True,
+                   sm=sm, params=NS(get_int=setting.__getitem__, get=setting.__getitem__),
+                   loop_start=100., next_camera_settings_poll=0.,
+                   camera_yaw_trim_deg=0., main_wide_camera=False, use_extra_client=True,
                    lane_observer=None, wide_yolo_supported=False, radar_label_marker=None,
                    model=NS(vision_input_names=['img', 'big_img']))
   code = fov_loop()
   exec(code, namespace)
-  narrow = namespace['transforms']['img'].copy()
-  stock = namespace['transforms']['big_img'].copy()
+  dc = DEVICE_CAMERAS['tici', 'os04c10']
+  rpy = np.array(sm['liveCalibration'].rpyCalib, np.float32)
+  narrow = get_warp_matrix(rpy, dc.fcam.intrinsics, False).astype(np.float32)
+  expected = get_warp_matrix(rpy, dc.ecam.intrinsics, True).astype(np.float32)
   setting.update(Pv5WideModelFov=selection, Pv5WideModelDown=down)
-  namespace['loop_start'] = 100.26
-  sm.updated['liveCalibration'] = False  # Setting alone must update, without a new calibration.
-  exec(code, namespace)
-  base = get_warp_matrix(wide_model_pitch(np.array(sm['liveCalibration'].rpyCalib, np.float32), int(down)),
-                         DEVICE_CAMERAS['tici', 'os04c10'].ecam.intrinsics, True)
-  expected = wider_model_warp(base, WIDE_MODEL_FOV_CHOICES[selection-1]) if selection else base.astype(np.float32)
-  np.testing.assert_array_equal(namespace['transforms']['img'], narrow)
-  np.testing.assert_array_equal(namespace['transforms']['big_img'], expected)
+  for updated in (False, True):
+    namespace['loop_start'] += .26
+    sm.updated['liveCalibration'] = updated
+    exec(code, namespace)
+    np.testing.assert_array_equal(namespace['transforms']['img'], narrow)
+    np.testing.assert_array_equal(namespace['transforms']['big_img'], expected)
   assert model_spec.warped_shape == (2, 6, 128, 256)
   assert model_spec.warped_nbytes == 393216
-  if selection or down:
-    assert not np.array_equal(expected, stock)
   # Execute the production Warp/JoiningModel path, with only camera/GPU/USB
   # replaced. The exact two matrices must reach submission before inference.
   from openpilot.selfdrive.modeld.jetlink import model as adapter
@@ -119,11 +108,6 @@ def test_each_model_receives_live_fov_only_in_wide_transform(model_spec, selecti
     'desire_pulse': np.zeros(8, np.float32), 'traffic_convention': np.array([1, 0], np.float32),
     'action_t': np.array([.1, .1], np.float32)}, False)
   assert parsed['plan'].shape == (1, 33, 15) and calls == [1]
-  # Invalid settings return to stock instead of retaining the last experiment.
-  setting.update(Pv5WideModelFov=999, Pv5WideModelDown=999)
-  namespace['loop_start'] = 100.52
-  exec(code, namespace)
-  np.testing.assert_array_equal(namespace['transforms']['big_img'], stock)
 
 
 def model_message(spec):

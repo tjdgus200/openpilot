@@ -34,7 +34,7 @@ from ..services.params import (
   restore_param_values_from_backup,
   set_param_value,
 )
-from ..services.settings import get_settings_cached
+from ..services.settings import get_settings_cached, unavailable_camera_settings
 from .system import is_drive_engaged
 
 
@@ -44,6 +44,8 @@ async def api_params_bulk(request: web.Request) -> web.Response:
     return web.json_response({"ok": False, "error": "missing names"}, status=400)
 
   req_names = [n for n in names.split(",") if n]
+  unavailable = unavailable_camera_settings(req_names)
+  req_names = [name for name in req_names if name not in unavailable]
   try:
     _, _, by_name, _ = get_settings_cached()
   except Exception:
@@ -88,6 +90,8 @@ async def api_param_set(request: web.Request) -> web.Response:
 
   if not name:
     return web.json_response({"ok": False, "error": "missing name"}, status=400)
+  if unavailable_camera_settings((name,)):
+    return web.json_response({"ok": False, "error": "camera setting unavailable"}, status=400)
   if name in INTERNAL_SESSION_PARAMS:
     return web.json_response({"ok": False, "error": "driver monitoring is controlled by the vehicle CANCEL gesture"}, status=403)
 

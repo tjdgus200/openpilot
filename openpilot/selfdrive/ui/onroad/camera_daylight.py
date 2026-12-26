@@ -13,6 +13,9 @@ _CAMERA_CLOCK = getattr(time, "CLOCK_BOOTTIME", None)
 def daylight75_exponent(ui_state, stream_type: VisionStreamType, camera_eof_ns: int) -> float:
   if not ui_state.show_model_daylight75 or not ui_state.started or not camera_eof_ns:
     return 0.0
+  cp = ui_state.CP
+  if cp is not None and not cp.notCar and cp.carFingerprint == "KIA_PV5":
+    return 0.0
   if stream_type == VisionStreamType.VISION_STREAM_ROAD:
     field = "daylightRoadExponent"
   elif stream_type == VisionStreamType.VISION_STREAM_WIDE_ROAD:

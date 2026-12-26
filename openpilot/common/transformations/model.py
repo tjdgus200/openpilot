@@ -41,6 +41,7 @@ sbigmodel_intrinsics = np.array([
   [0.0,  sbigmodel_fl,      0.5 * (256 + MEDMODEL_CY)],
   [0.0,  0.0,                                     1.0]])
 
+# Historical PV5 geometry for offline experiments only. Live inputs use get_warp_matrix.
 WIDE_MODEL_FOV_CHOICES = (65, 70, 75, 80)
 WIDE_MODEL_DOWN_MAX = 100  # Stored tenths of a degree; experimental, not a calibration correction.
 

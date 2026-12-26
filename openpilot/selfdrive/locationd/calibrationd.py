@@ -269,6 +269,7 @@ def main() -> NoReturn:
 
   calibrator = Calibrator(param_put=True)
   calibrator.not_car = CP.notCar
+  pv5 = CP.carFingerprint == "KIA_PV5" and not CP.notCar
 
   while 1:
     timeout = 0 if sm.frame == -1 else 100
@@ -277,7 +278,8 @@ def main() -> NoReturn:
     if sm.updated['cameraOdometry']:
       calibrator.handle_v_ego(sm['carState'].vEgo)
 
-      yaw_trim_deg = params_reader.get_float("CameraYawTrimDeg") * 0.01
+      # A legacy PV5 trim must not freeze the automatic calibration updates.
+      yaw_trim_deg = 0.0 if pv5 else params_reader.get_float("CameraYawTrimDeg") * 0.01
       trim_active = abs(yaw_trim_deg) > 1e-6
       calib_done = calibrator.cal_status == log.LiveCalibrationData.Status.calibrated
 

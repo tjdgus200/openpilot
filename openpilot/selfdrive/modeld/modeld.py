@@ -22,7 +22,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from openpilot.common.transformations.model import WIDE_MODEL_FOV_CHOICES, get_warp_matrix, wider_model_warp, wide_model_pitch, parse_wide_model_down
+from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.lateral_mode import pv5_filter_delay, supports_pv5_smoothing
 from openpilot.selfdrive.controls.lib.desire_lib.pv5_blinker import pv5_lane_change_sensors_valid, pv5_oem_bsd_valid
@@ -561,22 +561,19 @@ def main(demo=False):
   custom_lat_delay = 0.0
   lat_smooth_seconds = LAT_SMOOTH_SECONDS
   vEgoStopping = get_stopping_speed(params)
-  camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
+  camera_yaw_trim_deg = 0.0 if pv5_lane_source else params.get_float("CameraYawTrimDeg") * 0.01
   lat_delay_dynamic = lat_smooth_seconds
   diagnostics = RuntimeDiagnostics('modeld', cloudlog.event)
   recover_dual_camera = use_extra_client and requires_dual()
   camera_gap = CameraGapTrace(cloudlog.event, recover_backlog=recover_dual_camera)
-  wide_fov_index = 0
-  wide_model_down = 0
-  stock_transform_extra = model_transform_extra
-  has_wide_camera = False
-  next_wide_fov_poll = 0.0
+  next_camera_settings_poll = 0.0
   while True:
     loop_start = time.monotonic()
     if diagnostics.enabled:
       cpu_start = time.thread_time()
     frame += 1
-    if frame % ModelConstants.MODEL_RUN_FREQ == 1:
+    # All PV5 backends start with stock luma. Ignore legacy flags even on handoff.
+    if frame % ModelConstants.MODEL_RUN_FREQ == 1 and not pv5_lane_source:
       crops = daylight75_crops(params, main_wide_camera, use_extra_client)
       # Keep the internal fallback ready while an external model is active.
       # Scarab and K-model perform the warp in an isolated worker without a Y75 hook.
@@ -591,7 +588,7 @@ def main(demo=False):
       lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
       long_delay = params.get_float("LongActuatorDelay")*0.01
       vEgoStopping = get_stopping_speed(params)
-      camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
+      camera_yaw_trim_deg = 0.0 if pv5_lane_source else params.get_float("CameraYawTrimDeg") * 0.01
       # eGPU power follows ignition on the vehicle. Keep UI state current when
       # the shared USB hub is connected or removed after modeld starts.
       usbgpu_present_now = usbgpu_present()
@@ -620,9 +617,8 @@ def main(demo=False):
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    wide_fov_changed = False
-    if loop_start >= next_wide_fov_poll:
-      next_wide_fov_poll = loop_start + 0.25
+    if loop_start >= next_camera_settings_poll:
+      next_camera_settings_poll = loop_start + 0.25
       if lane_observer is not None:
         xiaoge_enabled = params.get_bool("ShareData")
         lane_threshold = max(0, min(100, params.get("OnnxLaneThreshold", return_default=True))) / 100
@@ -633,16 +629,6 @@ def main(demo=False):
           model.wide_yolo_enabled = True  # An older native Params registry has no saved switch.
         model.wide_yolo_preview = (model.wide_yolo_enabled and
                                    normalize_cluster_screen_mode(params.get(CLUSTER_SCREEN_MODE_PARAM)) == CLUSTER_SCREEN_MODE_YOLO)
-      selection = params.get_int("Pv5WideModelFov")
-      selection = selection if 1 <= selection <= len(WIDE_MODEL_FOV_CHOICES) else 0
-      wide_fov_changed = selection != wide_fov_index
-      wide_fov_index = selection
-      # Keep typed and legacy raw Params compatible, without native get_int's
-      # std::stoi exception path for a missing/corrupt setting.
-      down = params.get("Pv5WideModelDown") if CP.carFingerprint == "KIA_PV5" and not CP.notCar else 0
-      down = parse_wide_model_down(down)
-      wide_fov_changed |= down != wide_model_down
-      wide_model_down = down
 
     calibration_updated = sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']
     if calibration_updated:
@@ -657,17 +643,9 @@ def main(demo=False):
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
       model_transform_main = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if main_wide_camera else dc.fcam.intrinsics, False).astype(np.float32)
       has_wide_camera = use_extra_client or main_wide_camera
-      stock_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True)
+      model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True).astype(np.float32)
       live_calib_seen = True
-
-    if calibration_updated or wide_fov_changed:
-      extra = stock_transform_extra
-      if has_wide_camera and wide_model_down:
-        extra = get_warp_matrix(wide_model_pitch(device_from_calib_euler, wide_model_down), dc.ecam.intrinsics, True)
-      model_transform_extra = extra.astype(np.float32)
-      if has_wide_camera and wide_fov_index:
-        model_transform_extra = wider_model_warp(extra, WIDE_MODEL_FOV_CHOICES[wide_fov_index - 1])
-      if radar_label_marker is not None and live_calib_seen:
+      if radar_label_marker is not None:
         radar_label_marker.calibrate(sm['liveCalibration'], sm.logMonoTime['liveCalibration'], dc.ecam.intrinsics,
                                     model_transform_extra, calib_done and sm.valid['liveCalibration'])
 

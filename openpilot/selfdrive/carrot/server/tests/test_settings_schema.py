@@ -483,6 +483,91 @@ def test_model_input_brightness_controls_are_independent_and_default_off(setting
     assert f'{{"{name}", {{PERSISTENT, BOOL, "0"}}}}' in params_keys
 
 
+def test_camera_correction_catalog_tracks_vehicle_identity_without_reloading_file(monkeypatch):
+  from openpilot.selfdrive.carrot.server.features import settings as api
+  from openpilot.selfdrive.carrot.server.services import settings as service
+
+  shared = {"CameraYawTrimDeg", "ModelRoadDaylight75", "ModelWideRoadDaylight75", "ShowModelDaylight75"}
+  required = {"UseWideCamera", "Pv5LaneHeightCorrection"}
+  identity = None
+  monkeypatch.setattr(service, "_current_car_params_identity", lambda params=None: identity)
+  monkeypatch.setattr(service, "settings_cache", {**service.settings_cache, "data": None, "path": str(SETTINGS_PATH)})
+  monkeypatch.setattr(api, "settings_cache", service.settings_cache)
+
+  for identity, scope in (
+    (None, "unknown"),
+    (("hyundai", "KIA_PV5", False, False), "pv5"),
+    (("hyundai", "KIA_EV6", False, False), "other"),
+    (("hyundai", "KIA_PV5", True, False), "other"),
+    (("hyundai", "KIA_PV5", False, True), "pv5"),
+    (None, "unknown"),
+  ):
+    parts = service.get_settings_cached()
+    catalog = api._settings_catalog_payload(parts, "hyundai")
+    assert catalog["camera_vehicle_scope"] == scope
+    extras = next(category for category in catalog["categories"] if category["id"] == "PV5")
+    group_ids = {group["id"] for group in extras["groups"]}
+    assert "PV5_CAMERA" not in group_ids
+    assert ("EXTRA_MODEL" in group_ids) == (scope != "pv5")
+    items = {item["name"] for group in catalog["items_by_group"].values() for item in group}
+    menu_items = {name for cat in catalog["categories"] for group in cat["groups"]
+                  for section in group["sections"] for name in section["items"]}
+    for names in (parts[2].keys(), items, menu_items):
+      assert shared & names == (set() if scope == "pv5" else shared)
+      assert required <= names
+      assert not service._RETIRED_CAMERA_SETTINGS.intersection(names)
+  assert shared <= service.settings_cache["by_name"].keys()
+
+
+def test_stale_camera_settings_cannot_be_read_or_applied_on_pv5(monkeypatch):
+  import asyncio
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.features import params as api
+  from openpilot.selfdrive.carrot.server.services import params as storage, settings as service
+
+  identity = ("hyundai", "KIA_PV5", False, False)
+  monkeypatch.setattr(service, "_current_car_params_identity", lambda params=None: identity)
+  monkeypatch.setattr(storage, "HAS_PARAMS", True)
+  monkeypatch.setattr(storage, "Params", object)
+  monkeypatch.setattr(storage, "ParamKeyType", object())
+  monkeypatch.setattr(storage, "get_param_values", lambda names, defaults: {})
+  monkeypatch.setattr(api, "get_param_values", lambda names, defaults: {name: 1 for name in names})
+  monkeypatch.setattr(api, "observe_param_values", lambda *args, **kwargs: None)
+  monkeypatch.setattr(api, "append_param_change", lambda *args, **kwargs: None)
+  monkeypatch.setattr(api, "is_drive_engaged", lambda request: False)
+
+  writes = []
+  monkeypatch.setattr(api, "set_param_value", lambda name, value, definition: writes.append(name))
+  retired = service._RETIRED_CAMERA_SETTINGS
+  shared = service._PV5_DISABLED_CAMERA_SETTINGS
+  values = dict.fromkeys(retired | shared, 1)
+  for name in values:
+    async def body():
+      return {"name": name, "value": 1}
+
+    response = asyncio.run(api.api_param_set(SimpleNamespace(json=body)))
+    assert response.status == 400
+    with pytest.raises(ValueError, match="camera setting unavailable"):
+      storage.set_param_value(name, 1)
+
+  request = SimpleNamespace(query={"names": ",".join([*values, "UseWideCamera"])})
+  response = asyncio.run(api.api_params_bulk(request))
+  assert json.loads(response.body)["values"] == {"UseWideCamera": 1}
+  preview = storage.preview_param_restore_values(values, source="reset_defaults")
+  assert preview["summary"]["skipped"] == len(values)
+  assert not any(entry["apply"] for entry in preview["entries"])
+  assert storage.restore_param_values_from_backup(values, source="reset_defaults")["ok_cnt"] == 0
+  assert storage.filter_param_backup_values(values) == {}
+  assert writes == []
+
+  identity = ("hyundai", "KIA_EV6", False, False)
+  name = "CameraYawTrimDeg"
+  response = asyncio.run(api.api_param_set(SimpleNamespace(json=body)))
+  assert response.status == 200
+  assert writes == [name]
+  assert storage.filter_param_backup_values(values).keys() == shared
+
+
 def test_driver_monitoring_setting_is_default_on_search_only_and_session_state_is_internal(settings, params):
   by_name = {p["name"]: p for p in params}
   enabled = by_name["DriverMonitoringEnabled"]

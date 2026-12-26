@@ -353,9 +353,9 @@ test("geometry zero label shows vehicle default without a misleading percent suf
 
 test("related setting links navigate to visible controls and omit vehicle-filtered targets", async () => {
   const calls = [];
-  const child = { name: "Pv5RoadLaneExposure", title: "차선 중심 측광", detail_parent: null };
+  const child = { name: "VehicleNaviRouteDrive", title: "경로 기반 감속", detail_parent: null };
   const entries = {
-    Pv5RoadLaneExposure: { group: "Camera", item: child },
+    VehicleNaviRouteDrive: { group: "Navigation", item: child },
     Unavailable: null,
   };
   const element = () => ({
@@ -365,7 +365,7 @@ test("related setting links navigate to visible controls and omit vehicle-filter
   });
   const context = vm.createContext({
     document: { createElement: element }, getUIText: () => "세부 설정", screenItems: { style: {} },
-    CURRENT_GROUP: "Camera", CURRENT_SETTING_DETAIL: null, SETTING_INLINE_SEARCH_GROUP: "Search",
+    CURRENT_GROUP: "Navigation", CURRENT_SETTING_DETAIL: null, SETTING_INLINE_SEARCH_GROUP: "Search",
     findSettingItemByName: name => entries[name], getSettingDetailTitle: item => item.title,
     closeSettingSearchPanel() {}, pendingSettingFocus: null,
     selectSettingDetail: (group, parent) => calls.push(["details", group, parent]),
@@ -376,28 +376,46 @@ test("related setting links navigate to visible controls and omit vehicle-filter
     vm.runInContext(functionSource(settings, name), context);
   }
   const row = element();
-  context.appendRelatedSettings(row, { name: "Pv5RoadExposureAssist", related: ["Pv5RoadLaneExposure", "Unavailable"] });
+  context.appendRelatedSettings(row, { name: "VehicleNaviCanControl", related: ["VehicleNaviRouteDrive", "Unavailable"] });
   assert.equal(row.children.length, 1);
-  assert.deepEqual(row.children[0].children.map(button => button.textContent), ["차선 중심 측광"]);
+  assert.deepEqual(row.children[0].children.map(button => button.textContent), ["경로 기반 감속"]);
   await row.children[0].children[0].onclick();
-  assert.deepEqual(calls, [["focus", "Pv5RoadLaneExposure"]]);
+  assert.deepEqual(calls, [["focus", "VehicleNaviRouteDrive"]]);
 });
 
-test("PV5 metering shortcuts link visible sibling settings in both directions", () => {
+test("retired PV5 camera corrections disappear from the catalog and menu", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
-  const byName = new Map(catalog.params.map(p => [p.name, p]));
-  for (const lens of ["Road", "Wide"]) {
-    const assist = byName.get("Pv5" + lens + "ExposureAssist");
-    const lane = byName.get("Pv5" + lens + "LaneExposure");
-    const fov = byName.get("Pv5ModelFovExposure");
-    assert.deepEqual(assist.related, [fov.name, lane.name]);
-    assert.deepEqual(lane.related, [assist.name]);
-    assert.ok(fov.related.includes(assist.name));
-    for (const p of [fov, assist, lane]) {
-      assert.equal(p.group, "PV5");
-      assert.ok(!p.detail_parent && !p.search_only);
-    }
-  }
+  const names = new Set(catalog.params.map(item => item.name));
+  const retired = [
+    "Pv5WideModelFov", "Pv5WideModelDown", "Pv5FovPreviewPitch", "Pv5CameraFovPreview",
+    "Pv5ModelFovExposure", "Pv5RoadExposureAssist", "Pv5WideExposureAssist",
+    "Pv5RoadLaneExposure", "Pv5WideLaneExposure",
+  ];
+  const extras = catalog.menu.find(entry => entry.id === "PV5");
+  const assist = extras.groups.find(entry => entry.id === "PV5_ASSIST");
+  for (const name of retired) assert.ok(!names.has(name), name);
+  assert.ok(!extras.groups.some(entry => entry.id === "PV5_CAMERA"));
+  assert.ok(assist.params.includes("Pv5LaneHeightCorrection"));
+  assert.ok(names.has("UseWideCamera"));
+});
+
+test("settings re-entry refreshes a catalog loaded before vehicle identification", async () => {
+  const requests = [];
+  const context = vm.createContext({
+    SETTINGS: { camera_vehicle_scope: "unknown" }, settingsEntryViewPromise: null,
+    scheduleSettingInitialLoadingState() {}, presentSettingsEntry: catalog => catalog,
+    settingEntryController: {
+      prepare: ({ force }) => {
+        requests.push(force);
+        context.SETTINGS = { camera_vehicle_scope: "pv5" };
+        return Promise.resolve({ catalog: context.SETTINGS });
+      },
+    },
+  });
+  vm.runInContext(functionSource(settings, "loadSettings"), context);
+  assert.equal((await context.loadSettings()).camera_vehicle_scope, "pv5");
+  await context.loadSettings();
+  assert.deepEqual(requests, [true, false]);
 });
 
 test("PV5 longitudinal mode rows are visible only in parent details", async () => {

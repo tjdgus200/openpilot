@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
+from .settings import unavailable_camera_settings
 
 try:
   import brotli
@@ -407,10 +408,11 @@ BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled", "ModelVSignalDece
 
 
 def filter_param_backup_values(values: dict[str, Any]) -> dict[str, Any]:
+  unavailable = unavailable_camera_settings(values)
   return {
     str(key): value
     for key, value in values.items()
-    if str(key) not in INTERNAL_SESSION_PARAMS and str(key) not in BACKUP_EXCLUDED_PARAMS
+    if str(key) not in INTERNAL_SESSION_PARAMS and str(key) not in BACKUP_EXCLUDED_PARAMS and str(key) not in unavailable
   }
 
 
@@ -447,6 +449,8 @@ def _migrate_recovery_backup(values: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def set_param_value(name: str, value: Any, p: Optional[Dict[str, Any]] = None) -> None:
+  if unavailable_camera_settings((name,)):
+    raise ValueError("camera setting unavailable")
   if name == pv5_steer_recovery_params.PARAM:
     value = pv5_steer_recovery_params.parse_recovery_mode(value)
     if value is None:
@@ -613,8 +617,9 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
   fail_cnt = 0
   fails = []
 
+  unavailable = unavailable_camera_settings(values, params)
   for key, value in _migrate_recovery_backup(values).items():
-    if key in INTERNAL_SESSION_PARAMS:
+    if key in INTERNAL_SESSION_PARAMS or key in unavailable:
       continue
     if source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
       continue
@@ -1319,8 +1324,6 @@ def resolve_param_type(params: "Params", key: str, definition: Optional[Dict[str
 
 
 def _catalog_definitions() -> Dict[str, Any]:
-  # Lazy: services.settings imports this module, so importing it at load time
-  # would form a cycle.
   try:
     from .settings import get_settings_cached
     _data, _groups, by_name, _groups_list = get_settings_cached()
@@ -1386,7 +1389,8 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
     for key in _PV5_CHIME_VOLUME_KEYS
     if key in values and key in definitions and "default" in definitions[key]
   }
-  current_values = get_param_values(list(values.keys()), chime_defaults)
+  unavailable = unavailable_camera_settings(values, params)
+  current_values = get_param_values([key for key in values if key not in unavailable], chime_defaults)
   entries = []
   summary = {"changed": 0, "same": 0, "skipped": 0, "invalid": 0, "selected": 0}
 
@@ -1401,6 +1405,10 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
     if key in INTERNAL_SESSION_PARAMS:
       status = "invalid"
       reason = "controlled internally"
+      can_apply = False
+    elif key in unavailable:
+      status = "skipped"
+      reason = "camera setting unavailable"
       can_apply = False
     elif source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
       status = "skipped"

@@ -26,7 +26,6 @@ from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.selfdrive.ui.onroad.stopped_fov_preview import StoppedFovPreview
 
 OpState = log.SelfdriveState.OpenpilotState
 CALIBRATED = log.LiveCalibrationData.Status.calibrated
@@ -53,7 +52,6 @@ class AugmentedRoadView(CameraView):
   def __init__(self, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_ROAD):
     self._pv5_comma_device = TICI and HARDWARE.get_device_type() in ('tici', 'tizi')
     super().__init__("camerad", stream_type, model_daylight=True, lazy=self._pv5_comma_device)
-    self._fov_preview = StoppedFovPreview()
     self._set_placeholder_color(BORDER_COLORS[UIStatus.DISENGAGED])
 
     self.device_camera: DeviceCameraConfig | None = None
@@ -147,40 +145,23 @@ class AugmentedRoadView(CameraView):
     # total과 구간 합의 차이(미귀속)로 남는다. extras = carrot 테두리(+텍스트)
     cam_ms = model_ms = ds_ms = hud_ms = alert_ms = extras_ms = 0.0
 
-    preview_was_active = self._fov_preview.active
     eligible = self._use_pv5_layout(now)
     sm = ui_state.sm
-    selected = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
+    view = self._pv5_layout.update(ui_state, now) if eligible else DrivingView.CAMERA
     info_bar_only = eligible and self._pv5_layout.info_bar_only
-    preview_suppressed = eligible and (info_bar_only or selected == DrivingView.PARKED or self._pv5_layout.park_summary_priority)
-    if eligible and not preview_suppressed:
-      # The explicit preview may activate while camera-mode buffers are absent.
-      self._fov_preview.update(ui_state, sm.alive['roadCameraState'], sm.alive['wideRoadCameraState'], explicit_only=True)
-    elif not eligible:
-      self._fov_preview.update(ui_state, ROAD_CAM in self.available_streams, WIDE_CAM in self.available_streams)
-    preview_active = self._fov_preview.active and not preview_suppressed
-    self._using_pv5_layout = eligible and not preview_active
-    if preview_active:
-      self._pv5_layout.close_selector()
-    view = selected if self._using_pv5_layout else DrivingView.CAMERA
-    camera = (view in (DrivingView.CAMERA, DrivingView.SPLIT, DrivingView.DUAL_CAMERA)
-              and (preview_active or not self._suppress_camera_for_cluster))
-    show_model = camera and view == DrivingView.CAMERA and not preview_active
+    self._using_pv5_layout = eligible
+    camera = view in (DrivingView.CAMERA, DrivingView.SPLIT, DrivingView.DUAL_CAMERA) and not self._suppress_camera_for_cluster
+    show_model = camera and view == DrivingView.CAMERA
 
     if self._active_pv5_session and not eligible:
       self._release_pv5_views()
     self._active_pv5_session = eligible
     self._sync_view_resources(view, camera, show_model, now)
-    if preview_active:
-      self.switch_stream(WIDE_CAM if self._fov_preview.wide else ROAD_CAM)
-    elif view == DrivingView.SPLIT and camera:
+    if view == DrivingView.SPLIT and camera:
       self.switch_stream(ROAD_CAM)
-    elif view == DrivingView.CAMERA:
-      if preview_was_active and self._switching:
-        self.switch_stream(self.stream_type)
-      if not self._suppress_camera_for_cluster:
-        self._switch_stream_if_needed(ui_state.sm)
-        self._update_calibration()
+    elif view == DrivingView.CAMERA and not self._suppress_camera_for_cluster:
+      self._switch_stream_if_needed(sm)
+      self._update_calibration()
 
     # Create inner content area with border padding
     self._content_rect = rl.Rectangle(
@@ -253,7 +234,7 @@ class AugmentedRoadView(CameraView):
         rl.begin_scissor_mode(int(content.x), int(content.y), int(content.width), int(content.height))
     elif view == DrivingView.MAP:
       timing.call('map', self._draw_pv5_map, self._content_rect, now)
-    elif not info_bar_only and not preview_active and self._suppress_camera_for_cluster:
+    elif not info_bar_only and self._suppress_camera_for_cluster:
       self._draw_suppressed_camera(self._content_rect)
     elif not info_bar_only:
       # Render the base camera view
@@ -272,7 +253,7 @@ class AugmentedRoadView(CameraView):
       content = self._content_rect
       timing.call('model_nav_input', self._pv5_model_nav.render, content, driving_bar_height(content), self._pv5_font)
     self._hud_renderer.set_driving_feedback_mode(
-      large=self._suppress_camera_for_cluster and not preview_active, warning=alert_visible,
+      large=self._suppress_camera_for_cluster, warning=alert_visible,
     )
     self._hud_renderer.set_clean_layout(self._pv5_layout if self._using_pv5_layout else None)
     clean_footer = driving_bar_height(self._content_rect) if self._using_pv5_layout and not self._pv5_layout.selector_pinned else 0.
@@ -680,14 +661,7 @@ class AugmentedRoadView(CameraView):
       wide_from_device = rot_from_euler(calib.wideFromDeviceEuler)
       self.view_from_wide_calib = view_frame_from_device_frame @ wide_from_device @ device_from_calib
 
-  def _draw_frame_overlay(self, dst_rect: rl.Rectangle) -> None:
-    target = WIDE_CAM if self._fov_preview.wide else ROAD_CAM
-    if self._fov_preview.active and self.stream_type == target and not self._switching:
-      self._fov_preview.draw(self.frame, dst_rect)
-
   def _calc_frame_matrix(self, rect: rl.Rectangle) -> np.ndarray:
-    if self._fov_preview.active:
-      return super()._calc_frame_matrix(rect)
     # Check if we can use cached matrix
     cache_key = (
       ui_state.sm.recv_frame['liveCalibration'],
