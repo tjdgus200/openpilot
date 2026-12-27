@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   rate_limit_preview,
 )
 from openpilot.selfdrive.carrot.lead_entry import preview_vehicle
+from openpilot.selfdrive.controls.lib.lead_margin import LeadMargin
 from openpilot.selfdrive.controls.lib.queue_follow import QueueFollow
 from openpilot.selfdrive.controls.lib.pv5_radar_dec import create_longitudinal_assist
 from openpilot.selfdrive.controls.lib.pv5_far_radar import create_far_radar
@@ -102,7 +103,9 @@ class LongitudinalPlanner:
     self.lead_preview = 0.0
     self.lead_preview_action_time = 0.0
     self.lead_preview_accel = 0.0
-    self.queue_follow = QueueFollow() if preview_vehicle(CP) else None
+    pv5_long = preview_vehicle(CP)
+    self.queue_follow = QueueFollow() if pv5_long else None
+    self._pv5_lead_margin = LeadMargin() if pv5_long else None
     self.lead_track_ids = [-1, -1]
     self.lead_track_frames = [0, 0]
 
@@ -440,6 +443,19 @@ class LongitudinalPlanner:
       output_v_target_now = min(output_v_target_mpc, output_v_target_now_e2e)
       self.output_should_stop = output_should_stop_e2e or output_should_stop_mpc
 
+    # Preserve ACC/MPC trajectories, stop state and the resolved source. Only trim its feedforward.
+    if self._pv5_lead_margin is not None:
+      margin_enabled = (
+        self.control_mode == 1 and not experimental and not rolling_relief and preview_enabled
+        and self.mpc.source == 'lead0' and self.mpc.last_solve_ok
+        and not self.fcw and not self.output_should_stop and self.reset_decel_timer == 0
+        and not force_slow_decel and not carrot.lane_change_active
+      )
+      output_a_target = self._pv5_lead_margin.apply(
+        sm, time.monotonic(), output_a_target, self.mpc.desired_distance,
+        margin_enabled, accel_limits_turns[0],
+      )
+
     #for idx in range(2):
     #  accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)
     #self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
@@ -618,6 +634,7 @@ class LongitudinalPlanner:
     longitudinalPlan.trafficState = carrot.trafficState.value
     longitudinalPlan.signalDetectionSuspended = carrot.signal_detection_suspended
     longitudinalPlan.signalObservationColor = carrot.signal_observation_color
+    longitudinalPlan.signalFollowGreen = getattr(carrot, "signal_follow_green", False)
     longitudinalPlan.signalAssistAction = (1 if carrot.start_decision and carrot.start_decision.hold else
                                           2 if carrot.prepare_control_active or getattr(self, "_model_course_active", False) else
                                           3 if carrot.signal_green_active else 0)

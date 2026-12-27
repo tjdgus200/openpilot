@@ -55,7 +55,7 @@ from openpilot.common.pv5_charge_display import charge_source_now_ns
 from openpilot.common.pv5_lane_display import pv5_oem_lane_codes
 from openpilot.common.pv5_hud_lane_traffic import HudLaneTrafficCache
 from openpilot.common.pv5_nav_advisory import RoadEdgeEstimateStability, pv5_nav_advisory, pv5_position
-from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_color
+from openpilot.selfdrive.carrot.cruise_display import ACTIVE, carrot_cruise_color, carrot_cruise_label
 from openpilot.selfdrive.carrot.deceleration_source import (
     deceleration_banner_text,
     deceleration_source_presentation,
@@ -666,6 +666,14 @@ class OpenpilotLiveSource:
                     )
 
 
+        sm = getattr(self, "sm", None)
+        carrot_color = carrot_cruise_color(sm)
+        carrot_label = "Carrot"
+        if is_real_pv5 and carrot_color == ACTIVE and all(
+            self._service_is_fresh(service, now, .3) for service in ("carState", "carControl", "controlsState")
+        ):
+            carrot_label = carrot_cruise_label(sm)
+
         decorated = replace(
             state,
             onroad=onroad,
@@ -712,7 +720,8 @@ class OpenpilotLiveSource:
             energy_gauge_label=energy_gauge_label,
             urea_gauge=urea_gauge,
             driving_mode=driving_mode,
-            carrot_cruise_color=carrot_cruise_color(getattr(self, "sm", None)),
+            carrot_cruise_color=carrot_color,
+            carrot_cruise_label=carrot_label,
             cruise_override_kph=cruise_override_kph,
             cruise_override_label=cruise_override_label,
             cruise_override_color_mode=cruise_override_color_mode,

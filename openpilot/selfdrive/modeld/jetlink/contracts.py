@@ -98,7 +98,7 @@ def validate_model_spec(spec):
 def model_name(spec, *, cache_catalog=False):
   from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
   if spec.sha256 == PARALLAX_SHA:
-    return 'Springbock NOO v8 / Parallax V4.2.14' if px.V8 else 'Springbock + Parallax V4.2.14'
+    return 'Springbock NOO v8 / Parallax V4.2.25' if px.V8 else 'Springbock + Parallax V4.2.25'
   if cache_catalog:
     return _cached_catalog_model_name(spec.sha256)
   return _catalog_model_name(spec.sha256)

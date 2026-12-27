@@ -17,6 +17,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
+from openpilot.selfdrive.controls.lib.desire_lib.exit_window import ExitWindow
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 
@@ -86,6 +87,14 @@ class DesireHelper:
     self._pv5_completion_crossing = None
     self._pv5_atc_execution_direction = LaneChangeDirection.none
     self._pv5_atc_execution_origin = ''
+    self.exit_window = None
+    try:
+      from openpilot.common.big_model_catalog import lab_active
+      if lab_active():
+        self.exit_window = ExitWindow()
+    except Exception:
+      # Unavailable lab configuration must not affect the live desire helper.
+      pass
 
     # turn-signal lever presses (carState.*BlinkerStalkCount): an explicit request for the next lane change
     self.stalk_counts = None
@@ -441,6 +450,32 @@ class DesireHelper:
   def _is_last_lane(side: SideState) -> bool:
     return side.lane_exist_count.counter <= 0 and not side.lane_change_available_geom
 
+  def _observe_pv5_exit_window(self, carstate, carrotMan, radarState, *, valid, active, driver, live_open):
+    window = self.exit_window
+    preparing = self.atc_type == 'fork right prepare'
+    if not valid or self.atc_type not in ('fork right prepare', 'fork right'):
+      window.reset()
+      return
+
+    side = self.right
+    front = pv5_right_front_clear(radarState)
+    rear = (carstate.tbtRearInputsAvailable and not (carstate.tbtRightRearBlocked or carstate.rightBlindspot or
+            carstate.pv5OemBlindspotRight or side.bsd_hold_counter or side.pv5_driver_bsd_hold or side.side_object_detected))
+    clear = (active and self.lane_change_state == LaneChangeState.preLaneChange and self.laneChangeNeedTorque == 0 and
+             not self.next_lane_change and not self.desire_disable_count and carstate.vEgo >= LANE_CHANGE_SPEED_MIN and
+             not getattr(carstate, 'cruiseCancelState', False) and not carstate.steerFaultTemporary and not carstate.steerFaultPermanent and
+             not pv5_blinker_wait_reason(side, valid))
+    # The PV5 car state has no OEM exit topology. Record the available evidence without declaring the candidate clear.
+    reason = window.observe(time.monotonic(), carrotMan.xDistToTurn, carstate.vEgo, preparing=preparing, active=active,
+                            valid=valid, driver=driver or carstate.steeringPressed, earlier=None,
+                            last_lane=self._is_last_lane(side),
+                            opening=side.edge_available and (side.lane_available_trigger or side.lane_appeared),
+                            raw=side.lane_line_info_raw, front=front, rear=rear, clear=clear,
+                            available=side.lane_change_available and side.lane_change_available_geom)
+    self.desireLog += (f" EX={reason} raw={side.lane_line_info_raw} arm={int(window.armed >= 0)}"
+                       f" open={int(live_open)} front={int(front)} rear={int(rear)}"
+                       f" side={int(side.side_object_detected)} earlier=unknown")
+
   # ─────────────────────────────────────────────
   # main update
   # ─────────────────────────────────────────────
@@ -480,6 +515,8 @@ class DesireHelper:
     pv5_torque_pending = False
     pending_turn = False
 
+    if self.exit_window is not None and pv5_lane_codes is not None:
+      self.desireLog = ""
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState, pv5_lane_codes)
     if trailer_maneuver_blocked:
@@ -593,6 +630,18 @@ class DesireHelper:
     else:
       self.auto_lane_change_enable = False
       self.next_lane_change = False
+
+    if self.exit_window is not None:
+      try:
+        self._observe_pv5_exit_window(
+          carstate, carrotMan, radarState, active=pv5_right_atc, driver=driver_st != BLINKER_NONE,
+          live_open=auto_lane_change_trigger,
+          valid=(pv5_lane_codes is not None and pv5_lane_codes[1] >= 0 and pv5_sensors_valid and
+                 pv5_atc_valid and lateral_active and not trailer_maneuver_blocked and
+                 not self.carrot_lane_change_count and not self._auto_app_direction),
+        )
+      except (AttributeError, TypeError, ValueError):
+        self.exit_window.reset()
 
     # Only a latched PV5 navigation-origin change can use this cancellation.
     # Driver and app requests keep their existing independent ownership.

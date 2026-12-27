@@ -977,3 +977,143 @@ def test_pv5_auto_cruise_mode_is_not_a_speed(monkeypatch, mode, overrides):
     helper.update_params(not metric)
     assert helper.autoGasTokSpeed == pytest.approx(20 * factor)
     assert helper.autoCruiseControl == (mode * factor if overrides else mode)
+
+
+def test_trial_lfa_auto_mode_double_tap_without_engagement_or_fixed_deceleration(monkeypatch):
+  from openpilot.selfdrive.car.parallax_trial import ParallaxAuto
+  clock = SimpleNamespace(monotonic=lambda: 10., monotonic_ns=lambda: 0, thread_time_ns=lambda: 0)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.time', clock)
+  helper, CS, CC = make_remote_helper(None, enabled=True)
+  helper.parallax_auto = ParallaxAuto()
+  helper._lfa_button_mode = helper._cruise_button_mode = 2
+  helper._carrot_cruise_mode = 3
+  speed = 70
+  assert helper.parallax_auto.paused
+  for button, target, paused in [('lfaButton', 70, False), ('decelCruise', 60, False),
+                                 ('accelCruise', 70, False), ('lfaButton', 70, True)]:
+    for pressed in (True, False):
+      CS.buttonEvents = [{'type': button, 'pressed': pressed}]
+      speed = helper._update_cruise_buttons(CS, CC, speed)
+    assert (speed, helper.parallax_auto.paused) == (target, paused)
+    assert not helper.carrot_cruise_active and not helper._activate_cruise
+
+
+def test_trial_physical_lfa_ready_manual_ready_double_off(monkeypatch):
+  from openpilot.selfdrive.car.tests.test_parallax_trial import Scene
+  from openpilot.selfdrive.car.parallax_trial import OFF, READY, SECTION, ParallaxAuto
+  from openpilot.selfdrive.carrot.cruise_display import ACTIVE, WAITING, carrot_cruise_color
+  from openpilot.selfdrive.modeld.parallax.policy import engaged, wire_mode
+  sm = Scene()
+  clock = SimpleNamespace(monotonic=lambda: sm.now, monotonic_ns=lambda: 0, thread_time_ns=lambda: 0)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.time', clock)
+  helper, cs, _ = make_remote_helper(None, enabled=True)
+  sm['carState'] = cs
+  cs.vEgo = 15.
+  cc = sm['carControl']
+  helper.parallax_auto = ParallaxAuto(1)
+  helper._lfa_button_mode = 2
+  helper._carrot_cruise_mode = 3
+
+  def frame(pressed=None):
+    sm.now += .01
+    sm.logMonoTime = dict.fromkeys(sm, int(sm.now * 1e9))
+    cs.buttonEvents = [] if pressed is None else [{'type': 'lfaButton', 'pressed': pressed}]
+    assert helper._update_cruise_buttons(cs, cc, 80) == 80
+    assert not helper._activate_cruise and not helper.carrot_cruise_active
+    cs.parallaxAutoState = helper.parallax_auto.state(cs, sm, sm.now, True)
+    return cs.parallaxAutoState
+
+  assert frame(True) == OFF and frame(False) == READY
+  assert all(frame() == READY for _ in range(45))
+  assert frame(True) == frame(False) == READY
+  assert all(frame() == READY for _ in range(34))
+  frame()
+  assert frame() == SECTION and engaged(cs, 3) and wire_mode(cs, 3) == 2
+  assert carrot_cruise_color(sm) == WAITING
+  cc.actuators.parallaxActive = True
+  assert carrot_cruise_color(sm) == ACTIVE
+  assert frame(True) == SECTION and frame(False) == READY
+  assert not engaged(cs, 3) and carrot_cruise_color(sm) == WAITING
+  assert all(frame() == READY for _ in range(45))
+  assert frame(True) == frame(False) == READY
+  assert all(frame() == READY for _ in range(25))
+  assert frame(True) == READY
+  assert all(frame() == READY for _ in range(15))
+  assert frame(False) == OFF and not engaged(cs, 3)
+  assert carrot_cruise_color(sm) is None and cc.enabled and cc.longActive
+
+
+@pytest.mark.parametrize('state', ['off', 'ready', 'auto', 'continuous'])
+@pytest.mark.parametrize('button,start,expected', [('accelCruise', 83, 110), ('accelCruise', 51.5, 80),
+                                                    ('decelCruise', 83, 73), ('decelCruise', 73, 63),
+                                                    ('decelCruise', 10, 5)])
+def test_trial_mode3_speed_buttons(state, button, start, expected):
+  from openpilot.selfdrive.car.parallax_trial import ParallaxAuto
+  helper, cs, cc = make_remote_helper(None, enabled=True)
+  helper._lfa_button_mode = 2
+  helper._carrot_cruise_mode = helper._cruise_button_mode = 3
+  helper._cruise_speed_table = [30, 50, 80, 110, 130]
+  helper.parallax_auto = gate = ParallaxAuto(1)
+  if state != 'off':
+    gate.toggle_pause()
+  gate.manual = state == 'continuous'
+  gate.requested = state in ('auto', 'continuous')
+  helper.v_ego_kph_set = start - 2
+  speed = start
+  for pressed in (True, False):
+    cs.buttonEvents = [{'type': button, 'pressed': pressed}]
+    speed = helper._update_cruise_buttons(cs, cc, speed)
+  assert speed == (start - 2 if button == 'decelCruise' and state == 'off' else expected)
+  assert not helper._activate_cruise and not helper.carrot_cruise_active
+  assert gate.paused == (state == 'off') and gate.manual == (state == 'continuous')
+
+
+def test_trial_lfa_auto_delayed_second_release_and_long_press(monkeypatch):
+  from openpilot.selfdrive.car.parallax_trial import ParallaxAuto
+  clock = SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: 0, thread_time_ns=lambda: 0)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.time', clock)
+  helper, CS, CC = make_remote_helper(None, enabled=True)
+  helper.parallax_auto = ParallaxAuto()
+  helper._lfa_button_mode = 2
+  helper._carrot_cruise_mode = 3
+  for now, pressed in [(10., True), (10.1, False), (10.4, True), (10.6, False)]:
+    CS.buttonEvents = [{'type': 'lfaButton', 'pressed': pressed}]
+    assert helper._update_cruise_buttons(CS, CC, 80) == 80
+  assert helper.parallax_auto.paused
+  helper.parallax_auto.toggle_pause()
+  helper.parallax_auto.tap(11.)
+  for i, pressed in enumerate([True] + [None] * 100 + [False]):
+    now = 11.2 + i * .01
+    CS.buttonEvents = [] if pressed is None else [{'type': 'lfaButton', 'pressed': pressed}]
+    assert helper._update_cruise_buttons(CS, CC, 80) == 80
+  assert helper.useLaneLineSpeedApply == 50
+  assert not helper.parallax_auto.paused and not helper.parallax_auto.pending_manual
+  assert helper.parallax_auto.tap_time is None
+
+
+@pytest.mark.parametrize('marker, overrides, expected_trial', [
+  (False, {}, False), (True, {}, True), (True, {'brand': 'mock'}, False),
+  (True, {'carFingerprint': 'KIA_EV6'}, False), (True, {'notCar': True}, False),
+  (True, {'passive': True}, False), (True, {'pcmCruise': True}, False),
+  (True, {'openpilotLongitudinalControl': False}, False),
+])
+def test_trial_requires_opt_in_and_actual_pv5_openpilot_long(monkeypatch, marker, overrides, expected_trial):
+  from openpilot.selfdrive.car.parallax_trial import ParallaxAuto
+
+  params = SimpleNamespace(get_int=lambda _: 0, get_float=lambda _: 0., get_bool=lambda _: False)
+  marker_calls = []
+
+  def local_marker():
+    marker_calls.append(True)
+    return marker
+
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.Params', lambda *args: params)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.AssistantSpeed', lambda **kwargs: None)
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.trial_enabled', local_marker)
+  cp = dict(brand='hyundai', carFingerprint='KIA_PV5', openpilotLongitudinalControl=True, pcmCruise=False)
+  helper = VCruiseCarrot(car.CarParams.new_message(**(cp | overrides)))
+  assert isinstance(helper.parallax_auto, ParallaxAuto) == expected_trial
+  assert marker_calls == ([] if overrides else [True])
+  assert helper.parallax_crossing_track(0) == -2
+  helper._carrot_cruise_mode = 3
+  assert helper.parallax_crossing_track(0) == (-1 if expected_trial else -2)

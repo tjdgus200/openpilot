@@ -13,7 +13,8 @@ from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_pe
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
 from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
-from openpilot.selfdrive.car.parallax_auto import ParallaxAuto
+from openpilot.selfdrive.car.parallax_auto import LEGACY_CROSSING_TRACK, ParallaxAuto, trial_enabled
+from openpilot.selfdrive.car.parallax_trial import ParallaxAuto as TrialAuto
 
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
@@ -225,7 +226,8 @@ class VCruiseCarrot:
     self._carrot_cruise_mode = 0
     self.lead_entry = LeadEntryPreview() if preview_vehicle(CP) and not CP.pcmCruise else None
     self.parallax_extra_sections = pv5_openpilot_long and CP.brand == "hyundai"
-    self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
+    self._trial = self.parallax_extra_sections and trial_enabled()
+    self.parallax_auto = self._new_parallax_auto()
     self._cancel_button_mode = 0
     self._lfa_button_mode = 0
     self.parallax_curves = False
@@ -310,6 +312,16 @@ class VCruiseCarrot:
   def _current_speed_for_initial_resume(self):
     return max(self.v_ego_kph_set, self._cruise_speed_min)
 
+  def _new_parallax_auto(self, steering=0):
+    if getattr(self, "_trial", False):
+      return TrialAuto(steering)
+    return ParallaxAuto(extra_sections=self.parallax_extra_sections)
+
+  def parallax_crossing_track(self, state):
+    if self._carrot_cruise_mode == 3 and isinstance(self.parallax_auto, TrialAuto):
+      return self.parallax_auto.crossing_track(state)
+    return LEGACY_CROSSING_TRACK
+
   def update_params(self, is_metric):
     unit_factor = 1.0 if is_metric else CV.MPH_TO_KPH
     if self.frame % 10 == 0:
@@ -335,14 +347,18 @@ class VCruiseCarrot:
       self._paddle_mode = self.params.get_int("PaddleMode")
       self._cruise_button_mode = self.params.get_int("CruiseButtonMode")
       mode = self.params.get_int("CarrotCruiseMode")
-      if mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode):
-        self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
+      steering = self.params.get_int("CarrotCruiseSteeringMode") if mode == 3 and getattr(self, "_trial", False) else 0
+      steering = steering if steering in (1, 2) else 0
+      # Changing permissions must not add steering to an already armed session.
+      if ((mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode))
+          or steering != getattr(self.parallax_auto, "steering_mode", 0)):
+        self.parallax_auto = self._new_parallax_auto(steering)
         self.carrot_cruise_active = False
       self._carrot_cruise_mode = mode
       self._cancel_button_mode = self.params.get_int("CancelButtonMode")
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
       if mode == 3 and self._lfa_button_mode != 2 and not self.parallax_auto.paused:
-        self.parallax_auto = ParallaxAuto(extra_sections=self.parallax_extra_sections)
+        self.parallax_auto = self._new_parallax_auto(steering)
       self.parallax_curves = (self.parallax_extra_sections and mode == 3 and
                               self.params.get_int("TurnSpeedControlMode") in (1, 2))
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
@@ -784,6 +800,9 @@ class VCruiseCarrot:
         self.assistant_speed.publish('unverified', 'gap_write_failed')
     if voice_speed and voice_speed['action'] == 'speed_up':
       remote = 'accelCruise'  # Same RES/+ handling, without driver-attention input.
+    if (self._carrot_cruise_mode == 3 and self._lfa_button_mode == 2 and isinstance(self.parallax_auto, TrialAuto) and
+        any(b.type == ButtonType.lfaButton and b.pressed for b in CS.buttonEvents)):
+      self.parallax_auto.lfa_down(time.monotonic())
     button_result = self._prepare_buttons(CS, v_cruise_kph, remote) if remote else self._prepare_buttons(CS, v_cruise_kph)
     posted_target = None
     if posted_context is not None and not remote and not voice_speed:
@@ -872,7 +891,9 @@ class VCruiseCarrot:
           pass
         elif not CC.enabled:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
-        elif keep_carrot or self._carrot_cruise_mode == 3:
+        elif self._carrot_cruise_mode == 3 and isinstance(self.parallax_auto, TrialAuto) and not self.parallax_auto.paused:
+          v_cruise_kph = max(self._cruise_speed_min, v_cruise_kph - 10.)
+        elif keep_carrot or (self._carrot_cruise_mode == 3 and not isinstance(self.parallax_auto, TrialAuto)):
           v_cruise_kph = button_kph
         elif self.v_ego_kph_set > v_cruise_kph + 2 and self._cruise_button_mode in [2, 3]:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
@@ -913,7 +934,10 @@ class VCruiseCarrot:
         elif self._lfa_button_mode == 2:
           # Let the driver deselect Parallax even while the model is unavailable.
           if self._carrot_cruise_mode == 3:
-            self.parallax_auto.toggle_pause()
+            if isinstance(self.parallax_auto, TrialAuto):
+              self.parallax_auto.tap(time.monotonic())
+            else:
+              self.parallax_auto.toggle_pause()
           elif self._carrot_cruise_mode in (1, 2):
             self.carrot_cruise_active = not self.carrot_cruise_active
           else:
@@ -942,6 +966,8 @@ class VCruiseCarrot:
       elif button_type == ButtonType.gapAdjustCruise:
         self.params.put_int_nonblocking("MyDrivingMode", self.params.get_int("MyDrivingMode") % 4 + 1) # 1,2,3,4 (1:eco, 2:safe, 3:normal, 4:high speed)
       elif button_type == ButtonType.lfaButton:
+        if self._carrot_cruise_mode == 3 and self._lfa_button_mode == 2 and isinstance(self.parallax_auto, TrialAuto):
+          self.parallax_auto.cancel_tap()
         useLaneLineSpeed = max(1, self.useLaneLineSpeed)
         self.useLaneLineSpeedApply = useLaneLineSpeed if self.useLaneLineSpeedApply == 0 else 0
 

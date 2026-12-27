@@ -43,10 +43,11 @@ def test_stock_springbock_remains_distinct_from_pv5_package():
   assert label(snapshot('springbock', source=source)) == 'Springbock • PV5'
 
 
-def test_springbock_parallax_models_have_short_labels():
+@pytest.mark.parametrize('version', ['V4.2.14', 'V4.2.25'])
+def test_springbock_parallax_models_have_short_labels(version):
   records = snapshot('springbock-noo-v8')
   assert label(records) == 'Springbock PX'
-  records[1]['model'] = 'Springbock NOO v8 / Parallax V4.2.14'
+  records[1]['model'] = f'Springbock NOO v8 / Parallax {version}'
   assert label(records) == 'Springbock NOO'
 
 

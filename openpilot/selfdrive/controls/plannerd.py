@@ -17,6 +17,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import Stopping
 from openpilot.selfdrive.controls.lib.lateral_planner import LateralPlanner
 import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.carrot.carrot_functions import CarrotPlanner
+from openpilot.selfdrive.carrot.lead_entry import preview_vehicle
 from openpilot.selfdrive.carrot.radar import effective_radar_track_mode
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 
@@ -79,7 +80,7 @@ def main():
     poll=(['modelV2', 'liveTracks'] if live_tracks_longitudinal else 'modelV2'),
     ignore_avg_freq=['radarState'],
   )
-  carrot = CarrotPlanner()
+  carrot = CarrotPlanner(pv5_signal_notice=preview_vehicle(CP))
   model_frame = 0
   last_longitudinal_trigger_mono_ns = 0
   diagnostics = RuntimeDiagnostics('plannerd', cloudlog.event)

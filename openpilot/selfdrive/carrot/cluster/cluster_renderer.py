@@ -5335,6 +5335,16 @@ class ClusterUiRenderer:
     ) -> None:
         if clean_ui_enabled():
             return  # EV6 HUD patch v6
+        turn_lab_label = getattr(self, "turn_lab_label", None)
+        if turn_lab_label is not None and state.onroad and state.is_real_pv5:
+            try:
+                turn = turn_lab_label()
+            except (OSError, ValueError, TypeError, OverflowError):
+                turn = ""
+            if turn:
+                self._draw_text(turn, GIT_STATUS_MARGIN + 6, DESIGN_HEIGHT - GIT_STATUS_BOTTOM_MARGIN - 25,
+                                23, (150, 214, 235))
+                return
         profile_stage = self._profile_start()
         screen_mode = self._effective_screen_mode(state)
         offset_x = self._driving_hud_offset_design_x(screen_mode)
@@ -8654,7 +8664,7 @@ class ClusterUiRenderer:
 
     def _draw_driving_mode_indicator(self, state: ClusterUiState) -> None:
         if state.carrot_cruise_color is not None:
-            text, color, font_size = "Carrot", state.carrot_cruise_color, 22.0
+            text, color, font_size = state.carrot_cruise_label, state.carrot_cruise_color, 22.0
         else:
             style = SPEED_DRIVING_MODE_STYLES.get(state.driving_mode)
             if style is None:

@@ -446,6 +446,69 @@ def test_usb_carrot_status_uses_live_controls_even_without_plan():
   assert color() is None
 
 
+def test_carrot_plus_requires_live_lateral_acceptance(monkeypatch):
+  from openpilot.selfdrive.car.parallax_auto import CROSSING, CURVE, READY, SECTION
+  from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_color, carrot_cruise_label
+
+  class SM(dict):
+    pass
+
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "battery"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  source._live_cluster_alert = lambda *_: None
+  cs = SimpleNamespace(parallaxAutoState=SECTION)
+  control = SimpleNamespace(latActive=True, actuators=SimpleNamespace(parallaxActive=True))
+  controls_state = SimpleNamespace(parallaxSteeringActive=True)
+  cp = SimpleNamespace(carFingerprint="KIA_PV5", notCar=False)
+  sm = source.sm = SM(carState=cs, carControl=control, controlsState=controls_state,
+                      carParams=cp, deviceState=SimpleNamespace(started=True))
+  sm.valid, sm.alive = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+  sm.recv_time = dict.fromkeys(sm, 10.0)
+  sm.logMonoTime = dict.fromkeys(sm, 10_000_000_000)
+  sm.steering_warning = 0
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.1)
+  monkeypatch.setattr(cluster_live, "driving_notice_events", lambda *_: ())
+  monkeypatch.setattr(cluster_live, "lead_brake_sample", lambda *_: None)
+
+  def label():
+    return source._with_live_hud_state(standby_state()).carrot_cruise_label
+
+  assert carrot_cruise_label(SimpleNamespace()) == "Carrot"
+  assert carrot_cruise_color(SimpleNamespace()) is None
+  assert label() == "Carrot+"
+  cs.parallaxAutoState = CROSSING
+  assert label() == "Carrot+"
+  for section in (READY, CURVE):
+    cs.parallaxAutoState = section
+    assert label() == "Carrot"
+  cs.parallaxAutoState = SECTION
+  for message, field in ((cs, "parallaxAutoState"), (control, "actuators"), (control, "latActive"),
+                         (control.actuators, "parallaxActive"), (controls_state, "parallaxSteeringActive")):
+    value = getattr(message, field)
+    delattr(message, field)
+    assert label() == "Carrot"
+    setattr(message, field, value)
+  for service in ("carState", "carControl", "controlsState"):
+    for flags in (sm.valid, sm.alive):
+      flags[service] = False
+      assert label() == "Carrot"
+      flags[service] = True
+    sm.recv_time[service] = 9.0
+    assert label() == "Carrot"
+    sm.recv_time[service] = 10.0
+    message = sm.pop(service)
+    assert label() == "Carrot"
+    sm[service] = message
+  cp.notCar = True
+  assert label() == "Carrot"
+  cp.notCar = False
+  cp.carFingerprint = "other"
+  assert label() == "Carrot"
+
+
 def test_live_cluster_avoids_unused_gps_subscriptions_after_trace_removal() -> None:
   assert "livePose" in LIVE_SERVICES_BASE
   assert "gpsLocationExternal" not in LIVE_SERVICES_BASE

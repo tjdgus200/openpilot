@@ -586,6 +586,7 @@ class ClusterUiState:
     world_lane_geometry_fresh: bool = True
     # Present only while eligible. Each absent value means its source is unavailable.
     pv5_stop_motion: tuple[int | None, int | None] | None = None
+    carrot_cruise_label: str = "Carrot"
 
 
 @dataclass(frozen=True, slots=True)

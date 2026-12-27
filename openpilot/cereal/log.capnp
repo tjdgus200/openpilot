@@ -1497,6 +1497,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   modelPlusGapLimit @76 :Float32 = -1;  # PV5 confirmed fastLeadTrackId only, -1 inactive
   modelPlusStationaryDistance @77 :Float32;  # PV5 verified lead0 range (m) for this solve only, 0 inactive
   modelPlusGapVisionDistance @78 :Float64;  # mode 4 weak match at camera EOF (m), 0 for legacy/strong plans
+  signalFollowGreen @79 :Bool; # paired green evidence while following, never permission to depart
 
   solverExecutionTime @35 :Float32;
 

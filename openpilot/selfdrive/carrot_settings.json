@@ -395,6 +395,8 @@
                 "CarrotCruiseDecel",
                 "CarrotCruiseAtcDecel",
                 "CarrotCruiseMode",
+                "CarrotCruiseSteeringMode",
+                "CarrotResearchMode",
                 "ParallaxLaneAssist"
               ]
             }
@@ -5858,6 +5860,64 @@
       "max": 3,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "크루즈",
+      "name": "CarrotCruiseSteeringMode",
+      "title": "모드 3 조향 시험",
+      "descr": "0: 가감속만 · 1: 수동 선택 구간에 조향 허용 · 2: 자동 선택 구간에도 조향 허용. 별도로 등록한 모드 3 주행 시험에서만 적용. 변경 시 대기 해제.",
+      "egroup": "CRUISE",
+      "etitle": "Mode 3 steering trial",
+      "edescr": "0: Speed only. 1: Allow steering in manually selected sections. 2: Also allow steering in automatically selected sections. Requires the separate local mode 3 driving trial. A change disarms standby.",
+      "cgroup": "巡航设置",
+      "ctitle": "模式 3 转向试验",
+      "cdescr": "0：仅控制车速。1：允许在手动选择的区段转向。2：也允许在自动选择的区段转向。仅适用于另行启用的本地模式 3 驾驶试验。更改设置将解除待命。",
+      "min": 0,
+      "max": 2,
+      "default": 0,
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": [
+          "가감속만",
+          "수동 구간 조향",
+          "자동 구간도 조향"
+        ],
+        "en": [
+          "Speed only",
+          "Manual section steering",
+          "Automatic section steering too"
+        ],
+        "zh": [
+          "仅控制车速",
+          "手动区段转向",
+          "自动区段也转向"
+        ]
+      },
+      "related": [
+        "CarrotCruiseMode"
+      ],
+      "risk": "high"
+    },
+    {
+      "group": "크루즈",
+      "name": "CarrotResearchMode",
+      "title": "조향 연구 참여 (Jetson)",
+      "descr": "지원되는 Springbock NOO v8, USB Jetson, 당근크루즈모드 1~3, 로깅 허용 필요. 예측 곡률 오차 요약을 기기에 저장. 공유는 사용자 선택. 연구 계산은 조향 명령과 분리. 설정 변경 후 콤마와 Jetson 재시작.",
+      "egroup": "CRUISE",
+      "etitle": "Join steering research (Jetson)",
+      "edescr": "Requires a supported Springbock NOO v8, a USB-connected Jetson, Carrot Cruise mode 1–3 and logging enabled. The device stores a summary of curvature prediction errors. Sharing is manual. The study does not issue steering commands. Restart comma and Jetson after changing this setting.",
+      "cgroup": "巡航设置",
+      "ctitle": "参与转向研究（Jetson）",
+      "cdescr": "需要受支持的 Springbock NOO v8、USB 连接的 Jetson、Carrot 巡航模式 1–3 及开启日志记录。设备保存曲率预测误差摘要，分享由用户手动操作。研究不发送转向指令。更改后请重启 comma 和 Jetson。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "related": [
+        "CarrotCruiseMode"
+      ]
     },
     {
       "group": "크루즈",

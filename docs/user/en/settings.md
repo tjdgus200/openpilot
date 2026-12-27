@@ -284,7 +284,9 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 | [Longitudinal tuning](cruise-gap.md#longitudinal-tuning) | `LongTuningKpV`, `LongTuningKiV`, `LongTuningKf`, `LongActuatorDelay` | Ray EV Comma Pedal applies saved gains; other Hyundai/Kia/Genesis fix/hide `100/0/100`; Toyota/Lexus fix/hide `0/0/100`; VW MEB, including ID.4, applies saved gains |
 | [Following gap](cruise-gap.md#following-gap) | `TFollowGap1` through `TFollowGap4`, `DynamicTFollowLC`, `SpeedTFFactor`, `TFollowDecelBoost` | Gap times, lane-change relief using selected leads, and deceleration margin (default 0%) |
 | [Following responsiveness](cruise-gap.md#lead-response) | `LeadAccelResponse`, `LeadAccelResponseTF1`–`LeadAccelResponseTF4` | Lead-start, acceleration and approach response at every following-distance level |
-| [Carrot cruise](cruise-gap.md#carrot-cruise) | `CruiseEcoControl`, `CruiseCoastingPercent`, `CarrotCruiseMode`, `CarrotCruiseDecel`, `CarrotCruiseAtcDecel` | Economy control, coasting margin with a fixed entry reference (default 0%: existing control), automatic mode 3 for junctions, curves and lead-vehicle deceleration, and cruise deceleration limits |
+| [Carrot cruise](cruise-gap.md#carrot-cruise) | `CruiseEcoControl`, `CruiseCoastingPercent`, `CarrotCruiseMode`, `CarrotCruiseSteeringMode`, `CarrotResearchMode`, `CarrotCruiseDecel`, `CarrotCruiseAtcDecel` | Economy control, coasting margin with a fixed entry reference (default 0%: existing control), automatic mode 3 for junctions, curves and lead-vehicle deceleration, and cruise deceleration limits |
+
+The Mode 3 driving trial is separately enabled and off by default. Its steering control applies only inside the trial. [Carrot Cruise](cruise-gap.md#carrot-cruise) describes the choices. Steering research is a separate opt-in for eligible left-hand-drive comma four installations with Jetson Springbock NOO v8, modes 1–3 and logging enabled.
 
 The default [Carrot Cruise Mode](cruise-gap.md#carrot-cruise) is 0 for standard cruise. Mode 3 uses Parallax for speed and steering during a planned traffic light stop or near a guided turn or fork while cruise is already active.
 

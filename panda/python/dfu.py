@@ -10,12 +10,14 @@ from .constants import FW_PATH, McuType
 
 
 class PandaDFU:
-  def __init__(self, dfu_serial: str | None):
+  def __init__(self, dfu_serial: str | None, *, usb_only: bool = False):
     # try USB, then SPI
     handle: BaseSTBootloaderHandle | None
     self._context, handle = PandaDFU.usb_connect(dfu_serial)
     if handle is None:
-      self._context, handle = PandaDFU.spi_connect(dfu_serial)
+      self._context.close()
+      if not usb_only:
+        self._context, handle = PandaDFU.spi_connect(dfu_serial)
 
     if handle is None:
       raise Exception(f"failed to open DFU device {dfu_serial}")

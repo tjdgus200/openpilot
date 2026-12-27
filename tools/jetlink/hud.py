@@ -332,6 +332,19 @@ def main():
   cluster.OpenpilotLiveSource = RemoteLiveSource
   from hud_health import HealthRenderer
   cluster.ClusterUiRenderer = HealthRenderer
+  if (Path(__file__).resolve().parents[2] / 'STEERING_LAB').is_file():
+    try:
+      from tools.jetlink.study.lab.turn_readout import label
+    except ImportError:
+      pass
+    else:
+      class LabHealthRenderer(HealthRenderer):
+        @staticmethod
+        def turn_lab_label():
+          snapshot = read_snapshot()
+          return label() if snapshot is not None and 'studyEntry3' in snapshot[1] else ""
+
+      cluster.ClusterUiRenderer = LabHealthRenderer
   if '--help' not in sys.argv:
     scan = cluster.find_supported_usb_product
     wait_for_usb_display(scan, cluster.product_id_for_hud_mode(1))

@@ -14,6 +14,18 @@ PLANS = {'turn': '08ab0ace378b356ce5be641ebb69d8a49d21daac6ded7f6a01b7378487c95d
          'curb': 'bd124ad673fd65e27f062a288253e376b1b76881077120119097f21ee0711aad'}
 
 
+def study_sender(root):
+  # Source checkouts contain both packages. Only an explicitly built observer
+  # bundle should start the process, even when both imports would succeed.
+  if (root / 'STEERING_LAB').is_file():
+    from tools.jetlink.study.lab.sender import Sender
+  elif (root / 'STEERING_STUDY').is_file():
+    from tools.jetlink.study.sender import Sender
+  else:
+    return None
+  return Sender()
+
+
 class Curb:
   def __init__(self, engine):
     self.engine = engine
@@ -63,8 +75,18 @@ class Policy:
       self.history = np.zeros(1, np.float32)
       self.reset()
       self.resources = stack.pop_all()
+    self.study = None
+    try:
+      self.study = study_sender(Path(__file__).resolve().parents[3])
+    except Exception:
+      pass
 
   def close(self):
+    if getattr(self, 'study', None) is not None:
+      try:
+        self.study.close()
+      except Exception:
+        pass
     from jetlink.server.backends.trt import cudart
     cudart.stream_sync(self.stock.stream)
     self.stock.state_taps = ()

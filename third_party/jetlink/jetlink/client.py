@@ -84,7 +84,7 @@ def _transport_layers(transport):
 class JetlinkClient:
   def __init__(self, transport: Transport, deadline: float = FRAME_TIMEOUT,
                name: str | None = None, *, allow_block_compression: bool = False,
-               allow_output_projection: bool = False, allow_request_chunks: bool = True):
+               allow_output_projection: bool = False, allow_request_chunks: bool = True, shadow_view_source=None):
     self.t = transport
     self.deadline = deadline
     # Who the server logs this connection as. The nonce is per client object,
@@ -117,6 +117,8 @@ class JetlinkClient:
     self._lz4 = False
     self.last_request_bytes = 0
     self._allow_request_chunks = allow_request_chunks
+    self._view_source = shadow_view_source
+    self._views_negotiated = False
     self._allow_output_projection = allow_output_projection
     self._parallax_negotiated = False
     self._kr_projection = False
@@ -274,6 +276,10 @@ class JetlinkClient:
     client = {'nonce': self.nonce, 'name': self.name}
     if getattr(self, 'pv5_rust', False) is True:
       client['pv5_rust_abi'] = 3
+    from jetlink import view_wire
+    self._views_negotiated = False
+    if version == 2 and px.V8 and self._view_source is not None:
+      client[view_wire.CAPABILITY] = 1
     from jetlink import deferred_map
     if version == 2:
       client[px.CAPABILITY] = px.SPEC_SHA
@@ -309,6 +315,8 @@ class JetlinkClient:
                                   and response.get(P.LANE_REVIEW_CAPABILITY) is True)
     self.lane_color_available = (self._stateful_v2 and response.get('carrot_host') == 'jetson'
                                  and response.get(P.LANE_COLOR_CAPABILITY) is True)
+    self._views_negotiated = (self._parallax_negotiated and client.get(view_wire.CAPABILITY) == 1 and
+                              response.get(view_wire.CAPABILITY) == 1)
     self._projection_negotiated = (self._allow_output_projection and self._stateful_v2 and
                                   projection.matches(response.get(projection.CAPABILITY)))
     from jetlink.packed_codec import CAPABILITY
@@ -582,6 +590,9 @@ class JetlinkClient:
       parts = (warped, packed)
       if px.V8 and self.spec.sha256 == px.MODEL_SHA:
         parts = (warped, *px.compact_noo(packed, self.spec))
+        if getattr(self, '_views_negotiated', False):
+          from jetlink import view_wire
+          parts += (view_wire.suffix(self._view_source, packed, self.spec),)
       elif version == 2 and self.spec.stateful and self._lz4 and not flags & 64:
         from jetlink.block_codec import encode as encode_block, FLAG as LZ4_FLAG
         block = encode_block(parts)

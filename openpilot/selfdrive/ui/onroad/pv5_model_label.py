@@ -81,6 +81,8 @@ def driving_model_label(snapshot, now: float, *, model_output_fresh: bool, jetso
   key = by_peer_digest.get((source, digest)) if isinstance(source, str) else None
   if key is None:
     key = by_digest.get(digest)
-  if key == 'springbock-noo-v8' and model.get('model') == 'Springbock NOO v8 / Parallax V4.2.14':
+  if key == 'springbock-noo-v8' and model.get('model') in (
+    'Springbock NOO v8 / Parallax V4.2.14', 'Springbock NOO v8 / Parallax V4.2.25',
+  ):
     return 'Springbock NOO'
   return _EXTERNAL_NAMES.get(key)

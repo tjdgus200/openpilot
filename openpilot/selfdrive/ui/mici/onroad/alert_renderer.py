@@ -13,7 +13,10 @@ from dataclasses import dataclass
 from openpilot.cereal import messaging, log, car
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
-from openpilot.system.hardware import TICI
+from openpilot.selfdrive.car.parallax_auto import fresh
+from openpilot.selfdrive.controls.lib.carrot_cruise import uses_steering
+from openpilot.selfdrive.controls.lib.desire_lib.constants import LANE_CHANGE_SPEED_MIN
+from openpilot.system.hardware import HARDWARE, TICI
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
@@ -21,6 +24,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel
 
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus
+MICI = TICI and HARDWARE.get_device_type() == 'mici'
 
 ALERT_MARGIN = 18
 
@@ -122,6 +126,33 @@ class AlertRenderer(Widget):
     self._txt_blind_spot_left = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150)
     self._txt_blind_spot_right = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150, flip_x=True)
 
+  @staticmethod
+  def _parallax_blinker_alert(sm, ss) -> Alert | None:
+    if not MICI or not ui_state.started or not (ss.enabled and ss.active):
+      return None
+    if ss.alertType or ss.alertSound != 'none' or ss.alertHudVisual != 'none':
+      return None
+    if not (sm.seen.get('carParams') and sm.valid.get('carParams') and sm.alive.get('carParams')):
+      return None
+    cp = sm['carParams']
+    if cp.notCar or cp.carFingerprint != 'KIA_PV5':
+      return None
+    now = time.monotonic()
+    if not all(fresh(sm, service, now, .15) for service in ('selfdriveState', 'carState', 'controlsState', 'modelV2')):
+      return None
+
+    cs, model = sm['carState'], sm['modelV2']
+    if (cs.leftBlinker == cs.rightBlinker or model.meta.laneChangeState != 'off'
+        or not model.parallaxHead or not uses_steering(model.action) or not sm['controlsState'].parallaxSteeringActive):
+      return None
+    blindspot = cs.leftBlindspot if cs.leftBlinker else cs.rightBlindspot
+    if blindspot and cs.vEgo >= LANE_CHANGE_SPEED_MIN:
+      return Alert(text1=tr("Car in Blindspot"), size=AlertSize.small, status=AlertStatus.userPrompt,
+                   alert_type='laneChangeBlocked/warning')
+    side = 'Left' if cs.leftBlinker else 'Right'
+    return Alert(text1=tr("Blinker seen"), size=AlertSize.small, status=AlertStatus.normal,
+                 alert_type=f'parallaxBlinker{side}/notice')
+
   def get_alert(self, sm: messaging.SubMaster) -> Alert | None:
     """Generate the current alert based on selfdrive state."""
     ss = sm['selfdriveState']
@@ -154,9 +185,9 @@ class AlertRenderer(Widget):
           return None
         title = tr("Lane Departure Detected")
 
-    # No alert if size is none
+    # The optional notice yields to every existing selfdrive alert.
     if ss.alertSize == 0:
-      return None
+      return self._parallax_blinker_alert(sm, ss)
 
     # Return current alert
     ret = Alert(text1=title, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
@@ -177,13 +208,13 @@ class AlertRenderer(Widget):
     # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
     event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
 
-    if event_name == 'preLaneChangeLeft':
+    if event_name in ('preLaneChangeLeft', 'parallaxBlinkerLeft'):
       icon_side = IconSide.left
       txt_icon = self._txt_turn_signal_left
       icon_margin_x = 2
       icon_margin_y = 5
 
-    elif event_name == 'preLaneChangeRight':
+    elif event_name in ('preLaneChangeRight', 'parallaxBlinkerRight'):
       icon_side = IconSide.right
       txt_icon = self._txt_turn_signal_right
       icon_margin_x = 2
@@ -311,9 +342,7 @@ class AlertRenderer(Widget):
     # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
     event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
 
-    if event_name == 'preLaneChangeLeft':
-      bg_height = small_alert_height
-    elif event_name == 'preLaneChangeRight':
+    if event_name in ('preLaneChangeLeft', 'preLaneChangeRight', 'parallaxBlinkerLeft', 'parallaxBlinkerRight'):
       bg_height = small_alert_height
     elif event_name == 'laneChange':
       bg_height = small_alert_height

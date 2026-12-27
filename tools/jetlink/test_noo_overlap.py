@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from jetlink import parallax_wire as px
-from jetlink.noo_host import Policy
+from jetlink.noo_host import Policy, study_sender
 from jetlink.spec import ModelSpec
 import test_output_projection as harness
 
@@ -196,3 +196,15 @@ def test_standard_session_on_noo_host(monkeypatch):
       body = json.dumps({'client': fields}).encode()
       serve(harness.Message(harness.P.Msg.HELLO_REQ, 1, 0, memoryview(body)))
       assert not session._standard_on_noo and not session._parallax_negotiated
+
+
+def test_no_observer_in_full_checkout_without_explicit_bundle(tmp_path, monkeypatch):
+  # A source checkout can import both modules. No process may start by default.
+  for name in ('sender', 'lab.sender'):
+    monkeypatch.setitem(sys.modules, 'tools.jetlink.study.' + name, NS(Sender=lambda name=name: name))
+  assert study_sender(tmp_path) is None
+  (tmp_path / 'STEERING_STUDY').touch()
+  assert study_sender(tmp_path) == 'sender'
+  (tmp_path / 'STEERING_STUDY').unlink()
+  (tmp_path / 'STEERING_LAB').touch()
+  assert study_sender(tmp_path) == 'lab.sender'

@@ -404,7 +404,9 @@ def put_typed(params: "Params", key: str, value: Any, p: Optional[Dict[str, Any]
 
 
 INTERNAL_SESSION_PARAMS = frozenset({"DriverMonitoringSessionDisabled", "JetsonLegacyUpdatePending"})
-BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled", "ModelVSignalDecel", pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM})
+BACKUP_EXCLUDED_PARAMS = frozenset({
+  "CarrotResearchMode", "DriverMonitoringEnabled", "ModelVSignalDecel", pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM,
+})
 
 
 def filter_param_backup_values(values: dict[str, Any]) -> dict[str, Any]:

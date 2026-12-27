@@ -67,9 +67,13 @@ from jetlink.server.session import Session
 from jetlink.server import main as server
 
 
+LAB_BUILD = (Path(__file__).resolve().parents[2] / 'STEERING_LAB').is_file()
+
+
 class DisplayTelemetry:
   def __init__(self, original):
     self.original = original
+    self.study = None
     self.blinker = None
     self.input_comparison = None
     self.health = health_worker() if Path('/etc/nv_tegra_release').is_file() else None
@@ -96,6 +100,7 @@ class DisplayTelemetry:
             **({'carrot_input_fusion': comparison.report() if not comparison.measure else comparison.value}
                if comparison is not None else {}),
             **({'carrot_hud_quality': quality} if quality else {}),
+            **({('studyEntry3' if LAB_BUILD else 'study426'): self.study} if self.study is not None else {}),
             **({'carrot_blinker': self.blinker.telemetry()} if self.blinker is not None and self.blinker.worker is not None else {}),
             **({'carrot_health': self.health.read()} if self.health else {})}
 
@@ -157,6 +162,10 @@ class CarrotSession(Session):
       if self.labels_supported:
         self.run_with_labels = self._run_with_labels
         self.next_label_open = 0.
+    # Only the separately signed lab build contains this observer.
+    if LAB_BUILD:
+      from jetlink.park_host import ParkObserver
+      self.host.shadow_view_sink = ParkObserver()
     self.request_chunks = request_chunks.Receiver()
     self.deferred_maps = deferred_map.Receiver()
     self.deferred_negotiated = False

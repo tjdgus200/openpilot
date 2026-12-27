@@ -753,6 +753,9 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
           if sample_nav and shared_request:
             map_options['capture_inline_nav'] = True
             map_options['retain_inline_nav_pixels'] = nav_preview.preview_requested
+          feed = getattr(client, '_view_source', None)
+          if feed is not None:
+            feed.sof = int(source_sof)
           seq = client.infer_begin(images, packed, frame, reset=bool(reset & 1), want_state=(frame % 20 == 0), **map_options)
           sent = time.monotonic()
           if peer.get('carrot_host') == 'jetson':
@@ -799,6 +802,8 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
               log.warning('USB frame %d: send %.1f response %.1f IPC %.1f ms', frame,
                           (sent-started)*1000, (completed-sent)*1000, (time.monotonic()-completed)*1000)
           replied = time.monotonic()
+          if feed is not None:
+            feed.record(started, sent, completed, client)
           if sample_nav:
             try:
               inline_map = client.preview_inline_map if shared_request and not deferred_sample else None
@@ -979,6 +984,7 @@ def main():
         time.sleep(1)
         continue
       client = None
+      park_feed = view_process = None
       wifi = None
       transport = None
       usb_priority = UsbCompletionPriority()
@@ -1039,7 +1045,11 @@ def main():
             raise ValueError('Selected iOS cable requires protocol 3')
           wire_protocol = ProtocolChoice('3')
         transport.protocol_version = wire_protocol.version
-        client = JetlinkClient(transport, name='carrot-jetlink', allow_output_projection=True,
+        from openpilot.common.big_model_catalog import lab_active
+        if transport is owner and wire_protocol.version == 2 and lab_active():
+          from jetlink.park_client import ParkFeed
+          park_feed = ParkFeed()
+        client = JetlinkClient(transport, name='carrot-jetlink', allow_output_projection=True, shadow_view_source=park_feed,
                                allow_request_chunks=os.getenv('JETLINK_REQUEST_CHUNKS', '1') != '0')
         client.pv5_rust = os.environ.get('PV5_RUST_MANAGED') == '1' and os.environ.get('PV5_RUST_FAST') == '1'
         if TRANSPORT_MODE == 'auto' and transport is owner and usb_mode is None and not mobile_unavailable:
@@ -1150,6 +1160,15 @@ def main():
           raise PreparationDeferred('Jetson setup permission expired')
         log.info('Jetlink ready: %s', peer)
         startup.ready_once = True
+        if (park_feed is not None and park_feed.sock is not None and getattr(client, '_views_negotiated', False)
+            and peer.get('carrot_host') == 'jetson' and transport is owner):
+          try:
+            import subprocess
+            view_process = subprocess.Popen([sys.executable, '-B', '-m', 'openpilot.selfdrive.modeld.jetlink.owner_views',
+                                             str(os.getpid()), str(peer['carrot_source_commit'])],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          except Exception:
+            log.warning('Optional owner view observer unavailable')
         if is_jetson(peer):
           from openpilot.common.jetlink_maintenance import lease
           lease().release()
@@ -1188,6 +1207,14 @@ def main():
           log.exception('Jetlink connection failed')
           publish('retrying', peer=peer, error=str(exc)[:300])
       finally:
+        if park_feed is not None:
+          park_feed.close()
+        if view_process is not None and view_process.poll() is None:
+          try:
+            view_process.terminate()
+            view_process.wait(timeout=.2)
+          except Exception:
+            pass
         ACTIVE_UDC = None
         if client is not None and client.last_state is not None and 'carrot_hud_connected' in client.last_state:
           from openpilot.common.params import Params

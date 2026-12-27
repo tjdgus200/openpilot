@@ -1,7 +1,9 @@
 """Use a fresh optional Carrot Cruise candidate only inside normal control permissions."""
 import math
 
-from openpilot.selfdrive.car.parallax_auto import CROSSING, DECEL_ONLY, REQUESTS, SECTION
+from openpilot.selfdrive.car.parallax_auto import (CROSSING, CROSSING_LONG, DECEL_ONLY, LEGACY_CROSSING_TRACK,
+                                                  LONG_ONLY, REQUESTS, SECTION, SECTION_LONG)
+from openpilot.selfdrive.car.parallax_trial import following_motion
 
 
 def decel_only(action):
@@ -24,7 +26,11 @@ def candidate(sm, cs, enabled, now, params):
   model = sm['modelV2']
   action = model.action
   if action.parallaxMode == 3:
+    crossing_track = getattr(cs, 'parallaxCrossingTrackId', LEGACY_CROSSING_TRACK)
+    legacy = crossing_track == LEGACY_CROSSING_TRACK
     if (action.parallaxSection not in REQUESTS or cs.parallaxAutoState != action.parallaxSection or
+        (legacy and action.parallaxSection in (SECTION_LONG, CROSSING_LONG)) or
+        (action.parallaxSection in LONG_ONLY and action.parallaxCurvature != 0.) or
         cs.steeringPressed or cs.cruiseCancelState or cs.brakeHoldActive or cs.parkingBrake or
         cs.activateCruise < 0 or str(cs.gearShifter) != 'drive' or not cs.canValid):
       return None
@@ -38,11 +44,21 @@ def candidate(sm, cs, enabled, now, params):
       not 0 <= now - model.timestampEof * 1e-9 < .20 or
       not -3.5 <= action.parallaxAcceleration <= 2. or not math.isfinite(action.parallaxCurvature)):
     return None
-  if action.parallaxMode == 3 and action.parallaxSection != SECTION:
+  if action.parallaxMode == 3 and action.parallaxSection not in (SECTION, SECTION_LONG):
     plan = sm['longitudinalPlan']
     if (cs.standstill or cs.leftBlinker or cs.rightBlinker or plan.fcw or plan.shouldStop or
         plan.trafficState == 1 or plan.signalAssistAction == 1 or plan.signalObservationColor in (1, 3)):
       return None
+    if not legacy and action.parallaxSection in (CROSSING, CROSSING_LONG):
+      if (plan.signalDetectionSuspended or plan.signalAssistAction == 2 or not sm.valid['radarState'] or
+          not sm.alive['radarState'] or not 0 <= now - sm.logMonoTime['radarState'] * 1e-9 < .15):
+        return None
+      lead = sm['radarState'].leadOne
+      if crossing_track == -1:
+        if plan.hasLead or lead.status:
+          return None
+      elif not (plan.hasLead and lead.radarTrackId == crossing_track and following_motion(lead, cs.vEgo)):
+        return None
     if decel_only(action) and (not 25 <= cs.vEgo * 3.6 < 82 or not math.isfinite(plan.aTarget) or action.parallaxShouldStop or
                                action.parallaxCurvature != 0 or not action.parallaxAcceleration < min(0., plan.aTarget)):
       return None

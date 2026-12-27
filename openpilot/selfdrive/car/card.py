@@ -27,6 +27,7 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.alternative_experience import get_alternative_experience
 from openpilot.selfdrive.car.card_diagnostics import should_log_card_diagnostics
 from openpilot.selfdrive.car.cruise import VCruiseCarrot
+from openpilot.selfdrive.car.parallax_auto import LEGACY_CROSSING_TRACK
 from openpilot.selfdrive.car.car_specific import MockCarState
 from openpilot.selfdrive.car.openpilot_toggle import CruiseMainOpenpilotToggle
 from openpilot.selfdrive.car.tesla_turn_signals import TeslaTurnSignals
@@ -334,6 +335,7 @@ class Car:
     CS.carrotCruise = 1 if self.v_cruise_helper.carrot_cruise_active else 0
     CS.parallaxAutoState = (self.v_cruise_helper.parallax_auto.state(CS, self.sm, time.monotonic(), self.v_cruise_helper.parallax_curves)
                             if self.v_cruise_helper._carrot_cruise_mode == 3 else 0)
+    CS.parallaxCrossingTrackId = self.v_cruise_helper.parallax_crossing_track(CS.parallaxAutoState)
 
     self.CI.CS.softHoldActive = CS.softHoldActive
     if PERF_DIAGNOSTICS:

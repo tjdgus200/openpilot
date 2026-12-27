@@ -1,5 +1,7 @@
 """Low-priority read-only vehicle display publisher, independent of inference."""
 import ctypes
+import json
+import subprocess
 import os
 from pathlib import Path
 import signal
@@ -10,6 +12,11 @@ from hud_protocol import SnapshotBuilder, HEADER, PUBLISHER_RATE, RATE_MAGIC
 
 
 def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_only=False):
+  if nav_map and not offroad_park and not parked_only:
+    from openpilot.common.big_model_catalog import lab_active
+    if lab_active():
+      from tools.jetlink.study.lab.hud import main as lab_main
+      return lab_main(path, nav_map, rate_control)
   from openpilot.common.display_scheduling import DisplayScheduler
   from openpilot.common.params import Params
   ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
@@ -21,6 +28,19 @@ def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_
   scheduler = DisplayScheduler(7, enabled=True)
   params = Params()
   builder = SnapshotBuilder(nav_map=nav_map, rate_control=rate_control, offroad_park=offroad_park, parked_only=parked_only)
+  study = None
+  tap = path.with_suffix('.study')
+  if nav_map and not offroad_park and not parked_only:
+    try:
+      from openpilot.common.big_model_catalog import study_active
+      from openpilot.selfdrive.modeld.steering_research import collecting
+      if collecting(params) and study_active():
+        tap.unlink(missing_ok=True)
+        study = subprocess.Popen([sys.executable, str(Path(__file__).parent / 'study/device.py'), str(tap)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 env={**os.environ, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'})
+    except Exception:
+      pass
   next_warning = 0.
   try:
     while True:
@@ -29,6 +49,14 @@ def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_
       try:
         packet = builder.packet()
         if packet is not None:
+          if study is not None and study.poll() is None and collecting(params):
+            try:
+              extra = tap.read_bytes()
+              if (len(extra) <= 1100 and extra.startswith(b'[') and extra.endswith(b']') and packet.endswith(b'}') and
+                  len(packet)+len(extra)+32 <= 96*1024 and 0 <= time.monotonic()-json.loads(extra)[1] < .2):
+                packet = packet[:-1] + b',"study426":' + extra + b'}'
+            except (OSError, ValueError, IndexError, TypeError):
+              pass
           temporary = path.with_suffix('.tmp')
           temporary.write_bytes(HEADER.pack(time.monotonic()) + PUBLISHER_RATE.pack(RATE_MAGIC, builder.target_fps) + packet)
           os.replace(temporary, path)
@@ -40,6 +68,10 @@ def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_
           next_warning = start + 2
       time.sleep(max(.001, builder.next_send - time.monotonic()))
   finally:
+    if study is not None:
+      if study.poll() is None:
+        study.terminate()
+      tap.unlink(missing_ok=True)
     builder.close()
     path.unlink(missing_ok=True)
     path.with_suffix('.tmp').unlink(missing_ok=True)
