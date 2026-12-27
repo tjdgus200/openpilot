@@ -193,9 +193,16 @@ class RemoteRoadCamera:
   def draw(self, destination):
     from hud_protocol import read_snapshot
     import pyray as rl
+    if not self.prepare(read_snapshot()):
+      return False
+    rl.draw_texture_pro(self.texture, rl.Rectangle(0, 0, WIDTH, HEIGHT), destination, rl.Vector2(0, 0), 0, rl.WHITE)
+    return True
+
+  def prepare(self, snapshot):
+    # AR must validate capture metadata before putting the texture on screen.
+    import pyray as rl
     from PIL import Image
     self._display_frame = None
-    snapshot = read_snapshot()
     if snapshot is None:
       return False
     received, packet = snapshot
@@ -222,7 +229,6 @@ class RemoteRoadCamera:
         rl.update_texture(self.texture, pointer)
       self.last_frame = key
     self._set_display_frame(frame, packet['sent'], received)
-    rl.draw_texture_pro(self.texture, rl.Rectangle(0, 0, WIDTH, HEIGHT), destination, rl.Vector2(0, 0), 0, rl.WHITE)
     return True
 
   def _set_display_frame(self, frame, sent, received):

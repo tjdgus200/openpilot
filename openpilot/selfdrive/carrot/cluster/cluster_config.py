@@ -87,6 +87,7 @@ CLUSTER_SCREEN_MODE_BATTERY = 8
 CLUSTER_SCREEN_MODE_YOLO = 9
 # Saved value 9 remains YOLO. The chooser labels this new mode as screen 9.
 CLUSTER_SCREEN_MODE_NAV_DRIVE = 10
+CLUSTER_SCREEN_MODE_PV5_AR = 11
 # Initial choice; numeric mode 0 remains the selectable navigation/report mode.
 CLUSTER_SCREEN_MODE_INITIAL = CLUSTER_SCREEN_MODE_BATTERY
 CLUSTER_SCREEN_MODE_PARAM = "ClusterHudScreenMode"
@@ -409,6 +410,8 @@ def normalize_cluster_screen_mode(value: object) -> int:
             "yolo": CLUSTER_SCREEN_MODE_YOLO,
             "nav-drive": CLUSTER_SCREEN_MODE_NAV_DRIVE,
             "nav_drive": CLUSTER_SCREEN_MODE_NAV_DRIVE,
+            "pv5-ar": CLUSTER_SCREEN_MODE_PV5_AR,
+            "pv5_ar": CLUSTER_SCREEN_MODE_PV5_AR,
         }
         if normalized in aliases:
             return aliases[normalized]
@@ -433,6 +436,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
         CLUSTER_SCREEN_MODE_BATTERY,
         CLUSTER_SCREEN_MODE_YOLO,
         CLUSTER_SCREEN_MODE_NAV_DRIVE,
+        CLUSTER_SCREEN_MODE_PV5_AR,
     ):
         return mode
     return CLUSTER_SCREEN_MODE_INITIAL
