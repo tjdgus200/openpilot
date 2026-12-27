@@ -288,7 +288,7 @@ def test_fixed_tuning_catalog_hides_longitudinal_pid_settings(settings, brand):
     for name in section["items"]
   }
 
-  assert hidden_names == hidden
+  assert hidden_names == hidden | {"Pv5ArHighQuality"}
   assert hidden.isdisjoint(visible_names)
   assert hidden.isdisjoint(menu_names)
   assert all(
@@ -306,7 +306,7 @@ def test_other_brands_keep_longitudinal_pid_settings(settings):
   )
   visible_names = {item["name"] for items in filtered_groups.values() for item in items}
 
-  assert hidden_names == set()
+  assert hidden_names == {"Pv5ArHighQuality"}
   assert {"LongTuningKpV", "LongTuningKiV", "LongTuningKf"} <= visible_names
 
 
@@ -771,10 +771,11 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
     "Info left / driving right",
   ]
   screen_mode = by_name["ClusterHudScreenMode"]
-  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 10, 8)
+  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 11, 8)
   for lang, key in (("ko", "descr"), ("en", "edescr"), ("zh", "cdescr")):
-    assert "YOLO" in screen_mode[key] and "YOLO" in screen_mode["options"][lang][-2]
-    assert screen_mode["options"][lang][-1].startswith("9. ")
+    assert "YOLO" in screen_mode[key] and "YOLO" in screen_mode["options"][lang][-3]
+    assert screen_mode["options"][lang][-2].startswith("9. ")
+    assert screen_mode["options"][lang][-1] == "PV5 AR"
   yolo = by_name["JetsonYoloEnabled"]
   assert (yolo["control"], yolo["min"], yolo["max"], yolo["default"]) == ("toggle", 0, 1, 1)
   assert '{"JetsonYoloEnabled", {PERSISTENT, BOOL, "1"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -799,6 +800,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   assert screen["params"] == [
     "ClusterHudEncoder",
     "ClusterHudScreenMode",
+    "Pv5ArHighQuality",
     "ClusterHudPanelLayout",
     "ClusterHudCameraViewMode",
   ]
@@ -812,6 +814,23 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   assert '{"ClusterHudBrightness", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudOrientation", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudPanelLayout", {PERSISTENT, INT, "0"}}' in params_keys
+
+
+@pytest.mark.parametrize(("brand", "pv5"), [("hyundai", True), ("hyundai", False), ("", False)])
+def test_pv5_ar_quality_is_an_opt_in_screen_detail(settings, brand, pv5):
+  groups, by_name, groups_list = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  quality = by_name["Pv5ArHighQuality"]
+  assert quality["title"] == "PV5 AR 고화질 영상"
+  assert (quality["control"], quality["min"], quality["max"], quality["default"]) == ("toggle", 0, 1, 0)
+  assert (quality["detail_parent"], quality["detail_parent_value"]) == ("ClusterHudScreenMode", 11)
+  assert '{"Pv5ArHighQuality", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+
+  filtered, _, _, hidden = filter_settings_catalog_for_brand(groups, groups_list, categories, brand, pv5=pv5)
+  names = {item["name"] for item in filtered[quality["group"]]}
+  assert "ClusterHudScreenMode" in names
+  assert (quality["name"] in names) == pv5
+  assert (quality["name"] in hidden) == (not pv5)
 
 
 def test_cluster_camera_preference_is_in_brightness_and_view(settings, params):

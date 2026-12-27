@@ -28,6 +28,9 @@ def main(path, nav_map=False, rate_control=False, *, offroad_park=False, parked_
   scheduler = DisplayScheduler(7, enabled=True)
   params = Params()
   builder = SnapshotBuilder(nav_map=nav_map, rate_control=rate_control, offroad_park=offroad_park, parked_only=parked_only)
+  if '--road-fd' in sys.argv and nav_map and not parked_only:
+    import socket
+    builder.road_socket = socket.socket(fileno=int(sys.argv[sys.argv.index('--road-fd') + 1]))
   study = None
   tap = path.with_suffix('.study')
   if nav_map and not offroad_park and not parked_only:

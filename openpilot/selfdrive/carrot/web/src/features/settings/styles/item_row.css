@@ -39,6 +39,10 @@
   line-height: 1.7;
 }
 
+.page--setting :is(#settingScreenItems, #settingInlineSearchResults) .setting--detail-child[hidden] {
+  display: none;
+}
+
 /* Safety net: never let a single item bleed past its box and drag the control
    column with it (matches the known-good split layout). The title/name marquees
    keep their own inner overflow-x scroller, so this does not clip them. */

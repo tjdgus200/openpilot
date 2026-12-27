@@ -92,7 +92,7 @@ export function createSettingsDerivedModel(options = {}) {
   function getProfileEntries(profile) {
     return Object.keys(profile?.values || {})
       .map(findItemByName)
-      .filter((entry) => entry && !entry.item?.search_only)
+      .filter((entry) => entry && !entry.item?.search_only && entry.item.detail_parent_value === undefined)
       .sort((left, right) => {
         const leftGroup = groupIndex.get(left.group)?.index ?? 9999;
         const rightGroup = groupIndex.get(right.group)?.index ?? 9999;
@@ -232,7 +232,7 @@ export function createSettingsDerivedModel(options = {}) {
       const seen = new Set();
       const ordered = groups.flatMap(({ group }) => (itemsByGroup[group] || []).map((item) => ({ group, item })))
         .filter(({ item }) => {
-          if (!item?.name || seen.has(item.name)) return false;
+          if (!item?.name || seen.has(item.name) || item.detail_parent_value !== undefined) return false;
           seen.add(item.name);
           return true;
         });
@@ -328,6 +328,7 @@ export function createSettingsDerivedModel(options = {}) {
         // A child control only renders inside its parent's detail screen;
         // index it (with the parent's text) so a search can find and jump to it.
         (childrenByParent.get(item.name) || []).forEach((child) => {
+          if (child.detail_parent_value !== undefined) return;
           entries.push(makeSearchEntry({
             source: "carrot",
             group,

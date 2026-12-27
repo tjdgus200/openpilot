@@ -21,11 +21,12 @@ function createToggle(committed, next, rejects) {
     querySelectorAll: () => [],
   };
   const commit = runInNewContext(
-    section("function syncSettingControlState(", "let settingGroupTransitionLock")
+    section("function updateSettingDetailChildVisibility(", "function applyRestoredSettingValuesToRenderedItems(")
+    + section("function syncSettingControlState(", "let settingGroupTransitionLock")
     + section("    async function commitSettingValue(", "    function bindPopularDetailRows()")
     + "commitSettingValue",
     {
-      val, el, toggleInput, profile: null, name: "PV5ParkAutoSsh", group: "PV5", originGroup: "PV5",
+      val, el, toggleInput, itemsBox: { querySelectorAll: () => [] }, profile: null, name: "PV5ParkAutoSsh", group: "PV5", originGroup: "PV5",
       setParam: async () => { if (rejects) throw new Error("HTTP 409"); },
       formatSettingDisplayValue: (_item, value) => String(value),
       cacheSettingValue() {}, refreshSettingHistory() {}, showAppToast: (message) => errorToasts.push(message),

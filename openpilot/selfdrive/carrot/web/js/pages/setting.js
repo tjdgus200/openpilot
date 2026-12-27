@@ -285,6 +285,15 @@ function cacheSettingValue(name, value, group = null) {
   settingValueRepository.setValue(name, value, group);
 }
 
+function updateSettingDetailChildVisibility(root, values) {
+  root.querySelectorAll(".setting[data-detail-parent-value]").forEach((row) => {
+    const parent = row.dataset.detailParent;
+    if (Object.hasOwn(values, parent)) {
+      row.hidden = row.dataset.detailParentValue !== String(values[parent]);
+    }
+  });
+}
+
 function applyRestoredSettingValuesToRenderedItems(values, options = {}) {
   if (!values || typeof values !== "object") return false;
   const animate = options.animate !== false;
@@ -301,6 +310,7 @@ function applyRestoredSettingValuesToRenderedItems(values, options = {}) {
     }
     updated = true;
   });
+  updateSettingDetailChildVisibility(document, values);
   return updated;
 }
 
@@ -2745,6 +2755,10 @@ async function renderItems(group, options = {}) {
       el.dataset.detailParent = p.detail_parent;
       el.dataset.detailSection = p.detail_section || "";
       el.classList.add("setting--detail-child");
+      if (p.detail_parent_value !== undefined) {
+        el.dataset.detailParentValue = String(p.detail_parent_value);
+        el.hidden = true;
+      }
     }
     el.classList.toggle("is-favorite", isSettingFavorite(name));
 
@@ -3020,6 +3034,7 @@ async function renderItems(group, options = {}) {
         if (!profile) {
           cacheSettingValue(name, next, group);
           if (originGroup !== group) cacheSettingValue(name, next, originGroup);
+          updateSettingDetailChildVisibility(itemsBox, { [name]: next });
           refreshSettingHistory();
         }
       } catch (e) {
@@ -3214,7 +3229,10 @@ async function renderItems(group, options = {}) {
   });
 
   itemsBox.dataset.renderedGroup = group;
-  if (detailMode) itemsBox.dataset.renderedDetail = detailName;
+  if (detailMode) {
+    itemsBox.dataset.renderedDetail = detailName;
+    updateSettingDetailChildVisibility(itemsBox, values);
+  }
   scheduleSettingOverflowSync(itemsBox);
   window.CarrotSettingsExtensions?.sync?.({ group, detailMode, detailName, root: itemsBox });
   // Legacy panels are migrated into CarrotSettingsExtensions in later phases.

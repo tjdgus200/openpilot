@@ -273,10 +273,12 @@ def filter_settings_catalog_for_brand(
     str(item.get("name"))
     for items in groups.values()
     for item in items
-    if normalized_brand and normalized_brand in {
-      str(hidden_brand).strip().lower()
-      for hidden_brand in item.get("hidden_brands", [])
-    }
+    if (item.get("pv5_only") and not pv5) or (
+      normalized_brand and normalized_brand in {
+        str(hidden_brand).strip().lower()
+        for hidden_brand in item.get("hidden_brands", [])
+      }
+    )
   }
   if pv5:
     hidden_names.update(_PV5_DISABLED_CAMERA_SETTINGS)

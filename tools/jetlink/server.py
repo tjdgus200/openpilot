@@ -97,6 +97,8 @@ class DisplayTelemetry:
     return {**self.original.read(), 'carrot_hud_connected': connected,
             **({'pv5_rust': pv5_fast.activity()} if getattr(self, 'rust_session', False) else {}),
             **({MAP_DEMAND_FIELD: map_requested} if map_requested is not None else {}),
+            **({'pv5_ar_hevc': status['pv5_ar_hevc']} if connected and type(status.get('pv5_ar_hevc')) is int
+               and 2 <= status['pv5_ar_hevc'] < 2**32 else {}),
             **({'carrot_input_fusion': comparison.report() if not comparison.measure else comparison.value}
                if comparison is not None else {}),
             **({'carrot_hud_quality': quality} if quality else {}),
