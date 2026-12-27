@@ -44,10 +44,10 @@ def receiver(monkeypatch):
     return RemoteMediaSocket(), queued
 
 
-@pytest.mark.parametrize('screen', range(-1, 11))
+@pytest.mark.parametrize('screen', range(-1, 12))
 @pytest.mark.parametrize('camera', range(5))
 def test_only_map_capable_layouts_request_map(screen, camera):
-  expected = screen in (0, 6) or (screen == -1 and camera in (2, 3, 4))
+  expected = screen in (0, 6, 11) or (screen == -1 and camera in (2, 3, 4))
   assert map_requested(screen, camera) is expected
 
 

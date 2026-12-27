@@ -38,11 +38,12 @@ test("screen 9 and the YOLO screen retain distinct saved choices", () => {
   const selects = settingItems(settings);
   const screen = selects.get("ClusterHudScreenMode");
   assert.equal(screen.default, 8);
-  assert.equal(screen.max, 10);
+  assert.equal(screen.max, 11);
   for (const labels of Object.values(screen.options)) {
     assert.equal(labels.length, screen.max - screen.min + 1);
     assert.match(labels[9 - screen.min], /^YOLO /);
     assert.match(labels[10 - screen.min], /^9[.] /);
+    assert.equal(labels[11 - screen.min], "PV5 AR");
   }
   assert.equal(screen.options.ko[10 - screen.min], "9. 주행 내비");
 

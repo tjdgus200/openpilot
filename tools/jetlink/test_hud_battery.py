@@ -13,7 +13,7 @@ import hud_battery as b
 import hud_protocol
 from cluster_battery import BatteryPanelData, DRIVE_TEMP_FIELD, finite_number, packet_from_metrics, panel_from_wire, remote_panel
 from cluster_battery import battery_temperature_color
-from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, normalize_cluster_screen_mode
+from cluster_config import CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_PV5_AR, normalize_cluster_screen_mode
 from cluster_live import standby_state
 import cluster_renderer as renderer
 
@@ -369,6 +369,36 @@ def test_optional_source_failure_does_not_break_other_snapshots():
     assert calls[-1] == ('update', False)
 
 
+def test_pv5_ar_reuses_full_battery_snapshot_only_for_live_pv5():
+  class SM(dict):
+    valid = {'carParams': True}
+
+  builder = object.__new__(hud_protocol.SnapshotBuilder)
+  builder.params = NS(get=lambda key: str(CLUSTER_SCREEN_MODE_PV5_AR).encode())
+  builder.sm = SM(carParams=NS(carFingerprint='KIA_PV5', notCar=False))
+  builder.battery_retry_at = 0
+  builder.configure_stop_motion = lambda now: None
+  calls = []
+
+  class Battery:
+    vehicle = None
+
+    def update(self, vehicle, enabled, now, *, clock, receive_cells):
+      calls.append((vehicle, enabled, receive_cells))
+      return {'version': 1, 'sampled_at': now, 'status': 'receiving', 'fields': {}}
+
+    def prepare_for_send(self, packet, now):
+      return packet
+
+  builder.battery = Battery()
+  assert builder.battery_snapshot(10)['status'] == 'receiving'
+  assert calls == [('KIA_PV5', True, True)]
+
+  builder.sm = SM(carParams=NS(carFingerprint='OTHER', notCar=False))
+  assert builder.battery_snapshot(11) is None
+  assert calls == [('KIA_PV5', True, True)]
+
+
 
 def test_battery_layout_has_no_removed_fields_and_preserves_alert_order(monkeypatch):
     ui = object.__new__(renderer.ClusterUiRenderer)
@@ -421,13 +451,14 @@ def test_regeneration_sign_green_and_no_eta_or_temperature_history_row(monkeypat
 
 def test_mode_selection_defaults_and_valid_zero_rendering():
     assert normalize_cluster_screen_mode('battery') == normalize_cluster_screen_mode(8) == 8
-    assert normalize_cluster_screen_mode(11) == normalize_cluster_screen_mode(None) == 8
+    assert normalize_cluster_screen_mode(11) == CLUSTER_SCREEN_MODE_PV5_AR
+    assert normalize_cluster_screen_mode(12) == normalize_cluster_screen_mode(None) == 8
     assert normalize_cluster_screen_mode('nav-drive') == normalize_cluster_screen_mode(10) == 10
     assert normalize_cluster_screen_mode('yolo') == 9
     assert normalize_cluster_screen_mode('default') == normalize_cluster_screen_mode(b'') == 8
     assert renderer.ClusterUiRenderer().screen_mode == 8
     # Existing numeric choices are not silently changed by the new default.
-    for mode in range(-1, 11):
+    for mode in range(-1, 12):
         assert normalize_cluster_screen_mode(str(mode).encode()) == mode
     data = panel_from_wire(packet_from_metrics({'soc_percent': (0, 10), 'max_temp_c': (0, 10)}, 10))
     state = replace(standby_state(), battery=data)

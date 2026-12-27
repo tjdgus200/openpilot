@@ -14,6 +14,7 @@ from cluster_config import (
   CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
   CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
   CLUSTER_SCREEN_MODE_NAV_DRIVE,
+  CLUSTER_SCREEN_MODE_PV5_AR,
   CLUSTER_SCREEN_MODE_YOLO,
   CLUSTER_SCREEN_MODE_TRIP_REPORT,
   cluster_camera_view_is_road_camera,
@@ -55,7 +56,13 @@ def test_cluster_screen_mode_nav_drive_preserves_existing_choices():
              for value in (10, b"10", "nav-drive", "nav_drive"))
   assert {value: normalize_cluster_screen_mode(value) for value in range(-1, 10)} == {value: value for value in range(-1, 10)}
   assert normalize_cluster_screen_mode(b"9") == normalize_cluster_screen_mode("yolo") == CLUSTER_SCREEN_MODE_YOLO == 9
-  assert normalize_cluster_screen_mode(11) == normalize_cluster_screen_mode("unknown") == 8
+  assert normalize_cluster_screen_mode(12) == normalize_cluster_screen_mode("unknown") == 8
+
+
+def test_cluster_screen_mode_pv5_ar_uses_next_free_value():
+  assert CLUSTER_SCREEN_MODE_PV5_AR == 11
+  assert all(normalize_cluster_screen_mode(value) == CLUSTER_SCREEN_MODE_PV5_AR
+             for value in (11, b"11", "pv5-ar", "pv5_ar"))
 
 
 def test_nav_drive_scale_maps_setting_indices_and_ignores_unknown_values():

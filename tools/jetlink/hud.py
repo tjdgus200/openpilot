@@ -12,9 +12,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
 from hud_protocol import offroad_park_display, read_snapshot, snapshot_event_bytes, SERVICES
 from hud_stop import age_stop_packet
-from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PARAM
+from cluster_config import CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SCREEN_MODE_PV5_AR
 from openpilot.common.performance_diagnostics import ENABLED as PERF_DIAGNOSTICS
 
+AR_SETTING = base64.b64encode(str(CLUSTER_SCREEN_MODE_PV5_AR).encode()).decode()
 NAV_DRIVE_SETTING = base64.b64encode(str(CLUSTER_SCREEN_MODE_NAV_DRIVE).encode()).decode()
 
 
@@ -170,7 +171,7 @@ class RemoteSubMaster:
     self.hud_radar_refs = parsed_history(value.get('hud_radar_refs', ()))
     role_wait = value.get('hud_role_wait_ns', 0)
     self.hud_role_wait_ns = role_wait if type(role_wait) is int and role_wait >= 0 else 0
-    nav_drive = value.get('params', {}).get(CLUSTER_SCREEN_MODE_PARAM) == NAV_DRIVE_SETTING
+    nav_drive = value.get('params', {}).get(CLUSTER_SCREEN_MODE_PARAM) in (NAV_DRIVE_SETTING, AR_SETTING)
     for name in self.services:
       if name not in SERVICES:
         continue
@@ -318,6 +319,12 @@ def main():
 
   cluster.ClusterHudOutputGateParamReader = RemoteOutputGate
   class RemoteLiveSource(cluster.OpenpilotLiveSource):
+    def __init__(self, *args, **kwargs):
+      super().__init__(*args, **kwargs)
+      # Reuse this display's decoded model history. Do not open a second subscriber.
+      from weakref import ref
+      HealthRenderer.ar_source = ref(self.sm)
+
     def set_navi_map_layout(self, screen_mode, camera_mode):
       source = self._carrot_navi_media
       cp = self.sm['carParams'] if self.sm.valid.get('carParams') else None

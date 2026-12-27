@@ -155,6 +155,7 @@ def test_actual_host_restart_loop_applies_each_admitted_fps(monkeypatch, wrapped
        'NAMES':quality.NAMES,'RATES':RATES,'extra_args':[],'cluster':NS(main=render),
        'panel_owner':lambda **kwargs:Owner(),'CpuJpegError':quality.CpuJpegError,
        'QualityWatch':lambda:NS(read=lambda:int(position[0]<len(choices))),
+       'select_display_kernels':hud.select_display_kernels,'read_snapshot':hud.read_snapshot,
        'dashboard_ready':hud.dashboard_ready,'time':NS(sleep=sleep)}
   runner=ast.FunctionDef(name='run',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],
     kw_defaults=[],defaults=[]),body=[loop],decorator_list=[])
