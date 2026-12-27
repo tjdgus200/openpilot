@@ -147,6 +147,8 @@ class ArPanel:
 
   def __init__(self):
     self.camera = RemoteRoadCamera()
+    self.video = None
+    self.retry_video = 0.
     self.roads = ArRoadSource()
     self.nav = NaviPositionProgress()
     self.canvas = Canvas()
@@ -154,11 +156,36 @@ class ArPanel:
     self.last_overlay = False
 
   def close(self):
+    self._close_video()
     self.camera.close()
     self.canvas.close()
     self.roads.reset()
 
+  def _close_video(self):
+    video, self.video = self.video, None
+    if video is not None:
+      video.close()
+
+  def _video_frame(self, snapshot, now):
+    session = snapshot[1].get('pv5_ar_hevc') if snapshot is not None else None
+    if self.video is not None and self.video.session != session:
+      self._close_video()
+    if type(session) is not int or not 0 < session < 2**31 or now < self.retry_video:
+      return None
+    try:
+      if self.video is None:
+        from hud_ar_stream import RoadView
+        self.video = RoadView(session)
+      return self.video.prepare(snapshot, now)
+    except Exception:
+      self._close_video()
+      self.retry_video = now + 2.
+      return None
+
   def _picture(self, snapshot, now):
+    capture = self._video_frame(snapshot, now)
+    if capture is not None:
+      return self._project(capture, self.video.texture, capture[3:], now)
     if not self.camera.prepare(snapshot):
       return None
     display = self.camera.display_frame
@@ -167,12 +194,15 @@ class ArPanel:
     fid, stamp, width, height, _ = display
     captured = self.camera.last_frame[2]
     capture = fid, round(captured * 1e9), stamp, width, height
-    view = View.for_frame(width, height, RECT)
+    return self._project(capture, self.camera.texture, (WIDTH, HEIGHT), now)
+
+  def _project(self, capture, texture, size, now):
+    view = View.for_frame(capture[3], capture[4], RECT)
     if view is None:
       return None
     match = self.roads.scene(capture, RECT, now)
     lens = match[1] if match else view
-    rl.draw_texture_pro(self.camera.texture, rl.Rectangle(0, 0, WIDTH, HEIGHT), rl.Rectangle(*lens.picture()),
+    rl.draw_texture_pro(texture, rl.Rectangle(0, 0, *size), rl.Rectangle(*lens.picture()),
                         rl.Vector2(0., 0.), 0., rl.WHITE)
     return match or (None, lens)
 

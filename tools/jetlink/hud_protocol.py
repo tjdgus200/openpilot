@@ -129,6 +129,8 @@ class Publisher:
     from hud_recovery import ExitedChild
     self.path = Path(f'/dev/shm/carrot-jetlink-display-{os.getpid()}-{secrets.token_hex(8)}.packet')
     self.last_sent = 0.
+    self.road_socket = None
+    self.road_active = False
     self.target_fps = 10
     self.rate_control = rate_control
     self.nav_map = nav_map
@@ -176,13 +178,44 @@ class Publisher:
     self.path.with_suffix('.tmp').unlink(missing_ok=True)
 
   def _start_snapshot(self):
-    return subprocess.Popen(['chrt', '--other', '0', sys.executable,
-                             str(Path(__file__).with_name('hud_publisher.py')), str(self.path),
-                             *(['--offroad-park'] if self.offroad_park else []),
-                             *(['--parked-only'] if self.parked_only else []),
-                             *(['--nav-map'] if self.nav_map else []),
-                             *(['--rate-control'] if self.rate_control else [])],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    args = ['chrt', '--other', '0', sys.executable, str(Path(__file__).with_name('hud_publisher.py')), str(self.path),
+            *(['--offroad-park'] if self.offroad_park else []), *(['--parked-only'] if self.parked_only else []),
+            *(['--nav-map'] if self.nav_map else []), *(['--rate-control'] if self.rate_control else [])]
+    if self.nav_map and self.navi and self.offroad_park and not self.parked_only:
+      # A separate, bounded, nonblocking queue: video may not evict map
+      # fragments or share backpressure with the HUD status snapshot.
+      source = None
+      try:
+        source, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with child:
+          source.setblocking(False)
+          process = subprocess.Popen([*args, '--road-fd', str(child.fileno())], pass_fds=(child.fileno(),),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+      except OSError:
+        if source is not None:
+          source.close()
+      else:
+        previous, self.road_socket = self.road_socket, source
+        if previous is not None:
+          previous.close()
+        return process
+    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+  def road_packet(self):
+    from hud_navi import CHUNK, HEADER as FRAGMENT, ROAD_PREFIX, ROAD_MASK
+    source = self.road_socket
+    if (source is None or self.park_telemetry_only or self.media_socket is None
+        or not 0 <= time.monotonic() - self.last_sent < .3):
+      return None
+    try:
+      packet = source.recv(CHUNK + FRAGMENT.size)
+      if len(packet) > FRAGMENT.size:
+        epoch, captured, _, _ = FRAGMENT.unpack_from(packet)
+        if epoch & ROAD_MASK == ROAD_PREFIX and 0 <= time.monotonic_ns() - captured < 300_000_000:
+          return packet
+    except OSError:
+      pass
+    return None
 
   def _snapshot_unavailable(self):
     child = getattr(self, 'snapshot_child', None)
@@ -221,6 +254,7 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
+      self.road_active = getattr(self, 'road_socket', None) is not None and b'"pv5_ar_hevc":' in body
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       self.park_offroad_packet = b'"pv5_park_offroad_ns":' in body
       if (b'"pv5_side_object":' in body or b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
@@ -241,6 +275,9 @@ class Publisher:
     finally:
       if self.snapshot_child is not None:
         self.snapshot_child.close()
+      if getattr(self, 'road_socket', None) is not None:
+        self.road_socket.close()
+        self.road_socket = None
       self._clear_snapshot()
 
 
@@ -249,6 +286,8 @@ class SnapshotBuilder:
     from openpilot.cereal import messaging
     from openpilot.common.params import Params
     self.offroad_park, self.parked_only = offroad_park, parked_only
+    self.road_sender = self.road_socket = None
+    self.road_displayed = False
     self.radar_input = None
     if parked_only:
       services = [*PARK_TELEMETRY_SERVICES, 'carControl', 'managerState']
@@ -308,6 +347,11 @@ class SnapshotBuilder:
       radar_input.close()
     if getattr(self, 'route_traffic', None) is not None:
       self.route_traffic.close()
+    if getattr(self, 'road_sender', None) is not None:
+      self.update_road(time.monotonic())
+    if getattr(self, 'road_socket', None) is not None:
+      self.road_socket.close()
+      self.road_socket = None
     if self.battery is not None:
       self.battery.close()
     if getattr(self, 'radar_context', None) is not None:
@@ -319,6 +363,26 @@ class SnapshotBuilder:
     if self.network is not None:
       self.network.close()
 
+  def update_road(self, now, status_snapshot=None):
+    self.road_displayed = False
+    sender = getattr(self, 'road_sender', None)
+    if (status_snapshot is not None and getattr(self, 'road_socket', None) is not None
+        and self.settings.get('Pv5ArHighQuality') == 'MQ=='):
+      try:
+        from openpilot.common.jetlink_status import fresh_value
+        from hud_ar_stream import RoadSender, eligible
+        if eligible(self.sm, self.settings, now):
+          if sender is None:
+            self.road_sender = sender = RoadSender(self.road_socket)
+          self.road_displayed = sender.update(fresh_value(status_snapshot[0], now), now)
+          return sender.session
+      except Exception:
+        pass  # Keep the normal low resolution stream on every optional-path failure.
+    if sender is not None:
+      sender.close()
+      self.road_sender = None
+    return None
+
   def camera_previews(self, status_snapshot=None):
     from openpilot.common.jetlink_status import LINK_STATUS, _fresh, fresh_value, host_label
     now = time.monotonic()
@@ -329,7 +393,8 @@ class SnapshotBuilder:
                       link['telemetry'].get('carrot_hud_connected') is True)
     except (KeyError, TypeError, ValueError):
       host_display = False
-    enabled = (self.camera_preview_requested and (host_display or self.params.get_int('ClusterHud') == 1) and
+    enabled = (self.camera_preview_requested and not getattr(self, 'road_displayed', False)
+               and (host_display or self.params.get_int('ClusterHud') == 1) and
                (self.params.get_bool('IsOnroad') or self.params.get_int('ClusterHudDebug') >= 1))
     try:
       if self.camera is not None and (not enabled or getattr(self.camera, 'closed', False)):
@@ -685,6 +750,13 @@ class SnapshotBuilder:
       screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
       cp = getattr(self, 'steering_car_params', None)
       if screen == CLUSTER_SCREEN_MODE_PV5_AR:
+        if (getattr(self, 'road_socket', None) is not None and self.sm.valid.get('carParams') is True
+            and self.sm['carParams'].carFingerprint == 'KIA_PV5' and not self.sm['carParams'].notCar):
+          try:
+            if self.params.get_bool('Pv5ArHighQuality') is True:
+              self.settings['Pv5ArHighQuality'] = 'MQ=='
+          except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError):
+            pass
         live_cp = self.sm['carParams']
         self.camera_preview_requested = (self.sm.valid.get('carParams') is True and
                                          live_cp.carFingerprint == 'KIA_PV5' and not live_cp.notCar)
@@ -710,6 +782,8 @@ class SnapshotBuilder:
       self.route_traffic.close()
       self.route_traffic = None
     if deep_park:
+      if getattr(self, 'road_sender', None) is not None:
+        self.update_road(now)
       if not was_deep_park:
         self.select_radar_context(None, False)
         self.cached = {k: self.cached[k] for k in PARK_TELEMETRY_SERVICES if k in self.cached}
@@ -727,12 +801,15 @@ class SnapshotBuilder:
     self.next_send = now + period
     status_snapshot = read_status()
     device_badge = badge(status_snapshot)
+    road_session = self.update_road(now, status_snapshot) if getattr(self, 'road_socket', None) is not None else None
     record = {'version': 1, 'sent': now, 'events': self.cached, 'params': self.settings,
               **({'jetson_release': self.host_release} if self.host_release is not None else {}),
               'vehicle_network_address': self.network.address(),
               'external_compute_label': device_badge[0] if device_badge and device_badge[1] == 'active' else '',
               'received': self.sm.recv_time, 'mono': self.sm.logMonoTime,
               'valid': self.sm.valid, 'alive': self.sm.alive, 'cameras': self.camera_previews(status_snapshot)}
+    if road_session is not None:
+      record['pv5_ar_hevc'] = road_session
     if _DISPLAY_B64_ENCODE is not None:
       record['pv5_display_rust'] = True
     if PERF_DIAGNOSTICS:
