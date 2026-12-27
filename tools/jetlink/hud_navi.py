@@ -235,11 +235,15 @@ def send_ready_after_reply(client, publisher, *, fast_receiver=False, clock=time
     if pending and not 0 <= clock() - pending[0] < EVENT_SEND_TIMEOUT:
       pending = None
     packet = pending[1] if pending else publisher.media_packet()
-    # Only use unused slots of the existing model-first idle window. Never
-    # hold a road fragment across windows or put it in the navigation queue.
+    # Road media only uses slots left over after navigation media.
     if not packet and fast_receiver and getattr(publisher, 'road_active', False):
       packet = publisher.road_packet()
-      if not packet or clock() >= deadline or (admit is not None and not admit()):
+      if not packet:
+        break
+      if clock() >= deadline or (admit is not None and not admit()):
+        # The producer socket read consumed the fragment. Preserve it only
+        # when admission failed before any transport write was attempted.
+        publisher.defer_road_packet(packet)
         break
       client.t.send(MESSAGE, client._next_seq(), [packet])
       sent += 1
