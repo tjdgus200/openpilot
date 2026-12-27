@@ -40,6 +40,11 @@ class StatusPath:
     assert str(path) == '/dev/shm/carrot-jetlink-hud-status.json'
   def read_text(self):
     return json.dumps(status)
+# Exercise the real constructor without starting a Jetson health worker on the test host.
+from unittest.mock import patch
+with patch.object(server.Path, 'is_file', return_value=False):
+  telemetry = server.DisplayTelemetry(NS(read=lambda: {'original': 'kept'}))
+telemetry.health = NS(read=lambda: {'severity': 'ok'})
 server.Path = StatusPath
 base_import = builtins.__import__
 def controlled_import(name, *args, **kwargs):
@@ -47,13 +52,10 @@ def controlled_import(name, *args, **kwargs):
     raise ModuleNotFoundError('optional HUD diagnostic unavailable')
   return base_import(name, *args, **kwargs)
 builtins.__import__ = controlled_import
-telemetry = object.__new__(server.DisplayTelemetry)
-telemetry.original = NS(read=lambda: {'original': 'kept'})
-telemetry.health = NS(read=lambda: {'severity': 'ok'})
-telemetry.blinker = None
 for _ in range(3):
   value = telemetry.read()
   assert value['original'] == 'kept'
+  assert 'studyEntry3' not in value and 'study426' not in value
   assert value['carrot_health'] == {'severity': 'ok'}
   assert value['carrot_hud_connected'] == (scenario != 'stale')
   assert ('carrot_hud_quality' in value) == (diagnostics and scenario == 'fresh')

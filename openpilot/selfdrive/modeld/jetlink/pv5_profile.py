@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # Park and HUD release before Carrot 4.2.25.
+  'eb1711d3e9070cd101891c2198726f2be540e986': 'impala',
+  '93d04856bd6d3d16e42791268f1a9aa8e31e0728': 'n16',
+  'ce248dbfcbde419a7e38a7971baee417811fde1a': 'springbok',
+  '0aeb889e8abc44d0b4f2a0a125884f0622a17425': 'ctv3m',
+  '2969a3bff527079c2738ed2ca891ed6335511198': 'fairy-tale-v1-1',
+  '96d145ea11b2bd73b7c4fd44024c095c3932c56d': 'light-speed',
+  '70cc4ebe07cc764b105796081681a666d0f5e40e': 'light-speed-2',
+  '112b944fa2dea5fcd11d70dab2bbe7360257228e': 'flip-flop',
+  '5053bc698a10cca75ae7ca68e11eb666b0aa8e7a': 'n16-kr-v8',
   # SSD receiver release before the Park extraction fix.
   '11f546e4ca5b421275d633f9cc24534b866c0c6d': 'impala',
   'a4a1a2267909887d0d8cd9331b7cce46ce091dc9': 'n16',
