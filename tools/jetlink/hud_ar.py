@@ -29,6 +29,7 @@ OVER = (255, 92, 108)
 PILL = (5, 11, 22, 220)
 CAMERA_SHARE_WINDOW_S = 5
 CAMERA_SHARE_MAX_DRAWS = 600
+SPEED_BAR_MAX_KPH = 140
 
 
 def _text(ui, text, x, y, size, color=WHITE, width=None):
@@ -62,36 +63,46 @@ def _driving(ui, state, now):
   limit = _speed((warning[2] if warning and not bump else None) or state.posted_speed_limit_kph, metric)
   over = speed is not None and limit and speed > limit
   color = OVER if over else WHITE
-  _text(ui, str(speed) if speed is not None else '--', 270, 166, 150, color)
-  _text(ui, speed_unit(metric), 270, 245, 20, MUTED)
-  _text(ui, 'SET', 186, 283, 20, GREEN if active else MUTED)
-  _text(ui, str(cruise) if cruise else '--', 270, 281, 49, WHITE if active else MUTED)
-  ui._draw_driving_mode_indicator(state, center_x=388, center_y=282)
+  # Coordinates use the 1920 x 480 canvas. The narrowest side margin is 535 px.
+  _text(ui, str(speed) if speed is not None else '--', 270, 90, 148, color)
+  _text(ui, speed_unit(metric), 270, 166, 23, MUTED)
+  _text(ui, 'SET', 111, 214, 29, GREEN if active else MUTED)
+  _text(ui, str(cruise) if cruise else '--', 231, 211, 64, WHITE if active else MUTED)
+  ui._draw_driving_mode_indicator(state, center_x=398, center_y=212)
 
-  # WIP-FR left group, at its design coordinates. Never infer a cruise gap.
+  # Saturate the gauge only. Keep the measured, set and posted numbers intact.
+  start, span = 60, 420
+  maximum = _speed(SPEED_BAR_MAX_KPH, metric)
   def pos(value):
-    return 90 + round(360 * min(1., max(0., (value or 0) / 200.)))
-  rl.draw_rectangle(90, 327, 360, 6, rl_color((71, 83, 97)))
+    return start + round(span * min(1., (value or 0) / maximum))
+
+  rl.draw_rectangle(start, 255, span, 9, rl_color((71, 83, 97)))
   if active:
-    rl.draw_rectangle(90, 327, pos(cruise) - 90, 6, rl_color((151, 166, 183)))
-  rl.draw_rectangle(90, 327, pos(speed) - 90, 6, rl_color(color))
-  for value, ink in ((limit, OVER), (cruise, WHITE)):
-    if value:
-      rl.draw_rectangle(pos(value) - 2, 323, 4, 14, rl_color(ink))
-  for value in range(0, 201, 50):
-    _text(ui, str(value), pos(value), 348, 15, MUTED)
+    rl.draw_rectangle(start, 255, pos(cruise) - start, 9, rl_color((151, 166, 183)))
+  rl.draw_rectangle(start, 255, pos(speed) - start, 9, rl_color(color))
+  # Distinguish the two marks even when SET and the road limit coincide.
+  if limit:
+    rl.draw_rectangle(pos(limit) - 2, 248, 5, 13, rl_color(OVER))
+  if cruise:
+    rl.draw_rectangle(pos(cruise) - 2, 259, 5, 12, rl_color(WHITE))
+  for value in (*range(0, maximum, 20 if metric else 15), maximum):
+    _text(ui, str(value), pos(value), 289, 22, MUTED)
+
+  if limit:
+    rl.draw_circle(84, 370, 54, rl_color((225, 29, 72)))
+    rl.draw_circle(84, 370, 44, rl.WHITE)
+    ui._draw_text(str(limit), 84, 370, 39 if limit >= 100 else 50, (17, 24, 39), anchor='center')
+  # Reserve the sign column when present. A bump can have no posted limit.
+  center = 335 if limit else 270
   for idx in range(4):
     lit = active and idx < (state.cruise_gap or 0)
-    ui._rounded_rect(90 + 92.5 * idx, 369, 82.5, 12, 10, WHITE if lit else (59, 71, 86))
-  if limit:
-    rl.draw_circle(562, 175, 61, rl_color((225, 29, 72)))
-    rl.draw_circle(562, 175, 50, rl.WHITE)
-    ui._draw_text(str(limit), 562, 175, 44 if limit >= 100 else 57, (17, 24, 39), anchor='center')
+    ui._rounded_rect(center - 164 + 84 * idx, 320, 76, 18, 9, WHITE if lit else (59, 71, 86))
   if warning:
-    _text(ui, format_navi_distance(warning[1], metric), 562, 281, 39)
     label = ('과속방지턱' if ko else 'Speed bump') if bump else ('단속 구간' if ko else 'Enforcement')
-    _text(ui, label, 562, 326, 21, MUTED)
-  ui._draw_pv5_stop_motion(state, 135, 428)
+    y = 368 if getattr(state, 'pv5_stop_motion', None) is not None else 385
+    _text(ui, label, center - 81, y, 22, MUTED, 158)
+    _text(ui, format_navi_distance(warning[1], metric), center + 80, y, 36, WHITE, 157)
+  ui._draw_pv5_stop_motion(state, center - 135, 410)
 
 
 def _navigation(ui, state, navi, now, inset):
@@ -235,9 +246,9 @@ class ArPanel:
       codec, (width, height), stamp = picture
       elapsed = now - stamp
       age = f'~{elapsed * 1000:.0f} ms' if math.isfinite(elapsed) and elapsed >= 0 else '-- ms'
-      caption = '캡처 경과' if ko else 'Capture age'
-      label = f'{codec} {width}×{height} · {caption} {age}'
+      label = f'{codec} {width}×{height} · {age}'
 
+    details = []
     if self._hq_requested:
       # Count HUD draws, including JPEG fallback and draws without a picture.
       # A held texture still represents the picture on screen for that draw.
@@ -249,16 +260,22 @@ class ArPanel:
       draws.append((now, hevc))
       self._hevc_draws += hevc
       seconds = '초' if ko else 's'
-      label += f' · HEVC {CAMERA_SHARE_WINDOW_S}{seconds} {self._hevc_draws / len(draws):.0%}'
+      details.append(f'HEVC {CAMERA_SHARE_WINDOW_S}{seconds} {self._hevc_draws / len(draws):.0%}')
     elif self._camera_draws:
       self._camera_draws.clear()
       self._hevc_draws = 0
 
     call = getattr(ui, '_model_call', None)
     if call is not None and now < call[1]:
-      label += f' · COMMA {call[0]:.1f} ms'
-    ui._rounded_rect(90, 12 + inset, 580, 32, 12, PILL)
-    _text(ui, label, 380, 28 + inset, 19, WHITE, 556)
+      details.append(f'COMMA {call[0]:.1f} ms')
+    status = ' · '.join([label, *details])
+    # This line may include both the HEVC share and the model call time.
+    # Fit the complete reading inside the smaller side margin, including units.
+    size = 16 if len(details) > 1 else 18
+    width, _ = ui._measure_text(status, size)
+    if width > 464:
+      size *= 450 / width
+    _text(ui, status, 274, 443, size, MUTED, 470)
 
   def draw(self, ui, state, lights, battery, snapshot, sm, now, inset):
     if sm is not None:
@@ -291,7 +308,7 @@ class ArPanel:
         waiting = '전방 영상 대기' if ui.language == 'ko' else 'Waiting for road camera'
       _text(ui, waiting, 960, 247, 30, MUTED)
     if state.cruise_display_state == 'engaged':
-      rl.draw_rectangle_gradient_v(0, 406, 1920, 74, rl_color(GREEN, 0), rl_color(GREEN, 63))
+      rl.draw_rectangle_gradient_v(0, 406, 1920, 74, rl_color(GREEN, 0), rl_color(GREEN, 30))
     dashboard = state.navi_dashboard
     map_visible = False
     # A navigation reconnect can reuse the previous stream's sequence numbers.
@@ -309,9 +326,10 @@ class ArPanel:
         map_visible = ui._draw_navi_media(picture, rl.Rectangle(1418, 94 + inset, 418, 270 - inset), cover=False)
     if not map_visible and navi is not None and draw_route(self.canvas, navi):
       self.canvas.draw()
+      map_visible = True
     _driving(ui, state, now)
     _navigation(ui, state, navi, now, inset)
-    draw_ev(ui, battery, True, inset)
+    draw_ev(ui, battery, True, inset, expanded=not map_visible)
     self._draw_camera_status(ui, now, inset)
     for side, lit in zip(('left', 'right'), lights, strict=True):
       ui._draw_turn_signal(side, lit, show_inactive=False)
