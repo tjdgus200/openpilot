@@ -95,3 +95,52 @@ def test_panel_never_substitutes_narrow_video_for_missing_wide(monkeypatch):
   old.prepare.assert_not_called()
   assert panel._picture((10.1, {'params': {}}), 10.1) is None
   assert not panel.camera.is_wide
+
+
+@pytest.mark.parametrize('wide', [False, True])
+@pytest.mark.parametrize('source_size', [(1344, 760), (1928, 1208)])
+def test_panel_draws_whole_hevc_and_jpeg_using_same_source_fit(monkeypatch, wide, source_size):
+  import hud_ar
+
+  now, stamp, fid = 10., 9.95, 56
+  captured = 100.
+  capture = fid, round(captured * 1e9), stamp, *source_size
+  texture = NS(id=1)
+  panel = hud_ar.ArPanel()
+  panel.camera.select_stream(wide)
+  panel.camera.texture = texture
+  panel.camera.last_frame = ('wide' if wide else 'road'), fid, captured
+  panel.camera._display_frame = (fid, stamp, *source_size, wide)
+  panel.video = NS(session=55, texture=texture, prepare=Mock(return_value=capture))
+  params = {'Pv5ArWideCamera': 'MQ=='} if wide else {}
+  stream = 'pv5_ar_wide_hevc' if wide else 'pv5_ar_hevc'
+  snap = (now, {'params': params, stream: 55})
+
+  prepare_jpeg = Mock(return_value=True)
+  monkeypatch.setattr(panel.camera, 'prepare', prepare_jpeg)
+  draw = Mock()
+  monkeypatch.setattr(hud_ar.rl, 'draw_texture_pro', draw)
+  matched_view = hud_ar.View.for_frame(*source_size, hud_ar.RECT, (.02, -.03, .01),
+                                        wide=wide, wide_rpy=(.01, .03, .02))
+  road_scene = (object(), matched_view)
+  scene = Mock(side_effect=[road_scene, None])
+  monkeypatch.setattr(panel.roads, 'scene', scene)
+
+  assert panel._picture(snap, now) is road_scene
+  prepare_jpeg.assert_not_called()
+  panel.video.prepare.return_value = None
+  fallback = panel._picture(snap, now)
+  prepare_jpeg.assert_called_once_with(snap)
+  assert fallback[0] is None
+  assert fallback[1].picture() == matched_view.picture()
+  assert scene.call_count == 2
+  scene.assert_called_with(capture, hud_ar.RECT, now, wide=wide)
+
+  w, h = source_size
+  fitted_w = 480 * w / h
+  expected = ((1920 - fitted_w) / 2, 0., fitted_w, 480.)
+  for (_, src, dst, *_), encoded_size in zip(
+      (call.args for call in draw.call_args_list), (source_size, (384, 240)), strict=True):
+    assert (src.x, src.y, src.width, src.height) == (0., 0., *encoded_size)
+    assert (dst.x, dst.y, dst.width, dst.height) == pytest.approx(expected, abs=1e-4)
+  assert (matched_view.u0, matched_view.v0) == pytest.approx((960., 240.))

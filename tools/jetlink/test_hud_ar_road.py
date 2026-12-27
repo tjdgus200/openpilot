@@ -65,33 +65,42 @@ class TestArRoad(unittest.TestCase):
     self.sm = Snapshot()
     self.source = ArRoadSource()
 
-  def test_center_crop_matches_projection_for_both_known_camera_sizes(self):
+  def test_aspect_fit_matches_all_four_source_edges_and_projection(self):
     for (w, h), focal in [((1344, 760), 1141.5), ((1928, 1208), 2648.)]:
       view = View.for_frame(w, h, RECT)
       x, y, draw_w, draw_h = view.picture()
-      self.assertAlmostEqual(x, 0.0)
-      self.assertAlmostEqual(draw_w, RECT[2])
-      self.assertAlmostEqual(y + draw_h / 2, 176.)
-      self.assertGreater(draw_h, RECT[3])
+      self.assertGreater(x, 0.)
+      self.assertAlmostEqual(y, 0.)
+      self.assertAlmostEqual(draw_w, RECT[3] * w / h)
+      self.assertAlmostEqual(draw_h, RECT[3])
+      self.assertAlmostEqual(x + draw_w / 2, RECT[2] / 2)
+
+      source_corners = np.array(((0., 0.), (w, 0.), (w, h), (0., h)))
+      ray_y, ray_z = ((source_corners - (w / 2, h / 2)) * 10. / focal).T
+      np.testing.assert_allclose(view.points(10., ray_y, ray_z),
+                                 ((x, y), (x + draw_w, y), (x + draw_w, y + draw_h), (x, y + draw_h)),
+                                 atol=1e-10)
+      self.assertAlmostEqual(view.metre(10.), focal * draw_h / h / 10.)
       native_pixel = (w / 2 + focal * .1, h / 2 + focal * .15)
       preview_pixel = np.asarray(native_pixel) / (w, h) * (384, 240)
       panel_pixel = np.asarray((x, y)) + preview_pixel / (384, 240) * (draw_w, draw_h)
       np.testing.assert_allclose(view.points(10., 1., 1.5), panel_pixel)
     self.assertIsNone(View.for_frame(384, 240, RECT))
-    narrow = (20, 40, 640, 640)
-    x, y, w, h = View.for_frame(1344, 760, narrow).picture()
-    self.assertLessEqual(x, narrow[0])
-    self.assertLessEqual(y, narrow[1])
-    self.assertGreaterEqual(x + w, narrow[0] + narrow[2])
-    self.assertGreaterEqual(y + h, narrow[1] + narrow[3])
 
-  def test_camera_mounting_pitch_moves_projected_horizon_without_moving_crop(self):
+  def test_aspect_fit_uses_width_in_narrow_offset_destination(self):
+    rect = (20, 40, 640, 640)
+    height = 640 * 760 / 1344
+    view = View.for_frame(1344, 760, rect)
+    np.testing.assert_allclose(view.picture(), (20, 40 + (640 - height) / 2, 640, height))
+    np.testing.assert_allclose(view.points(10., 0., 0.), (340, 360))
+
+  def test_camera_mounting_pitch_moves_projected_horizon_without_moving_picture(self):
     straight = View.for_frame(1344, 760, RECT)
     tilted = View.for_frame(1344, 760, RECT, rpy=(0.0, 0.05, 0.0))
     self.assertEqual(straight.picture(), tilted.picture())
     self.assertLess(tilted.points(20., 0., 0.)[1], straight.points(20., 0., 0.)[1])
 
-  def test_wide_lens_matches_ui_rotation_and_picture_crop(self):
+  def test_wide_lens_matches_ui_rotation_and_aspect_fit_picture(self):
     rpy = (.023, -.031, .041)
     wide_rpy = (.015, .047, -.027)
     point = np.array([10., 1., 1.5])
@@ -115,7 +124,7 @@ class TestArRoad(unittest.TestCase):
     road, view = self.source.scene(wide_capture, RECT, NOW, wide=True)
     self.assertIs(road, narrow)
     self.assertAlmostEqual(view.focal, 425.25)
-    self.assertLess(view.points(20., 0., 0.)[1], 176.)
+    self.assertLess(view.points(20., 0., 0.)[1], RECT[3] / 2)
     self.assertIsNotNone(road.lead)
     for bad in (capture(), capture(WIDE_FID + 1, EOF_NS + 13_000_000, LOCAL_EOF + .013),
                 capture(WIDE_FID, EOF_NS + 20_000_001, LOCAL_EOF + .020000001),
@@ -173,7 +182,7 @@ class TestArRoad(unittest.TestCase):
     self.source.update(self.sm, NOW)
     road, view = self.source.scene(capture(), RECT, NOW)
     self.assertAlmostEqual(view.u0, 960)
-    self.assertAlmostEqual(view.v0, 176)
+    self.assertAlmostEqual(view.v0, 240)
     self.assertAlmostEqual(road.height, 1.6)
     self.assertTrue(np.allclose(road.path, 0))
     self.assertIsNotNone(road.lead)

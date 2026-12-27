@@ -80,15 +80,16 @@ def test_ar_quality_tracks_the_picture_drawn_and_resets_on_lens_switch(monkeypat
 
   def render(now, params=requested, session=1):
     frame = panel._picture((now, {'params': params, 'pv5_ar_hevc': session}), now)
+    text.reset_mock()
     panel._draw_camera_status(ui, now, 26)
-    return frame, text.call_args.args[1]
+    return frame, ' · '.join(call.args[1] for call in text.call_args_list)
 
   video.prepare.return_value = 55, 100_000_000_000, 9.95, 1344, 760
   frame, status = render(10.)
   assert frame is not None and frame[0] is None  # Geometry is waiting, but the camera texture was drawn.
   assert status == 'HEVC 1344×760 · Capture age ~50 ms · HEVC 5s 100% · COMMA 42.5 ms'
   assert drawn.call_args.args[1].width == 1344
-  assert ui._rounded_rect.call_args.args[:4] == (90, 38, 580, 32)
+  assert ui._rounded_rect.call_args.args[:4] == (52, 38, 440, 56)
   prepare.assert_not_called()
 
   video.prepare.return_value = None
@@ -120,8 +121,9 @@ def test_ar_quality_expires_old_draws_and_bounds_sample_count(monkeypatch):
 
   def render(now, picture=None):
     panel._camera_picture = picture
+    text.reset_mock()
     panel._draw_camera_status(ui, now, 0)
-    return text.call_args.args[1]
+    return ' · '.join(call.args[1] for call in text.call_args_list)
 
   assert render(10., ('HEVC', (1928, 1208), 9.9)) == 'HEVC 1928×1208 · 캡처 경과 ~100 ms · HEVC 5초 100%'
   assert render(11.) == '영상 없음 · HEVC 5초 50%'
@@ -130,3 +132,28 @@ def test_ar_quality_expires_old_draws_and_bounds_sample_count(monkeypatch):
   render(15.1, ('HEVC', (1928, 1208), 15.))
   assert render(15.2) == '영상 없음 · HEVC 5초 33%'
   assert len(panel._camera_draws) == 3
+
+
+@pytest.mark.parametrize('size', [(1344, 760), (1928, 1208)])
+def test_side_gradients_cover_only_the_margins_and_are_cached(size):
+  import numpy as np
+  from hud_ar_road import View
+  from hud_ar_scene import BG, W, H, shade
+
+  picture = View.for_frame(*size, (0, 0, W, H)).picture()
+  left, _, width, _ = picture
+  right = left + width
+  points, colors = shade(BG, picture)
+  assert shade(BG, picture)[0] is points
+  # Opaque triangles are drawn over any projected geometry outside the frame.
+  solid = (colors[:, 3] == 255).reshape(-1, 3).all(axis=1)
+  edges = points.reshape(-1, 3, 2)[solid]
+  for a, b in ((0., left), (right, W)):
+    mask = (edges[:, :, 0] >= a - 1e-5).all(axis=1) & (edges[:, :, 0] <= b + 1e-5).all(axis=1)
+    strip = edges[mask]
+    np.testing.assert_allclose(strip.min(axis=(0, 1)), (a, 0))
+    np.testing.assert_allclose(strip.max(axis=(0, 1)), (b, H))
+    u, v = strip[:, 1] - strip[:, 0], strip[:, 2] - strip[:, 0]
+    assert np.abs(u[:, 0]*v[:, 1] - u[:, 1]*v[:, 0]).sum() / 2 == pytest.approx((b-a)*H)
+    assert np.ptp(colors.reshape(-1, 3, 4)[solid][mask][:, :, 2]) > 20
+  assert ((edges[:, :, 0] <= left + 1e-5).all(axis=1) | (edges[:, :, 0] >= right - 1e-5).all(axis=1)).all()

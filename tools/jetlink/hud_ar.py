@@ -62,19 +62,21 @@ def _driving(ui, state, now):
   limit = _speed((warning[2] if warning and not bump else None) or state.posted_speed_limit_kph, metric)
   over = speed is not None and limit and speed > limit
   color = OVER if over else WHITE
-  _text(ui, str(speed) if speed is not None else '--', 270, 166, 150, color)
-  _text(ui, speed_unit(metric), 270, 245, 20, MUTED)
-  _text(ui, 'SET', 186, 283, 20, GREEN if active else MUTED)
-  _text(ui, str(cruise) if cruise else '--', 270, 281, 49, WHITE if active else MUTED)
-  ui._draw_driving_mode_indicator(state, center_x=388, center_y=282)
+  _text(ui, str(speed) if speed is not None else '--', 194, 166, 142, color)
+  _text(ui, speed_unit(metric), 194, 245, 20, MUTED)
+  _text(ui, 'SET', 113, 283, 20, GREEN if active else MUTED)
+  _text(ui, str(cruise) if cruise else '--', 194, 281, 49, WHITE if active else MUTED)
+  ui._draw_driving_mode_indicator(state, center_x=302, center_y=282)
 
-  # WIP-FR left group, at its design coordinates. Never infer a cruise gap.
+  # The narrower side panel starts at x=0 and ends at x=535.6.
+  # Keep speed, limits and the gap indicator entirely outside both cameras.
+  start, span = 54, 280
   def pos(value):
-    return 90 + round(360 * min(1., max(0., (value or 0) / 200.)))
-  rl.draw_rectangle(90, 327, 360, 6, rl_color((71, 83, 97)))
+    return start + round(span * min(1., max(0., (value or 0) / 200.)))
+  rl.draw_rectangle(start, 327, span, 6, rl_color((71, 83, 97)))
   if active:
-    rl.draw_rectangle(90, 327, pos(cruise) - 90, 6, rl_color((151, 166, 183)))
-  rl.draw_rectangle(90, 327, pos(speed) - 90, 6, rl_color(color))
+    rl.draw_rectangle(start, 327, pos(cruise) - start, 6, rl_color((151, 166, 183)))
+  rl.draw_rectangle(start, 327, pos(speed) - start, 6, rl_color(color))
   for value, ink in ((limit, OVER), (cruise, WHITE)):
     if value:
       rl.draw_rectangle(pos(value) - 2, 323, 4, 14, rl_color(ink))
@@ -82,15 +84,15 @@ def _driving(ui, state, now):
     _text(ui, str(value), pos(value), 348, 15, MUTED)
   for idx in range(4):
     lit = active and idx < (state.cruise_gap or 0)
-    ui._rounded_rect(90 + 92.5 * idx, 369, 82.5, 12, 10, WHITE if lit else (59, 71, 86))
+    ui._rounded_rect(start + 72 * idx, 369, 64, 12, 10, WHITE if lit else (59, 71, 86))
   if limit:
-    rl.draw_circle(562, 175, 61, rl_color((225, 29, 72)))
-    rl.draw_circle(562, 175, 50, rl.WHITE)
-    ui._draw_text(str(limit), 562, 175, 44 if limit >= 100 else 57, (17, 24, 39), anchor='center')
+    rl.draw_circle(435, 175, 61, rl_color((225, 29, 72)))
+    rl.draw_circle(435, 175, 50, rl.WHITE)
+    ui._draw_text(str(limit), 435, 175, 44 if limit >= 100 else 57, (17, 24, 39), anchor='center')
   if warning:
-    _text(ui, format_navi_distance(warning[1], metric), 562, 281, 39)
+    _text(ui, format_navi_distance(warning[1], metric), 435, 281, 36, WHITE, 166)
     label = ('과속방지턱' if ko else 'Speed bump') if bump else ('단속 구간' if ko else 'Enforcement')
-    _text(ui, label, 562, 326, 21, MUTED)
+    _text(ui, label, 435, 326, 21, MUTED, 166)
   ui._draw_pv5_stop_motion(state, 135, 428)
 
 
@@ -238,6 +240,7 @@ class ArPanel:
       caption = '캡처 경과' if ko else 'Capture age'
       label = f'{codec} {width}×{height} · {caption} {age}'
 
+    details = []
     if self._hq_requested:
       # Count HUD draws, including JPEG fallback and draws without a picture.
       # A held texture still represents the picture on screen for that draw.
@@ -249,16 +252,18 @@ class ArPanel:
       draws.append((now, hevc))
       self._hevc_draws += hevc
       seconds = '초' if ko else 's'
-      label += f' · HEVC {CAMERA_SHARE_WINDOW_S}{seconds} {self._hevc_draws / len(draws):.0%}'
+      details.append(f'HEVC {CAMERA_SHARE_WINDOW_S}{seconds} {self._hevc_draws / len(draws):.0%}')
     elif self._camera_draws:
       self._camera_draws.clear()
       self._hevc_draws = 0
 
     call = getattr(ui, '_model_call', None)
     if call is not None and now < call[1]:
-      label += f' · COMMA {call[0]:.1f} ms'
-    ui._rounded_rect(90, 12 + inset, 580, 32, 12, PILL)
-    _text(ui, label, 380, 28 + inset, 19, WHITE, 556)
+      details.append(f'COMMA {call[0]:.1f} ms')
+    ui._rounded_rect(52, 12 + inset, 440, 56 if details else 32, 12, PILL)
+    _text(ui, label, 272, 28 + inset, 19, WHITE, 420)
+    if details:
+      _text(ui, ' · '.join(details), 272, 52 + inset, 18, MUTED, 420)
 
   def draw(self, ui, state, lights, battery, snapshot, sm, now, inset):
     if sm is not None:
