@@ -17,8 +17,8 @@ REQUEST = 'pv5-jetson-pick.json'
 PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
 HOST = 'pv5-jetson-host.json'
-# Bind all nine models to the reviewed PV5 AR wide/quality index, including its size and digest.
-FAMILY = 'pv5-host-2064-b486e1d6b61b06e6c88b5a972bd3c6ab7d8177ee4adc4fff39548b5d17f17c16.json'
+# Bind all nine models to the reviewed PV5 AR side gauges index, including its size and digest.
+FAMILY = 'pv5-host-2064-353859f9275dcea5e8f6750aa2b7780fb8c46b67fdfe3bdda58a6eb26c9c7901.json'
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
 
 
