@@ -7,6 +7,7 @@ Comma.ai, Inc. MIT license in the host bundle's LICENSE.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import NamedTuple
 import math
 
 import numpy as np
@@ -20,6 +21,7 @@ W, H = 1920., 480.
 BG = (6, 9, 15)
 GREEN, ICE = (48, 209, 140), (190, 215, 240)
 AMBER, ORANGE, RED, WHITE = (255, 166, 38), (255, 150, 30), (255, 64, 58), (255, 255, 255)
+SIDE = (184, 192, 201)
 MAX_VERTICES = 30000
 TURN_FROM_M = 120.0      # the arrows at a turn
 MAP_CX, MAP_CY = 1650.0, 340.0     # the car on the map
@@ -405,6 +407,37 @@ def draw_route(canvas, navi):
   return False
 
 
+class RoadMark(NamedTuple):
+  x: float
+  y: float
+  distance: float
+  tone: tuple[int, int, int]
+  kind: str
+  speed_kph: float | None = None
+  half_width: float = 0.
+
+
+def _traffic_marks(view: View, road: ArRoad) -> list[RoadMark]:
+  """Project rear contact points in one batch, using the same road surface as the lead."""
+  if not road.traffic:
+    return []
+  forward = np.asarray([v.x for v in road.traffic])
+  across = np.asarray([v.y for v in road.traffic])
+  ground = np.interp(forward, X, road.z)
+  a, b, c = view.rows[2]
+  depth = a * forward + b * across + c * ground
+  points = view.points(forward, across, ground)
+  radii = np.clip(view.metre(forward) * .88, 8., 48.)
+  left, top, width, height = view.picture()
+  marks = []
+  for vehicle, (x, y), z, radius in zip(road.traffic, points, depth, radii, strict=True):
+    if z > .5 and left < x < left + width and top < y < top + height:
+      tone = ORANGE if vehicle.cutin else SIDE
+      marks.append(RoadMark(float(x), float(y), vehicle.distance_m, tone,
+                            'cutin' if vehicle.cutin else 'side', vehicle.speed_kph, float(radius)))
+  return marks
+
+
 def draw_scene(canvas, lens, road, state, turn, now):
   """As in WIP-FR's _ar_scene; vehicle alerts remain the existing PV5 final layer."""
   marks = []
@@ -430,11 +463,15 @@ def draw_scene(canvas, lens, road, state, turn, now):
       alpha = stop * float(smoothstep((x - 3.5) / 1.5))
       if alpha > .2:
         at = stop_line(canvas, lens, road, x, alpha)
-        marks.append((at[0], at[1] + 7., road.stop, (255, 110, 100)))
+        marks.append(RoadMark(at[0], at[1] + 7., road.stop, (255, 110, 100), 'stop'))
     beyond = 1. - stop if road.lead is not None and road.lead[0] > road.stop + AR.BUMPER_M else 1.
-    under = lead_mark(canvas, lens, road, mix(mix(WHITE, AMBER, close), RED, crash), hot, pulse, beyond)
+    tone = ORANGE if road.lead_cutin else mix(WHITE, AMBER, close)
+    tone = mix(tone, RED, crash)
+    under = lead_mark(canvas, lens, road, tone, hot, pulse, beyond)
     if under is not None and road.lead_alpha * beyond > .2:
-      marks.append((*under, road.lead_m, mix(WHITE, AMBER, close)))
+      marks.append(RoadMark(*under, road.lead_m, tone, 'lead', road.lead_kph))
+    if not crash:
+      marks.extend(_traffic_marks(lens, road))
     if turn is not None and 0 < turn[0] < TURN_FROM_M and road.length > 3.5 and not crash:
       turn_arrows(canvas, lens, road, turn[0], turn[1], now * .83 % 1., float(smoothstep((TURN_FROM_M - turn[0]) / 15.)))
   canvas.add(shade(BG, lens.picture()))
