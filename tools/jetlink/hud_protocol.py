@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import struct
 import socket
@@ -55,6 +56,8 @@ HUD_PACKET = Path('/dev/shm/carrot-jetlink-hud.packet')
 HEADER = struct.Struct('<d')
 PUBLISHER_RATE = struct.Struct('<4sB')
 RATE_MAGIC = b'HFPS'
+ROAD_STREAM_FIELDS = (b'"pv5_ar_hevc":', b'"pv5_ar_wide_hevc":')
+ROAD_SESSION_VALUE = re.compile(rb'\s*([1-9][0-9]{0,9})\s*(?=[,}])')
 PARKED_BRIGHTNESS_PARAM = 'Pv5ParkedHudBrightness'
 AUTO_BRIGHTNESS_FALLBACK = 80  # Matches the existing USB HUD fallback.
 LDW_MAX_AGE_NS = 300_000_000
@@ -131,6 +134,7 @@ class Publisher:
     self.last_sent = 0.
     self.road_socket = None
     self.road_active = False
+    self._road_stream = self._idle_road_pending = None
     self.target_fps = 10
     self.rate_control = rate_control
     self.nav_map = nav_map
@@ -148,6 +152,7 @@ class Publisher:
   def set_media_paused(self, paused):
     from hud_recovery import stop_child
     if paused:
+      self._set_road_stream(None)
       process, source = self.media_process, self.media_socket
       self.media_process = self.media_socket = None
       if source is not None:
@@ -201,23 +206,59 @@ class Publisher:
         return process
     return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
-  def road_packet(self):
-    from hud_navi import CHUNK, HEADER as FRAGMENT, ROAD_PREFIX, ROAD_MASK
-    source = self.road_socket
-    if (source is None or self.park_telemetry_only or self.media_socket is None
-        or not 0 <= time.monotonic() - self.last_sent < .3):
+  def _set_road_stream(self, stream):
+    previous = getattr(self, '_road_stream', None)
+    if (stream is None or previous is None or previous[0] is not stream[0]
+        or previous[1:] != stream[1:]):
+      self._idle_road_pending = None
+    self._road_stream = stream
+    self.road_active = stream is not None
+
+  def _road_snapshot_stream(self, body):
+    source = getattr(self, 'road_socket', None)
+    if source is None or self.park_telemetry_only or self.park_offroad_packet:
       return None
+    for field in ROAD_STREAM_FIELDS:
+      pos = body.find(field)
+      if pos != -1:
+        match = ROAD_SESSION_VALUE.match(body, pos + len(field))
+        if match is not None and (session := int(match[1])) < 2**31:
+          return source, field, session
+    return None
+
+  def defer_road_packet(self, packet):
+    stream = self._road_stream
+    if stream is not None and stream[0] is self.road_socket:
+      self._idle_road_pending = packet
+
+  def road_packet(self):
+    from hud_navi import CHUNK, HEADER as FRAGMENT, ROAD_PREFIX
+    source = self.road_socket
+    stream = getattr(self, '_road_stream', None)
+    if (source is None or stream is None or stream[0] is not source
+        or self.park_telemetry_only or getattr(self, 'park_offroad_packet', False) or self.media_socket is None
+        or not 0 <= time.monotonic() - self.last_sent < .3):
+      self._set_road_stream(None)
+      return None
+    packet = getattr(self, '_idle_road_pending', None)
+    self._idle_road_pending = None
     try:
-      packet = source.recv(CHUNK + FRAGMENT.size)
-      if len(packet) > FRAGMENT.size:
+      if packet is None:
+        packet = source.recv(CHUNK + FRAGMENT.size)
+      if not packet:
+        self._set_road_stream(None)
+      elif len(packet) > FRAGMENT.size:
         epoch, captured, _, _ = FRAGMENT.unpack_from(packet)
-        if epoch & ROAD_MASK == ROAD_PREFIX and 0 <= time.monotonic_ns() - captured < 300_000_000:
+        if epoch == ROAD_PREFIX | stream[2] and 0 <= time.monotonic_ns() - captured < 300_000_000:
           return packet
-    except OSError:
+    except BlockingIOError:
       pass
+    except OSError:
+      self._set_road_stream(None)
     return None
 
   def _snapshot_unavailable(self):
+    self._set_road_stream(None)
     child = getattr(self, 'snapshot_child', None)
     if child is not None:
       child.request_if_exited()
@@ -241,23 +282,25 @@ class Publisher:
           return None
         body = f.read(96 * 1024 + PUBLISHER_RATE.size + 1)
       if not 0 < len(body) <= 96 * 1024 + PUBLISHER_RATE.size:
+        self._set_road_stream(None)
         return None
       if body.startswith(RATE_MAGIC):
         if len(body) <= PUBLISHER_RATE.size:
+          self._set_road_stream(None)
           return None
         _, fps = PUBLISHER_RATE.unpack_from(body)
         self.target_fps = rate(fps) if getattr(self, 'rate_control', False) else 10
         body = body[PUBLISHER_RATE.size:]
       if len(body) > 96 * 1024:
+        self._set_road_stream(None)
         return None
       self.last_sent = stamp
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
-      self.road_active = (getattr(self, 'road_socket', None) is not None and
-                          (b'"pv5_ar_hevc":' in body or b'"pv5_ar_wide_hevc":' in body))
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       self.park_offroad_packet = b'"pv5_park_offroad_ns":' in body
+      self._set_road_stream(self._road_snapshot_stream(body))
       if (b'"pv5_side_object":' in body or b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
           or b'"pv5_ldw_critical_ns":' in body or b'"parked_brightness":' in body
           or b'"parked_screen_off_ns":' in body or b'"hud_role_wait_ns":' in body
