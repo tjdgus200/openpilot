@@ -64,7 +64,7 @@ SERVICES = ('carState', 'carParams', 'modelV2', 'radarState', 'liveTracks', 'lon
             'liveDelay', 'liveParameters', 'liveTorqueParameters', 'navInstruction', 'navInstructionCarrot',
             'navRoute', 'carrotMan', 'carrotNavi', 'wideRoadCameraState')
 PARK_TELEMETRY_SERVICES = ('carState', 'carParams', 'selfdriveState', 'deviceState')
-HUD_TRACK_ROLE_MODES = ('OA==', 'MTA=')  # Stored settings for displayed modes 8 and 9.
+HUD_TRACK_ROLE_MODES = ('OA==', 'MTA=', 'MTE=')  # Stored settings for displayed modes 8, 10 and 11.
 PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 'ClusterHudBrightness', 'ClusterHudOrientation',
           'ClusterHudMirror', 'ClusterHudTheme', 'ClusterHudRadarInfo', 'ClusterHudRadarDisplay',
           'ClusterHudRadarSourceColor', 'ClusterHudCameraViewMode', 'ClusterHudPanelLayout',
@@ -367,14 +367,15 @@ class SnapshotBuilder:
     try:
       from openpilot.selfdrive.carrot.cluster.cluster_config import (
         CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI,
-        CLUSTER_SCREEN_MODE_PARAM, normalize_cluster_screen_mode,
+        CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SCREEN_MODE_PV5_AR, normalize_cluster_screen_mode,
       )
       mode = normalize_cluster_screen_mode(self.params.get(CLUSTER_SCREEN_MODE_PARAM))
-      details = mode == CLUSTER_SCREEN_MODE_BATTERY
       cp = self.sm['carParams']
       vehicle = cp.carFingerprint
       live_pv5 = (vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False
                   and getattr(self.sm, 'valid', {}).get('carParams') is True)
+      details = (mode == CLUSTER_SCREEN_MODE_BATTERY or
+                 mode == CLUSTER_SCREEN_MODE_PV5_AR and live_pv5)
       if details and vehicle == 'KIA_PV5' and getattr(cp, 'notCar', True) is False and not live_pv5:
         # A temporary loss of vehicle identity must not switch the display
         # to the auxiliary temperature readings or carry a previous CAN sweep.
@@ -679,15 +680,20 @@ class SnapshotBuilder:
             pass
       from openpilot.selfdrive.carrot.cluster.cluster_config import (
         CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI, CLUSTER_SCREEN_MODE_NAV_DRIVE,
-        CLUSTER_SCREEN_MODE_PARAM, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
+        CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SCREEN_MODE_PV5_AR, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
       )
       screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
       cp = getattr(self, 'steering_car_params', None)
-      self.camera_preview_requested = screen != CLUSTER_SCREEN_MODE_NAV_DRIVE
+      if screen == CLUSTER_SCREEN_MODE_PV5_AR:
+        live_cp = self.sm['carParams']
+        self.camera_preview_requested = (self.sm.valid.get('carParams') is True and
+                                         live_cp.carFingerprint == 'KIA_PV5' and not live_cp.notCar)
+      else:
+        self.camera_preview_requested = screen != CLUSTER_SCREEN_MODE_NAV_DRIVE
       if self.camera_preview_requested and cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
         # Layout 8 and the other camera-capable layouts retain their saved background.
         view = base64.b64decode(self.settings.get(CLUSTER_CAMERA_VIEW_MODE_PARAM, ''))
-        self.camera_preview_requested = (cluster_camera_view_is_road_camera(view) and
+        self.camera_preview_requested = ((screen == CLUSTER_SCREEN_MODE_PV5_AR or cluster_camera_view_is_road_camera(view)) and
                                          screen not in (CLUSTER_SCREEN_MODE_DEBUG_GRAPH, CLUSTER_SCREEN_MODE_NAVI))
       yolo_enabled = self.settings.get('JetsonYoloEnabled') != 'MA=='
       if not deep_park and (car_params != previous_car_params or yolo_enabled != previous_yolo_enabled or was_deep_park):
@@ -697,7 +703,9 @@ class SnapshotBuilder:
         self.requested_fps = RATES[selection(base64.b64decode(self.settings.get(FPS_PARAM, 'MA==')))]
       except (ValueError, TypeError):
         self.requested_fps = 10
-    nav_drive = not deep_park and self.settings.get('ClusterHudScreenMode') == 'MTA='  # stored value 10
+    mode = self.settings.get('ClusterHudScreenMode')
+    nav_drive = not deep_park and (mode == 'MTA=' or (mode == 'MTE=' and self.sm.valid.get('carParams')
+                                 and self.sm['carParams'].carFingerprint == 'KIA_PV5' and not self.sm['carParams'].notCar))
     if not nav_drive and getattr(self, 'route_traffic', None) is not None:
       self.route_traffic.close()
       self.route_traffic = None
