@@ -43,10 +43,15 @@ def feedback(link, session, now):
   return 0
 
 
-def encoded(event, now_ns):
-  if not event.valid or event.which() != 'roadEncodeData':
+def _encode_source(wide):
+  return 'wideRoadEncodeData' if wide else 'roadEncodeData'
+
+
+def encoded(event, now_ns, wide=False):
+  service = _encode_source(wide)
+  if not event.valid or event.which() != service:
     return None
-  road = event.roadEncodeData
+  road = getattr(event, service)
   idx = road.idx
   if (str(idx.type) != 'fullHEVC' or (road.width, road.height) not in ((1928, 1208), (1344, 760))
       or not 0 < idx.len <= MAX_EVENT - UNIT.size or not 0 <= now_ns - idx.timestampEof < 250_000_000):
@@ -63,12 +68,17 @@ def encoded(event, now_ns):
 
 class RoadSender:
   """Owned by the low priority snapshot child, not the inference USB owner."""
-  def __init__(self, channel):
+  def __init__(self, channel, wide=False):
     self.channel = channel
+    self._wide = wide
     self.session = secrets.randbelow(2**31 - 1) + 1
     self.thread = None
     self.until = self.retry = self.last_sent = 0.
     self.closed = False
+
+  @property
+  def wide(self):
+    return self._wide
 
   def update(self, link, now):
     ack = feedback(link, self.session, now)
@@ -83,13 +93,13 @@ class RoadSender:
   def _run(self):
     try:
       from openpilot.cereal import messaging
-      source = messaging.sub_sock('roadEncodeData', conflate=False, timeout=50)
+      source = messaging.sub_sock(_encode_source(self.wide), conflate=False, timeout=50)
       need_key = True
       while not self.closed and time.monotonic() < self.until:
         event = messaging.recv_one(source)
         if event is None:
           continue
-        sample = encoded(event, time.monotonic_ns())
+        sample = encoded(event, time.monotonic_ns(), self.wide)
         if sample is None:
           need_key = True
           continue
