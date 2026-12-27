@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # Carrot 4.2.25 release before PV5 AR.
+  '32759b1d4160442073cd7c1e45f250313bd3d42d': 'impala',
+  'de2f285967e05a8a9073e07a6291068904d7a18d': 'n16',
+  'cbb25d48f65f62f1d5053e04281194ffd744b171': 'springbok',
+  '72c805b25ac91de3695141b96c51565cd1b3c566': 'ctv3m',
+  '9e571da770d09111002e28d745ed566b2b5ed463': 'fairy-tale-v1-1',
+  '71cb469f4a71f406b40cf19fbaf03856a356e63e': 'light-speed',
+  'a6a0a816f6b14ee31b929a4344e5122144ecd287': 'light-speed-2',
+  '378ee813b22518c1fe976ca43ce5c633dbabc0da': 'flip-flop',
+  '6a831f9fcbc2f41b361f121a27746bdd12a0d40d': 'n16-kr-v8',
   # Park and HUD release before Carrot 4.2.25.
   'eb1711d3e9070cd101891c2198726f2be540e986': 'impala',
   '93d04856bd6d3d16e42791268f1a9aa8e31e0728': 'n16',
