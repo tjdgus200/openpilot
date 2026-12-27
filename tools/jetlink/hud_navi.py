@@ -16,6 +16,11 @@ MAP_DEMAND_FIELD = 'carrot_navi_map_requested'
 MAP_KEY = 'render:map_main'
 MESSAGE = 0x4001
 ADDRESS = '\0carrot-jetlink-navi'
+# Reserve the upper half of the monotonic-nanosecond epoch space for
+# session-scoped front camera fragments. No change to the H.264 assembler.
+ROAD_PREFIX = 0xEAC5000000000000
+ROAD_MASK = 0xFFFFFFFF80000000
+ROAD_ADDRESS = '\0carrot-jetlink-pv5-ar'
 HEADER = struct.Struct('<QQII')  # Publisher epoch, event id, offset, event length.
 CHUNK = 32 * 1024
 MAX_EVENT = 1024 * 1024
@@ -230,6 +235,15 @@ def send_ready_after_reply(client, publisher, *, fast_receiver=False, clock=time
     if pending and not 0 <= clock() - pending[0] < EVENT_SEND_TIMEOUT:
       pending = None
     packet = pending[1] if pending else publisher.media_packet()
+    # Only use unused slots of the existing model-first idle window. Never
+    # hold a road fragment across windows or put it in the navigation queue.
+    if not packet and fast_receiver and getattr(publisher, 'road_active', False):
+      packet = publisher.road_packet()
+      if not packet or clock() >= deadline or (admit is not None and not admit()):
+        break
+      client.t.send(MESSAGE, client._next_seq(), [packet])
+      sent += 1
+      continue
     if not packet:
       break
     if clock() >= deadline or (admit is not None and not admit()):
@@ -320,7 +334,8 @@ class HostForwarder:
   def send(self, packet):
     if HEADER.size < len(packet) <= HEADER.size + CHUNK:
       try:
-        self.sock.sendto(packet, ADDRESS)
+        road = HEADER.unpack_from(packet)[0] & ROAD_MASK == ROAD_PREFIX
+        self.sock.sendto(packet, ROAD_ADDRESS if road else ADDRESS)
       except OSError:
         pass  # Missing/slow renderer cannot block inference.
 
