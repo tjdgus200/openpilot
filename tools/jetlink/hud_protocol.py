@@ -254,7 +254,8 @@ class Publisher:
       child = getattr(self, 'snapshot_child', None)
       if child is not None:
         child.healthy()
-      self.road_active = getattr(self, 'road_socket', None) is not None and b'"pv5_ar_hevc":' in body
+      self.road_active = (getattr(self, 'road_socket', None) is not None and
+                          (b'"pv5_ar_hevc":' in body or b'"pv5_ar_wide_hevc":' in body))
       self.park_telemetry_only = b'"park_telemetry_only":' in body
       self.park_offroad_packet = b'"pv5_park_offroad_ns":' in body
       if (b'"pv5_side_object":' in body or b'"pv5_early_bsd_ns":' in body or b'"pv5_ldw":' in body
@@ -372,8 +373,12 @@ class SnapshotBuilder:
         from openpilot.common.jetlink_status import fresh_value
         from hud_ar_stream import RoadSender, eligible
         if eligible(self.sm, self.settings, now):
+          wide = self.settings.get('Pv5ArWideCamera') == 'MQ=='
+          if sender is not None and sender.wide != wide:
+            sender.close()
+            self.road_sender = sender = None
           if sender is None:
-            self.road_sender = sender = RoadSender(self.road_socket)
+            self.road_sender = sender = RoadSender(self.road_socket, wide=wide)
           self.road_displayed = sender.update(fresh_value(status_snapshot[0], now), now)
           return sender.session
       except Exception:
@@ -750,16 +755,18 @@ class SnapshotBuilder:
       screen = normalize_cluster_screen_mode(base64.b64decode(self.settings.get(CLUSTER_SCREEN_MODE_PARAM, '')))
       cp = getattr(self, 'steering_car_params', None)
       if screen == CLUSTER_SCREEN_MODE_PV5_AR:
-        if (getattr(self, 'road_socket', None) is not None and self.sm.valid.get('carParams') is True
-            and self.sm['carParams'].carFingerprint == 'KIA_PV5' and not self.sm['carParams'].notCar):
-          try:
-            if self.params.get_bool('Pv5ArHighQuality') is True:
-              self.settings['Pv5ArHighQuality'] = 'MQ=='
-          except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError):
-            pass
         live_cp = self.sm['carParams']
         self.camera_preview_requested = (self.sm.valid.get('carParams') is True and
                                          live_cp.carFingerprint == 'KIA_PV5' and not live_cp.notCar)
+        if self.camera_preview_requested:
+          for option in ('Pv5ArWideCamera', 'Pv5ArHighQuality'):
+            if option == 'Pv5ArHighQuality' and getattr(self, 'road_socket', None) is None:
+              continue
+            try:
+              if self.params.get_bool(option) is True:
+                self.settings[option] = 'MQ=='
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError, AttributeError):
+              pass
       else:
         self.camera_preview_requested = screen != CLUSTER_SCREEN_MODE_NAV_DRIVE
       if self.camera_preview_requested and cp is not None and cp.carFingerprint == 'KIA_PV5' and not cp.notCar:
@@ -801,15 +808,23 @@ class SnapshotBuilder:
     self.next_send = now + period
     status_snapshot = read_status()
     device_badge = badge(status_snapshot)
-    road_session = self.update_road(now, status_snapshot) if getattr(self, 'road_socket', None) is not None else None
+    # SubMaster timestamps carState inside update(), after the cadence check.
+    # Using the earlier timestamp would reject a freshly received Drive state.
+    road_session = self.update_road(time.monotonic(), status_snapshot) if getattr(self, 'road_socket', None) is not None else None
     record = {'version': 1, 'sent': now, 'events': self.cached, 'params': self.settings,
               **({'jetson_release': self.host_release} if self.host_release is not None else {}),
               'vehicle_network_address': self.network.address(),
               'external_compute_label': device_badge[0] if device_badge and device_badge[1] == 'active' else '',
               'received': self.sm.recv_time, 'mono': self.sm.logMonoTime,
               'valid': self.sm.valid, 'alive': self.sm.alive, 'cameras': self.camera_previews(status_snapshot)}
+    wide_ar = self.settings.get('Pv5ArWideCamera') == 'MQ=='
+    if wide_ar:
+      # The JPEG worker already samples both lenses. Leave its cache untouched.
+      cameras = record['cameras']
+      record['cameras'] = {'wide': cameras['wide']} if 'wide' in cameras else {}
     if road_session is not None:
-      record['pv5_ar_hevc'] = road_session
+      # Older HUDs must not acknowledge or draw a wide stream as a road frame.
+      record['pv5_ar_wide_hevc' if wide_ar else 'pv5_ar_hevc'] = road_session
     if _DISPLAY_B64_ENCODE is not None:
       record['pv5_display_rust'] = True
     if PERF_DIAGNOSTICS:
