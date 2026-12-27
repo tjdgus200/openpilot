@@ -1,5 +1,6 @@
 """Decode the optional Jetson AR road feed outside the display process."""
 from collections import deque
+from fractions import Fraction
 import math
 import mmap
 import os
@@ -78,6 +79,46 @@ class _Hevc:
     return newest
 
 
+class _LumaSharpener:
+  def __init__(self, av):
+    self.av = av
+    self.graph = None
+    self.signature = None
+    self.disabled = False
+
+  def apply(self, frame):
+    if self.disabled or frame.format.name not in ('yuv420p', 'yuvj420p'):
+      return frame
+
+    time_base = frame.time_base or Fraction(1, 1000)
+    signature = (frame.width, frame.height, frame.format.name, time_base)
+    try:
+      if signature != self.signature:
+        graph = self.av.filter.Graph()
+        graph.threads = 1
+        source = graph.add_buffer(template=frame, time_base=time_base)
+        sharpen = graph.add('unsharp', '3:3:0.2:3:3:0')
+        sink = graph.add('buffersink')
+        source.link_to(sharpen)
+        sharpen.link_to(sink)
+        graph.configure()
+        self.graph, self.signature = graph, signature
+
+      # Pull the matching frame immediately. A delayed or mismatched result
+      # must never be paired with the current frame's capture metadata.
+      self.graph.push(frame)
+      result = self.graph.pull()
+      if (result.pts != frame.pts or result.width != frame.width
+          or result.height != frame.height or result.format.name != frame.format.name):
+        raise ValueError('Unexpected AR sharpen result')
+      return result
+    except Exception:
+      # Optional enhancement: continue decoding on PyAV/filter failures.
+      self.graph = None
+      self.disabled = True
+      return frame
+
+
 def _serve(memory_fd, socket_fd):
   # The service may already have elevated priority for smooth rendering.
   os.nice(max(0, 15 - os.nice(0)))
@@ -85,6 +126,7 @@ def _serve(memory_fd, socket_fd):
 
   av.CodecContext.create('hevc', 'r').open()
   decoder = _Hevc(av)
+  sharpener = _LumaSharpener(av)
   with mmap.mmap(memory_fd, _RGB_CAPACITY) as pixels, socket.socket(fileno=socket_fd) as channel:
     channel.sendall(b'\x01')
     while True:
@@ -102,7 +144,7 @@ def _serve(memory_fd, socket_fd):
         else:
           frame, metadata = decoded
           width, height = frame.width, frame.height
-          rgb = frame.to_ndarray(format='rgb24')
+          rgb = sharpener.apply(frame).to_ndarray(format='rgb24')
           if rgb.shape != (height, width, 3) or rgb.nbytes != width * height * 3:
             raise ValueError('Invalid HEVC RGB result')
           if not rgb.flags.c_contiguous:

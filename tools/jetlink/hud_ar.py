@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 
 import pyray as rl
 
@@ -26,6 +27,8 @@ MUTED = (183, 198, 216)
 BLUE = (114, 189, 255)
 OVER = (255, 92, 108)
 PILL = (5, 11, 22, 220)
+CAMERA_SHARE_WINDOW_S = 5
+CAMERA_SHARE_MAX_DRAWS = 600
 
 
 def _text(ui, text, x, y, size, color=WHITE, width=None):
@@ -154,6 +157,10 @@ class ArPanel:
     self.canvas = Canvas()
     self.last_image = False
     self.last_overlay = False
+    self._camera_picture = None
+    self._hq_requested = False
+    self._camera_draws = deque()
+    self._hevc_draws = 0
 
   def close(self):
     self._close_video()
@@ -167,7 +174,8 @@ class ArPanel:
       video.close()
 
   def _video_frame(self, snapshot, now):
-    session = snapshot[1].get('pv5_ar_hevc') if snapshot is not None else None
+    field = 'pv5_ar_wide_hevc' if self.camera.is_wide else 'pv5_ar_hevc'
+    session = snapshot[1].get(field) if snapshot is not None else None
     if self.video is not None and self.video.session != session:
       self._close_video()
     if type(session) is not int or not 0 < session < 2**31 or now < self.retry_video:
@@ -183,28 +191,74 @@ class ArPanel:
       return None
 
   def _picture(self, snapshot, now):
+    self._camera_picture = None
+    params = snapshot[1].get('params', {}) if snapshot is not None else {}
+    wide = params.get('Pv5ArWideCamera') == 'MQ=='
+    self._hq_requested = params.get('Pv5ArHighQuality') == 'MQ=='
+    if self.camera.is_wide != wide:
+      self._camera_draws.clear()
+      self._hevc_draws = 0
+      self._close_video()
+      self.retry_video = 0.
+      self.camera.select_stream(wide)
     capture = self._video_frame(snapshot, now)
     if capture is not None:
-      return self._project(capture, self.video.texture, capture[3:], now)
+      return self._project(capture, self.video.texture, capture[3:], now, 'HEVC')
     if not self.camera.prepare(snapshot):
       return None
     display = self.camera.display_frame
-    if display is None or display[4] or not self.camera.texture.id:
+    if display is None or display[4] != wide or not self.camera.texture.id:
       return None
     fid, stamp, width, height, _ = display
     captured = self.camera.last_frame[2]
     capture = fid, round(captured * 1e9), stamp, width, height
-    return self._project(capture, self.camera.texture, (WIDTH, HEIGHT), now)
+    return self._project(capture, self.camera.texture, (WIDTH, HEIGHT), now, 'JPEG')
 
-  def _project(self, capture, texture, size, now):
-    view = View.for_frame(capture[3], capture[4], RECT)
+  def _project(self, capture, texture, size, now, codec):
+    wide = self.camera.is_wide
+    view = View.for_frame(capture[3], capture[4], RECT, wide=wide)
     if view is None:
       return None
-    match = self.roads.scene(capture, RECT, now)
+    match = self.roads.scene(capture, RECT, now, wide=wide)
     lens = match[1] if match else view
     rl.draw_texture_pro(texture, rl.Rectangle(0, 0, *size), rl.Rectangle(*lens.picture()),
                         rl.Vector2(0., 0.), 0., rl.WHITE)
+    self._camera_picture = codec, size, capture[2]
     return match or (None, lens)
+
+  def _draw_camera_status(self, ui, now, inset):
+    ko = ui.language == 'ko'
+    picture = self._camera_picture
+    if picture is None:
+      label = '영상 없음' if ko else 'No camera frame'
+    else:
+      codec, (width, height), stamp = picture
+      elapsed = now - stamp
+      age = f'~{elapsed * 1000:.0f} ms' if math.isfinite(elapsed) and elapsed >= 0 else '-- ms'
+      caption = '캡처 경과' if ko else 'Capture age'
+      label = f'{codec} {width}×{height} · {caption} {age}'
+
+    if self._hq_requested:
+      # Count HUD draws, including JPEG fallback and draws without a picture.
+      # A held texture still represents the picture on screen for that draw.
+      draws = self._camera_draws
+      while draws and (now - draws[0][0] >= CAMERA_SHARE_WINDOW_S or len(draws) >= CAMERA_SHARE_MAX_DRAWS):
+        _, hevc = draws.popleft()
+        self._hevc_draws -= hevc
+      hevc = picture is not None and picture[0] == 'HEVC'
+      draws.append((now, hevc))
+      self._hevc_draws += hevc
+      seconds = '초' if ko else 's'
+      label += f' · HEVC {CAMERA_SHARE_WINDOW_S}{seconds} {self._hevc_draws / len(draws):.0%}'
+    elif self._camera_draws:
+      self._camera_draws.clear()
+      self._hevc_draws = 0
+
+    call = getattr(ui, '_model_call', None)
+    if call is not None and now < call[1]:
+      label += f' · COMMA {call[0]:.1f} ms'
+    ui._rounded_rect(90, 12 + inset, 580, 32, 12, PILL)
+    _text(ui, label, 380, 28 + inset, 19, WHITE, 556)
 
   def draw(self, ui, state, lights, battery, snapshot, sm, now, inset):
     if sm is not None:
@@ -231,7 +285,11 @@ class ArPanel:
         if 675 < x < 1290 and 120 < y < 390:
           _text(ui, format_radar_distance(distance, ui.is_metric), x, min(373, y + 16), 28, tone)
     else:
-      _text(ui, '전방 영상 대기' if ui.language == 'ko' else 'Waiting for road camera', 960, 247, 30, MUTED)
+      if self.camera.is_wide:
+        waiting = '초광각 영상 대기' if ui.language == 'ko' else 'Waiting for ultra-wide camera'
+      else:
+        waiting = '전방 영상 대기' if ui.language == 'ko' else 'Waiting for road camera'
+      _text(ui, waiting, 960, 247, 30, MUTED)
     if state.cruise_display_state == 'engaged':
       rl.draw_rectangle_gradient_v(0, 406, 1920, 74, rl_color(GREEN, 0), rl_color(GREEN, 63))
     dashboard = state.navi_dashboard
@@ -254,6 +312,7 @@ class ArPanel:
     _driving(ui, state, now)
     _navigation(ui, state, navi, now, inset)
     draw_ev(ui, battery, True, inset)
+    self._draw_camera_status(ui, now, inset)
     for side, lit in zip(('left', 'right'), lights, strict=True):
       ui._draw_turn_signal(side, lit, show_inactive=False)
     ui._draw_driving_popup(state, CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
