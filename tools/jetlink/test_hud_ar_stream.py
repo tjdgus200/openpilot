@@ -74,27 +74,83 @@ def test_request_expires_and_closes_on_cancel():
   assert builder.update_road(10.2, (current, {})) is None and builder.road_sender is None
 
 
-def recording(ns, data, key=True):
+def recording(ns, data, key=True, *, wide=False, sequence=30, size=(1344, 760)):
   from openpilot.cereal import log
-  return log.Event.new_message(roadEncodeData=dict(idx=dict(flags=8 if key else 0, frameId=71,
-    timestampEof=ns, type='fullHEVC', encodeId=30, len=len(data)), width=1344, height=760,
-    header=data[:0], data=data))
+  service = 'wideRoadEncodeData' if wide else 'roadEncodeData'
+  return log.Event.new_message(**{service: dict(idx=dict(flags=8 if key else 0, frameId=71,
+    timestampEof=ns, type='fullHEVC', encodeId=sequence, len=len(data)), width=size[0], height=size[1],
+    header=b'', data=data)})
 
 
-def test_encoded_source_fidelity():
+@pytest.mark.parametrize('wide', [False, True])
+def test_encoded_source_fidelity(wide):
   ns = 20_000_000_000
-  event = recording(ns, b'payload')
-  event.roadEncodeData.header = b'configuration'
-  capture, raw = stream.encoded(event, ns)
+  event = recording(ns, b'payload', wide=wide)
+  sample = getattr(event, event.which())
+  sample.header = b'configuration'
+  capture, raw = stream.encoded(event, ns, wide)
   assert capture == ns and raw == stream.UNIT.pack(71, 30, 1) + b'configurationpayload'
-  assert stream.encoded(event, ns - 1) is None and stream.encoded(event, ns + 250_000_000) is None
-  event.roadEncodeData.idx.flags = 0
-  assert stream.encoded(event, ns)[1] == stream.UNIT.pack(71, 30, 0) + b'payload'
-  event.roadEncodeData.idx.len += 1
-  assert stream.encoded(event, ns) is None
-  event.roadEncodeData.idx.len -= 1
-  event.roadEncodeData.width = 384
-  assert stream.encoded(event, ns) is None
+  assert stream.encoded(event, ns, not wide) is None
+  assert stream.encoded(event, ns - 1, wide) is None
+  assert stream.encoded(event, ns + 250_000_000, wide) is None
+  event.valid = False
+  assert stream.encoded(event, ns, wide) is None
+  event.valid = True
+  sample.idx.flags = 0
+  assert stream.encoded(event, ns, wide)[1] == stream.UNIT.pack(71, 30, 0) + b'payload'
+  sample.idx.type = 'qcameraH264'
+  assert stream.encoded(event, ns, wide) is None
+  sample.idx.type = 'fullHEVC'
+  sample.idx.len += 1
+  assert stream.encoded(event, ns, wide) is None
+  sample.idx.len -= 1
+  sample.width = 384
+  assert stream.encoded(event, ns, wide) is None
+
+
+@pytest.mark.parametrize('wide,service', [(False, 'roadEncodeData'), (True, 'wideRoadEncodeData')])
+def test_sender_subscribes_to_one_lens_and_waits_for_keyframes(wide, service):
+  from openpilot.cereal import messaging
+  channel, subscription = object(), object()
+  sender = stream.RoadSender(channel, wide=wide)
+  assert sender.wide is wide
+  with pytest.raises(AttributeError):
+    sender.wide = not wide
+
+  now = 20.
+  ns = 20_000_000_000
+  sender.until = now + .35
+  events = iter((
+    recording(ns, b'initial dependent frame', key=False, wide=wide, sequence=27),
+    recording(ns, b'initial keyframe', wide=wide, sequence=28),
+    recording(ns, b'wrong lens keyframe', wide=not wide, sequence=29),
+    recording(ns, b'dependent frame after wrong lens', key=False, wide=wide, sequence=30),
+    recording(ns, b'keyframe lost on transport', wide=wide, sequence=31),
+    recording(ns, b'dependent frame after send failure', key=False, wide=wide, sequence=32),
+    recording(ns, b'last keyframe', wide=wide, sequence=33),
+    recording(ns, b'last dependent frame', key=False, wide=wide, sequence=34),
+  ))
+
+  def receive(source):
+    assert source is subscription
+    event = next(events, None)
+    if event is None:
+      sender.close()
+    return event
+
+  with (patch.object(messaging, 'sub_sock', return_value=subscription) as subscribe,
+        patch.object(messaging, 'recv_one', side_effect=receive),
+        patch.object(stream, 'send_event', side_effect=(True, False, True, True)) as send,
+        patch.object(stream.time, 'monotonic', return_value=now),
+        patch.object(stream.time, 'monotonic_ns', return_value=ns)):
+    sender._run()
+
+  subscribe.assert_called_once_with(service, conflate=False, timeout=50)
+  assert [(call.args[0], stream.UNIT.unpack_from(call.args[1]), call.args[2:]) for call in send.call_args_list] == [
+    (channel, (71, sequence, independent), (nav.ROAD_PREFIX | sender.session, ns))
+    for sequence, independent in ((28, 1), (31, 1), (33, 1), (34, 0))
+  ]
+  assert sender.last_sent == now
 
 
 def test_idle_only_navigation_first():
@@ -127,11 +183,12 @@ def test_no_road_transmission_parked_or_stale():
   assert pub.road_packet() is None
 
 
-def test_real_recording_transport():
+@pytest.mark.parametrize('wide,size', [(False, (1344, 760)), (True, (1928, 1208))])
+def test_real_recording_transport(wide, size):
   from test_hud_ar_hevc import _annex_b_frames
   from hud_ar_hevc import RoadDecoder
   # Unique local test socket, not the running HUD.
-  compressed = _annex_b_frames(1344, 760)[0]
+  compressed = _annex_b_frames(*size)[0]
   address = '\0pv5-test-' + str(time.monotonic_ns())
   with patch.object(nav, 'ROAD_ADDRESS', address), patch.object(stream, 'ROAD_ADDRESS', address):
     view = stream.RoadView(287)
@@ -145,7 +202,7 @@ def test_real_recording_transport():
       view.seen = time.monotonic()
       assert stream.receiver_status(view.seen) == 574
       ns = time.monotonic_ns()
-      captured, unit = stream.encoded(recording(ns, compressed), ns)
+      captured, unit = stream.encoded(recording(ns, compressed, wide=wide, size=size), ns, wide)
       assert nav.send_event(sender, unit, nav.ROAD_PREFIX | 287, captured)
       pub = Publisher.__new__(Publisher)
       pub.road_socket, pub.road_active = receiver, True
@@ -160,7 +217,7 @@ def test_real_recording_transport():
       result = view.decoder.latest()
       assert result is not None
       assert result[0] == 71 and round(result[1] * 1e9) == ns
-      assert result[2:4] == (1344, 760) and len(result[4]) == 1344 * 760 * 3
+      assert result[2:4] == size and len(result[4]) == size[0] * size[1] * 3
     finally:
       view.close()
       sender.close()

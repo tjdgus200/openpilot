@@ -15,11 +15,16 @@ from openpilot.common.transformations.orientation import rot_from_euler
 # covers the entire source image even though its encoded aspect ratio differs.
 INTRINSICS = {cfg.fcam.size: cfg.fcam.focal_length
               for (device, _), cfg in DEVICE_CAMERAS.items() if device in ('tici', 'tizi', 'mici')}
+WIDE_INTRINSICS = {cfg.ecam.size: cfg.ecam.focal_length
+                   for (device, _), cfg in DEVICE_CAMERAS.items() if device in ('tici', 'tizi', 'mici')}
 MAX_PICTURE_AGE_S = 0.35
 MAX_MODEL_AGE_S = 0.35
 PREVIOUS_FRAME_MIN_NS = 25_000_000
 PREVIOUS_FRAME_MAX_NS = 50_000_000
 CAPTURE_TOLERANCE_NS = 1_000
+# Modeld pairs the inputs by SOF but publishes only the main input's EOF.
+# Bound observed EOF skew independently as a conservative display guard.
+MAX_WIDE_EOF_DELTA_NS = 20_000_000
 MAX_LOCAL_CLOCK_DISAGREEMENT_S = 0.15
 HORIZON_FRACTION = 176 / 480
 
@@ -27,7 +32,7 @@ HORIZON_FRACTION = 176 / 480
 class View:
   """Project into the exact center crop used by the camera quad."""
 
-  def __init__(self, focal, width, height, destination, rpy):
+  def __init__(self, focal, width, height, destination, rpy, wide_rpy=None):
     x, y, w, h = destination
     self.k = max(w / width, 2 * max(HORIZON_FRACTION, 1 - HORIZON_FRACTION) * h / height)
     self.focal = focal
@@ -36,14 +41,17 @@ class View:
     self.u0, self.v0 = x + w / 2, y + h * HORIZON_FRACTION
     width, height = self.k * width, self.k * height
     self._picture = self.u0 - width / 2, self.v0 - height / 2, width, height
-    self.rows = (view_frame_from_device_frame @ rot_from_euler(np.asarray(rpy))).tolist()
+    device_from_calib = rot_from_euler(np.asarray(rpy))
+    if wide_rpy is not None:
+      device_from_calib = rot_from_euler(np.asarray(wide_rpy)) @ device_from_calib
+    self.rows = (view_frame_from_device_frame @ device_from_calib).tolist()
 
   @classmethod
-  def for_frame(cls, width, height, destination, rpy=(0.0, 0.0, 0.0)):
-    focal = INTRINSICS.get((width, height))
+  def for_frame(cls, width, height, destination, rpy=(0.0, 0.0, 0.0), *, wide=False, wide_rpy=None):
+    focal = (WIDE_INTRINSICS if wide else INTRINSICS).get((width, height))
     if focal is None:
       return None
-    return cls(focal, width, height, destination, rpy)
+    return cls(focal, width, height, destination, rpy, wide_rpy if wide else None)
 
   def picture(self):
     return self._picture
@@ -64,6 +72,23 @@ class _Sample:
   local_capture: float
   data: ArInput
   road: ArRoad
+
+
+@dataclass(frozen=True)
+class _WideSample:
+  frame_id: int
+  model_time_ns: int
+  rpy: tuple[float, float, float]
+  main: _Sample
+
+
+def _wide_calibration(calibration):
+  try:
+    rpy = tuple(float(value) for value in calibration.wideFromDeviceEuler)
+  except (AttributeError, TypeError, ValueError, OverflowError):
+    return None
+  # Apply the same sanity bound as the main calibration before projecting.
+  return rpy if len(rpy) == 3 and all(abs(value) <= .5 for value in rpy) else None
 
 
 def _fresh(sm, name, now, lifetime):
@@ -127,12 +152,14 @@ class ArRoadSource:
   def __init__(self):
     self._roads = RoadFilter()
     self._history = deque(maxlen=KEPT)
+    self._wide_history = deque(maxlen=KEPT)
     self._last_model = 0
     self._projected_key = self._projected = None
 
   def reset(self):
     self._roads.reset()
     self._history.clear()
+    self._wide_history.clear()
     self._last_model = 0
     self._projected_key = self._projected = None
 
@@ -146,16 +173,19 @@ class ArRoadSource:
     if cp.carFingerprint != 'KIA_PV5' or cp.notCar or str(calibration.calStatus) != 'calibrated':
       self.reset()
       return
+    wide_rpy = _wide_calibration(calibration)
+    if wide_rpy is None:
+      self._wide_history.clear()
     mono = sm.generations.get('modelV2', 0)
     if not mono or mono == self._last_model:
       return
     try:
-      if not self._record(sm, now, mono, calibration):
+      if not self._record(sm, now, mono, calibration, wide_rpy):
         self.reset()
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
       self.reset()
 
-  def _record(self, sm, now, mono, calibration):
+  def _record(self, sm, now, mono, calibration, wide_rpy):
     model = sm['modelV2']
     fid, capture_ns = int(model.frameId), int(model.timestampEof)
     capture = capture_ns / 1e9
@@ -196,32 +226,58 @@ class ArRoadSource:
                      lead_alpha=0.0 if lead is None else road.lead_alpha,
                      close=road.close and lead is not None,
                      stop_alpha=0.0 if stop is None else road.stop_alpha)
-    self._history.append(_Sample(capture_ns, local_capture, data, road))
+    sample = _Sample(capture_ns, local_capture, data, road)
+    self._history.append(sample)
+    extra_fid = getattr(model, 'frameIdExtra', None)
+    if wide_rpy is None or type(extra_fid) is not int or not 0 < extra_fid < 2**32:
+      self._wide_history.clear()
+    elif self._wide_history and extra_fid <= self._wide_history[-1].frame_id:
+      self._wide_history.clear()
+    else:
+      self._wide_history.append(_WideSample(extra_fid, mono, wide_rpy, sample))
     self._last_model = mono
     return True
 
-  def scene(self, capture, destination, now):
+  def scene(self, capture, destination, now, *, wide=False):
     if capture is None:
       return None
     fid, source_ns, local_capture, width, height = capture
     if (type(fid) is not int or not 0 <= fid < 2**32 or type(source_ns) is not int or source_ns <= 0
         or not 0 <= now - local_capture <= MAX_PICTURE_AGE_S):
       return None
-    match = self._match(fid, source_ns, local_capture, now)
+    wide_rpy = None
+    if wide:
+      wide_sample = self._match_wide(fid, source_ns, local_capture, now)
+      if wide_sample is None:
+        return None
+      match, wide_rpy = wide_sample.main, wide_sample.rpy
+    else:
+      match = self._match(fid, source_ns, local_capture, now)
     if match is None:
       return None
-    key = fid, source_ns, width, height, tuple(destination), match.source_ns
+    key = wide, fid, source_ns, width, height, tuple(destination), match.source_ns
     if key != self._projected_key:
-      view = View.for_frame(width, height, destination, match.road.rpy)
+      view = View.for_frame(width, height, destination, match.road.rpy, wide=wide, wide_rpy=wide_rpy)
       if view is None:
         return None
       road = match.road
-      if source_ns - match.source_ns > CAPTURE_TOLERANCE_NS:
+      if not wide and source_ns - match.source_ns > CAPTURE_TOLERANCE_NS:
         road = RoadFilter.project(match.data, road, source_ns / 1e9)
         # Only lanes/path are carried onto the following camera frame.
         road = replace(road, lead=None, lead_alpha=0.0, close=False, stop_alpha=0.0)
       self._projected_key, self._projected = key, (road, view)
     return self._projected
+
+  def _match_wide(self, fid, source_ns, local_capture, now):
+    for sample in reversed(self._wide_history):
+      if sample.frame_id == fid:
+        delta = source_ns - sample.main.source_ns
+        if (abs(delta) <= MAX_WIDE_EOF_DELTA_NS and source_ns <= sample.model_time_ns
+            and abs((local_capture - sample.main.local_capture) - delta / 1e9) <= MAX_LOCAL_CLOCK_DISAGREEMENT_S
+            and 0 <= now - sample.main.local_capture <= MAX_MODEL_AGE_S):
+          return sample
+        break
+    return None
 
   def _match(self, fid, source_ns, local_capture, now):
     previous = None

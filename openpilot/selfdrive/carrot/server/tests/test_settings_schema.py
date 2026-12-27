@@ -288,7 +288,7 @@ def test_fixed_tuning_catalog_hides_longitudinal_pid_settings(settings, brand):
     for name in section["items"]
   }
 
-  assert hidden_names == hidden | {"Pv5ArHighQuality"}
+  assert hidden_names == hidden | {"Pv5ArHighQuality", "Pv5ArWideCamera"}
   assert hidden.isdisjoint(visible_names)
   assert hidden.isdisjoint(menu_names)
   assert all(
@@ -306,7 +306,7 @@ def test_other_brands_keep_longitudinal_pid_settings(settings):
   )
   visible_names = {item["name"] for items in filtered_groups.values() for item in items}
 
-  assert hidden_names == {"Pv5ArHighQuality"}
+  assert hidden_names == {"Pv5ArHighQuality", "Pv5ArWideCamera"}
   assert {"LongTuningKpV", "LongTuningKiV", "LongTuningKf"} <= visible_names
 
 
@@ -801,6 +801,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
     "ClusterHudEncoder",
     "ClusterHudScreenMode",
     "Pv5ArHighQuality",
+    "Pv5ArWideCamera",
     "ClusterHudPanelLayout",
     "ClusterHudCameraViewMode",
   ]
@@ -817,20 +818,25 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
 
 
 @pytest.mark.parametrize(("brand", "pv5"), [("hyundai", True), ("hyundai", False), ("", False)])
-def test_pv5_ar_quality_is_an_opt_in_screen_detail(settings, brand, pv5):
+@pytest.mark.parametrize(("name", "title"), [
+  ("Pv5ArHighQuality", "PV5 AR 고화질 영상"),
+  ("Pv5ArWideCamera", "PV5 AR 초광각 카메라"),
+])
+def test_pv5_ar_camera_settings_are_opt_in_screen_details(settings, brand, pv5, name, title):
   groups, by_name, groups_list = group_index(settings)
   categories = build_menu_categories(settings, by_name)
-  quality = by_name["Pv5ArHighQuality"]
-  assert quality["title"] == "PV5 AR 고화질 영상"
-  assert (quality["control"], quality["min"], quality["max"], quality["default"]) == ("toggle", 0, 1, 0)
-  assert (quality["detail_parent"], quality["detail_parent_value"]) == ("ClusterHudScreenMode", 11)
-  assert '{"Pv5ArHighQuality", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  setting = by_name[name]
+  assert setting["title"] == title
+  assert (setting["control"], setting["min"], setting["max"], setting["default"]) == ("toggle", 0, 1, 0)
+  assert (setting["detail_parent"], setting["detail_parent_value"]) == ("ClusterHudScreenMode", 11)
+  assert setting["pv5_only"] is True
+  assert f'{{"{name}", {{PERSISTENT, BOOL, "0"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
   filtered, _, _, hidden = filter_settings_catalog_for_brand(groups, groups_list, categories, brand, pv5=pv5)
-  names = {item["name"] for item in filtered[quality["group"]]}
+  names = {item["name"] for item in filtered[setting["group"]]}
   assert "ClusterHudScreenMode" in names
-  assert (quality["name"] in names) == pv5
-  assert (quality["name"] in hidden) == (not pv5)
+  assert (name in names) == pv5
+  assert (name in hidden) == (not pv5)
 
 
 def test_cluster_camera_preference_is_in_brightness_and_view(settings, params):

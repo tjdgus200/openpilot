@@ -167,7 +167,8 @@ class ArPanel:
       video.close()
 
   def _video_frame(self, snapshot, now):
-    session = snapshot[1].get('pv5_ar_hevc') if snapshot is not None else None
+    field = 'pv5_ar_wide_hevc' if self.camera.is_wide else 'pv5_ar_hevc'
+    session = snapshot[1].get(field) if snapshot is not None else None
     if self.video is not None and self.video.session != session:
       self._close_video()
     if type(session) is not int or not 0 < session < 2**31 or now < self.retry_video:
@@ -183,13 +184,18 @@ class ArPanel:
       return None
 
   def _picture(self, snapshot, now):
+    wide = snapshot is not None and snapshot[1].get('params', {}).get('Pv5ArWideCamera') == 'MQ=='
+    if self.camera.is_wide != wide:
+      self._close_video()
+      self.retry_video = 0.
+      self.camera.select_stream(wide)
     capture = self._video_frame(snapshot, now)
     if capture is not None:
       return self._project(capture, self.video.texture, capture[3:], now)
     if not self.camera.prepare(snapshot):
       return None
     display = self.camera.display_frame
-    if display is None or display[4] or not self.camera.texture.id:
+    if display is None or display[4] != wide or not self.camera.texture.id:
       return None
     fid, stamp, width, height, _ = display
     captured = self.camera.last_frame[2]
@@ -197,10 +203,11 @@ class ArPanel:
     return self._project(capture, self.camera.texture, (WIDTH, HEIGHT), now)
 
   def _project(self, capture, texture, size, now):
-    view = View.for_frame(capture[3], capture[4], RECT)
+    wide = self.camera.is_wide
+    view = View.for_frame(capture[3], capture[4], RECT, wide=wide)
     if view is None:
       return None
-    match = self.roads.scene(capture, RECT, now)
+    match = self.roads.scene(capture, RECT, now, wide=wide)
     lens = match[1] if match else view
     rl.draw_texture_pro(texture, rl.Rectangle(0, 0, *size), rl.Rectangle(*lens.picture()),
                         rl.Vector2(0., 0.), 0., rl.WHITE)
@@ -231,7 +238,11 @@ class ArPanel:
         if 675 < x < 1290 and 120 < y < 390:
           _text(ui, format_radar_distance(distance, ui.is_metric), x, min(373, y + 16), 28, tone)
     else:
-      _text(ui, '전방 영상 대기' if ui.language == 'ko' else 'Waiting for road camera', 960, 247, 30, MUTED)
+      if self.camera.is_wide:
+        waiting = '초광각 영상 대기' if ui.language == 'ko' else 'Waiting for ultra-wide camera'
+      else:
+        waiting = '전방 영상 대기' if ui.language == 'ko' else 'Waiting for road camera'
+      _text(ui, waiting, 960, 247, 30, MUTED)
     if state.cruise_display_state == 'engaged':
       rl.draw_rectangle_gradient_v(0, 406, 1920, 74, rl_color(GREEN, 0), rl_color(GREEN, 63))
     dashboard = state.navi_dashboard

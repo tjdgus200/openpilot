@@ -4,12 +4,15 @@ import unittest
 import numpy as np
 
 from hud_ar_road import ArRoadSource, View
+from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
+from openpilot.common.transformations.orientation import rot_from_euler
 
 
 RECT = (0, 0, 1920, 480)
 EOF_NS = 10_000_000_000
 SHIFT_NS = 100_000_000_000
 FID = 200
+WIDE_FID = 412
 LOCAL_EOF = (EOF_NS + SHIFT_NS) / 1e9
 NOW = LOCAL_EOF + .15
 
@@ -87,6 +90,84 @@ class TestArRoad(unittest.TestCase):
     tilted = View.for_frame(1344, 760, RECT, rpy=(0.0, 0.05, 0.0))
     self.assertEqual(straight.picture(), tilted.picture())
     self.assertLess(tilted.points(20., 0., 0.)[1], straight.points(20., 0., 0.)[1])
+
+  def test_wide_lens_matches_ui_rotation_and_picture_crop(self):
+    rpy = (.023, -.031, .041)
+    wide_rpy = (.015, .047, -.027)
+    point = np.array([10., 1., 1.5])
+    view_from_calib = view_frame_from_device_frame @ rot_from_euler(wide_rpy) @ rot_from_euler(rpy)
+    for device in (('tici', 'ar0231'), ('tizi', 'os04c10')):
+      camera = DEVICE_CAMERAS[device].ecam
+      view = View.for_frame(*camera.size, RECT, rpy, wide=True, wide_rpy=wide_rpy)
+      pixel = camera.intrinsics @ view_from_calib @ point
+      x, y, draw_w, draw_h = view.picture()
+      expected = np.array((x, y)) + (pixel[:2] / pixel[2] / camera.size) * (draw_w, draw_h)
+      np.testing.assert_allclose(view.points(*point), expected)
+      self.assertEqual(view.picture(), View.for_frame(*camera.size, RECT, wide=True).picture())
+    self.assertIsNone(View.for_frame(384, 240, RECT, wide=True))
+
+  def test_wide_pair_uses_extra_frame_and_original_model_marks(self):
+    self.sm['modelV2'].frameIdExtra = WIDE_FID
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., .05, 0.)
+    self.source.update(self.sm, NOW)
+    narrow, _ = self.source.scene(capture(), RECT, NOW)
+    wide_capture = capture(WIDE_FID, EOF_NS + 13_000_000, LOCAL_EOF + .013)
+    road, view = self.source.scene(wide_capture, RECT, NOW, wide=True)
+    self.assertIs(road, narrow)
+    self.assertAlmostEqual(view.focal, 425.25)
+    self.assertLess(view.points(20., 0., 0.)[1], 176.)
+    self.assertIsNotNone(road.lead)
+    for bad in (capture(), capture(WIDE_FID + 1, EOF_NS + 13_000_000, LOCAL_EOF + .013),
+                capture(WIDE_FID, EOF_NS + 20_000_001, LOCAL_EOF + .020000001),
+                capture(WIDE_FID, EOF_NS - 20_000_001, LOCAL_EOF - .020000001),
+                capture(WIDE_FID, EOF_NS, LOCAL_EOF - .16),
+                capture(WIDE_FID, EOF_NS, LOCAL_EOF, size=(1344, 759))):
+      self.assertIsNone(self.source.scene(bad, RECT, NOW, wide=True))
+    self.assertIsNone(self.source.scene(wide_capture, RECT, LOCAL_EOF + .351, wide=True))
+
+    self.sm.publish(FID + 1, EOF_NS + 50_000_000, offset=2.)
+    self.sm['modelV2'].frameIdExtra = WIDE_FID + 1
+    self.source.update(self.sm, NOW)
+    self.assertIs(self.source.scene(wide_capture, RECT, NOW, wide=True)[0], road)
+
+  def test_wide_validity_preserves_narrow_and_cache_is_lens_specific(self):
+    self.sm['modelV2'].frameIdExtra = FID
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., 0., 0.)
+    self.source.update(self.sm, NOW)
+    _, narrow = self.source.scene(capture(), RECT, NOW)
+    _, wide = self.source.scene(capture(), RECT, NOW, wide=True)
+    self.assertAlmostEqual(narrow.focal, 1141.5)
+    self.assertAlmostEqual(wide.focal, 425.25)
+    self.assertAlmostEqual(self.source.scene(capture(), RECT, NOW)[1].focal, narrow.focal)
+
+    # A newer calibration may be invalid even before another model publication.
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., float('nan'), 0.)
+    self.source.update(self.sm, NOW)
+    self.assertIsNone(self.source.scene(capture(), RECT, NOW, wide=True))
+    self.assertIsNotNone(self.source.scene(capture(), RECT, NOW))
+
+  def test_wide_requires_calibration_extra_id_and_capture_before_model(self):
+    for invalid_rpy in (None, (), (0., 0.), (0., float('inf'), 0.), (0., 1., 0.), (0., 10., 0.)):
+      with self.subTest(invalid_rpy=invalid_rpy):
+        self.sm['modelV2'].frameIdExtra = WIDE_FID
+        self.sm['liveCalibration'].wideFromDeviceEuler = invalid_rpy
+        self.source = ArRoadSource()
+        self.source.update(self.sm, NOW)
+        self.assertIsNone(self.source.scene(capture(WIDE_FID), RECT, NOW, wide=True))
+        self.assertIsNotNone(self.source.scene(capture(), RECT, NOW))
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., 0., 0.)
+    for invalid_fid in (None, 0, -1, 2**32, float(WIDE_FID)):
+      with self.subTest(invalid_fid=invalid_fid):
+        self.sm['modelV2'].frameIdExtra = invalid_fid
+        self.source = ArRoadSource()
+        self.source.update(self.sm, NOW)
+        self.assertIsNone(self.source.scene(capture(WIDE_FID), RECT, NOW, wide=True))
+        self.assertIsNotNone(self.source.scene(capture(), RECT, NOW))
+    self.sm['modelV2'].frameIdExtra = WIDE_FID
+    self.sm.generations['modelV2'] = EOF_NS + 9_000_000
+    self.source = ArRoadSource()
+    self.source.update(self.sm, NOW)
+    self.assertIsNone(self.source.scene(capture(WIDE_FID, EOF_NS + 10_000_000, LOCAL_EOF + .01), RECT, NOW, wide=True))
 
   def test_exact_pair_and_future_model_never_replace_it(self):
     self.source.update(self.sm, NOW)
