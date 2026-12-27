@@ -44,6 +44,72 @@ def _speed(value, metric):
   return int(math.floor(display_speed(value, metric) + .5))
 
 
+def _label_position(placed, origin, half, height, bounds, mark, centre):
+  """First try below the mark, then clear the occupied rectangles on its own side."""
+  left, top, right, bottom = bounds
+  start = min(mark.y + 5., bottom - height)
+  outward = -1 if mark.x < centre else 1
+  side = mark.kind in ('side', 'cutin')
+  for cy in (start, start + height + 5):
+    if cy < top or cy + height > bottom:
+      continue
+    obstacles = [(px, pw) for px, py, pw, ph in placed if cy < py + ph + 3 and cy + height + 3 > py]
+    if side and cy < mark.y:
+      obstacles.append((mark.x, mark.half_width))
+    for direction in (outward, -outward):
+      cx = origin
+      for px, pw in sorted(obstacles, reverse=direction < 0):
+        if abs(cx - px) < half + pw + 3:
+          cx = px + direction * (half + pw + 3)
+      if left + half <= cx <= right - half and (not side or (cx - centre) * outward >= 0):
+        return cx, cy
+  return None
+
+
+def _road_labels(ui, lens, marks, *, top=120, bottom=458):
+  """Place speed directly under its distance. Leave the stop, lead and cut-ins first choice of space."""
+  if not marks:
+    return
+  left, _, width, _ = lens.picture()
+  left, right = left + 6, left + width - 6
+  centre = next((m.x for m in marks if m.kind == 'lead' and left <= m.x <= right), 960.)
+  placed, lines, labels = [], [], []
+  for mark in sorted(marks, key=lambda m: (m.kind == 'side', m.kind == 'cutin', m.distance)):
+    x, y = mark.x, mark.y
+    if not (left <= x <= right and top < y < 476):
+      continue
+    side = mark.kind in ('side', 'cutin')
+    if side:
+      line_left, line_right = max(left, x - mark.half_width), min(right, x + mark.half_width)
+      weight = 3.5 if mark.kind == 'cutin' else 2.
+      lines.append((line_left, y, line_right, y, weight, rl_color(mark.tone)))
+    size = 19 if mark.kind == 'side' else 22 if side else 28
+    rows = [(format_radar_distance(mark.distance, ui.is_metric), size)]
+    speed = _speed(mark.speed_kph, ui.is_metric)
+    if speed is not None:
+      rows.append((f'{speed} {speed_unit(ui.is_metric)}', size - (2 if side else 5)))
+    half = max(ui._measure_text(label, font)[0] for label, font in rows) * .5 + 4.
+    height = sum(font + 2 for _, font in rows)
+    origin = min(right - half, max(left + half, x))
+    position = _label_position(placed, origin, half, height, (left, top, right, bottom), mark, centre)
+    if position is None:
+      continue
+    cx, cy = position
+    if side and (abs(cx - x) > half or cy > y + 6):
+      edge = line_right if cx > x else line_left
+      end = max(cx - half + 2, min(cx + half - 2, x))
+      lines.append((edge, y, end, cy + 2, 1.5, rl_color(mark.tone, 185)))
+    placed.append((cx, cy, half, height))
+    for label, font in rows:
+      labels.append((label, cx, cy + font * .5, font, mark.tone))
+      cy += font + 2
+  # Paint ordinary traffic first so its lines never cover orange marks or the figures.
+  for x0, y0, x1, y1, weight, color in reversed(lines):
+    rl.draw_line_ex(rl.Vector2(x0, y0), rl.Vector2(x1, y1), weight, color)
+  for item in labels:
+    _text(ui, *item)
+
+
 def _driving(ui, state, now):
   metric, ko = ui.is_metric, ui.language == 'ko'
   kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
@@ -298,9 +364,9 @@ class ArPanel:
     self.last_overlay = frame is not None and frame[0] is not None
     if frame:
       road, lens = frame
-      for x, y, distance, tone in draw_scene(self.canvas, lens, road, state, _turn_hint(turn), now):
-        if 675 < x < 1290 and 120 < y < 390:
-          _text(ui, format_radar_distance(distance, ui.is_metric), x, min(373, y + 16), 28, tone)
+      marks = draw_scene(self.canvas, lens, road, state, _turn_hint(turn), now)
+      _road_labels(ui, lens, marks, top=152 + inset if turn else 120,
+                   bottom=390 if navi and navi.route else 458)
     else:
       if self.camera.is_wide:
         waiting = '초광각 영상 대기' if ui.language == 'ko' else 'Waiting for ultra-wide camera'
