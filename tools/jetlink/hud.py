@@ -407,6 +407,9 @@ def main():
           if snapshot is not None:
             quality['source_fps'] = snapshot[1].get('hud_source_fps')
         status = {'updated': now}
+        video = sys.modules.get('hud_ar_stream')
+        if video is not None and (demand := video.receiver_status(now)):
+          status['pv5_ar_hevc'] = demand
         if display_metrics.get('map_requested') is not None:
           status['map_requested'] = display_metrics['map_requested']
         if PERF_DIAGNOSTICS:
