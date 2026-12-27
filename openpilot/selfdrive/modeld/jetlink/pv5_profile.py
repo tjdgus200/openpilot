@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # PV5 AR side gauges release before the resume update.
+  '068645d2a5ca16aaabef21a853fa5d936ad3c4a0': 'impala',
+  '8e5c5c947493573fcdfcd222b5603903e4719da0': 'n16',
+  '261e76f713000e9347d9fadf80659c657eff5714': 'springbok',
+  '81f88e4d7626ae0d3b4b210dec7df7b5ad9a4156': 'ctv3m',
+  '949732cb6351b9a5079c134a79d2005a5e06560d': 'fairy-tale-v1-1',
+  '3fb9a8ee07f6be4cfd5a7e6c6f444349f8b4bc74': 'light-speed',
+  '572a4e05936df9bb2100c2424438a99cf64de8b7': 'light-speed-2',
+  '88af2b7ed010c26282e7f91547cdb4cedf9d9a2b': 'flip-flop',
+  'c79e64ac330d5e44376db240be36e1f8858d60d0': 'n16-kr-v8',
   # PV5 AR wide/quality release before the side gauges.
   '166f4fd8963b828091a42bf20d33023f9bd66668': 'impala',
   'be295de090edfab6f4a566dac1110c69db5bb5d7': 'n16',
