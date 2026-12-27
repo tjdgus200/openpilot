@@ -17,7 +17,7 @@ from cluster_battery import (CAN_MAX_AGE_S, CAN_SOC_FIELDS, CAN_WIRE_KEY, COOLAN
                              PASSIVE_CAN_SCALARS, PV5_CAN_CLIMATE_POWER_FIELDS, ChargeSession, PV5_CAN_REGEN_LIMIT_FIELD, PV5_CAN_SOC_FIELD,
                              StationaryBatteryView, finite_number, format_pack_power_kw, remote_panel, valid_value)
 from cluster_config import (MAX_SPEED_KPH, CLUSTER_SCREEN_MODE_BATTERY, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
-                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_YOLO)
+                            CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PV5_AR, CLUSTER_SCREEN_MODE_YOLO)
 from cluster_display import display_speed, format_trip_distance
 from cluster_models import TripReportState
 from cluster_nav_drive import pv5_tire_reading
@@ -457,7 +457,14 @@ class HealthRenderer(ClusterUiRenderer):
       width = max(1, round(half_bar * abs(fraction)))
       rl.draw_rectangle(int(x - width if fraction < 0 else x), int(y + 17), width, 7, rl_color(color))
 
+  def _close_ar(self):
+    view = getattr(self, '_ar_panel', None)
+    if view is not None:
+      self._ar_panel = None
+      view.close()
+
   def close(self):
+    self._close_ar()
     self._close_yolo_view()
     if self._track_models:
       from cluster_track_models import unload_track_models
@@ -482,6 +489,9 @@ class HealthRenderer(ClusterUiRenderer):
 
   def set_screen_mode(self, screen_mode):
     super().set_screen_mode(screen_mode)
+    if self.screen_mode != CLUSTER_SCREEN_MODE_PV5_AR:
+      self._close_ar()
+      self._ar_retry_after = 0.
     if self.screen_mode != CLUSTER_SCREEN_MODE_YOLO:
       self._close_yolo_view()
 
@@ -594,7 +604,7 @@ class HealthRenderer(ClusterUiRenderer):
     if (vehicle_current and getattr(state, 'is_real_pv5', False) and getattr(state, 'onroad', False)
         and not any(lane_departure) and not any(self._bsd_warning)):
       self._side_object_mask = side_object_mask(snapshot, now)
-    if getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE:
+    if getattr(self, 'screen_mode', None) in (CLUSTER_SCREEN_MODE_NAV_DRIVE, CLUSTER_SCREEN_MODE_PV5_AR):
       from cluster_nav_traffic import traffic_for_hud
       state = replace(state, nav_drive_traffic=traffic_for_hud(snapshot, state.navi_live, now) if vehicle_current else None)
     self._pv5_hud_gear = getattr(state, 'pv5_hud_gear', None) if vehicle_current else None
@@ -603,7 +613,17 @@ class HealthRenderer(ClusterUiRenderer):
          or getattr(getattr(state, 'alert', None), 'status', None) == 2)):
       self._label_reader.reset(time.monotonic_ns())
     self._trip_soc_used = self._trip_soc.update(battery, vehicle_current)
-    battery_screen = self._offroad_park_display or getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+    requested_ar = getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_PV5_AR
+    self._ar_frame = None
+    if (requested_ar and now >= getattr(self, '_ar_retry_after', 0.) and vehicle_current
+        and not self._offroad_park_display and state.onroad
+        and getattr(state, 'is_real_pv5', False) and getattr(state, 'gear_text', None) == 'D'
+        and self._pv5_hud_gear not in ('P', 'R') and getattr(getattr(state, 'alert', None), 'status', None) != 2):
+      self._ar_frame = (battery, snapshot, now)
+    elif requested_ar:
+      self._close_ar()
+    battery_screen = (self._offroad_park_display or getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
+                      or (requested_ar and self._ar_frame is None))
     trip_start_ns = getattr(state, 'trip_start_ns', None)
     if battery_screen and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
       received, record = snapshot
@@ -636,10 +656,22 @@ class HealthRenderer(ClusterUiRenderer):
       if (vehicle_current and self._trip_soc_used is None and self._trip_soc.initial is not None
           and shown.value(PV5_CAN_SOC_FIELD) is not None):
         self._trip_soc_used = round(self._trip_soc.initial - shown.value(PV5_CAN_SOC_FIELD), 1)
-    super().render(state, signal_lights)
+    if requested_ar and self._ar_frame is None:
+      # Park, reverse, invalid identity, critical alerts and stale data keep the
+      # existing battery-mode fallback, without changing the saved selection.
+      self.screen_mode = CLUSTER_SCREEN_MODE_BATTERY
+      try:
+        super().render(state, signal_lights)
+      finally:
+        self.screen_mode = CLUSTER_SCREEN_MODE_PV5_AR
+    else:
+      try:
+        super().render(state, signal_lights)
+      finally:
+        self._ar_frame = None
 
   def _render_world(self, state, signal_lights=None):
-    if getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R':
+    if getattr(self, '_ar_frame', None) or getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R':
       self._clear_world()
     else:
       if ((self._track_tiles or self._track_models) and getattr(self, '_label_snapshot', None)
@@ -667,6 +699,39 @@ class HealthRenderer(ClusterUiRenderer):
   def _draw_hud(self, state, signal_lights=None):
     if MAP_KEY in self._navi_media_textures and not self._navi_map_frame_present(state.navi_dashboard):
       self._unload_navi_media_texture(self._navi_media_textures.pop(MAP_KEY))
+    frame = getattr(self, '_ar_frame', None)
+    if frame is not None:
+      battery, snapshot, now = frame
+      try:
+        from hud_ar import ArPanel
+        if getattr(self, '_ar_panel', None) is None:
+          self._close_live_road_camera()
+          self._ar_panel = ArPanel()
+        source = getattr(self, 'ar_source', None)
+        lights = signal_lights if signal_lights is not None else self._turn_signal_lights(state)
+        inset = 26 if health_banner(self.host_health, self.language)[0] else 0
+        rl.rl_push_matrix()
+        try:
+          rl.rl_scalef(self.width / DESIGN_WIDTH, self.height / DESIGN_HEIGHT, 1.)
+          self._ar_panel.draw(self, state, lights, battery, snapshot, source() if source else None, now, inset)
+        finally:
+          rl.rl_pop_matrix()
+      except Exception as exc:
+        # A missing optional module, failed mesh or malformed scene must not
+        # bypass the normal alert overlay or trigger a retry on every frame.
+        import logging
+        logging.getLogger(__name__).warning('PV5 AR unavailable (%s)', type(exc).__name__)
+        self._ar_retry_after = now + 5.
+        self._ar_frame = None
+        self._close_ar()
+        rl.rl_draw_render_batch_active()
+        self._clear_world()
+        self.screen_mode = CLUSTER_SCREEN_MODE_BATTERY
+        try:
+          super()._draw_hud(state, signal_lights)
+        finally:
+          self.screen_mode = CLUSTER_SCREEN_MODE_PV5_AR
+      return
     if self._pv5_hud_gear != 'R':
       return super()._draw_hud(state, signal_lights)
     theme = self._current_theme()
@@ -864,7 +929,8 @@ class HealthRenderer(ClusterUiRenderer):
                                            clear if side == 0 else color)
       nav_drive = (getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
                    and self._pv5_hud_gear != 'R' and not getattr(self, '_charging_dashboard_active', False))
-      if not self.host_telemetry_drawn:
+      drawing_ar = getattr(self, '_ar_frame', None) is not None
+      if not self.host_telemetry_drawn and not drawing_ar:
         # Keep the navigation lane row and the large clock free of host telemetry.
         if nav_drive:
           self._draw_host_telemetry(1505, 428)
@@ -878,7 +944,7 @@ class HealthRenderer(ClusterUiRenderer):
         if color != ERROR:
           color = WARNING
       vehicle_alert = alert is not None and alert.size > 0 and (alert.text1 or alert.text2)
-      if (not message and not vehicle_alert and not nav_drive and not getattr(self, '_charge_summary_drawn', False)
+      if (not message and not vehicle_alert and not nav_drive and not drawing_ar and not getattr(self, '_charge_summary_drawn', False)
           and not getattr(self, '_offroad_park_display', False)):
         self._draw_inference_timing()
       if message and not vehicle_alert:
