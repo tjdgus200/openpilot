@@ -73,6 +73,32 @@ PARAMS = ('ClusterHud', 'ClusterHudDebug', 'JetsonHudFps', 'JetsonInputFusion', 
           'LateralAccelerationFactor', 'UsbGpuActive')
 
 
+def carrot_display_status(snapshot, now):
+  """0 = regular driving mode, 1 = waiting, 2 = active, 3 = steering applied."""
+  if snapshot is None:
+    return 0
+  try:
+    received, record = snapshot
+    code = record.get('pv5_carrot')
+    if type(code) is not int or code not in (1, 2, 3):
+      return 0
+    age = now - received
+    if not 0 <= age < .3:
+      return 0
+    sent = record['sent']
+    for key in ('carState', 'carControl', 'controlsState'):
+      # Count age on the comma before transmission and residence on the HUD.
+      # A stale or partial control snapshot must never show applied steering.
+      if not (record['valid'].get(key) is True and record['alive'].get(key) is True
+              and record['events'].get(key)
+              and 0 <= sent - record['received'][key] < .3 - age
+              and 0 <= sent - record['mono'][key] * 1e-9 < .3 - age):
+        return 0 if key == 'carState' else 1
+    return code
+  except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+    return 0
+
+
 def battery_parked(sm, now):
   """Attest fresh PV5 motion in the sender's clock domain."""
   cp = sm['carParams']
@@ -475,6 +501,23 @@ class SnapshotBuilder:
     return (self.sm.alive.get(name) and self.sm.valid.get(name) and seen > 0 and source > 0
             and 0 <= sent - seen < lifetime and 0 <= source_now - source < lifetime * 1e9)
 
+  def carrot_status(self, sent, source_now):
+    # The stock Jetson HUD schema predates Parallax. Resolve the label here,
+    # using the same subscribed messages and rules as the local cluster.
+    if not self.sm.valid.get('carParams') or not self.snapshot_source_fresh('carState', sent, source_now, .3):
+      return 0
+    cp = self.sm['carParams']
+    if getattr(cp, 'notCar', True) or getattr(cp, 'carFingerprint', '') != 'KIA_PV5':
+      return 0
+    from openpilot.selfdrive.carrot.cruise_display import ACTIVE, carrot_cruise_color, carrot_cruise_label
+    color = carrot_cruise_color(self.sm)
+    if color is None:
+      return 0
+    if color != ACTIVE or not (self.snapshot_source_fresh('carControl', sent, source_now, .3)
+                               and self.snapshot_source_fresh('controlsState', sent, source_now, .3)):
+      return 1
+    return 3 if carrot_cruise_label(self.sm) == 'Carrot+' else 2
+
   def parked_brightness(self, sent, *, charging_source_now=None):
     if charging_source_now is not None:
       if str(self.sm['selfdriveState'].alertStatus) == 'critical':
@@ -713,6 +756,9 @@ class SnapshotBuilder:
     # look future-dated, and slow optional work still counts toward their age.
     record['sent'] = time.monotonic()
     self.add_stop_motion(record)
+    status = self.carrot_status(record['sent'], round(record['sent'] * 1e9))
+    if status:
+      record['pv5_carrot'] = status
     if battery is not None:
       if self.battery is not None:
         battery = self.battery.prepare_for_send(battery, record['sent'])
