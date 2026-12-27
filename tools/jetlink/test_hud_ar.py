@@ -237,3 +237,125 @@ def test_ev_expands_only_when_no_map_or_route_is_drawn(monkeypatch, media, route
   assert hud_ar.draw_route.call_count == int(not media)
   assert panel.canvas.draw.call_count == int(route)
   ui._draw_driving_popup.assert_called_once()
+
+
+def test_vehicle_marks_pair_distance_with_own_speed_and_keep_stop_distance_only():
+  from hud_ar import _road_labels
+  from hud_ar_scene import RoadMark, SIDE, ORANGE, WHITE
+  from hud_ar_road import View
+  import hud_ar
+
+  marks = [RoadMark(960, 276, 54, WHITE, 'lead', 73.2),
+           RoadMark(790, 309, 21, SIDE, 'side', 68.4, 26),
+           RoadMark(1110, 310, 20.2, ORANGE, 'cutin', 104.7, 24),
+           RoadMark(960, 352, 9, (255, 110, 100), 'stop')]
+  ui = SimpleNamespace(is_metric=True, _measure_text=lambda text, size: (len(text)*size*.55, size))
+  view = View.for_frame(1928, 1208, (0, 0, 1920, 480))
+  with patch.object(hud_ar, '_text') as text, patch.object(hud_ar.rl, 'draw_line_ex') as line:
+    _road_labels(ui, view, marks)
+    shown = {c.args[1]: c.args[2:] for c in text.call_args_list}
+    assert set(shown) == {'54 m', '73 km/h', '21 m', '68 km/h', '20 m', '105 km/h', '9 m'}
+    assert line.call_count >= 2
+    for dist, speed, tone in [('54 m', '73 km/h', WHITE), ('21 m', '68 km/h', SIDE), ('20 m', '105 km/h', ORANGE)]:
+      assert shown[dist][0] == shown[speed][0] and shown[dist][1] < shown[speed][1]
+      assert shown[dist][3] == shown[speed][3] == tone
+    assert shown['21 m'][2] < shown['54 m'][2]
+    ui.is_metric = False
+    text.reset_mock()
+    _road_labels(ui, view, marks)
+    assert {c.args[1] for c in text.call_args_list} == {'177 ft', '45 mph', '69 ft', '43 mph', '66 ft', '65 mph', '30 ft'}
+
+
+def test_vehicle_speed_unknown_is_not_zero_and_crowded_labels_stay_inside_video():
+  import hud_ar
+  from hud_ar_scene import RoadMark, WHITE, ORANGE, SIDE
+  from hud_ar_road import View
+
+  ui = SimpleNamespace(is_metric=True, _measure_text=lambda text, size: (len(text)*size*.56, size))
+  view = View.for_frame(1928, 1208, (0, 0, 1920, 480), wide=True)
+  left, _, width, _ = view.picture()
+  with patch.object(hud_ar, '_text') as text, patch.object(hud_ar.rl, 'draw_line_ex'):
+    for speed in (None, float('nan'), -3., 0.):
+      text.reset_mock()
+      hud_ar._road_labels(ui, view, [RoadMark(960, 282, 26, WHITE, 'lead', speed)])
+      assert [c.args[1] for c in text.call_args_list] == (['26 m', '0 km/h'] if speed == 0 else ['26 m'])
+    text.reset_mock()
+    marks = [RoadMark(960, 269, 45, WHITE, 'lead', 72.),
+             RoadMark(985, 267, 39, ORANGE, 'cutin', 76., 13),
+             RoadMark(937, 275, 37, SIDE, 'side', 78., 13),
+             RoadMark(1003, 280, 24, SIDE, 'side', 71., 14),
+             RoadMark(left + 10, 336, 6, SIDE, 'side', 50., 33)]
+    hud_ar._road_labels(ui, view, marks, bottom=390)
+    boxes = []
+    for call in text.call_args_list:
+      _, label, x, y, size, _ = call.args
+      w, h = ui._measure_text(label, size)
+      assert left < x-w/2 and x+w/2 < left+width and 120 < y-h/2 and y+h/2 < 391
+      assert all(abs(x-px) >= (w+pw)/2 or abs(y-py) >= (h+ph)/2 for px, py, pw, ph in boxes)
+      boxes.append((x, y, w, h))
+    assert len(boxes) == 10
+
+
+@pytest.mark.parametrize('wide', [True, False])
+def test_side_projection_clips_offscreen_and_preserves_cut_in_color(wide):
+  import numpy as np
+  from hud_ar_scene import _traffic_marks, SIDE, ORANGE
+  from hud_ar_filter import ArVehicle, X
+  from hud_ar_road import View
+  view = View.for_frame(1928, 1208, (0, 0, 1920, 480), wide=wide)
+  road = SimpleNamespace(z=np.full_like(X, 1.6), traffic=(
+    ArVehicle(16., -3.4, 14.48, 78., False, 54),
+    ArVehicle(21., 2.0, 19.48, 87., True, 32),
+    ArVehicle(2., -11., .48, 99., False, 38)))
+  marks = sorted(_traffic_marks(view, road), key=lambda m: m.x)
+  assert len(marks) == 2
+  assert marks[0].x < 960 < marks[1].x and marks[0].y > marks[1].y
+  assert [m.tone for m in marks] == [SIDE, ORANGE]
+  assert marks[0].distance == 14.48 and marks[1].speed_kph == 87.
+  assert [m.kind for m in marks] == ['side', 'cutin']
+  assert all(0 < m.half_width < 64 for m in marks)
+
+
+def test_traffic_at_vanishing_point_uses_both_sides_of_the_lead():
+  import hud_ar
+  from hud_ar_scene import RoadMark, WHITE, SIDE
+  from hud_ar_road import View
+
+  ui = SimpleNamespace(is_metric=True, _measure_text=lambda text, size: (len(text) * size * .56, size))
+  view = View.for_frame(1928, 1208, (0, 0, 1920, 480), wide=True)
+  marks = [RoadMark(949, 217, 54, WHITE, 'lead', 73.),
+           RoadMark(915, 220, 21, SIDE, 'side', 68., 11),
+           RoadMark(940, 211, 73, SIDE, 'side', 69., 8),
+           RoadMark(957, 210, 86, SIDE, 'side', 62., 8)]
+  with patch.object(hud_ar, '_text') as text, patch.object(hud_ar.rl, 'draw_line_ex'):
+    hud_ar._road_labels(ui, view, marks)
+    labels = {c.args[1]: c.args[2] for c in text.call_args_list}
+    assert len(labels) == 8
+    assert labels['73 m'] < labels['21 m'] < labels['54 m'] < labels['86 m']
+    for dist, speed in ((54, 73), (21, 68), (73, 69), (86, 62)):
+      assert labels[f'{dist} m'] == labels[f'{speed} km/h']
+
+
+@pytest.mark.parametrize('alert', ['red', 'none'])
+def test_cutin_lead_uses_orange_unless_urgent_red_takes_priority(monkeypatch, alert):
+  import hud_ar_scene as scene
+  from unittest.mock import Mock
+
+  monkeypatch.setattr(scene.AR, 'alert_light', lambda _: alert)
+  for name in ('lane_lines', 'path_band', 'shade'):
+    monkeypatch.setattr(scene, name, Mock())
+  monkeypatch.setattr(scene, 'lead_mark', Mock(return_value=(920., 216.)))
+  details = Mock(return_value=[scene.RoadMark(800, 260, 11, scene.SIDE, 'side', 60)])
+  monkeypatch.setattr(scene, '_traffic_marks', details)
+  road = SimpleNamespace(lead=(23., 0.), lead_m=22, lead_alpha=1., lead_cutin=True, lead_kph=67.,
+                         stop_alpha=0., stop=0., close=False)
+  state = SimpleNamespace(cruise_display_state='engaged', alert=None, left_signal=False, right_signal=False,
+                          left_blindspot=False, right_blindspot=False)
+  marks = scene.draw_scene(Mock(), Mock(), road, state, None, 0.)
+  assert marks[0].speed_kph == 67. and marks[0].kind == 'lead'
+  if alert == 'red':
+    assert marks[0].tone == scene.RED and len(marks) == 1
+    details.assert_not_called()
+  else:
+    assert marks[0].tone == scene.ORANGE and len(marks) == 2
+    details.assert_called_once()

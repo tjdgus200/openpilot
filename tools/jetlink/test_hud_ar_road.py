@@ -21,6 +21,11 @@ def line(xs, y=0):
   return NS(x=xs, y=np.full_like(xs, y), z=np.zeros_like(xs))
 
 
+def lead(track=41, d=22., y=0., v=-3., speed=17., **fields):
+  values = dict(status=True, radar=True, radarTrackId=track, dRel=d, yRel=y, vRel=v, vLead=speed)
+  return NS(**(values | fields))
+
+
 class Snapshot:
   def __init__(self):
     self.source_monotonic_offset_ns = -SHIFT_NS
@@ -50,7 +55,8 @@ class Snapshot:
                               laneLineProbs=(.2, .9, .9, .2), leadsV3=())
     self.data['cameraOdometry'].frameId = fid
     self.data['cameraOdometry'].timestampEof = eof_ns
-    self.data['radarState'] = NS(mdMonoTime=mono, leadOne=NS(status=True, dRel=22., yRel=0., vRel=-3.))
+    self.data['radarState'] = NS(mdMonoTime=mono, carStateMonoTime=mono, leadOne=lead())
+    self.generations['radarState'] = mono + 5_000_000
     self.data['longitudinalPlan'] = NS(modelMonoTime=mono, trafficState=0)
     self.generations['modelV2'] = mono
     self.generations['carState'] = mono
@@ -204,6 +210,175 @@ class TestArRoad(unittest.TestCase):
                 capture(FID + 1, EOF_NS + 20_000_000, LOCAL_EOF + .02),
                 capture(FID, EOF_NS + 20_000_000, LOCAL_EOF + .02)):
       self.assertIsNone(self.source.scene(bad, RECT, NOW))
+
+  def test_exact_traffic_joins_both_sides_and_second_lists(self):
+    radar = self.sm['radarState']
+    left = lead(51, d=13., y=3.3)
+    right = lead(52, d=17., y=-3.5, speed=5.)
+    risk = lead(57, d=18., y=-1.65)
+    radar.leadsLeft = (left, lead(53, d=37., y=3.7, speed=22.))
+    radar.leadsRight = (right, risk)
+    radar.leadsLeft2 = (left, lead(54, d=45., y=3.5))
+    radar.leadsRight2 = (right, lead(55, d=60., y=-3.3))
+    radar.leadsCutIn = (left, lead(56, d=12., y=1.5, speed=float('nan')))
+    radar.leadCutInRisk = risk
+    radar.pv5CutInCandidates = (lead(77, d=10., y=1.),)
+    self.sm['modelV2'].frameIdExtra = WIDE_FID
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., 0., 0.)
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(capture(), RECT, NOW)
+    self.assertAlmostEqual(road.lead_kph, 61.2)
+    self.assertEqual(road.lead_m, 22)
+    self.assertFalse(road.lead_cutin)
+    tracks = {point.track_id: point for point in road.traffic}
+    self.assertEqual(len(road.traffic), 7)
+    self.assertEqual(set(tracks), {51, 52, 53, 54, 55, 56, 57})
+    self.assertEqual((tracks[51].x, tracks[51].y, tracks[51].distance_m), (14.52, -3.3, 13.))
+    self.assertEqual(tracks[52].y, 3.5)
+    self.assertAlmostEqual(tracks[52].speed_kph, 18.)
+    self.assertEqual({track for track, point in tracks.items() if point.cutin}, {51, 56, 57})
+    self.assertIsNone(tracks[56].speed_kph)
+    wide, _ = self.source.scene(capture(WIDE_FID), RECT, NOW, wide=True)
+    self.assertIs(wide, road)
+
+  def test_traffic_deduplicates_lead_and_cutin_with_corroborating_geometry(self):
+    radar = self.sm['radarState']
+    radar.leadsLeft = (lead(49, d=22.1, y=.1), lead(56, d=12.1, y=3.4), lead(59, d=12.1, y=3.4, v=-7.))
+    radar.leadsCutIn = (lead(41), lead(55, d=12., y=3.3))
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(capture(), RECT, NOW)
+    self.assertTrue(road.lead_cutin)
+    self.assertEqual([point.track_id for point in road.traffic], [55, 59])
+    self.assertTrue(road.traffic[0].cutin)
+    self.assertFalse(road.traffic[1].cutin)
+
+  def test_traffic_rejects_malformed_untracked_and_ordinary_stationary_returns(self):
+    radar = self.sm['radarState']
+    radar.leadsLeft = None
+    radar.leadsRight = (
+      lead(44, d=10., y=-3., speed=0.),
+      lead(46, d=14., y=-3., speed=1.8),
+      lead(47, d=18., y=-3., speed=2.5),
+      lead(48, d=20., y=999.),
+      lead(51, d='bad'),
+      lead(52, d=-1.),
+      lead(53, d=30., y=-3., v=None),
+      lead(54, d=65., radar=False),
+      lead(-1, d=65.),
+      lead(55, d=5., status=False),
+    )
+    self.sm['modelV2'].leadsV3 = (NS(prob=.9, x=(15.52,), y=(3.,)),)
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(capture(), RECT, NOW)
+    self.assertEqual([point.track_id for point in road.traffic], [46, 47])
+
+  def test_close_slow_radar_row_rejects_recorded_guardrail_echo(self):
+    radar = self.sm['radarState']
+    radar.leadOne = lead(54, d=44.8, y=.8, v=-3.0 / 3.6, speed=62.3 / 3.6)
+    # Recorded narrow/wide pair at segment 22 model index 658. The three
+    # farther echoes include a repeated ID in leadsRight2.
+    radar.leadsRight = tuple(lead(track_id, d=d, y=y, v=v / 3.6, speed=kph / 3.6)
+                             for track_id, d, y, v, kph in ((50, 7.2, -4.2, -57.2, 8.2),
+                                                            (46, 9.0, -4.3, -58.8, 6.5),
+                                                            (48, 10.7, -4.4, -59.8, 5.5),
+                                                            (59, 12.4, -4.4, -61.2, 4.1),
+                                                            (34, 14.2, -4.4, -62.3, 3.1)))
+    radar.leadsRight2 = radar.leadsRight[:1]
+    radar.leadsLeft = (lead(70, d=17., y=3.3, v=-56. / 3.6, speed=9.4 / 3.6),)
+    self.sm['modelV2'].frameIdExtra = WIDE_FID
+    self.sm['liveCalibration'].wideFromDeviceEuler = (0., 0., 0.)
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(capture(WIDE_FID), RECT, NOW, wide=True)
+    self.assertEqual([point.track_id for point in road.traffic], [70])
+    self.assertEqual(road.lead_m, 45)
+    self.assertAlmostEqual(road.lead_kph, 62.3)
+
+  def test_close_slow_tracks_with_independent_vehicle_evidence_are_kept(self):
+    for evidence in ('vision', 'cutin', 'lead', 'different-side', 'only-two', 'slow-ego'):
+      with self.subTest(evidence=evidence):
+        sm, source = Snapshot(), ArRoadSource()
+        ego = (10. if evidence == 'slow-ego' else 65.4) / 3.6
+        target = lead(50, d=7.2, y=-4.2, speed=8.2 / 3.6, v=8.2 / 3.6 - ego)
+        anchors = (lead(46, d=9.0, y=-4.3, speed=6.5 / 3.6, v=6.5 / 3.6 - ego),
+                   lead(48, d=10.7, y=-4.4, speed=5.5 / 3.6, v=5.5 / 3.6 - ego))
+        radar = sm['radarState']
+        radar.leadsRight = target, *anchors
+        if evidence == 'vision':
+          sm['modelV2'].leadsV3 = (NS(prob=.9, x=(8.72,), y=(4.2,)),)
+        elif evidence == 'cutin':
+          radar.leadCutInRisk = target
+        elif evidence == 'lead':
+          radar.leadOne = target
+        elif evidence == 'different-side':
+          radar.leadsRight = target, anchors[0], lead(48, d=10.7, y=4.4, speed=5.5 / 3.6, v=5.5 / 3.6 - ego)
+        elif evidence == 'only-two':
+          radar.leadsRight = target, anchors[0]
+          radar.leadsRight2 = anchors[:1]
+        source.update(sm, NOW)
+        road, _ = source.scene(capture(), RECT, NOW)
+        if evidence == 'lead':
+          self.assertIsNotNone(road.lead)
+          self.assertAlmostEqual(road.lead_kph, 8.2)
+        else:
+          self.assertEqual([point.track_id for point in road.traffic], [50])
+          self.assertEqual(road.traffic[0].cutin, evidence == 'cutin')
+
+  def test_traffic_and_lead_labels_require_current_valid_radar(self):
+    for issue in ('unpaired', 'stale', 'invalid', 'dead', 'radar-fault'):
+      with self.subTest(issue=issue):
+        sm, source = Snapshot(), ArRoadSource()
+        radar = sm['radarState']
+        radar.leadsLeft = (lead(75, d=15., y=3.2),)
+        radar.leadsCutIn = (lead(41),)
+        if issue == 'unpaired':
+          radar.mdMonoTime += 50_000_000
+        elif issue == 'stale':
+          sm.recv_time['radarState'] = NOW - .251
+        elif issue == 'invalid':
+          sm.valid['radarState'] = False
+        elif issue == 'dead':
+          sm.alive['radarState'] = False
+        else:
+          radar.radarErrors = NS(radarFault=True)
+        source.update(sm, NOW)
+        road, _ = source.scene(capture(), RECT, NOW)
+        self.assertFalse(road.traffic)
+        self.assertIsNone(road.lead_kph)
+        self.assertFalse(road.lead_cutin)
+
+  def test_lead_speed_does_not_invent_missing_default_or_bad_values(self):
+    for speed, v_rel, expected in ((0., -20., 0.), (0., -3., None), (None, -3., None),
+                                   (float('nan'), -3., None), (-1., -3., None), (101., -3., None)):
+      with self.subTest(speed=speed, v_rel=v_rel):
+        sm, source = Snapshot(), ArRoadSource()
+        sm['radarState'].leadOne = lead(speed=speed, v=v_rel)
+        source.update(sm, NOW)
+        road, _ = source.scene(capture(), RECT, NOW)
+        self.assertIsNotNone(road.lead)
+        self.assertEqual(road.lead_kph, expected)
+    self.sm['radarState'].leadOne = lead(-1, radar=False)
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(capture(), RECT, NOW)
+    self.assertAlmostEqual(road.lead_kph, 61.2)
+
+  def test_forecast_and_fading_previous_lead_do_not_use_new_vehicle_labels(self):
+    self.sm['radarState'].leadsCutIn = (lead(41), lead(51, d=10., y=-2.9))
+    self.source.update(self.sm, NOW)
+    next_capture = capture(FID + 1, EOF_NS + 50_000_000, LOCAL_EOF + .05)
+    road, _ = self.source.scene(next_capture, RECT, NOW)
+    self.assertFalse(road.traffic)
+    self.assertIsNone(road.lead_kph)
+    self.assertFalse(road.lead_cutin)
+    self.sm.publish(FID + 1, EOF_NS + 50_000_000)
+    self.sm['radarState'].leadOne = lead(70, d=70., speed=30.)
+    self.sm['radarState'].leadsCutIn = (lead(70, d=70., speed=30.),)
+    self.sm['radarState'].leadsLeft = (lead(41, d=22., y=.2),)
+    self.source.update(self.sm, NOW)
+    road, _ = self.source.scene(next_capture, RECT, NOW)
+    self.assertLess(road.lead_m, 30)
+    self.assertIsNone(road.lead_kph)
+    self.assertFalse(road.lead_cutin)
+    self.assertFalse(road.traffic)
 
   def test_missing_odometry_preserves_exact_pair_but_blocks_reprojection(self):
     self.sm['cameraOdometry'].timestampEof -= 1
