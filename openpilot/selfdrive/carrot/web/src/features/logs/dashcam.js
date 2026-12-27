@@ -79,15 +79,16 @@ const dashcamState = {
   windowStart: 0,
   windowEnd: 0,
   signature: "",
-  sort: "asc",
+  sort: null,
+  pv5Layout: null,
 };
 
 function readDashcamSortPreference() {
   try {
     const stored = localStorage.getItem(DASHCAM_SORT_STORAGE_KEY);
-    return stored === "desc" ? "desc" : "asc";
+    return stored === "desc" || stored === "asc" ? stored : null;
   } catch {
-    return "asc";
+    return null;
   }
 }
 dashcamState.sort = readDashcamSortPreference();
@@ -850,7 +851,7 @@ function dashcamRouteCardHtml(entry, index = 0, options = {}) {
             <svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2m12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2m-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2"/></svg>
           </button>
         </div>
-        <div class="dashcam-segment-list">${segmentList}${segmentLoader}</div>
+        <div class="dashcam-segment-list${dashcamState.pv5Layout && !compactSegments ? " dashcam-segment-list--pv5" : ""}">${segmentList}${segmentLoader}</div>
       </div>
     </div>
   </article>`;
@@ -1079,7 +1080,9 @@ async function loadDashcamRoutes({ silent = false, append = false } = {}) {
     const currentCount = dashcamState.routes.length || 0;
     const routePageSize = dashcamRoutePageSize();
     const limit = append ? routePageSize : Math.max(routePageSize, currentCount || 0);
-    const json = await getJson(`/api/dashcam/routes?offset=${offset}&limit=${limit}&segment_limit=${DASHCAM_SEGMENT_PAGE_SIZE}&sort=${dashcamSortDirection()}`);
+    const requestedSort = dashcamState.sort;
+    const view = dashcamState.pv5Layout === null ? "&view=segments" : "";
+    const json = await getJson(`/api/dashcam/routes?offset=${offset}&limit=${limit}&segment_limit=${DASHCAM_SEGMENT_PAGE_SIZE}&sort=${requestedSort || "auto"}${view}`);
     if (seq !== dashcamState.loadSeq) {
       if (append) {
         dashcamState.loadingMore = false;
@@ -1093,6 +1096,17 @@ async function loadDashcamRoutes({ silent = false, append = false } = {}) {
       setDashcamLoadingMoreUi(false);
       return;
     }
+    // Use the server's first-page layout decision for this listing. An old
+    // server ignores "auto" and returns ascending segments without a flag.
+    if (view) dashcamState.pv5Layout = json.pv5Layout === true;
+    const pageSort = requestedSort || (dashcamState.pv5Layout ? "desc" : "asc");
+    if (dashcamState.sort && dashcamState.sort !== pageSort) {
+      // A menu choice overtook this request. Offsets belong to the old order.
+      dashcamState.loadingMore = false;
+      setDashcamLoadingMoreUi(false);
+      return loadDashcamRoutes({ silent });
+    }
+    dashcamState.sort = pageSort;
     const incoming = Array.isArray(json.routes) ? json.routes : [];
     const existingRoutes = new Map((dashcamState.routes || []).map((entry) => [entry.route, entry]));
     const nextIncoming = append ? incoming : incoming.map((entry) => mergeDashcamRoutePage(entry, existingRoutes.get(entry.route)));

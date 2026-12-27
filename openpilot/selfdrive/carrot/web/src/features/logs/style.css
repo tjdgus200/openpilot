@@ -569,6 +569,31 @@
   background: var(--md-surface-cont-hh);
 }
 
+/* The Python catalog already supplies ten segments with the first card.
+   Reserve room for navigation and selection, then allow page scrolling at
+   the list edges. Compact landscape has its own grid and thumbnail sizes. */
+.dashcam-segment-list--pv5 {
+  --row-height: 72px;
+  --row-gap: 4px;
+  max-height: clamp(var(--row-height), 100vh - 240px, 10 * var(--row-height) + 9 * var(--row-gap));
+  max-height: clamp(var(--row-height), 100dvh - 240px, 10 * var(--row-height) + 9 * var(--row-gap));
+  gap: var(--row-gap);
+  overscroll-behavior-y: auto;
+}
+
+.dashcam-segment-list--pv5 .dashcam-segment-tile {
+  padding-block: 6px;
+  box-sizing: border-box;
+  min-height: var(--row-height);
+  contain-intrinsic-height: auto 58px;
+}
+
+.dashcam-segment-list--pv5 .dashcam-segment-thumb {
+  width: 96px;
+  flex-basis: 96px;
+  height: 58px;
+}
+
 .dashcam-segment-check {
   position: absolute;
   inset: 0;

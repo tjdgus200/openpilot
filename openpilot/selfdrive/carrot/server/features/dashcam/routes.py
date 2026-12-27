@@ -9,6 +9,7 @@ from aiohttp import web
 from openpilot.selfdrive.carrot.web_upload import check_web_upload_health, create_web_upload_session
 
 from ...config import DASHCAM_ROOT
+from ...services import settings as vehicle_settings
 from . import downloads, upload, upload_jobs
 from .catalog import (
   build_routes,
@@ -256,14 +257,20 @@ def find_dashcam_route(routes: list[dict], route: str) -> dict | None:
   return None
 
 
-def _routes_page_payload(offset: int, limit: int, segment_limit: int, sort: str) -> dict:
+def _routes_page_payload(offset: int, limit: int, segment_limit: int, sort: str, display: bool = False) -> dict:
   """Build the /api/dashcam/routes response. Runs in a worker thread because the
   cheap name-only index build and the per-page segment stat()s both touch disk."""
+  # Resolve a browser's initial preference before slicing, not by reversing
+  # an already paged result. Legacy clients and later pages keep their order.
+  pv5_layout = display and vehicle_settings.current_is_pv5_on_c3()
+  if sort == "auto":
+    sort = "desc" if pv5_layout else "asc"
   routes = visible_dashcam_routes()
   total = len(routes)
   end = min(offset + limit, total)
   return {
     "ok": True,
+    **({"pv5Layout": True} if pv5_layout else {}),
     "routes": [
       route_with_segment_page(entry, 0, segment_limit, sort)
       for entry in routes[offset:end]
@@ -288,8 +295,9 @@ async def api_dashcam_routes(request: web.Request) -> web.Response:
       DASHCAM_SEGMENT_LIMIT_DEFAULT,
       DASHCAM_SEGMENT_LIMIT_MAX,
     )
-    sort = normalized_sort(request)
-    payload = await asyncio.to_thread(_routes_page_payload, offset, limit, segment_limit, sort)
+    display = request.query.get("view") == "segments"
+    sort = "auto" if display and request.query.get("sort") == "auto" else normalized_sort(request)
+    payload = await asyncio.to_thread(_routes_page_payload, offset, limit, segment_limit, sort, display)
     return web.json_response(payload)
   except Exception as e:
     return web.json_response({"ok": False, "error": str(e)}, status=500)

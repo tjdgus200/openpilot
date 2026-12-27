@@ -367,3 +367,36 @@ def test_camera_lock_never_caches_the_in_progress_timestamp(recordings):
   os.utime(folder / "fcamera.hevc", (end, end))
   (folder / "fcamera.lock").unlink()
   assert downloads.range_plan(routes_index, start, end, ("road",))[1] == [(folder / "fcamera.hevc", "road")]
+
+
+@pytest.mark.parametrize("pv5", [False, True])
+def test_dashcam_view_resolves_first_page_before_slicing(recordings, monkeypatch, pv5):
+  from openpilot.selfdrive.carrot.server.services import settings
+
+  checks = []
+  monkeypatch.setattr(settings, "current_is_pv5_on_c3", lambda: checks.append(True) or pv5)
+  route = "00000496--3b77d7a29c"
+  names = [f"{route}--{i}" for i in range(13)]
+  for i, name in enumerate(names):
+    recordings(name, f"2026-12-11T13:{i:02d}:13", **{"rlog.zst": b"log"})
+
+  async def exercise():
+    app = web.Application()
+    routes.register(app)
+    async with TestClient(TestServer(app)) as client:
+      for query, descending in [("", False), ("?sort=auto", False), ("?sort=desc", True),
+                                ("?view=segments&sort=auto", pv5), ("?view=segments&sort=asc", False),
+                                ("?view=segments&sort=desc", True)]:
+        payload = await (await client.get("/api/dashcam/routes" + query)).json()
+        assert payload["ok"]
+        entry = payload["routes"][0]
+        expected = names[::-1] if descending else names
+        assert entry["segmentFolders"] == expected[:10]
+        assert payload.get("pv5Layout", False) is (pv5 and "view=segments" in query)
+        offset = entry["segmentsNextOffset"]
+        order = "desc" if descending else "asc"
+        rest = await (await client.get(f"/api/dashcam/segments/{route}?offset={offset}&sort={order}")).json()
+        assert entry["segmentFolders"] + rest["segments"] == expected
+      assert len(checks) == 3  # only on display negotiation, never on segment pagination
+
+  asyncio.run(exercise())
