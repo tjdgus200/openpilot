@@ -1,4 +1,4 @@
-"""Pair PV5 road previews with live model geometry and one shared crop."""
+"""Pair PV5 road previews with live model geometry in one aspect-fit view."""
 from __future__ import annotations
 
 from collections import deque
@@ -26,21 +26,18 @@ CAPTURE_TOLERANCE_NS = 1_000
 # Bound observed EOF skew independently as a conservative display guard.
 MAX_WIDE_EOF_DELTA_NS = 20_000_000
 MAX_LOCAL_CLOCK_DISAGREEMENT_S = 0.15
-HORIZON_FRACTION = 176 / 480
 
 
 class View:
-  """Project into the exact center crop used by the camera quad."""
+  """Project through the same aspect-fit transform as the camera quad."""
 
   def __init__(self, focal, width, height, destination, rpy, wide_rpy=None):
     x, y, w, h = destination
-    self.k = max(w / width, 2 * max(HORIZON_FRACTION, 1 - HORIZON_FRACTION) * h / height)
+    self.k = min(w / width, h / height)
     self.focal = focal
-    # Place the image's optical center at the upstream mode 4 horizon. Use
-    # enough overscan to keep the source behind all edges of the destination.
-    self.u0, self.v0 = x + w / 2, y + h * HORIZON_FRACTION
-    width, height = self.k * width, self.k * height
-    self._picture = self.u0 - width / 2, self.v0 - height / 2, width, height
+    self.u0, self.v0 = x + w / 2, y + h / 2
+    draw_w, draw_h = self.k * width, self.k * height
+    self._picture = self.u0 - draw_w / 2, self.v0 - draw_h / 2, draw_w, draw_h
     device_from_calib = rot_from_euler(np.asarray(rpy))
     if wide_rpy is not None:
       device_from_calib = rot_from_euler(np.asarray(wide_rpy)) @ device_from_calib
@@ -146,7 +143,7 @@ class ArRoadSource:
   """Keep bounded history in the source clock and render only coherent pairs.
 
   Source capture tuples are (frame ID, source EOF ns, local EOF seconds,
-  source width, source height) and must come from the JPEG being drawn.
+  source width, source height) and must describe the picture being drawn.
   """
 
   def __init__(self):
