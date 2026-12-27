@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # PV5 AR release before HEVC support.
+  '56c08f73d993ae8a1485e8716456b6823de57608': 'impala',
+  '308db38c9b812a6c3cdeb8b4ca0c27e45f3b9d92': 'n16',
+  '5e4bdb7149aa83270006e5a1c863468ada486c79': 'springbok',
+  '69f2e3b1ed47dbb174d96e279d0776df5e31cdfe': 'ctv3m',
+  'f10bd11474c23fa5f8c6b932e77303cd6606fe9b': 'fairy-tale-v1-1',
+  '64afaede6f361e8014c5b53a9c0e2928ed86ce88': 'light-speed',
+  '7b301371303cc2380107213233dab62697266fc8': 'light-speed-2',
+  '06d15466340d6e9d5426929f341180c98b33be02': 'flip-flop',
+  '7dcb8aec080cf5a48939535d355c65022cb9ff14': 'n16-kr-v8',
   # Carrot 4.2.25 release before PV5 AR.
   '32759b1d4160442073cd7c1e45f250313bd3d42d': 'impala',
   'de2f285967e05a8a9073e07a6291068904d7a18d': 'n16',
