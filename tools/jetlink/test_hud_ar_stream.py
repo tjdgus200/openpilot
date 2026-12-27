@@ -157,7 +157,8 @@ def test_idle_only_navigation_first():
   def client(sent):
     return NS(t=NS(send=lambda code, seq, parts: sent.append(parts[0])), _next_seq=lambda: 1)
   sent, chunks = [], [b'nav']
-  publisher = NS(media_packet=lambda: chunks.pop() if chunks else None, road_active=True, road_packet=lambda: b'road')
+  publisher = NS(media_packet=lambda: chunks.pop() if chunks else None, road_active=True, road_packet=lambda: b'road',
+                 defer_road_packet=lambda packet: None)
   nav.send_ready_after_reply(client(sent), publisher, fast_receiver=True, clock=lambda: 0., admit=lambda: True)
   assert sent == [b'nav'] + [b'road'] * 7
   sent.clear()
@@ -168,11 +169,12 @@ def test_idle_only_navigation_first():
   assert not sent
 
 
-def test_no_road_transmission_parked_or_stale():
+def test_no_road_transmission_parked_or_stale(tmp_path):
   pub = Publisher.__new__(Publisher)
   pub.media_socket, pub.park_telemetry_only, pub.last_sent = object(), False, time.monotonic()
   packet = next(nav.fragments(b'data', nav.ROAD_PREFIX | 1, time.monotonic_ns() - 500_000_000))
   pub.road_socket = NS(recv=lambda size: packet)
+  publish_sender_snapshot(pub, tmp_path, b'{"pv5_ar_hevc":1}')
   assert pub.road_packet() is None
   packet = next(nav.fragments(b'data', nav.ROAD_PREFIX | 1, time.monotonic_ns()))
   assert pub.road_packet() == packet
@@ -184,7 +186,7 @@ def test_no_road_transmission_parked_or_stale():
 
 
 @pytest.mark.parametrize('wide,size', [(False, (1344, 760)), (True, (1928, 1208))])
-def test_real_recording_transport(wide, size):
+def test_real_recording_transport(wide, size, tmp_path):
   from test_hud_ar_hevc import _annex_b_frames
   from hud_ar_hevc import RoadDecoder
   # Unique local test socket, not the running HUD.
@@ -209,6 +211,7 @@ def test_real_recording_transport(wide, size):
       receiver.setblocking(False)
       pub.park_telemetry_only, pub.last_sent = False, time.monotonic()
       pub.media_socket = NS(recv=lambda size: None)
+      publish_sender_snapshot(pub, tmp_path, b'{"pv5_ar_wide_hevc":287}' if wide else b'{"pv5_ar_hevc":287}')
       transport = NS(send=lambda code, seq, parts: forward.send(parts[0]))
       nav.send_ready_after_reply(NS(t=transport, _next_seq=lambda: 1), pub, fast_receiver=True, clock=lambda: 0.)
       end = time.monotonic() + 1.
@@ -224,3 +227,142 @@ def test_real_recording_transport(wide, size):
       receiver.close()
       forward.close()
     assert not stream.receiver_status(time.monotonic())
+
+
+def publish_sender_snapshot(pub, tmp_path, body):
+  from hud_protocol import HEADER
+  pub.path = tmp_path / 'snapshot'
+  pub.path.write_bytes(HEADER.pack(time.monotonic()) + body)
+  assert pub.packet() is not None
+
+
+class FragmentQueue(list):
+  def recv(self, size):
+    if not self:
+      raise BlockingIOError
+    return self.pop(0)
+
+
+@pytest.fixture
+def idle_window(tmp_path, monkeypatch):
+  now = [10.]
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+  monkeypatch.setattr(time, 'monotonic_ns', lambda: round(now[0] * 1e9))
+  pub = Publisher.__new__(Publisher)
+  pub.path, pub.last_sent = tmp_path / 'snapshot', 0.
+  pub.media_socket, pub.road_socket = FragmentQueue(), FragmentQueue()
+  sent = []
+  client = NS(t=NS(send=lambda code, seq, parts: sent.extend(parts)), _next_seq=lambda: 1)
+
+  def snapshot(body):
+    now[0] += .001
+    publish_sender_snapshot(pub, tmp_path, body)
+
+  def send(admit=lambda: True, fast=True):
+    nav.send_ready_after_reply(client, pub, fast_receiver=fast, clock=time.monotonic, admit=admit)
+
+  snapshot(b'{"pv5_ar_hevc":7}')
+  return NS(pub=pub, sent=sent, now=now, snapshot=snapshot, send=send, transport=client.t)
+
+
+@pytest.mark.parametrize('interrupt', ['request', 'deadline'])
+def test_interrupted_road_unit_resumes_once_after_navigation(idle_window, interrupt):
+  w = idle_window
+  raw = b'A' * nav.CHUNK + b'B' * nav.CHUNK + b'end'
+  epoch, capture = nav.ROAD_PREFIX | 7, time.monotonic_ns()
+  packets = list(nav.fragments(raw, epoch, capture))
+  w.pub.road_socket.extend(packets)
+
+  def admit():
+    # Interrupt after consuming the middle fragment, before its USB write.
+    return interrupt != 'request' or len(w.pub.road_socket) != 1
+
+  class TimedQueue(FragmentQueue):
+    def recv(self, size):
+      packet = super().recv(size)
+      if len(self) == 1:
+        w.now[0] += .003
+      return packet
+
+  if interrupt == 'deadline':
+    w.pub.road_socket = TimedQueue(packets)
+    w.snapshot(b'{"pv5_ar_hevc":7}')
+  w.send(admit)
+  assert w.sent == packets[:1]
+  navigation = next(nav.fragments(b'overlay', 2, 3))
+  w.pub.media_socket.append(navigation)
+  w.send()
+  w.send()
+  assert w.sent == [packets[0], navigation, *packets[1:]]
+  assembler = nav.Assembler()
+  assert [assembler.feed(packet, time.monotonic()) for packet in w.sent if packet != navigation] == [
+    None, None, (epoch, capture, raw)]
+
+
+@pytest.mark.parametrize('change', ['stale_capture', 'stale_snapshot', 'park', 'session', 'lens', 'socket', 'legacy'])
+def test_interrupted_road_fragment_requires_current_context(idle_window, change):
+  w = idle_window
+  if change == 'stale_snapshot':
+    w.now[0] += .29
+  capture = time.monotonic_ns() - (290_000_000 if change == 'stale_capture' else 0)
+  w.pub.road_socket.extend(nav.fragments(b'old', nav.ROAD_PREFIX | 7, capture))
+  w.send(admit=lambda: bool(w.pub.road_socket))
+  assert not w.sent and not w.pub.road_socket
+  if change in ('stale_capture', 'stale_snapshot'):
+    w.now[0] += .02
+  elif change == 'socket':
+    w.pub.road_socket = FragmentQueue()
+  elif change != 'legacy':
+    w.snapshot({'park': b'{"park_telemetry_only":1}', 'session': b'{"pv5_ar_hevc":8}',
+                'lens': b'{"pv5_ar_wide_hevc":7}'}[change])
+  w.send(fast=change != 'legacy')
+  assert not w.sent
+
+
+def test_interrupted_road_write_error_has_no_retry(idle_window):
+  w = idle_window
+  packets = list(nav.fragments(b'A' * nav.CHUNK + b'end', nav.ROAD_PREFIX | 7, time.monotonic_ns()))
+  w.pub.road_socket.extend(packets)
+  w.send(admit=lambda: bool(w.pub.road_socket))
+  assert w.sent == packets[:1]
+  with patch.object(w.transport, 'send', side_effect=OSError('write outcome unknown')) as write:
+    with pytest.raises(OSError, match='write outcome unknown'):
+      w.send()
+    assert [call.args[2] for call in write.call_args_list] == [[packets[1]]]
+  w.send()
+  assert w.sent == packets[:1]
+
+
+def test_repeated_interruptions_across_live_snapshots(idle_window):
+  w = idle_window
+  epoch, capture = nav.ROAD_PREFIX | 7, time.monotonic_ns()
+  raw = b'A' * nav.CHUNK + b'end'
+  packets = list(nav.fragments(raw, epoch, capture))
+  w.pub.road_socket.extend(packets)
+  w.send(admit=lambda: bool(w.pub.road_socket))
+  for _ in range(2):
+    w.snapshot(b'{"pv5_ar_hevc":7}')
+    answers = iter((True, False))
+    w.send(admit=lambda: next(answers))
+    assert w.sent == packets[:1]
+  w.send()
+  w.send()
+  assert w.sent == packets
+  assembler = nav.Assembler()
+  assert [assembler.feed(p, time.monotonic()) for p in w.sent] == [None, (epoch, capture, raw)]
+
+
+def test_park_resume_discards_held_and_queued_old_session(idle_window):
+  w = idle_window
+  old, queued, current = [next(nav.fragments(raw, nav.ROAD_PREFIX | session, time.monotonic_ns()))
+                          for raw, session in ((b'held', 7), (b'queued', 7), (b'current', 8))]
+  w.pub.road_socket.append(old)
+  w.send(admit=lambda: bool(w.pub.road_socket))
+  assert not w.sent and not w.pub.road_socket
+  w.snapshot(b'{"park_telemetry_only":1}')
+  w.send()
+  w.pub.road_socket.extend((queued, current))
+  w.snapshot(b'{"pv5_ar_hevc":8}')
+  w.send()
+  w.send()
+  assert w.sent == [current]
