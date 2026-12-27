@@ -625,7 +625,7 @@ class HealthRenderer(ClusterUiRenderer):
     battery_screen = (self._offroad_park_display or getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_BATTERY
                       or (requested_ar and self._ar_frame is None))
     trip_start_ns = getattr(state, 'trip_start_ns', None)
-    if battery_screen and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
+    if (battery_screen or requested_ar) and type(trip_start_ns) is int and 0 < trip_start_ns < 2**64 and snapshot is not None:
       received, record = snapshot
       sent = record.get('sent')
       if finite_number(received) and 0 <= now - received < 0.5 and finite_number(sent):
@@ -649,6 +649,11 @@ class HealthRenderer(ClusterUiRenderer):
       getattr(state, 'battery', None), getattr(state, 'gear_text', ''), getattr(state, 'speed_kph', None),
       battery_screen and vehicle_current, now)
     self._charging_dashboard_active = self._offroad_park_display or history is not None or stationary_detail
+    self._ar_summary = None
+    if requested_ar and self._pv5_hud_gear == 'P':
+      from hud_ar_trip import eligible
+      if eligible(state, vehicle_current, self._offroad_park_display, history):
+        self._ar_summary = battery
     # Never feed held readings back to trip accounting, motion checks or charging history.
     shown = self._can_readouts(state, battery, snapshot, now, vehicle_current)
     if shown is not battery:
@@ -663,6 +668,7 @@ class HealthRenderer(ClusterUiRenderer):
       try:
         super().render(state, signal_lights)
       finally:
+        self._ar_summary = None
         self.screen_mode = CLUSTER_SCREEN_MODE_PV5_AR
     else:
       try:
@@ -671,7 +677,8 @@ class HealthRenderer(ClusterUiRenderer):
         self._ar_frame = None
 
   def _render_world(self, state, signal_lights=None):
-    if getattr(self, '_ar_frame', None) or getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R':
+    if (getattr(self, '_ar_frame', None) or getattr(self, '_ar_summary', None) is not None
+        or getattr(self, '_offroad_park_display', False) or self._pv5_hud_gear == 'R'):
       self._clear_world()
     else:
       if ((self._track_tiles or self._track_models) and getattr(self, '_label_snapshot', None)
@@ -699,6 +706,23 @@ class HealthRenderer(ClusterUiRenderer):
   def _draw_hud(self, state, signal_lights=None):
     if MAP_KEY in self._navi_media_textures and not self._navi_map_frame_present(state.navi_dashboard):
       self._unload_navi_media_texture(self._navi_media_textures.pop(MAP_KEY))
+    summary = getattr(self, '_ar_summary', None)
+    if summary is not None:
+      rl.rl_push_matrix()
+      try:
+        from hud_ar_trip import draw_summary
+        rl.rl_scalef(self.width / DESIGN_WIDTH, self.height / DESIGN_HEIGHT, 1.)
+        draw_summary(self, state, summary)
+        lights = signal_lights if signal_lights is not None else self._turn_signal_lights(state)
+        for side, active in zip(('left', 'right'), lights):
+          self._draw_turn_signal(side, active, show_inactive=False)
+        self._draw_driving_popup(state, CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
+        return
+      except Exception:
+        # Preserve the normal Park view and final alert layer on a renderer fault.
+        self._ar_summary = None
+      finally:
+        rl.rl_pop_matrix()
     frame = getattr(self, '_ar_frame', None)
     if frame is not None:
       battery, snapshot, now = frame
@@ -929,7 +953,7 @@ class HealthRenderer(ClusterUiRenderer):
                                            clear if side == 0 else color)
       nav_drive = (getattr(self, 'screen_mode', None) == CLUSTER_SCREEN_MODE_NAV_DRIVE
                    and self._pv5_hud_gear != 'R' and not getattr(self, '_charging_dashboard_active', False))
-      drawing_ar = getattr(self, '_ar_frame', None) is not None
+      drawing_ar = getattr(self, '_ar_frame', None) is not None or getattr(self, '_ar_summary', None) is not None
       if not self.host_telemetry_drawn and not drawing_ar:
         # Keep the navigation lane row and the large clock free of host telemetry.
         if nav_drive:
