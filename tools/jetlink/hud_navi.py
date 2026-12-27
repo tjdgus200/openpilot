@@ -28,10 +28,10 @@ STATUS = Path('/dev/shm/carrot-jetlink-navi-status.json')
 def map_requested(screen_mode, camera_mode):
   from openpilot.selfdrive.carrot.cluster.cluster_config import (
     CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAVI,
-    cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
+    CLUSTER_SCREEN_MODE_PV5_AR, cluster_camera_view_is_road_camera, normalize_cluster_screen_mode,
   )
   screen = normalize_cluster_screen_mode(screen_mode)
-  return (screen in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_NAVI)
+  return (screen in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_NAVI, CLUSTER_SCREEN_MODE_PV5_AR)
           or screen == CLUSTER_SCREEN_MODE_FULLSCREEN_3D and cluster_camera_view_is_road_camera(camera_mode))
 
 
