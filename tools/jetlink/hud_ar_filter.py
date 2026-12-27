@@ -150,6 +150,16 @@ class ArInput:
   yaw_known: bool = True                      # else yaw_rate is 0 because nobody told it
 
 
+@dataclass(frozen=True)
+class ArVehicle:
+  x: float                                    # forward from camera
+  y: float                                    # right positive
+  distance_m: float                           # forward from bumper
+  speed_kph: float | None
+  cutin: bool
+  track_id: int
+
+
 @dataclass(eq=False)
 class ArRoad:
   """What to draw, on X."""
@@ -170,6 +180,9 @@ class ArRoad:
   close: bool = False                         # it comes up fast
   stop: float = 0.0                           # how far until it stops, and whether to show it
   stop_alpha: float = 0.0
+  lead_kph: float | None = None
+  lead_cutin: bool = False
+  traffic: tuple[ArVehicle, ...] = ()
 
 
 @dataclass
