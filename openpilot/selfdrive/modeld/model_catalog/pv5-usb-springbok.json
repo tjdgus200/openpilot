@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-springbok-20261227-3304de-5b54f5",
-  "source_commit": "3304dedc7ed78f681ecf92628eca06b5fae227e4",
+  "profile": "jetson-pv5-hud-springbok-20261227-a02bd6-1e062d",
+  "source_commit": "a02bd6ada5475a275311ec18f733a3fcb601aab6",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "sha256": "5b54f559a7ea00570af8b3e834f54d571898d5e66d18bb770a9756262c30d588",
-    "size": 70858224,
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261227-hq-67daaf28bf/pv5-host-2064-e47a2281377ba45fad6e635e6128ff1553be9e842def50a34bc1ac709dd2f991.json"
+    "sha256": "1e062d383af2563851c55062deb770eab27ec3a8bbeb5d960b0d612f4ed0974c",
+    "size": 70862917,
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261227-wide-e78d9b5219/pv5-host-2064-b486e1d6b61b06e6c88b5a972bd3c6ab7d8177ee4adc4fff39548b5d17f17c16.json"
   },
   "model": {
     "url": "https://huggingface.co/commaai/openpilot_driving_models/resolve/a9684c71d33ab16a6ecb235be05543cce29fc985/96459b27-133d-440c-9c50-3eb0f95bcb58/32768/big_driving_supercombo.onnx",
