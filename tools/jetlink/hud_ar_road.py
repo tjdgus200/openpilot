@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
+from itertools import chain, islice
 import math
 
 import numpy as np
 
-from hud_ar_filter import ArInput, ArRoad, KEPT, MAX_DT_S, RoadFilter, lead_middle
+from hud_ar_filter import ArInput, ArRoad, ArVehicle, KEPT, MAX_DT_S, RADAR_TO_CAMERA_M, RoadFilter, lead_middle
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 
@@ -19,6 +20,14 @@ WIDE_INTRINSICS = {cfg.ecam.size: cfg.ecam.focal_length
                    for (device, _), cfg in DEVICE_CAMERAS.items() if device in ('tici', 'tizi', 'mici')}
 MAX_PICTURE_AGE_S = 0.35
 MAX_MODEL_AGE_S = 0.35
+MAX_RADAR_AGE_S = 0.25
+# Match the cluster's minimum raw-vehicle speed. Lower-speed side returns
+# need independent vision evidence before a vehicle symbol is warranted.
+SIDE_MOVING_KPH = 8.0
+ROADSIDE_ECHO_MAX_KPH = 12.0
+ROADSIDE_ECHO_MIN_EGO_KPH = 50.0
+ROADSIDE_ECHO_MAX_RANGE_M = 20.0
+MAX_RADAR_LIST_SIZE = 128
 PREVIOUS_FRAME_MIN_NS = 25_000_000
 PREVIOUS_FRAME_MAX_NS = 50_000_000
 CAPTURE_TOLERANCE_NS = 1_000
@@ -69,6 +78,7 @@ class _Sample:
   local_capture: float
   data: ArInput
   road: ArRoad
+  display_lead_id: int | None
 
 
 @dataclass(frozen=True)
@@ -122,21 +132,138 @@ def _motion(sm, now, frame_id, capture_ns, rpy):
   return speed, yaw, side, True
 
 
-def _lead(sm, now, mono, model):
-  if not _fresh(sm, 'radarState', now, .25):
-    return None, None
-  radar = sm['radarState']
-  lead = getattr(radar, 'leadOne', None)
-  if getattr(radar, 'mdMonoTime', None) != mono or not getattr(lead, 'status', False):
-    return None, None
-  d, y, v = (float(getattr(lead, name, math.nan)) for name in ('dRel', 'yRel', 'vRel'))
-  if not (0.5 <= d <= 150 and abs(y) <= 15 and abs(v) <= 100):
-    return None, None
+@dataclass(frozen=True)
+class _RadarLead:
+  d: float
+  y: float
+  v: float
+  track_id: int | None
+  speed_kph: float | None
+
+  def vehicle(self, cutin):
+    return ArVehicle(self.d + RADAR_TO_CAMERA_M, -self.y, self.d, self.speed_kph, cutin, self.track_id)
+
+
+def _number(value):
   try:
-    middle = lead_middle(d, y, model.leadsV3)
-  except (AttributeError, TypeError, IndexError, ValueError):
-    middle = None
-  return (d, y, v), middle
+    return float(value) if type(value) in (int, float) else math.nan
+  except OverflowError:
+    return math.nan
+
+
+def _lead_observation(lead, ego_speed, *, tracked=False):
+  if getattr(lead, 'status', False) is not True:
+    return None
+  track_id = getattr(lead, 'radarTrackId', -1)
+  if (getattr(lead, 'radar', False) is not True or type(track_id) is not int or not 0 <= track_id < 2**31):
+    track_id = None
+  if tracked and track_id is None:
+    return None
+  distance, lateral, relative = (_number(getattr(lead, name, None)) for name in ('dRel', 'yRel', 'vRel'))
+  if not (0.5 <= distance <= 150. and abs(lateral) <= 15. and abs(relative) <= 100.):
+    return None
+  speed = _number(getattr(lead, 'vLead', None))
+  # Zero is also LeadData's absent-field default. Confirm it with the
+  # carState used by the publisher before showing a stopped lead.
+  speed_known = 0. < speed <= 100. or (speed == 0. and abs(ego_speed + relative) <= .5)
+  return _RadarLead(distance, lateral, relative, track_id, speed * 3.6 if speed_known else None)
+
+
+def _matching_radar(sm, now, mono):
+  if not _fresh(sm, 'radarState', now, MAX_RADAR_AGE_S):
+    return None
+  radar = sm['radarState']
+  radar_ns = sm.generations.get('radarState', 0)
+  if type(radar_ns) is int and radar_ns >= mono and getattr(radar, 'mdMonoTime', None) == mono:
+    return radar
+  return None
+
+
+def _same_body(a, b):
+  # LeadData carries no cross-sensor identity link. Only suppress near-
+  # identical position and motion observations across different track IDs.
+  return abs(a.d - b.d) <= .6 and abs(a.y - b.y) <= .35 and abs(a.v - b.v) <= .75
+
+
+def _radar_list(radar, name):
+  try:
+    return islice(iter(getattr(radar, name, ())), MAX_RADAR_LIST_SIZE)
+  except TypeError:
+    return ()
+
+
+def _vision_supports_side(lead, model):
+  for seen in _radar_list(model, 'leadsV3'):
+    try:
+      if (seen.prob > .5 and abs(seen.x[0] - lead.d - RADAR_TO_CAMERA_M) <= 1.5
+          and abs(seen.y[0] + lead.y) <= .9):
+        return True
+    except (AttributeError, TypeError, ValueError, IndexError):
+      continue
+  return False
+
+
+def _tracked_leads(sources, ego_speed):
+  leads = {}
+  for item in sources:
+    lead = _lead_observation(item, ego_speed, tracked=True)
+    if lead is not None:
+      leads.setdefault(lead.track_id, lead)
+  return leads
+
+
+def _roadside_echo_ids(leads, protected):
+  # A PV5 recording showed five near-static returns spaced 1.7-1.8 m
+  # along the guardrail. Look for three distinct close returns in a row,
+  # with no independently corroborated vehicle among them.
+  sides = ([], [])
+  for lead in leads:
+    if (lead.track_id not in protected and lead.d <= ROADSIDE_ECHO_MAX_RANGE_M
+        and lead.speed_kph is not None and lead.speed_kph < ROADSIDE_ECHO_MAX_KPH
+        and lead.speed_kph - 3.6 * lead.v >= ROADSIDE_ECHO_MIN_EGO_KPH):
+      points = sides[1] if lead.y < 0. else sides[0]
+      points.append(lead)
+  echoes = set()
+  for points in sides:
+    points.sort(key=lambda lead: lead.d)
+    for a, b, c in zip(points, points[1:], points[2:]):
+      if (1.0 <= b.d - a.d <= 2.5 and 1.0 <= c.d - b.d <= 2.5
+          and max(a.y, b.y, c.y) - min(a.y, b.y, c.y) <= .35):
+        echoes.update((a.track_id, b.track_id, c.track_id))
+  return echoes
+
+
+def _traffic(radar, model, ego_speed, primary, displayed_id):
+  cutin_sources = chain(_radar_list(radar, 'leadsCutIn'), (getattr(radar, 'leadCutInRisk', None),))
+  side_sources = chain.from_iterable(_radar_list(radar, name) for name in
+                                     ('leadsLeft', 'leadsRight', 'leadsLeft2', 'leadsRight2'))
+  cutin_leads = _tracked_leads(cutin_sources, ego_speed)
+  side_leads = _tracked_leads(side_sources, ego_speed)
+  vision_ids = {lead.track_id for lead in side_leads.values()
+                if lead.speed_kph is not None and lead.speed_kph < ROADSIDE_ECHO_MAX_KPH
+                and _vision_supports_side(lead, model)}
+  protected_ids = set(cutin_leads) | vision_ids | {displayed_id, None if primary is None else primary.track_id}
+  echo_ids = _roadside_echo_ids(side_leads.values(), protected_ids)
+  traffic = []
+  accepted = {}
+  primary_cutin = False
+  for leads, cutin in ((cutin_leads, True), (side_leads, False)):
+    for track_id, lead in leads.items():
+      if primary is not None and (track_id == primary.track_id or _same_body(lead, primary)):
+        if cutin and track_id == primary.track_id and _same_body(lead, primary):
+          primary_cutin = True
+        continue
+      if track_id == displayed_id or track_id in accepted:
+        continue
+      if not cutin and (track_id in echo_ids or lead.speed_kph is None
+                        or (lead.speed_kph < SIDE_MOVING_KPH and track_id not in vision_ids)):
+        continue
+      if any(_same_body(lead, other) for other in accepted.values()):
+        continue
+      accepted[track_id] = lead
+      traffic.append(lead.vehicle(cutin))
+  traffic.sort(key=lambda vehicle: (vehicle.distance_m, vehicle.track_id))
+  return primary_cutin, tuple(traffic)
 
 
 class ArRoadSource:
@@ -205,7 +332,21 @@ class ArRoadSource:
         or len(probs) != 4 or not all(0 <= prob <= 1 for prob in probs)):
       return False
     speed, yaw, side, motion = _motion(sm, now, fid, capture_ns, rpy)
-    lead, middle = _lead(sm, now, mono, model)
+    radar = _matching_radar(sm, now, mono)
+    published_ego = math.nan
+    if (_fresh(sm, 'carState', now, .2)
+        and getattr(radar, 'carStateMonoTime', None) == sm.generations.get('carState', 0)):
+      value = _number(getattr(sm['carState'], 'vEgo', None))
+      if 0. <= value <= 100.:
+        published_ego = value
+    primary = _lead_observation(getattr(radar, 'leadOne', None), published_ego)
+    lead = middle = None
+    if primary is not None:
+      lead = primary.d, primary.y, primary.v
+      try:
+        middle = lead_middle(primary.d, primary.y, model.leadsV3)
+      except (AttributeError, TypeError, IndexError, ValueError, OverflowError):
+        pass
     stop = None
     if _fresh(sm, 'longitudinalPlan', now, .25):
       plan = sm['longitudinalPlan']
@@ -223,7 +364,19 @@ class ArRoadSource:
                      lead_alpha=0.0 if lead is None else road.lead_alpha,
                      close=road.close and lead is not None,
                      stop_alpha=0.0 if stop is None else road.stop_alpha)
-    sample = _Sample(capture_ns, local_capture, data, road)
+    displayed_id = None
+    if road.lead is not None:
+      displayed_id = (prev.display_lead_id if prev is not None else None) if self._roads.lead.away else primary.track_id
+    errors = getattr(radar, 'radarErrors', None)
+    if radar is not None and all(getattr(errors, name, False) is False for name in
+                                 ('canError', 'radarFault', 'wrongConfig', 'radarUnavailableTemporary')):
+      lead_cutin, traffic = _traffic(radar, model, published_ego, primary, displayed_id)
+      # During the old mark's fade its distance does not describe the newly
+      # selected target. Attach no speed or cut-in indication to that mark.
+      primary_shown = road.lead is not None and self._roads.lead.away == 0.0
+      road = replace(road, lead_kph=primary.speed_kph if primary_shown else None,
+                     lead_cutin=primary_shown and lead_cutin, traffic=traffic)
+    sample = _Sample(capture_ns, local_capture, data, road, displayed_id)
     self._history.append(sample)
     extra_fid = getattr(model, 'frameIdExtra', None)
     if wide_rpy is None or type(extra_fid) is not int or not 0 < extra_fid < 2**32:
@@ -261,7 +414,8 @@ class ArRoadSource:
       if not wide and source_ns - match.source_ns > CAPTURE_TOLERANCE_NS:
         road = RoadFilter.project(match.data, road, source_ns / 1e9)
         # Only lanes/path are carried onto the following camera frame.
-        road = replace(road, lead=None, lead_alpha=0.0, close=False, stop_alpha=0.0)
+        road = replace(road, lead=None, lead_alpha=0.0, close=False, stop_alpha=0.0,
+                       lead_kph=None, lead_cutin=False, traffic=())
       self._projected_key, self._projected = key, (road, view)
     return self._projected
 
