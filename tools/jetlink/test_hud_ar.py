@@ -75,7 +75,7 @@ def test_ar_quality_tracks_the_picture_drawn_and_resets_on_lens_switch(monkeypat
   monkeypatch.setattr(hud_ar.rl, 'draw_texture_pro', drawn)
   text = Mock()
   monkeypatch.setattr(hud_ar, '_text', text)
-  ui = SimpleNamespace(language='en', _model_call=(42.5, 10.3), _rounded_rect=Mock())
+  ui = SimpleNamespace(language='en', _model_call=(42.5, 10.3), _measure_text=Mock(return_value=(520, 16)))
   requested = {'Pv5ArHighQuality': 'MQ=='}
 
   def render(now, params=requested, session=1):
@@ -87,16 +87,18 @@ def test_ar_quality_tracks_the_picture_drawn_and_resets_on_lens_switch(monkeypat
   video.prepare.return_value = 55, 100_000_000_000, 9.95, 1344, 760
   frame, status = render(10.)
   assert frame is not None and frame[0] is None  # Geometry is waiting, but the camera texture was drawn.
-  assert status == 'HEVC 1344×760 · Capture age ~50 ms · HEVC 5s 100% · COMMA 42.5 ms'
+  assert status == 'HEVC 1344×760 · ~50 ms · HEVC 5s 100% · COMMA 42.5 ms'
   assert drawn.call_args.args[1].width == 1344
-  assert ui._rounded_rect.call_args.args[:4] == (52, 38, 440, 56)
+  # Single footer, including when the Jetson status banner has an inset.
+  assert text.call_count == 1 and text.call_args.args[2:4] == (274, 443)
+  assert text.call_args.args[4] == pytest.approx(16 * 450 / 520)
   prepare.assert_not_called()
 
   video.prepare.return_value = None
   prepare.return_value = True
   frame, status = render(10.2)
   assert frame is not None
-  assert status == 'JPEG 384×240 · Capture age ~100 ms · HEVC 5s 50% · COMMA 42.5 ms'
+  assert status == 'JPEG 384×240 · ~100 ms · HEVC 5s 50% · COMMA 42.5 ms'
   assert drawn.call_args.args[1].width == 384
 
   prepare.return_value = False
@@ -113,7 +115,7 @@ def test_ar_quality_expires_old_draws_and_bounds_sample_count(monkeypatch):
   import hud_ar
 
   panel = hud_ar.ArPanel()
-  ui = SimpleNamespace(language='ko', _rounded_rect=Mock())
+  ui = SimpleNamespace(language='ko', _measure_text=Mock(return_value=(375, 18)))
   text = Mock()
   monkeypatch.setattr(hud_ar, '_text', text)
   monkeypatch.setattr(hud_ar, 'CAMERA_SHARE_MAX_DRAWS', 3)
@@ -125,7 +127,7 @@ def test_ar_quality_expires_old_draws_and_bounds_sample_count(monkeypatch):
     panel._draw_camera_status(ui, now, 0)
     return ' · '.join(call.args[1] for call in text.call_args_list)
 
-  assert render(10., ('HEVC', (1928, 1208), 9.9)) == 'HEVC 1928×1208 · 캡처 경과 ~100 ms · HEVC 5초 100%'
+  assert render(10., ('HEVC', (1928, 1208), 9.9)) == 'HEVC 1928×1208 · ~100 ms · HEVC 5초 100%'
   assert render(11.) == '영상 없음 · HEVC 5초 50%'
   assert render(15.) == '영상 없음 · HEVC 5초 0%'
   assert len(panel._camera_draws) == 2  # Expired HEVC, but kept the recent missing draw.
@@ -157,3 +159,81 @@ def test_side_gradients_cover_only_the_margins_and_are_cached(size):
     assert np.abs(u[:, 0]*v[:, 1] - u[:, 1]*v[:, 0]).sum() / 2 == pytest.approx((b-a)*H)
     assert np.ptp(colors.reshape(-1, 3, 4)[solid][mask][:, :, 2]) > 20
   assert ((edges[:, :, 0] <= left + 1e-5).all(axis=1) | (edges[:, :, 0] >= right - 1e-5).all(axis=1)).all()
+
+
+@pytest.mark.parametrize('metric,top,mid', [(True, 140, 70), (False, 87, 43)])
+def test_speed_gauge_range_is_display_only(monkeypatch, metric, top, mid):
+  import hud_ar
+
+  ui = Mock(is_metric=metric, language='ko')
+  state = SimpleNamespace(speed_kph=70., display_speed_kph=None, posted_speed_limit_kph=100, external_nav_active=False,
+                          cruise_kph=140., cruise_gap=3, cruise_display_state='engaged', road_warning_fallback=None)
+  rect, circle, text = Mock(), Mock(), Mock()
+  monkeypatch.setattr(hud_ar.rl, 'draw_rectangle', rect)
+  monkeypatch.setattr(hud_ar.rl, 'draw_circle', circle)
+  monkeypatch.setattr(hud_ar, '_text', text)
+
+  def render():
+    text.reset_mock()
+    rect.reset_mock()
+    circle.reset_mock()
+    ui.reset_mock()
+    hud_ar._driving(ui, state, 42.)
+    return [c.args[1:5] for c in text.call_args_list]
+
+  rows = render()
+  assert rows[0] == (str(mid), 270, 90, 148)
+  assert (str(top), 231, 211, 64) in rows
+  assert (str(top), 480, 289, 22) in rows
+  assert rect.call_args_list[0].args[:4] == (60, 255, 420, 9)
+  assert rect.call_args_list[1].args[2] == 420
+  assert rect.call_args_list[2].args[2] == round(420 * mid / top)
+  assert circle.call_args_list[0].args[:3] == (84, 370, 54)
+  assert len([c for c in ui._rounded_rect.call_args_list if c.args[-1] == hud_ar.WHITE]) == 3
+  assert ui._draw_pv5_stop_motion.call_count == 1
+
+  state.display_speed_kph = 162.
+  state.cruise_kph = 151.
+  state.posted_speed_limit_kph = None
+  rows = render()
+  assert rows[0][0] == ('162' if metric else '101')
+  assert ('151' if metric else '94', 231, 211, 64) in rows
+  assert rect.call_args_list[2].args[2] == 420
+  circle.assert_not_called()
+
+  state.display_speed_kph = float('nan')
+  state.cruise_kph = 0
+  state.cruise_display_state = 'off'
+  state.road_warning_fallback = (22, 80, None)
+  rows = render()
+  assert rows[0][0] == '--' and ('--', 231, 211, 64) in rows
+  assert rect.call_args_list[1].args[2] == 0
+  assert any(c[0] == '과속방지턱' for c in rows)
+  assert not any(c.args[-1] == hud_ar.WHITE for c in ui._rounded_rect.call_args_list)
+  circle.assert_not_called()
+
+
+@pytest.mark.parametrize('media,route,expanded', [(True, False, False), (False, True, False), (False, False, True)])
+def test_ev_expands_only_when_no_map_or_route_is_drawn(monkeypatch, media, route, expanded):
+  import hud_ar
+
+  panel = hud_ar.ArPanel()
+  ui = Mock(language='ko', _navi_media_textures={})
+  ui._navi_map_frame_present.return_value = True
+  ui._draw_navi_media.return_value = media
+  panel.canvas = Mock()
+  navi = SimpleNamespace(session_id=1, vehicle=None, status=None, current=None, next=None, route=None)
+  dashboard = SimpleNamespace(session_id=1, map_frame_age_ms=120, media=[SimpleNamespace(key=hud_ar.MAP_KEY, present=True)])
+  state = SimpleNamespace(vehicle_navi_turn=None, navi_dashboard=dashboard, external_nav_active=True, cruise_display_state='off')
+  monkeypatch.setattr(hud_ar, 'navigation_for_display', lambda *_: navi)
+  monkeypatch.setattr(hud_ar, 'draw_route', Mock(return_value=route))
+  monkeypatch.setattr(hud_ar.rl, 'clear_background', Mock())
+  for f in ('_driving', '_navigation', '_text', 'draw_ev'):
+    monkeypatch.setattr(hud_ar, f, Mock())
+  monkeypatch.setattr(panel, '_picture', Mock(return_value=None))
+  monkeypatch.setattr(panel, '_draw_camera_status', Mock())
+  panel.draw(ui, state, (False, False), None, None, None, 42., 0)
+  hud_ar.draw_ev.assert_called_once_with(ui, None, True, 0, expanded=expanded)
+  assert hud_ar.draw_route.call_count == int(not media)
+  assert panel.canvas.draw.call_count == int(route)
+  ui._draw_driving_popup.assert_called_once()

@@ -273,7 +273,7 @@ def shade(background, picture) -> tuple[np.ndarray, np.ndarray]:
   t = np.linspace(0., 1., 12)
   rows = np.array([0., .42, .68, 1.])
   outer = np.asarray((8, 15, 27))
-  inner = np.asarray(((28, 51, 78), (40, 77, 108), (28, 59, 85), (15, 32, 53)))
+  inner = np.asarray(((17, 30, 49), (26, 50, 76), (20, 39, 59), (14, 27, 43)))
   paint = np.full((len(rows), len(t), 4), 255.)
   paint[:, :, :3] = outer + (inner[:, None, :] - outer) * t[None, :, None] ** 1.6
   for edge, border in ((0., left), (W, left + width)):
