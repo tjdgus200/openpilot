@@ -264,13 +264,22 @@ def stop_line(c: Canvas, view: View, road: ArRoad, x: float, alpha: float) -> tu
 
 
 @lru_cache(maxsize=2)
-def shade(background) -> tuple[np.ndarray, np.ndarray]:
-  """Darken the edges behind the gauges and navigation."""
+def shade(background, picture) -> tuple[np.ndarray, np.ndarray]:
+  """Finish the scene with opaque side gradients and a soft navigation scrim."""
   c = Canvas()
-  t = np.linspace(0.0, 1.0, 14)
-  paint = np.stack([rgba(background, 0.80 * (1.0 - t) ** 1.25)] * 2)
-  for x in (t * 640.0, W - t * 640.0):
-    c.grid(np.stack(np.meshgrid(x, [0.0, H]), axis=2), paint)
+  # Both supported sensors fill the height. Draw the side panels last in
+  # the same mesh to mask any lane or path vertices projected off-camera.
+  left, _, width, _ = picture
+  t = np.linspace(0., 1., 12)
+  rows = np.array([0., .42, .68, 1.])
+  outer = np.asarray((8, 15, 27))
+  inner = np.asarray(((17, 30, 49), (26, 50, 76), (20, 39, 59), (14, 27, 43)))
+  paint = np.full((len(rows), len(t), 4), 255.)
+  paint[:, :, :3] = outer + (inner[:, None, :] - outer) * t[None, :, None] ** 1.6
+  for edge, border in ((0., left), (W, left + width)):
+    if abs(edge - border) > 1e-6:
+      x = edge + (border - edge) * t
+      c.grid(np.stack(np.meshgrid(x, rows * H), axis=2), paint)
   t = np.linspace(0.0, 1.0, 9)
   c.grid(np.stack(np.meshgrid([0.0, W], t * 150.0), axis=2), rgba(background, np.stack([0.56 * (1.0 - t) ** 1.6] * 2, axis=1)))
   c.grid(np.stack(np.meshgrid([0.0, W], H - t * 84.0), axis=2), rgba(background, np.stack([0.5 * (1.0 - t) ** 1.3] * 2, axis=1)))
@@ -428,6 +437,6 @@ def draw_scene(canvas, lens, road, state, turn, now):
       marks.append((*under, road.lead_m, mix(WHITE, AMBER, close)))
     if turn is not None and 0 < turn[0] < TURN_FROM_M and road.length > 3.5 and not crash:
       turn_arrows(canvas, lens, road, turn[0], turn[1], now * .83 % 1., float(smoothstep((TURN_FROM_M - turn[0]) / 15.)))
-  canvas.add(shade(BG))
+  canvas.add(shade(BG, lens.picture()))
   canvas.draw()
   return marks
