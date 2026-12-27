@@ -1,6 +1,7 @@
 """End-to-end cereal clock and camera matching at the real HUD receiver."""
 import base64
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -56,3 +57,76 @@ def test_ar_remote_cereal_projection_and_stale_reset(received):
   road.update(sm, received + .01)
   assert road.scene(picture, rect, received + .01) is None
   assert road.scene(wide_picture, rect, received + .01, wide=True) is None
+
+
+def test_ar_quality_tracks_the_picture_drawn_and_resets_on_lens_switch(monkeypatch):
+  import hud_ar
+
+  panel = hud_ar.ArPanel()
+  texture = SimpleNamespace(id=1)
+  video = panel.video = SimpleNamespace(session=1, texture=texture, prepare=Mock(), close=Mock())
+  camera = panel.camera
+  camera.texture = texture
+  camera.last_frame = 'road', 56, 100.0
+  camera._display_frame = (56, 10.1, 1928, 1208, False)
+  prepare = Mock(return_value=False)
+  monkeypatch.setattr(camera, 'prepare', prepare)
+  drawn = Mock()
+  monkeypatch.setattr(hud_ar.rl, 'draw_texture_pro', drawn)
+  text = Mock()
+  monkeypatch.setattr(hud_ar, '_text', text)
+  ui = SimpleNamespace(language='en', _model_call=(42.5, 10.3), _rounded_rect=Mock())
+  requested = {'Pv5ArHighQuality': 'MQ=='}
+
+  def render(now, params=requested, session=1):
+    frame = panel._picture((now, {'params': params, 'pv5_ar_hevc': session}), now)
+    panel._draw_camera_status(ui, now, 26)
+    return frame, text.call_args.args[1]
+
+  video.prepare.return_value = 55, 100_000_000_000, 9.95, 1344, 760
+  frame, status = render(10.)
+  assert frame is not None and frame[0] is None  # Geometry is waiting, but the camera texture was drawn.
+  assert status == 'HEVC 1344×760 · Capture age ~50 ms · HEVC 5s 100% · COMMA 42.5 ms'
+  assert drawn.call_args.args[1].width == 1344
+  assert ui._rounded_rect.call_args.args[:4] == (90, 38, 580, 32)
+  prepare.assert_not_called()
+
+  video.prepare.return_value = None
+  prepare.return_value = True
+  frame, status = render(10.2)
+  assert frame is not None
+  assert status == 'JPEG 384×240 · Capture age ~100 ms · HEVC 5s 50% · COMMA 42.5 ms'
+  assert drawn.call_args.args[1].width == 384
+
+  prepare.return_value = False
+  assert render(10.3) == (None, 'No camera frame · HEVC 5s 33%')
+  assert drawn.call_count == 2
+  assert render(10.4, {**requested, 'Pv5ArWideCamera': 'MQ=='}) == (None, 'No camera frame · HEVC 5s 0%')
+  video.close.assert_called_once_with()
+  assert panel.camera.is_wide and len(panel._camera_draws) == 1
+  assert render(10.5, {'Pv5ArWideCamera': 'MQ=='}) == (None, 'No camera frame')
+  assert not panel._camera_draws
+
+
+def test_ar_quality_expires_old_draws_and_bounds_sample_count(monkeypatch):
+  import hud_ar
+
+  panel = hud_ar.ArPanel()
+  ui = SimpleNamespace(language='ko', _rounded_rect=Mock())
+  text = Mock()
+  monkeypatch.setattr(hud_ar, '_text', text)
+  monkeypatch.setattr(hud_ar, 'CAMERA_SHARE_MAX_DRAWS', 3)
+  panel._hq_requested = True
+
+  def render(now, picture=None):
+    panel._camera_picture = picture
+    panel._draw_camera_status(ui, now, 0)
+    return text.call_args.args[1]
+
+  assert render(10., ('HEVC', (1928, 1208), 9.9)) == 'HEVC 1928×1208 · 캡처 경과 ~100 ms · HEVC 5초 100%'
+  assert render(11.) == '영상 없음 · HEVC 5초 50%'
+  assert render(15.) == '영상 없음 · HEVC 5초 0%'
+  assert len(panel._camera_draws) == 2  # Expired HEVC, but kept the recent missing draw.
+  render(15.1, ('HEVC', (1928, 1208), 15.))
+  assert render(15.2) == '영상 없음 · HEVC 5초 33%'
+  assert len(panel._camera_draws) == 3

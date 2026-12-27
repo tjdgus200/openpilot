@@ -7,7 +7,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hud_ar_hevc as hevc
 
@@ -110,6 +110,73 @@ class DecoderQueueTest(unittest.TestCase):
 
   def test_not_available_without_child(self):
     self.assertFalse(self.decoder.available())
+
+
+class LumaSharpenerTest(unittest.TestCase):
+  def frame(self):
+    return SimpleNamespace(width=1344, height=760, pts=1, format=SimpleNamespace(name='yuv420p'), time_base=None)
+
+  def test_missing_api_or_filter_returns_original(self):
+    unconfigured_graph = Mock()
+    unconfigured_graph.add.side_effect = ValueError('unsharp unavailable')
+    for av in (SimpleNamespace(), SimpleNamespace(filter=SimpleNamespace(Graph=lambda: unconfigured_graph))):
+      with self.subTest(av=av):
+        sharpener = hevc._LumaSharpener(av)
+        frame = self.frame()
+        self.assertIs(sharpener.apply(frame), frame)
+        self.assertTrue(sharpener.disabled)
+        self.assertIs(sharpener.apply(frame), frame)
+    unconfigured_graph.add.assert_called_once()
+
+  def test_delayed_or_mismatched_result_returns_original(self):
+    for reason in ('delayed', 'mismatch'):
+      with self.subTest(reason=reason):
+        frame = self.frame()
+        graph = Mock()
+        if reason == 'delayed':
+          graph.pull.side_effect = BlockingIOError
+        else:
+          graph.pull.return_value = SimpleNamespace(pts=frame.pts - 1)
+        factory = Mock(return_value=graph)
+        sharpener = hevc._LumaSharpener(SimpleNamespace(filter=SimpleNamespace(Graph=factory)))
+        self.assertIs(sharpener.apply(frame), frame)
+        self.assertIs(sharpener.apply(frame), frame)
+        factory.assert_called_once()
+        self.assertEqual(graph.threads, 1)
+        graph.push.assert_called_once_with(frame)
+        graph.pull.assert_called_once()
+
+  @unittest.skipUnless(importlib.util.find_spec('av'), 'PyAV unavailable')
+  def test_native_luma_contrast_chroma_and_immediate_output(self):
+    import av
+    import numpy as np
+
+    if not hasattr(av.filter.Graph(), 'threads') or 'unsharp' not in av.filter.filters_available:
+      self.skipTest('Single-threaded unsharp unavailable')
+
+    sharpener = hevc._LumaSharpener(av)
+    for pts, width in enumerate((64, 64, 96, 96), start=1):
+      height = 48
+      pivot = width // 2
+      packed = np.empty((height * 3 // 2, width), dtype=np.uint8)
+      packed[:height, :pivot] = 40 + pts
+      packed[:height, pivot:] = 96 + pts
+      packed[height:] = np.arange(width, dtype=np.uint8) + 64
+      frame = av.VideoFrame.from_ndarray(packed, format='yuv420p')
+      frame.pts = pts
+
+      result = sharpener.apply(frame)
+      self.assertIsNot(result, frame)
+      self.assertEqual((result.pts, result.width, result.height, result.format.name), (pts, width, height, 'yuv420p'))
+      sharpened = result.to_ndarray()
+      np.testing.assert_array_equal(frame.to_ndarray(), packed)
+      np.testing.assert_array_equal(sharpened[height:], packed[height:])
+      np.testing.assert_array_equal(sharpened[:height, :pivot - 1], packed[:height, :pivot - 1])
+      np.testing.assert_array_equal(sharpened[:height, pivot + 1:], packed[:height, pivot + 1:])
+
+      darker, brighter = (int(sharpened[height // 2, x]) for x in (pivot - 1, pivot))
+      self.assertIn(packed[height // 2, pivot - 1] - darker, range(1, 6))
+      self.assertIn(brighter - packed[height // 2, pivot], range(1, 6))
 
 
 def _annex_b_frames(width, height):
