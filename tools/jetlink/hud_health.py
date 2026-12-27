@@ -284,6 +284,7 @@ def health_banner(health, language):
 
 class HealthRenderer(ClusterUiRenderer):
   deduplicate_radar_markers = True
+  _pv5_carrot_status = 0
   # Renderer recreation for USB/FPS changes must not establish a new baseline.
   # A process restart (including a host reboot/runtime update) starts a session.
   _trip_soc = TripSocUsage()
@@ -527,6 +528,21 @@ class HealthRenderer(ClusterUiRenderer):
         self._held_temps = shown.value('module_temps_c')
     return shown
 
+  def _draw_driving_mode_indicator(self, state, *, center_x=None, center_y=None):
+    status = self._pv5_carrot_status
+    if not (status and state.onroad and state.is_real_pv5):
+      if center_x is None and center_y is None:
+        return super()._draw_driving_mode_indicator(state)
+      return super()._draw_driving_mode_indicator(state, center_x=center_x, center_y=center_y)
+    from cluster_renderer import SPEED_DRIVING_MODE_CENTER_X, SPEED_DRIVING_MODE_CENTER_Y
+    self._draw_text_with_stroke(
+      'Carrot+' if status == 3 else 'Carrot',
+      SPEED_DRIVING_MODE_CENTER_X if center_x is None else center_x,
+      SPEED_DRIVING_MODE_CENTER_Y if center_y is None else center_y,
+      22.0, (180, 180, 180, 230) if status == 1 else (0, 255, 0, 230),
+      (5, 9, 12), 2, anchor="center", cache=True,
+    )
+
   def render(self, state, signal_lights=None):
     from hud_protocol import read_snapshot
     from hud_bsd import lane_departure_critical_fresh, lane_departure_sides, side_object_mask, warning_sides, WarningPulse
@@ -536,6 +552,8 @@ class HealthRenderer(ClusterUiRenderer):
     if snapshot and 'pv5_park_offroad_ns' in snapshot[1] and not self._offroad_park_display:
       snapshot = None
     self._vehicle_data_current = vehicle_data_ready(snapshot)
+    from hud_protocol import carrot_display_status
+    self._pv5_carrot_status = carrot_display_status(snapshot, now) if self._vehicle_data_current and not self._offroad_park_display else 0
     if (getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
         and not lane_departure_critical_fresh(snapshot, now)):
       state = replace(state, alert=None)
