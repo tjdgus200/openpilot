@@ -11,8 +11,12 @@ from host_health import module_power
 
 STAGE = Path('/run/carrot-boot-stage.json')
 UNITS = ('carrot-protected-storage', 'carrot-image-setup', 'carrot-jetlink-usbc-host',
-         'nv', 'nvpmodel', 'carrot-jetlink-performance', 'NetworkManager', 'ssh',
+         'nv', 'nvpmodel', 'carrot-super-firmware', 'carrot-jetlink-performance', 'NetworkManager', 'ssh',
          'carrot-jetlink-wifi', 'carrot-jetlink', 'carrot-jetlink-xorg', 'carrot-jetlink-hud')
+FAILURE_STAGES = {'checking_usb', 'checking_files', 'downloading', 'transferring', 'verifying', 'installing'}
+FAILURE_REASONS = {'services_busy', 'probe_failed', 'probe_timeout', 'probe_killed', 'storage',
+                   'authentication', 'bundle', 'runtime', 'interrupted', 'rollback', 'activation', 'unknown'}
+PROBE_STEPS = {'import', 'model', 'engine', 'inference', 'output', 'hud', 'runtime', 'unknown'}
 
 
 def update_status(now):
@@ -23,7 +27,7 @@ def update_status(now):
   states = {'checking', 'checking_usb', 'transferring', 'downloading', 'verifying', 'installing',
             'waiting_internet', 'waiting_park', 'waiting_comma_reboot', 'ready', 'failed'}
   state = value.get('state')
-  if state not in states:
+  if not isinstance(state, str) or state not in states:
     return {}
   error = str(value.get('error') or '').lower()
   # Categories only: neither the diagnostic screen nor its status object
@@ -32,9 +36,22 @@ def update_status(now):
             'authentication' if any(x in error for x in ('signature', 'permission', 'auth')) else
             'storage' if any(x in error for x in ('space', 'storage')) else
             'network' if state == 'waiting_internet' else 'update_failed' if error else '')
+  failure_stage = value.get('failure_stage')
+  failure_reason = value.get('failure_reason')
+  probe_step = value.get('probe_step')
+  probe_exit = value.get('probe_exit')
   fraction = value.get('fraction')
   fraction = fraction if type(fraction) in (int, float) and math.isfinite(fraction) and 0 <= fraction <= 1 else None
-  return {'state': state, 'fraction': fraction, 'reason': reason}
+  result = {'state': state, 'fraction': fraction, 'reason': reason}
+  if state == 'failed' and isinstance(failure_stage, str) and failure_stage in FAILURE_STAGES:
+    result['failure_stage'] = failure_stage
+  if state == 'failed' and isinstance(failure_reason, str) and failure_reason in FAILURE_REASONS:
+    result['failure_reason'] = failure_reason
+  if state == 'failed' and isinstance(probe_step, str) and probe_step in PROBE_STEPS:
+    result['probe_step'] = probe_step
+  if state == 'failed' and type(probe_exit) is int and -127 <= probe_exit <= 255:
+    result['probe_exit'] = probe_exit
+  return result
 
 
 def read_json(path):
@@ -55,12 +72,20 @@ def stage(name, error=None):
   temporary.replace(STAGE)
 
 
-def collect(system_stats=None):
+def boot_progress():
+  now = time.monotonic()
+  return {'stage': read_json(STAGE), 'storage': read_json('/run/carrot-storage.json'),
+          'update': update_status(now), 'uptime': int(now)}
+
+
+def collect(system_stats=None, *, handoff=None):
+  # A diagnostic command must not keep the USB panel away from the HUD
+  # for seconds. Other callers do not hold the panel lock.
   units = {}
   try:
     result = subprocess.run(['systemctl', 'show', '--property=Id,ActiveState,SubState,Result',
                              *[name + '.service' for name in UNITS]],
-                            capture_output=True, text=True, timeout=3)
+                            capture_output=True, text=True, timeout=.25 if handoff else 3)
     for section in result.stdout.strip().split('\n\n'):
       fields = dict(line.split('=', 1) for line in section.splitlines() if '=' in line)
       name = fields.get('Id', '').removesuffix('.service')
@@ -68,10 +93,12 @@ def collect(system_stats=None):
         units[name] = {key: fields.get(key, 'unknown') for key in ('ActiveState', 'SubState', 'Result')}
   except (OSError, subprocess.SubprocessError):
     pass
+  if handoff and handoff():
+    return None
   addresses = []
   try:
     result = subprocess.run(['ip', '-j', '-4', 'addr', 'show', 'scope', 'global'],
-                            capture_output=True, text=True, timeout=2, check=True)
+                            capture_output=True, text=True, timeout=.25 if handoff else 2, check=True)
     for interface in json.loads(result.stdout):
       for entry in interface.get('addr_info', []):
         address = ipaddress.ip_address(entry.get('local', ''))
@@ -79,6 +106,8 @@ def collect(system_stats=None):
           addresses.append(str(address))
   except (OSError, ValueError, subprocess.SubprocessError):
     pass
+  if handoff and handoff():
+    return None
   network = read_json('/dev/shm/carrot-jetlink-network-status.json')
   stamp = network.get('updated')
   if type(stamp) not in (int, float) or not 0 <= time.monotonic() - stamp < 6:
@@ -99,10 +128,9 @@ def collect(system_stats=None):
   spec = read_json('/opt/carrot-jetlink/current/openpilot/selfdrive/modeld/jetlink/jetson_model.json')
   sha = spec.get('sha256', '')
   model = model_name(sha)
-  return {'stage': read_json(STAGE), 'storage': read_json('/run/carrot-storage.json'),
+  return {**boot_progress(), 'firmware': read_json('/run/carrot-super-firmware.json'),
           'units': units, 'addresses': addresses[:4], 'wifi': network.get('state', 'waiting'),
-          'update': update_status(time.monotonic()), 'model': model, 'storage_free': storage_free,
-          'uptime': int(time.monotonic()), 'temp_c': max(temperatures, default=None),
+          'model': model, 'storage_free': storage_free, 'temp_c': max(temperatures, default=None),
           'cpu_percent': getattr(system_stats, 'cpu_used_percent', None),
           'memory_percent': getattr(system_stats, 'memory_used_percent', None),
           'power_w': module_power()}
