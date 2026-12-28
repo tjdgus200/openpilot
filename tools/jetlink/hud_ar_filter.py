@@ -148,6 +148,7 @@ class ArInput:
   lead_middle: float | None = None            # where the model sees the middle of that car, to the right
   stop: float | None = None                   # how far it goes until it stops for a red light
   yaw_known: bool = True                      # else yaw_rate is 0 because nobody told it
+  lead_epoch: int = 0                         # changes on loss or replacement, even between model frames
 
 
 @dataclass(frozen=True)
@@ -193,7 +194,6 @@ class _Lead:
   v: float = 0.0
   alpha: float = 0.0
   shown: float = 0.0
-  away: float = 0.0
   close: bool = False
   since: float = 0.0
 
@@ -326,30 +326,23 @@ class RoadFilter:
     return left * lw + other_l * (1.0 - lw), right * rw + other_r * (1.0 - rw)
 
   def _lead(self, new: ArInput, dt: float) -> None:
+    if new.lead is None:
+      self.lead = _Lead()
+      return
     lead = self.lead
-    seen = new.lead is not None
-    if seen:
-      d, y, v = new.lead[0] + RADAR_TO_CAMERA_M, -new.lead[1], new.lead[2]
-      middle = new.lead_middle - y if new.lead_middle is not None else 0.0
-      far = abs(d - lead.d) > max(4.0, 0.18 * d) or abs(y - lead.y) > 1.8
-      if lead.alpha <= 0.02 or dt >= MAX_DT_S:
-        lead.d, lead.y, lead.v, lead.away, lead.shown, lead.middle = d, y, v, 0.0, new.lead[0], middle
-        far = False
-      if far:
-        lead.away += dt
-        lead.d += lead.v * dt
-        seen = lead.away < 0.15   # another car: this mark goes, and a new one comes where that one is
-      else:
-        lead.away = 0.0
-        lead.v += gain(dt, 0.35) * (v - lead.v)
-        lead.d += lead.v * dt
-        lead.d += gain(dt, LEAD_TAU_S) * (d - lead.d)
-        lead.y -= lead.d * new.yaw_rate * dt
-        lead.y += gain(dt, LEAD_SIDE_TAU_S) * (y - lead.y)
-        lead.middle += gain(dt, LEAD_SIDE_TAU_S) * (middle - lead.middle)
-    else:
-      lead.d += lead.v * dt
-    lead.alpha = min(1.0, lead.alpha + dt / 0.25) if seen else max(0.0, lead.alpha - dt / 0.25)
+    d, y, v = new.lead[0] + RADAR_TO_CAMERA_M, -new.lead[1], new.lead[2]
+    middle = new.lead_middle - y if new.lead_middle is not None else 0.0
+    far = abs(d - lead.d) > max(4.0, 0.18 * d) or abs(y - lead.y) > 1.8
+    if not lead.alpha or far or dt >= MAX_DT_S or self.last is None or self.last.lead_epoch != new.lead_epoch:
+      # Never mix the last target's filtered distance with a new target's speed.
+      self.lead = _Lead(d=d, y=y, v=v, middle=middle, shown=new.lead[0], alpha=1.0)
+      return
+    lead.v += gain(dt, 0.35) * (v - lead.v)
+    lead.d += lead.v * dt
+    lead.d += gain(dt, LEAD_TAU_S) * (d - lead.d)
+    lead.y -= lead.d * new.yaw_rate * dt
+    lead.y += gain(dt, LEAD_SIDE_TAU_S) * (y - lead.y)
+    lead.middle += gain(dt, LEAD_SIDE_TAU_S) * (middle - lead.middle)
     bumper = lead.d - RADAR_TO_CAMERA_M
     if abs(bumper - lead.shown) > 0.8:   # the number does not flicker between two
       lead.shown = bumper
