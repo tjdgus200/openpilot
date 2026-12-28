@@ -17,8 +17,8 @@ REQUEST = 'pv5-jetson-pick.json'
 PROOF = 'pv5-jetson-published.json'
 ENGINE = 'pv5-jetson-engine.json'
 HOST = 'pv5-jetson-host.json'
-# Bind all nine models to the reviewed PV5 AR lead label index, including its size and digest.
-FAMILY = 'pv5-host-2064-8fb3646a8eac36cd29dded97cc599662d55c67908e7ab90a551195d2092377b8.json'
+# Bind all nine models to the reviewed PV5 Jetlink boot index, including its size and digest.
+FAMILY = 'pv5-host-2064-c71f1eaafe23c4c12441d0bd5ee05c768d97e9829504a272f2aac59b93962b4e.json'
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2', 'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
 
 

@@ -5,6 +5,16 @@ GATE = 'pv5-jetson-install.json'
 # Previous published PV5 profiles identify which same-model Park update
 # the old receiver will accept. They never grant live-switch access.
 PREVIOUS = {
+  # PV5 AR lead release before the Jetlink boot update.
+  '905f5a4e7a2aab37a78534bcf22651a814f69dc2': 'impala',
+  'c969696a706f6eedd53ea2f5abfcce796d462061': 'n16',
+  '13dcfd7a3755920f5466eb9024807d9351d33212': 'springbok',
+  'c36cfae54df6e1a228f00ad3e5d16cb7e9fb1ed5': 'ctv3m',
+  '7de0d88ee74147c097b2662df536586709694224': 'fairy-tale-v1-1',
+  '4419d3591abaf912f7acc6d103121e68d70323a5': 'light-speed',
+  '4ee2b75ef6e4c8df908da2b08c7ab81f0105dfa5': 'light-speed-2',
+  '35eb90eba7b0af23580dffbd45ce96ee01fba75d': 'flip-flop',
+  'f829bea3061141da20d171ecf98f28188e4bc7fb': 'n16-kr-v8',
   # PV5 AR resume release before the lead label update.
   'ae244faaca996ed6a363d90ce801e3eee818b154': 'impala',
   '91094a4e82a21c253cc57ef7d6eaafe662f3e1c9': 'n16',
