@@ -562,6 +562,7 @@ class HealthRenderer(ClusterUiRenderer):
     if snapshot and 'pv5_park_offroad_ns' in snapshot[1] and not self._offroad_park_display:
       snapshot = None
     self._vehicle_data_current = vehicle_data_ready(snapshot)
+    self._hud_packet_present = snapshot is not None
     from hud_protocol import carrot_display_status
     self._pv5_carrot_status = carrot_display_status(snapshot, now) if self._vehicle_data_current and not self._offroad_park_display else 0
     if (getattr(getattr(state, 'alert', None), 'alert_type', '') == OEM_LDW_BSD_CRITICAL_ALERT
@@ -963,7 +964,10 @@ class HealthRenderer(ClusterUiRenderer):
       message, color = health_banner(self.host_health, self.language)
       if (not getattr(self, '_vehicle_data_current', True) and not getattr(self, '_offroad_park_display', False)
           and getattr(self, '_held_speed_kph', None) is None):
-        waiting = '콤마 데이터 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for comma data · Vehicle data unavailable'
+        if getattr(self, '_hud_packet_present', False):
+          waiting = '콤마 데이터 수신 중 · CAN 데이터 대기' if self.language == 'ko' else 'Receiving HUD data · Waiting for CAN data'
+        else:
+          waiting = '젯링크 연결 대기 · 차량 정보 없음' if self.language == 'ko' else 'Waiting for Jetlink · Vehicle data unavailable'
         message = waiting + (' · ' + message if message else '')
         if color != ERROR:
           color = WARNING
