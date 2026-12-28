@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 
@@ -37,12 +38,23 @@ def fresh(value, now, limit):
 
 
 def identity():
-  from openpilot.common.big_model_catalog import boot_id, effective_id, usb_release
+  from openpilot.common.big_model_catalog import USB_PIN, boot_id, effective_id, usb_release
+  from openpilot.common.jetson_model import selected_release
   try:
-    value = usb_release(effective_id())
+    key = effective_id()
+    value = usb_release(key)
+    if value is None and USB_PIN.is_file() and key in ('springbock', 'springbock-noo-v8'):
+      # Use the same frozen stock profile as the boot updater. A pending
+      # preference or a local experiment cannot identify this boot's code.
+      value = selected_release(USB_PIN.with_name('host_release.json'), required=True)
+      if 'delivery' in value or not value.get('signature'):
+        value = None
+    release = value['source_commit'] if value else ''
+    if not re.fullmatch('[0-9a-f]{40}', release):
+      release = ''
   except (OSError, ValueError, KeyError, TypeError):
-    value = None
-  return {'boot': boot_id(), 'release': value['source_commit'] if value else ''}
+    release = ''
+  return {'boot': boot_id(), 'release': release}
 
 
 class Owner:
