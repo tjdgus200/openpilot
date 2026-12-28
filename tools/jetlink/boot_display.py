@@ -8,7 +8,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
-from boot_status import collect
+from boot_status import boot_progress, collect
 from display_owner import hud_requested, panel_owner
 from cluster_system_monitor import SystemStatsSampler
 
@@ -33,7 +33,7 @@ def lines(status):
   update = status.get('update', {})
   phase = update.get('state', 'waiting')
   phases = {'checking': '콤마 확인 대기', 'checking_usb': 'USB 패키지 확인', 'transferring': 'USB 전송 중',
-            'downloading': '다운로드 중', 'verifying': '설치 / 실행 검증 중', 'installing': '설치 / 실행 검증 중',
+            'downloading': '다운로드 중', 'verifying': '파일 무결성 검증 중', 'installing': '설치 적용 중',
             'waiting_internet': '인터넷 연결 대기', 'waiting_park': '내부 모델 / P단 승인 대기',
             'waiting_comma_reboot': '업데이트 완료 · 콤마 재부팅 대기',
             'ready': 'USB 승인 완료 · 모델 준비 대기',
@@ -43,7 +43,7 @@ def lines(status):
   if type(progress) in (int, float) and 0 <= progress <= 1:
     phase_text += f' {progress:.0%}'
   error = bool(failed or stage.get('error') or storage == 'base-recovery' or phase == 'failed')
-  title = ('부팅 상태를 확인해 주세요', 'BOOT NEEDS ATTENTION') if error else ('젯슨 연결 준비 중', 'JETSON STARTING / WAITING')
+  title = ('부팅 상태를 확인해 주세요', 'BOOT NEEDS ATTENTION') if error else ('젯링크 준비 중', 'JETLINK STARTING / WAITING')
   rows = [
     ('시스템 보호', 'SYSTEM STORAGE', storage),
     ('부팅 단계', 'BOOT STAGE', stage.get('stage', 'starting')),
@@ -58,7 +58,39 @@ def lines(status):
   reasons = {'validation_failed': '설치 / 실행 검사 실패 · 이전 버전 보존',
              'authentication': '업데이트 인증 확인 실패', 'storage': '저장 공간 / 보호 상태 확인 필요',
              'network': '다운로드 연결 대기', 'update_failed': '업데이트 오류 · 이전 버전 보존'}
-  detail = reasons.get(update.get('reason'), '') or ', '.join(failed[:3]) or stage.get('error', '')
+  failure_stages = {'checking_usb': 'USB 수신기 확인', 'checking_files': '준비 파일 검사',
+                    'downloading': '파일 다운로드', 'transferring': 'USB 전송',
+                    'verifying': '파일 검증', 'installing': '설치 적용'}
+  failure_reasons = {
+    'services_busy': '관련 서비스가 사용 중', 'probe_failed': '실행 검증 실패',
+    'probe_timeout': '실행 검증 시간 초과', 'probe_killed': '실행 검증이 종료됨',
+    'storage': '저장 공간 또는 보호 상태 문제', 'authentication': '업데이트 인증 실패',
+    'bundle': '업데이트 패키지 확인 실패', 'runtime': 'Jetson 런타임 호환성 실패',
+    'interrupted': '업데이트가 중단됨', 'rollback': '새 버전 적용 실패, 이전 버전 복구',
+    'activation': '새 버전 활성화 실패', 'unknown': '원인을 확인할 수 없음',
+  }
+  probe_steps = {'import': '모듈 불러오기', 'model': '모델 확인', 'engine': '엔진 준비',
+                 'inference': '추론 실행', 'output': '출력 확인', 'hud': 'HUD 시작 검사',
+                 'runtime': '런타임 확인', 'unknown': '검증 단계 미상'}
+  detail = ''
+  if update.get('state') == 'failed':
+    parts = []
+    failure_stage = failure_stages.get(update.get('failure_stage'))
+    failure_reason = failure_reasons.get(update.get('failure_reason'))
+    if failure_stage:
+      parts.append(failure_stage)
+    if failure_reason:
+      parts.append(failure_reason)
+    elif update.get('reason') in reasons:
+      parts.append(reasons[update['reason']])
+    probe_step = probe_steps.get(update.get('probe_step'))
+    if probe_step:
+      parts.append(probe_step)
+    probe_exit = update.get('probe_exit')
+    if type(probe_exit) is int and -127 <= probe_exit <= 255:
+      parts.append(f'종료 코드 {probe_exit}')
+    detail = ' · '.join(parts)
+  detail = detail or reasons.get(update.get('reason'), '') or ', '.join(failed[:3]) or stage.get('error', '')
   return title, rows, detail, error
 
 
@@ -72,8 +104,12 @@ def render(status, root=ROOT, size=(1920, 462)):
   title, rows, detail, error = lines(status)
   accent = '#ff8876' if error else '#65d7bb'
   draw.rectangle((0, 0, 12, size[1]), fill=accent)
-  draw.text((38, 20), title[0], font=font(36), fill='white')
-  draw.text((40, 65), title[1], font=font(19), fill=accent)
+  draw.rounded_rectangle((26, 10, 768, 94), radius=14, fill='#201612' if error else '#10221f')
+  draw.text((42, 17), title[0], font=font(36), fill='white')
+  draw.text((44, 64), title[1] if error else rows[6][2], font=font(18), fill=accent)
+  # The diagnostic process has no CAN input. USB service startup alone does
+  # not establish vehicle telemetry and does not clear this waiting label.
+  draw.text((514, 34), 'CAN 데이터 대기', font=font(27), fill=accent)
   status_font = font(22)
   metrics = resource_text(status)
   metrics_x = size[0] - 40 - draw.textlength(metrics, font=status_font)
@@ -124,12 +160,23 @@ def main():
         panel = Panel(brightness=65, display_fps=1, expected_product_id=0x0092)
         try:
           panel.open()
+          first_frame = True
           while not hud_requested():
-            frame = render(collect(stats.sample()), size=(panel.landscape_width, panel.landscape_height))
+            # Publish the current boot stage before waiting on systemctl or IP.
+            status = boot_progress() if first_frame else collect(stats.sample(), handoff=hud_requested)
+            if status is None or hud_requested():
+              break
+            frame = render(status, size=(panel.landscape_width, panel.landscape_height))
             stream = BytesIO()
             panel_frame(frame).save(stream, format='JPEG', quality=82)
+            if hud_requested():
+              break
             panel.send_jpeg(stream.getvalue())
-            time.sleep(1)
+            first_frame = False
+            for _ in range(10):
+              if hud_requested():
+                break
+              time.sleep(.1)
         except Exception as error:
           print('Boot display retry:', type(error).__name__, flush=True)
         finally:
