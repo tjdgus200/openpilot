@@ -25,7 +25,8 @@ if __name__ != '__mp_main__':
   from openpilot.common.stopping_params import get_stopping_speed
   from openpilot.common.repo_update import release_boot_lock
   from openpilot.common.text_window import TextWindow
-  from openpilot.system.hardware import HARDWARE
+  from openpilot.system.hardware import AGNOS, HARDWARE
+  from openpilot.system.loggerd.boot_cleanup import clear_recording_locks
   from openpilot.system.manager.camera_config import configure_wide_camera
   from openpilot.system.manager.internal_model_prep import InternalModelPrep
   from openpilot.selfdrive.monitoring.config import configure_monitoring
@@ -39,6 +40,8 @@ if __name__ != '__mp_main__':
   from openpilot.system.parkview.config import configured as park_view_configured
   from openpilot.system.manager.process import PythonProcess, ensure_running
   from openpilot.system.manager.process_config import managed_processes
+  from openpilot.system.manager.pv5_build_recovery import pv5_build_recovery_enabled
+  from openpilot.system.manager.pv5_jetlink import configure_jetlink
   from openpilot.system.manager.update_status import UpdateStatus
   from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
   from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
@@ -117,6 +120,7 @@ def manager_init() -> UpdateStatus:
   # Freeze before the first Python pre-import, including forked workers.
   from openpilot.common.pv5_rust_status import configure
   configure(params)
+  configure_jetlink(params, managed_processes.get('jetlinkd'), HARDWARE.get_device_type())
 
   # Create folders needed for msgq
   try:
@@ -579,6 +583,14 @@ def main() -> None:
   try:
     update_status = manager_init()
     write_supported_cars_files()
+    # Run under the startup lock, before any managed worker can start.
+    if AGNOS and os.getenv("PREPAREONLY") is None and pv5_build_recovery_enabled():
+      try:
+        cleared = clear_recording_locks(Paths.log_root(), Paths.shm_path())
+        if cleared:
+          cloudlog.info(f"Cleared {cleared} stale recording locks")
+      except OSError:
+        cloudlog.exception("Could not clear stale recording locks")
   finally:
     release_boot_lock()
 

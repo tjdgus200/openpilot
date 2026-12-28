@@ -288,9 +288,9 @@ def test_fixed_tuning_catalog_hides_longitudinal_pid_settings(settings, brand):
     for name in section["items"]
   }
 
-  assert hidden_names == hidden | {"Pv5ArHighQuality", "Pv5ArWideCamera"}
-  assert hidden.isdisjoint(visible_names)
-  assert hidden.isdisjoint(menu_names)
+  assert hidden_names == hidden | {"Pv5ArHighQuality", "Pv5ArWideCamera", "Pv5JetlinkTransport"}
+  assert hidden_names.isdisjoint(visible_names)
+  assert hidden_names.isdisjoint(menu_names)
   assert all(
     group["count"] == sum(1 for item in filtered_groups[group["group"]]
                           if not item.get("detail_parent") and not item.get("search_only"))
@@ -306,7 +306,8 @@ def test_other_brands_keep_longitudinal_pid_settings(settings):
   )
   visible_names = {item["name"] for items in filtered_groups.values() for item in items}
 
-  assert hidden_names == {"Pv5ArHighQuality", "Pv5ArWideCamera"}
+  assert hidden_names == {"Pv5ArHighQuality", "Pv5ArWideCamera", "Pv5JetlinkTransport"}
+  assert hidden_names.isdisjoint(visible_names)
   assert {"LongTuningKpV", "LongTuningKiV", "LongTuningKf"} <= visible_names
 
 

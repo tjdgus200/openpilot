@@ -839,7 +839,8 @@
           "en": "PV5 · Performance",
           "zh": "PV5 · 性能",
           "params": [
-            "Pv5RustFast"
+            "Pv5RustFast",
+            "Pv5JetlinkTransport"
           ]
         },
         {
@@ -3854,6 +3855,30 @@
       "default": 0,
       "unit": 1,
       "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "PV5",
+      "name": "Pv5JetlinkTransport",
+      "pv5_only": true,
+      "title": "젯링크 연결 방식",
+      "descr": "주차 후 콤마 재부팅 시 적용. 젯슨만 쓸 때는 USB 직접 연결로 휴대폰 탐색을 건너뜀. 사용 안 함을 선택하면 젯슨 외부 연산과 주차 화면 연결도 중단됨. 환경변수와 별도 설정 파일 우선.",
+      "egroup": "PV5",
+      "etitle": "Jetlink Connection",
+      "edescr": "Reboot the comma while parked to apply. Direct USB skips phone discovery for a Jetson. Off also disables the Jetson compute and parking display link. Environment and mode file overrides take priority.",
+      "cgroup": "PV5",
+      "ctitle": "Jetlink 连接方式",
+      "cdescr": "停车后重启 comma 生效。仅使用 Jetson 时，USB 直连可跳过手机探测。关闭也会停用 Jetson 运算和驻车画面连接。环境变量和独立配置文件优先。",
+      "min": 0,
+      "max": 3,
+      "default": 0,
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": ["자동 탐색", "USB 직접 연결", "iOS 유선 전용", "사용 안 함"],
+        "en": ["Auto", "Direct USB", "iOS cable only", "Off"],
+        "zh": ["自动探测", "USB 直连", "仅 iOS 有线", "关闭"]
+      },
       "risk": "high"
     },
     {
