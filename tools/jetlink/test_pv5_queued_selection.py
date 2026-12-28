@@ -255,7 +255,8 @@ class QueuedSelection(unittest.TestCase):
                    '5e4bdb7149aa83270006e5a1c863468ada486c79',
                    '3304dedc7ed78f681ecf92628eca06b5fae227e4',
                    'a02bd6ada5475a275311ec18f733a3fcb601aab6',
-                   '261e76f713000e9347d9fadf80659c657eff5714'):
+                   '261e76f713000e9347d9fadf80659c657eff5714',
+                   '5e0c34034232d1af4face8ecbb583952e12b1c2b'):
       with self.subTest(source=source):
         peer = dict(carrot_host='jetson', carrot_park_update_v1=True, carrot_internal_update_v1=True,
                     carrot_source_commit=source)

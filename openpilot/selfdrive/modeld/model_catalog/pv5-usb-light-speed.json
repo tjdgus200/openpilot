@@ -2,8 +2,8 @@
   "format": 2,
   "delivery": "usb",
   "integrity": "sha256",
-  "profile": "jetson-pv5-hud-light-speed-20261228-e794dc-d63b04",
-  "source_commit": "e794dcbea913ba58f200eb21d0418c8098cfa021",
+  "profile": "jetson-pv5-hud-light-speed-20261228-4419d3-3a8591",
+  "source_commit": "4419d3591abaf912f7acc6d103121e68d70323a5",
   "runtime": {
     "arch": "aarch64",
     "l4t": "36.4.7",
@@ -11,9 +11,9 @@
   },
   "storage_format": 1,
   "bundle": {
-    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261228-resume-57aa3a782b/pv5-host-2064-e92ccc52d991d05d6ccf04d273c92b823d9b0923ca8624ec90bef0c63c8a8f62.json",
-    "size": 70866733,
-    "sha256": "d63b04bf5da75b58dfb9b1a7ffde515950f8f60d7be7366509a508f8ac632d49"
+    "url": "https://github.com/tjdgus200/openpilot/releases/download/jetson-pv5-common-20261228-lead-7518274a7a/pv5-host-2064-8fb3646a8eac36cd29dded97cc599662d55c67908e7ab90a551195d2092377b8.json",
+    "size": 70868183,
+    "sha256": "3a8591e30ecaa5c8f1c60dfe8b98d7cea1bd4c69aa4fc31e2a7605698020e7d7"
   },
   "model": {
     "sha256": "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21",

@@ -18,6 +18,7 @@ from openpilot.common import pv5_live_switch as live
 
 MODELS = ('n16', 'flip-flop', 'ctv3m', 'light-speed', 'light-speed-2',
           'fairy-tale-v1-1', 'n16-kr-v8', 'springbok', 'impala')
+LEAD_FAMILY = 'pv5-host-2064-8fb3646a8eac36cd29dded97cc599662d55c67908e7ab90a551195d2092377b8.json'
 RESUME_FAMILY = 'pv5-host-2064-e92ccc52d991d05d6ccf04d273c92b823d9b0923ca8624ec90bef0c63c8a8f62.json'
 GAUGES_FAMILY = 'pv5-host-2064-353859f9275dcea5e8f6750aa2b7780fb8c46b67fdfe3bdda58a6eb26c9c7901.json'
 WIDE_FAMILY = 'pv5-host-2064-b486e1d6b61b06e6c88b5a972bd3c6ab7d8177ee4adc4fff39548b5d17f17c16.json'
@@ -81,7 +82,7 @@ class LivePairingTest(unittest.TestCase):
     return value
 
   def test_all_production_pairs_can_activate_and_match_full_spec(self):
-    self.assertEqual(live.FAMILY, RESUME_FAMILY)
+    self.assertEqual(live.FAMILY, LEAD_FAMILY)
     self.assertEqual(set(live.pins()), set(MODELS))
     self.assertEqual(len({source for source, _ in live.pins().values()}), len(MODELS))
     self.assertEqual(len({sha for _, sha in live.pins().values()}), len(MODELS))
@@ -97,7 +98,7 @@ class LivePairingTest(unittest.TestCase):
         request = self.select(target)
         expected = ModelSpec.from_dict(catalog.model_spec(target))
         release = catalog.usb_release(target)
-        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], RESUME_FAMILY)
+        self.assertEqual(release['bundle']['url'].rsplit('/', 1)[-1], LEAD_FAMILY)
         self.assertEqual(live.pins()[target], (release['source_commit'], expected.sha256))
         self.assertEqual((request['sha256'], expected.nbytes), (release['model']['sha256'], release['model']['size']))
         self.assertEqual(request['source_commit'], status['peer']['carrot_source_commit'])
@@ -157,6 +158,18 @@ class LivePairingTest(unittest.TestCase):
       value = real_release(key)
       prefix = value['bundle']['url'].rsplit('/', 1)[0]
       return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{GAUGES_FAMILY}'}}
+
+    with patch.object(catalog, 'usb_release', previous_release):
+      live.pins.cache_clear()
+      self.assertEqual(live.pins(), {})
+
+  def test_rejects_previous_resume_index_for_every_model(self):
+    real_release = catalog.usb_release
+
+    def previous_release(key):
+      value = real_release(key)
+      prefix = value['bundle']['url'].rsplit('/', 1)[0]
+      return value | {'bundle': value['bundle'] | {'url': f'{prefix}/{RESUME_FAMILY}'}}
 
     with patch.object(catalog, 'usb_release', previous_release):
       live.pins.cache_clear()
