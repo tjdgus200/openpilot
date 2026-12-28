@@ -518,6 +518,13 @@ def test_freshness_and_vehicle_alert_precedence(monkeypatch, tmp_path):
   assert calls == ['strip', 'text', 'vehicle']
   calls.clear()
   renderer.host_health = {'severity': 'ok'}
+  renderer._draw_text = lambda text, *a, **kw: calls.append(text)
+  for present, expected in ((False, '젯링크 연결 대기'), (True, 'CAN 데이터 대기')):
+    renderer._hud_packet_present = present
+    renderer._vehicle_data_current = False
+    renderer._draw_alert_overlay(None)
+    assert calls[0] == 'strip' and expected in calls[1] and calls[2] == 'vehicle'
+    calls.clear()
   renderer._vehicle_data_current = True
   renderer._host_metrics = lambda: {}
   renderer._draw_runtime_line = lambda *a: calls.append(a[-1])

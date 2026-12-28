@@ -72,12 +72,20 @@ def stage(name, error=None):
   temporary.replace(STAGE)
 
 
-def collect(system_stats=None):
+def boot_progress():
+  now = time.monotonic()
+  return {'stage': read_json(STAGE), 'storage': read_json('/run/carrot-storage.json'),
+          'update': update_status(now), 'uptime': int(now)}
+
+
+def collect(system_stats=None, *, handoff=None):
+  # A diagnostic command must not keep the USB panel away from the HUD
+  # for seconds. Other callers do not hold the panel lock.
   units = {}
   try:
     result = subprocess.run(['systemctl', 'show', '--property=Id,ActiveState,SubState,Result',
                              *[name + '.service' for name in UNITS]],
-                            capture_output=True, text=True, timeout=3)
+                            capture_output=True, text=True, timeout=.25 if handoff else 3)
     for section in result.stdout.strip().split('\n\n'):
       fields = dict(line.split('=', 1) for line in section.splitlines() if '=' in line)
       name = fields.get('Id', '').removesuffix('.service')
@@ -85,10 +93,12 @@ def collect(system_stats=None):
         units[name] = {key: fields.get(key, 'unknown') for key in ('ActiveState', 'SubState', 'Result')}
   except (OSError, subprocess.SubprocessError):
     pass
+  if handoff and handoff():
+    return None
   addresses = []
   try:
     result = subprocess.run(['ip', '-j', '-4', 'addr', 'show', 'scope', 'global'],
-                            capture_output=True, text=True, timeout=2, check=True)
+                            capture_output=True, text=True, timeout=.25 if handoff else 2, check=True)
     for interface in json.loads(result.stdout):
       for entry in interface.get('addr_info', []):
         address = ipaddress.ip_address(entry.get('local', ''))
@@ -96,6 +106,8 @@ def collect(system_stats=None):
           addresses.append(str(address))
   except (OSError, ValueError, subprocess.SubprocessError):
     pass
+  if handoff and handoff():
+    return None
   network = read_json('/dev/shm/carrot-jetlink-network-status.json')
   stamp = network.get('updated')
   if type(stamp) not in (int, float) or not 0 <= time.monotonic() - stamp < 6:
@@ -116,11 +128,9 @@ def collect(system_stats=None):
   spec = read_json('/opt/carrot-jetlink/current/openpilot/selfdrive/modeld/jetlink/jetson_model.json')
   sha = spec.get('sha256', '')
   model = model_name(sha)
-  return {'stage': read_json(STAGE), 'storage': read_json('/run/carrot-storage.json'),
-          'firmware': read_json('/run/carrot-super-firmware.json'),
+  return {**boot_progress(), 'firmware': read_json('/run/carrot-super-firmware.json'),
           'units': units, 'addresses': addresses[:4], 'wifi': network.get('state', 'waiting'),
-          'update': update_status(time.monotonic()), 'model': model, 'storage_free': storage_free,
-          'uptime': int(time.monotonic()), 'temp_c': max(temperatures, default=None),
+          'model': model, 'storage_free': storage_free, 'temp_c': max(temperatures, default=None),
           'cpu_percent': getattr(system_stats, 'cpu_used_percent', None),
           'memory_percent': getattr(system_stats, 'memory_used_percent', None),
           'power_w': module_power()}

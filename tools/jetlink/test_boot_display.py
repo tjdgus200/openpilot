@@ -42,8 +42,78 @@ def test_offline_diagnosis_without_comma_model_or_xorg(tmp_path):
 
 def test_active_service_does_not_claim_model_ready():
   title, rows, _, _ = lines({'units': {'carrot-jetlink': {'ActiveState': 'active'}}})
-  assert 'WAITING' in title[1]
+  assert title == ('젯링크 준비 중', 'JETLINK STARTING / WAITING')
   assert rows[5] == ('콤마 USB 서비스', 'COMMA USB SERVICE', 'active')
+  assert rows[6][2] == '상태 수신 대기'
+
+
+def test_first_boot_frame_precedes_diagnostics_and_hands_off_panel(monkeypatch):
+  from contextlib import nullcontext
+  from io import BytesIO
+  from types import SimpleNamespace
+  from PIL import Image
+  import boot_display
+  from openpilot.common import usbgpu_bus_lock
+
+  sent = []
+  closed = []
+
+  class Panel:
+    landscape_width, landscape_height = 1920, 462
+
+    def __init__(self, **kwargs):
+      pass
+
+    def open(self):
+      pass
+
+    def send_jpeg(self, data):
+      sent.append(data)
+
+    def close(self):
+      closed.append(self._disconnected)
+
+  usb = SimpleNamespace(TuringUsbDisplay=Panel, find_supported_usb_product=lambda _: True)
+  monkeypatch.setitem(sys.modules, 'cluster_usb_display', usb)
+  monkeypatch.setattr(usbgpu_bus_lock, 'USBGPU_BUS_LOCK_PATH', usbgpu_bus_lock.USBGPU_BUS_LOCK_PATH)
+  monkeypatch.setattr(boot_display, 'panel_owner', lambda: nullcontext(True))
+  monkeypatch.setattr(boot_display, 'boot_progress', lambda: {'stage': {'stage': 'data-check'}})
+  handoff = False
+  collections = []
+
+  def hud_requested():
+    return handoff
+
+  def sleep(seconds):
+    nonlocal handoff
+    if handoff:
+      assert seconds == 1 and closed == [True]
+      raise KeyboardInterrupt
+    assert seconds == .1
+    handoff = True
+
+  monkeypatch.setattr(boot_display, 'hud_requested', hud_requested)
+  monkeypatch.setattr(boot_display, 'collect', lambda *a, **kw: collections.append(True) or {})
+  monkeypatch.setattr(boot_display.time, 'sleep', sleep)
+  with pytest.raises(KeyboardInterrupt):
+    boot_display.main()
+  assert len(sent) == 1 and closed == [True] and not collections
+  with Image.open(BytesIO(sent[0])) as frame:
+    assert frame.size == (462, 1920)
+
+
+@pytest.mark.parametrize('handoff_on', [1, 2])
+def test_boot_panel_gives_way_during_slow_diagnostics(monkeypatch, handoff_on):
+  import subprocess
+  import boot_status
+  commands = []
+  def slow(command, **options):
+    assert options['timeout'] <= .25
+    commands.append(command[0])
+    raise subprocess.TimeoutExpired(command, options['timeout'])
+  monkeypatch.setattr(subprocess, 'run', slow)
+  assert boot_status.collect(handoff=lambda: len(commands) == handoff_on) is None
+  assert commands == ['systemctl', 'ip'][:handoff_on]
 
 
 @pytest.mark.parametrize('value', [None, True, '12', float('nan'), float('inf'), -1000, 1001])

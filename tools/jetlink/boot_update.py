@@ -122,7 +122,7 @@ class Gate:
     return (update.ROOT / 'updates/wait-comma-boot.json').exists()
 
   def allowed(self):
-    return (self.selected is not None and 0 <= time.monotonic() - self.received <
+    return (self.selected is not None and self.received > 0. and 0 <= time.monotonic() - self.received <
             (1. if self.require_permission else 5.))
 
   def _install(self, manifest):
@@ -193,6 +193,17 @@ class BootstrapSession:
     self.last_seq = -1
     self.usb_started = False
 
+  def display_status(self):
+    # Local screen only. Keep the USB protocol and the activation gate's
+    # permission state independent of display progress.
+    status = self.gate.telemetry()
+    receiver = self.usb_receiver
+    if (status['state'] in ('checking', 'waiting_park') and self.usb_started
+        and receiver is not None and receiver.value and receiver.directory is not None):
+      total = receiver.value['bundle']['size'] + receiver.value['model']['size']
+      status.update(state='transferring', fraction=sum(receiver.offsets) / total)
+    return status
+
   def close(self, *, reconnect=False):
     self.usb_started = False
     if self.usb_receiver is not None:
@@ -245,8 +256,11 @@ class BootstrapSession:
             raise ValueError('USB manifest size invalid')
           value = json.loads(bytes(msg.payload))
           if msg.msg_type == usb.CHECK:
-            usb.trusted(update.ROOT, value)
-            result = {'complete': usb.registered(update.ROOT, value)}
+            if hasattr(usb, 'check_installed'):
+              result = {'complete': usb.check_installed(update.ROOT, value)}
+            else:  # A legacy receiver may still be installed after a partial refresh.
+              usb.trusted(update.ROOT, value)
+              result = {'complete': usb.registered(update.ROOT, value)}
           else:
             result = self.usb_receiver.begin(value, resume=msg.msg_type == usb.BEGIN_RESUME)
             self.usb_started = True
@@ -322,16 +336,16 @@ def boot(parked=False):
       else:
         session.handle(message)
       gate.tick()
-      update.atomic_json(STATUS, dict(gate.telemetry(), updated=time.monotonic()))
+      update.atomic_json(STATUS, dict(session.display_status(), updated=time.monotonic()))
       STATUS.chmod(0o644)  # Park worker's private umask must not hide diagnostics.
     except Exception:
+      # Revoke before cleanup, including the first second of a fresh boot.
+      gate.received = 0.
       if session is not None:
         session.close(reconnect=True)
       if transport is not None:
         transport.close()
       transport = None
-      # A disconnected USB link cannot approve starting on a remembered pin.
-      gate.received = 0.
       time.sleep(1)
   if transport is not None:
     transport.close()

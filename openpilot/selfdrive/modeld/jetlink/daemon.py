@@ -29,7 +29,8 @@ from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, model_name
 from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, check_loaded
 from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, wait_for_boot_update,
                                                       BootReceiverRequired, legacy_usb_receiver_required,
-                                                       RuntimeHandoff, ConnectionStartup, same_signed_release)
+                                                       RuntimeHandoff, ConnectionStartup, same_signed_release,
+                                                       same_pv5_usb_release, selected_pv5_usb_release)
 from jetlink.client import JetlinkClient
 from jetlink import pv5_fast
 from jetlink.protocol import WIDE_LABELS_CAPABILITY, WIDE_YOLO_PREVIEW_CAPABILITY
@@ -882,12 +883,15 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
 
 
 def initial_protocol(mode):
-  # The pinned Parallax server and its boot updater both speak v2. Avoid a
-  # failed v3 HELLO and USB re-enumeration, retaining normal retry negotiation.
+  # The pinned Parallax and PV5 USB runtimes and their boot updaters speak v2.
+  # Auto's separate iOS TCP HELLO still always starts at v3.
   from jetlink.parallax_wire import MODEL_SHA
+  from openpilot.common.big_model_catalog import last_vehicle_is_pv5
   choice = ProtocolChoice()
-  if mode == 'usb' and choice.automatic and JETSON_SPEC.sha256 == MODEL_SHA:
-    choice.version = 2
+  if choice.automatic and mode in ('usb', 'auto'):
+    if ((mode == 'usb' and JETSON_SPEC.sha256 == MODEL_SHA)
+        or (last_vehicle_is_pv5() and selected_pv5_usb_release() is not None)):
+      choice.version = 2
   return choice
 
 
@@ -990,6 +994,7 @@ def main():
       usb_priority = UsbCompletionPriority()
       preparing = False
       handed_off = False
+      matched_pv5_usb = ready = quick_retry = False
       startup.begin(time.monotonic())
       try:
         publish('connecting', peer=peer, protocol=protocol.version)
@@ -1072,6 +1077,8 @@ def main():
         speed = (Path('/sys/class/udc') / udc / 'current_speed').read_text().strip()
         validate_speed(speed, TRANSPORT_MODE, peer=peer, selected=session_mode())
         ACTIVE_UDC = udc
+        matched_pv5_usb = (transport is owner and session_mode() == 'usb'
+                           and same_pv5_usb_release(peer))
         from openpilot.common.params import Params
         params = Params()
         def peer_parked():
@@ -1086,11 +1093,10 @@ def main():
 
         wait_for_park_exit()
         if peer.get(WIFI_CAPABILITY) is True:
-          # No network is needed to confirm a matching signed pin. Keep
-          # provisioning in the worker and pump it during normal operation.
-          # Unknown, changed, USB-only and development pins retain the wait.
+          # Keep provisioning in the worker and pump it during normal operation.
+          # A matching release can start its USB checks while the worker runs.
           started = time.monotonic()
-          wait_wifi = not same_signed_release(peer)
+          wait_wifi = not (matched_pv5_usb or same_signed_release(peer))
           wifi = WifiPublisher()
           wifi.send(client, initial=wait_wifi)
           log.info('jetlink_boot wifi_wait=%s seconds=%.3f gate=%s', wait_wifi, time.monotonic()-started,
@@ -1160,6 +1166,7 @@ def main():
           raise PreparationDeferred('Jetson setup permission expired')
         log.info('Jetlink ready: %s', peer)
         startup.ready_once = True
+        ready = True
         if (park_feed is not None and park_feed.sock is not None and getattr(client, '_views_negotiated', False)
             and peer.get('carrot_host') == 'jetson' and transport is owner):
           try:
@@ -1179,6 +1186,7 @@ def main():
           serve_local(listener, client, peer, wifi, peer_parked)
       except RuntimeHandoff as exc:
         handed_off = True
+        quick_retry = matched_pv5_usb
         log.info('%s', exc)
         publish('connecting', peer=peer, preparation={'stage': exc.stage})
       except BootReceiverRequired as exc:
@@ -1200,6 +1208,8 @@ def main():
         else:
           publish('retrying', peer=None, error=str(exc)[:300])
       except Exception as exc:
+        quick_retry = (matched_pv5_usb and (ready or peer.get(BOOT_UPDATE_CAPABILITY) is True)
+                       and isinstance(exc, (LinkError, ConnectionError, TimeoutError)))
         if startup.waiting(exc, now=time.monotonic(), preparing=preparing):
           log.info('Waiting for initial Jetlink handshake: %s', exc)
           publish('connecting', peer=peer, error=str(exc)[:300], preparation={'stage': 'waiting-host'})
@@ -1236,7 +1246,8 @@ def main():
           cable = owner = None
         peer = None
         SESSION_MODE = TRANSPORT_MODE
-      time.sleep(.25 if handed_off and TRANSPORT_MODE == 'usb' else 2)
+      time.sleep(.25 if handed_off and TRANSPORT_MODE == 'usb' else startup.retry_delay(
+        now=time.monotonic(), matched_pv5_usb=quick_retry and cleanup_error is None))
   finally:
     close_resources(cable, owner, listener)
     Path(SOCKET).unlink(missing_ok=True)

@@ -8,7 +8,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'openpilot/selfdrive/carrot/cluster'))
-from boot_status import collect
+from boot_status import boot_progress, collect
 from display_owner import hud_requested, panel_owner
 from cluster_system_monitor import SystemStatsSampler
 
@@ -43,7 +43,7 @@ def lines(status):
   if type(progress) in (int, float) and 0 <= progress <= 1:
     phase_text += f' {progress:.0%}'
   error = bool(failed or stage.get('error') or storage == 'base-recovery' or phase == 'failed')
-  title = ('부팅 상태를 확인해 주세요', 'BOOT NEEDS ATTENTION') if error else ('젯슨 연결 준비 중', 'JETSON STARTING / WAITING')
+  title = ('부팅 상태를 확인해 주세요', 'BOOT NEEDS ATTENTION') if error else ('젯링크 준비 중', 'JETLINK STARTING / WAITING')
   rows = [
     ('시스템 보호', 'SYSTEM STORAGE', storage),
     ('부팅 단계', 'BOOT STAGE', stage.get('stage', 'starting')),
@@ -104,8 +104,12 @@ def render(status, root=ROOT, size=(1920, 462)):
   title, rows, detail, error = lines(status)
   accent = '#ff8876' if error else '#65d7bb'
   draw.rectangle((0, 0, 12, size[1]), fill=accent)
-  draw.text((38, 20), title[0], font=font(36), fill='white')
-  draw.text((40, 65), title[1], font=font(19), fill=accent)
+  draw.rounded_rectangle((26, 10, 768, 94), radius=14, fill='#201612' if error else '#10221f')
+  draw.text((42, 17), title[0], font=font(36), fill='white')
+  draw.text((44, 64), title[1] if error else rows[6][2], font=font(18), fill=accent)
+  # The diagnostic process has no CAN input. USB service startup alone does
+  # not establish vehicle telemetry and does not clear this waiting label.
+  draw.text((514, 34), 'CAN 데이터 대기', font=font(27), fill=accent)
   status_font = font(22)
   metrics = resource_text(status)
   metrics_x = size[0] - 40 - draw.textlength(metrics, font=status_font)
@@ -156,12 +160,23 @@ def main():
         panel = Panel(brightness=65, display_fps=1, expected_product_id=0x0092)
         try:
           panel.open()
+          first_frame = True
           while not hud_requested():
-            frame = render(collect(stats.sample()), size=(panel.landscape_width, panel.landscape_height))
+            # Publish the current boot stage before waiting on systemctl or IP.
+            status = boot_progress() if first_frame else collect(stats.sample(), handoff=hud_requested)
+            if status is None or hud_requested():
+              break
+            frame = render(status, size=(panel.landscape_width, panel.landscape_height))
             stream = BytesIO()
             panel_frame(frame).save(stream, format='JPEG', quality=82)
+            if hud_requested():
+              break
             panel.send_jpeg(stream.getvalue())
-            time.sleep(1)
+            first_frame = False
+            for _ in range(10):
+              if hud_requested():
+                break
+              time.sleep(.1)
         except Exception as error:
           print('Boot display retry:', type(error).__name__, flush=True)
         finally:

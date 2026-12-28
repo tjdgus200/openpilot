@@ -37,6 +37,7 @@ class ConnectionStartup:
   def __init__(self):
     self.started = None
     self.ready_once = False
+    self.next_quick_retry = 0.
 
   def absent(self, *, offroad, onroad):
     # jetlinkd survives ignition cycles. A previous drive's successful session
@@ -54,6 +55,14 @@ class ConnectionStartup:
     return (self.started is not None and
             initial_connection_wait(error, elapsed=now - self.started,
                                     ready_once=self.ready_once, preparing=preparing))
+
+  def retry_delay(self, *, now, matched_pv5_usb):
+    # Shorten the first retry after a matching gate or established runtime
+    # drops its link. A flapping peer still backs off between attempts.
+    if matched_pv5_usb and now >= self.next_quick_retry:
+      self.next_quick_retry = now + 5.
+      return .25
+    return 2.
 
 
 def initial_connection_wait(error, *, elapsed, ready_once, preparing):
@@ -82,6 +91,30 @@ def same_signed_release(peer):
             bool(manifest.get('signature')) and manifest.get('source_commit') == commit)
   except (OSError, ValueError, KeyError, TypeError):
     return False
+
+
+def selected_pv5_usb_release():
+  try:
+    manifest = selected_release(RELEASE, required=True)
+    if (manifest.get('delivery') == 'usb' and manifest.get('integrity') == 'sha256'
+        and manifest['profile'].startswith('jetson-pv5-')):
+      return manifest
+  except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    pass
+  return None
+
+
+def same_pv5_usb_release(peer):
+  # Timing hint only. For a gate, the installed source does not prove USB
+  # registration. Keep CHECK, update permission and engine validation intact.
+  if peer.get('carrot_host') != 'jetson' or peer.get('protocol') != 2:
+    return False
+  gate = peer.get(CAPABILITY) is True
+  if gate and peer.get('carrot_usb_sha256_check_v1') is not True:
+    return False
+  manifest = selected_pv5_usb_release()
+  key = 'usb_source_commit' if gate else 'carrot_source_commit'
+  return manifest is not None and peer.get(key) == manifest['source_commit']
 
 
 def _local_failure(error, stage, package):

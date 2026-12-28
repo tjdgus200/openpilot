@@ -10,6 +10,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -675,6 +676,76 @@ def test_unrelated_or_malformed_acknowledgement_cannot_complete(installed, fault
   client = NS(_next_seq=lambda: 1, t=NS(send=lambda *a, **k: None, recv=lambda **k: reply))
   with pytest.raises(ValueError):
     sender.available(client, installed.value, lambda: True)
+
+
+def _installed_pv5(installed):
+  installed.value['profile'] = 'jetson-pv5-hud-test-v1'
+  upload(installed)
+  time.sleep(.02)  # Separate the install marker from the previous filesystem tick.
+  assert select_and_activate(installed.value).done
+  return installed.root / 'local-releases' / installed.value['profile']
+
+
+def test_pv5_current_boot_does_not_read_install_archives(installed, monkeypatch):
+  directory = _installed_pv5(installed)
+  archived = {directory / name for name in usb.NAMES}
+  before = {path: path.stat().st_mtime_ns for path in archived}
+  reads = []
+  digest = update.digest
+  monkeypatch.setattr(update, 'digest', lambda path: reads.append(path) or digest(path))
+  wire = Wire()
+  assert sender.available(wire.client, installed.value, lambda: True)
+  assert wire.kinds == [usb.CHECK]
+  assert wire.session.gate.selected is None
+  assert not reads
+  assert before == {path: path.stat().st_mtime_ns for path in archived}
+  wire.send_json(startup.MESSAGE, wire.next_seq(), installed.value)
+  wire.session.gate.tick()
+  assert wire.session.gate.done and not reads
+  # A real installation must still check the full asset bytes.
+  assert usb.registered(installed.root, installed.value)
+  assert set(reads) == archived
+
+
+def test_pv5_clock_rollback_requires_full_asset_check(installed, monkeypatch):
+  directory = _installed_pv5(installed)
+  reads = []
+  digest = update.digest
+  monkeypatch.setattr(update, 'digest', lambda path: reads.append(path) or digest(path))
+  monkeypatch.setattr(time, 'time_ns', lambda: 1)
+  assert sender.available(Wire().client, installed.value, lambda: True)
+  assert set(reads) == {directory / name for name in usb.NAMES}
+
+
+@pytest.mark.parametrize('fault', ['record', 'source', 'model_pin', 'bundle_pin', 'size', 'bytes', 'unowned', 'link', 'policy'])
+def test_current_pv5_never_fast_accepts_changed_identity(installed, fault):
+  directory = _installed_pv5(installed)
+  root = installed.root
+  model = directory / 'model.onnx'
+  current = root / 'current'
+  if fault == 'record':
+    (directory / 'record.json').write_text('{}')
+  elif fault == 'source':
+    (current / 'SOURCE_COMMIT').write_text('a' * 40)
+  elif fault == 'model_pin':
+    (current / 'openpilot/selfdrive/modeld/jetlink/jetson_model.json').write_text('{}')
+  elif fault == 'bundle_pin':
+    (current / '.bundle-sha256').write_text('0' * 64)
+  elif fault == 'size':
+    model.write_bytes(b'')
+  elif fault == 'bytes':
+    model.write_bytes(b'x' * model.stat().st_size)
+  elif fault == 'unowned':
+    model.chmod(0o666)
+  elif fault == 'link':
+    model.unlink()
+    model.symlink_to(installed.package / 'model.onnx')
+  else:
+    (root / 'updater' / usb.SHA256_POLICY).unlink()
+  wire = Wire()
+  with pytest.raises((ValueError, RuntimeError, ConnectionError)):
+    sender.available(wire.client, installed.value, lambda: True)
+  assert not wire.session.gate.done and wire.session.gate.selected is None
 
 
 def test_boot_heartbeat_does_not_rehash_large_registered_assets(installed, monkeypatch):

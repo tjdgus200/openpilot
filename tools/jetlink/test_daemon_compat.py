@@ -248,9 +248,21 @@ def test_phone_checks_data_role_not_power_role(tmp_path, monkeypatch, mode):
   ('auto', 'usb-late'), ('auto', 'ncm-cleanup-unsafe'),
   ('auto', 'power-fail'), ('usb', 'power-fail'),
   ('usb', 'resident-update'), ('usb', 'resident-update-detach'),
+  ('usb', 'matched-gate'), ('usb', 'different-gate'),
 ])
 def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch, mode, scenario):
   calls = []
+  gate_drop = scenario in ('matched-gate', 'different-gate')
+  if gate_drop:
+    from openpilot.selfdrive.modeld.jetlink import startup
+    manifest = {'source_commit': 'c' * 40, 'delivery': 'usb', 'integrity': 'sha256', 'profile': 'jetson-pv5-hud-n16'}
+    monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: manifest)
+    monkeypatch.setattr(daemon, 'WifiPublisher', lambda: SimpleNamespace(
+      send=lambda client, initial: calls.append(('wifi', initial)), close=lambda: calls.append('wifi.close')))
+    def lose_transport(*args):
+      calls.append('check')
+      raise LinkTimeout('lost transport during boot')
+    monkeypatch.setattr(daemon, 'wait_for_boot_update', lose_transport)
   power_steps = []
   monkeypatch.setattr(daemon, 'UsbInputPower', lambda: SimpleNamespace(
     step=lambda: power_steps.append(len(calls)), protected=scenario != 'power-fail', error='USB input cut failed'))
@@ -270,12 +282,17 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   monkeypatch.setattr(daemon.fcntl, 'flock', lambda *a: None)
   monkeypatch.setattr(daemon, 'transport_mode', lambda: mode)
   monkeypatch.setenv('JETLINK_PROTOCOL', '3' if scenario == 'usb-pinned' else 'auto')
+  if gate_drop:
+    monkeypatch.setenv('JETLINK_PROTOCOL', '2')
   monkeypatch.setattr(daemon, 'TRANSPORT_MODE', 'usb')
   monkeypatch.setattr(daemon, 'update_affinity', lambda: None)
   monkeypatch.setattr(daemon, 'host_attached', lambda: attached[0])
   monkeypatch.setattr(daemon, '_role_attached', lambda: attached[0])
   monkeypatch.setattr(daemon, 'publish', lambda state, **kw: reports.append((state, kw)))
   def sleep(delay):
+    if gate_drop:
+      calls.append(('retry', delay))
+      raise KeyboardInterrupt
     assert scenario != 'stop', 'must not rebind while waiting for the phone dial'
     if reports[-1][0] == 'blocked':
       raise KeyboardInterrupt
@@ -338,11 +355,15 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
                           (scenario in ('usb-v2', 'usb-exhausted') and calls.count('hello') < 2)) else (
         phone if mode in ('auto', 'ios') else owner)
       assert transport is expected
-      assert transport.protocol_version == (2 if transport is owner and calls.count('hello') == 1
+      assert transport.protocol_version == (2 if gate_drop or transport is owner and calls.count('hello') == 1
                                             and not scenario.startswith('resident-update') else 3)
       self.t = transport
     def hello(self, timeout=None):
       calls.append('hello')
+      if gate_drop:
+        return {'protocol': 2, 'carrot_host': 'jetson', daemon.BOOT_UPDATE_CAPABILITY: True,
+                daemon.WIFI_CAPABILITY: True, 'carrot_usb_sha256_check_v1': True,
+                'usb_source_commit': ('c' if scenario == 'matched-gate' else 'd') * 40}
       if scenario.startswith('resident-update'):
         from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
         return {'protocol': 3, 'backend': 'trt', 'device': 'orin', 'carrot_host': 'jetson', 'loaded': JETSON_SPEC.sha256}
@@ -410,6 +431,12 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
     assert ('blocked', {'peer': None, 'error': 'USB input cut failed'}) in reports
     return
   assert calls[0] == ('setup', mode)
+  if gate_drop:
+    assert ('wifi', scenario == 'different-gate') in calls
+    delay = .25 if scenario == 'matched-gate' else 2
+    assert calls.index('check') < calls.index('owner.close') < calls.index(('retry', delay))
+    assert 'prepare' not in calls and 'serve' not in calls
+    return
   if scenario == 'constructor-unsafe':
     assert calls.count(('setup', mode)) == 1
     assert 'hello' not in calls and 'owner.close' not in calls
@@ -484,3 +511,37 @@ def test_parallax_usb_prefers_compatible_boot_protocol(monkeypatch):
   monkeypatch.delenv('JETLINK_PROTOCOL')
   monkeypatch.setattr(daemon, 'JETSON_SPEC', SimpleNamespace(sha256='other'))
   assert daemon.initial_protocol('usb').version == 3
+
+
+@pytest.mark.parametrize('mode', ['usb', 'auto'])
+def test_pv5_usb_starts_at_v2_then_preserves_hello_fallback(monkeypatch, mode):
+  from openpilot.common import big_model_catalog
+  from openpilot.selfdrive.modeld.jetlink import startup
+  monkeypatch.delenv('JETLINK_PROTOCOL', raising=False)
+  monkeypatch.setattr(daemon, 'JETSON_SPEC', SimpleNamespace(sha256='other'))
+  monkeypatch.setattr(big_model_catalog, 'last_vehicle_is_pv5', lambda: True)
+  manifest = {'source_commit': 'c' * 40, 'delivery': 'usb', 'integrity': 'sha256', 'profile': 'jetson-pv5-hud-n16'}
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: manifest)
+  choice = daemon.initial_protocol(mode)
+  assert choice.automatic and choice.version == 2
+
+  def failed_hello():
+    raise LinkTimeout('strict v3 peer did not accept v2')
+
+  with pytest.raises(LinkTimeout):
+    daemon.greet(SimpleNamespace(hello=failed_hello), choice)
+  assert choice.version == 3
+  fresh = SimpleNamespace(hello=lambda: {'protocol': 3})
+  assert daemon.greet(fresh, choice) == {'protocol': 3}
+  assert daemon.initial_protocol(mode).version == 2  # New physical attachment.
+  assert daemon.initial_protocol('ios').version == 3
+  assert daemon.initial_protocol('android').version == 3
+
+  monkeypatch.setenv('JETLINK_PROTOCOL', '3')
+  assert daemon.initial_protocol(mode).version == 3
+  monkeypatch.delenv('JETLINK_PROTOCOL')
+  manifest['delivery'] = 'local'
+  assert daemon.initial_protocol(mode).version == 3
+  manifest['delivery'] = 'usb'
+  monkeypatch.setattr(big_model_catalog, 'last_vehicle_is_pv5', lambda: False)
+  assert daemon.initial_protocol(mode).version == 3

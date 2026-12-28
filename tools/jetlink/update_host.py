@@ -408,6 +408,42 @@ def automatic_stage():
     stage()  # Compatibility for C4 releases predating version pinning.
 
 
+def early_boot_display():
+  """Use the previously installed PV5 screen while waiting for the first USB pin."""
+  unit = Path('/etc/systemd/system/carrot-jetlink-boot-display.service')
+  try:
+    if (not unit.is_file() or 'User=jetlink' not in unit.read_text().splitlines()
+        or (ROOT / 'updates/transaction.json').exists() or (ROOT / 'updates/pending.json').exists()
+        or not PROTECTED_MARKER.exists()
+        or json.loads(Path('/run/carrot-storage.json').read_text()).get('state') != 'protected'):
+      return
+    # Use only the helper shipped in the enrolled bootstrap, never import
+    # Python from a candidate archive. The display unit runs unprivileged.
+    from local_release import owned
+    from usb_release import sha256_enabled
+    if not sha256_enabled(ROOT):
+      return
+    helper = ROOT / 'updater/install_updates.py'
+    if Path(__file__).resolve().parent != helper.parent:
+      return
+    owned(helper)
+    active = (ROOT / 'current').resolve(strict=True)
+    if active.parent != ROOT / 'releases' or not re.fullmatch('[0-9a-f]{40}', active.name):
+      return
+    owned(active, directory=True)
+    owned(active / '.bundle-sha256')
+    source = active / 'tools/jetlink'
+    if ((active / 'SOURCE_COMMIT').read_text().strip() != active.name or
+        not (source / 'hud_ar_road.py').is_file() or not (source / 'boot_display.py').is_file() or
+        (source / 'update_host.py').read_bytes() != Path(__file__).read_bytes()):
+      return
+    import install_updates
+    if Path(install_updates.__file__).resolve() == helper and not install_updates.BOOT_DISPLAY_DROPIN.exists():
+      install_updates.configure_runtime_boot_display(ROOT, early=True)
+  except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+    print('Early HUD unavailable; retaining recovery display', flush=True)
+
+
 def main():
   import fcntl
   parser = argparse.ArgumentParser(description=__doc__)
@@ -427,6 +463,7 @@ def main():
                     '--property=Restart=on-failure', '--property=RestartSec=3',
                     '--property=Nice=19', '--property=CPUAffinity=0 1',
                     str(ROOT / 'venv/bin/python'), str(Path(__file__).resolve()), 'boot'], check=True, timeout=15)
+    early_boot_display()
     return
   if Path('/etc/carrot-jetlink-protected.json').exists():
     status = json.loads(Path('/run/carrot-storage.json').read_text())

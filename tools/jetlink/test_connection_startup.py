@@ -68,6 +68,36 @@ def test_new_cycle_still_reports_real_preparation_and_usb_errors():
   assert not cycle.waiting(OSError('USB failure'), now=2, preparing=False)
 
 
+def test_matched_usb_retry_is_short_and_rate_limited():
+  cycle = startup.ConnectionStartup()
+  assert cycle.retry_delay(now=10., matched_pv5_usb=False) == 2.
+  assert cycle.retry_delay(now=10., matched_pv5_usb=True) == .25
+  assert cycle.retry_delay(now=10.25, matched_pv5_usb=True) == 2.
+  assert cycle.retry_delay(now=12.25, matched_pv5_usb=True) == 2.
+  assert cycle.retry_delay(now=15., matched_pv5_usb=True) == .25
+
+
+@pytest.mark.parametrize('gate', [False, True])
+def test_wifi_wait_hint_requires_exact_pv5_usb_commit(monkeypatch, gate):
+  commit = 'c' * 40
+  manifest = {'source_commit': commit, 'delivery': 'usb', 'integrity': 'sha256', 'profile': 'jetson-pv5-hud-n16'}
+  monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: manifest)
+  field = 'usb_source_commit' if gate else 'carrot_source_commit'
+  peer = {'carrot_host': 'jetson', 'protocol': 2, startup.CAPABILITY: gate,
+          'carrot_usb_sha256_check_v1': True, field: commit}
+  assert startup.same_pv5_usb_release(peer)
+  assert not startup.same_pv5_usb_release(dict(peer, carrot_host='mac'))
+  assert not startup.same_pv5_usb_release(dict(peer, protocol=3))
+  assert not startup.same_pv5_usb_release({**peer, field: 'a' * 40})
+  assert not startup.same_pv5_usb_release({**peer, field: None})
+  if gate:
+    assert not startup.same_pv5_usb_release(dict(peer, carrot_usb_sha256_check_v1=False))
+  manifest['profile'] = 'jetson-general'
+  assert not startup.same_pv5_usb_release(peer)
+  manifest['profile'], manifest['delivery'] = 'jetson-pv5-hud-n16', 'local'
+  assert not startup.same_pv5_usb_release(peer)
+
+
 def test_actual_boot_gate_handoff_is_expected_but_disconnect_is_not(monkeypatch):
   monkeypatch.setattr(startup, 'selected_release', lambda *a, **kw: {'source_commit': 'test'})
   peer = {'carrot_host': 'jetson', startup.CAPABILITY: True}

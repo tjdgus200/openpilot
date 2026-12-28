@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -9,6 +10,87 @@ import boot_display
 import boot_status
 import boot_update
 import update_host
+
+
+def test_boot_progress_is_local_and_resets_on_disconnect(tmp_path):
+  gate = boot_update.Gate()
+  session = boot_update.BootstrapSession(None, gate)
+  session.usb_receiver = SimpleNamespace(directory=tmp_path, offsets=[100, 100],
+                                        value={'bundle': {'size': 100}, 'model': {'size': 300}})
+  session.usb_started = True
+  assert session.display_status()['state'] == 'transferring'
+  assert session.display_status()['fraction'] == .5
+  assert gate.telemetry()['state'] == 'checking'
+  gate.report('failed')
+  assert session.display_status()['state'] == 'failed'
+  gate.report('checking')
+  session.attach(None)
+  assert session.display_status()['state'] == 'checking'
+
+
+@pytest.mark.parametrize('parked', [False, True])
+def test_no_remembered_approval_on_first_boot_tick(monkeypatch, parked):
+  gate = boot_update.Gate(require_permission=parked)
+  gate.selected = {'selected': True}
+  monkeypatch.setattr(boot_update.time, 'monotonic', lambda: .25)
+  assert not gate.allowed()
+  gate.received = .2
+  assert gate.allowed()
+  gate.received = 0.
+  assert not gate.allowed()
+
+
+@pytest.mark.parametrize('fault', [None, 'recovery', 'pending', 'untrusted', 'mismatch', 'root_unit', 'timeout'])
+def test_early_display_requires_enrolled_runtime_and_recovers(tmp_path, monkeypatch, fault):
+  import install_updates
+  import usb_release
+  source = tmp_path / 'releases' / ('a' * 40)
+  tools = source / 'tools/jetlink'
+  tools.mkdir(parents=True)
+  (source / 'SOURCE_COMMIT').write_text(source.name)
+  (source / '.bundle-sha256').write_text('b' * 64)
+  (tmp_path / 'current').symlink_to(source)
+  bootstrap = tmp_path / 'updater'
+  bootstrap.mkdir()
+  for name in ('hud_ar_road.py', 'boot_display.py', 'install_updates.py', 'update_host.py'):
+    (tools / name).write_text('example')
+  assert 'install_updates.py' in install_updates.bootstrap_files(tools)
+  (bootstrap / 'install_updates.py').write_text('example')
+  (bootstrap / 'update_host.py').write_text('other' if fault == 'mismatch' else 'example')
+  if fault == 'untrusted':
+    (source / '.bundle-sha256').chmod(0o666)
+  if fault == 'pending':
+    (tmp_path / 'updates').mkdir()
+    (tmp_path / 'updates/pending.json').touch()
+  unit = tmp_path / 'unit'
+  unit.write_text('User=root' if fault == 'root_unit' else 'User=jetlink')
+  storage = tmp_path / 'storage.json'
+  storage.write_text(json.dumps({'state': 'base-recovery' if fault == 'recovery' else 'protected'}))
+  paths = {'/etc/systemd/system/carrot-jetlink-boot-display.service': unit, '/run/carrot-storage.json': storage}
+  monkeypatch.setattr(update_host, 'Path', lambda value: paths.get(value, Path(value)))
+  monkeypatch.setattr(update_host, 'ROOT', tmp_path)
+  monkeypatch.setattr(update_host, 'PROTECTED_MARKER', storage)
+  monkeypatch.setattr(update_host, '__file__', str(bootstrap / 'update_host.py'))
+  monkeypatch.setattr(usb_release, 'sha256_enabled', lambda root: True)
+  monkeypatch.setattr(install_updates, '__file__', str(bootstrap / 'install_updates.py'))
+  dropin = tmp_path / 'run/runtime.conf'
+  monkeypatch.setattr(install_updates, 'BOOT_DISPLAY_DROPIN', dropin)
+  calls = []
+  def run(command, check, timeout):
+    calls.append(command)
+    assert check and timeout <= 2
+    if fault == 'timeout':
+      raise subprocess.TimeoutExpired(command, timeout)
+  monkeypatch.setattr(subprocess, 'run', run)
+  update_host.early_boot_display()
+  if fault is None:
+    update_host.early_boot_display()
+    assert calls == [['systemctl', 'daemon-reload'],
+                     ['systemctl', '--no-block', 'try-restart', 'carrot-jetlink-boot-display']]
+    assert source.name in dropin.read_text()
+  else:
+    assert len(calls) == int(fault == 'timeout')
+    assert not dropin.exists()
 
 
 @pytest.mark.parametrize('code,category,step', [
@@ -56,3 +138,18 @@ def test_staging_failure_does_not_publish_exception(monkeypatch, error, category
   gate._install({'delivery': 'usb'})
   assert gate.telemetry()['failure_reason'] == category
   assert gate.telemetry()['error'] == 'Jetson update failed'
+
+
+def test_initial_boot_progress_retains_fresh_update_fault(monkeypatch):
+  monkeypatch.setattr(boot_status.time, 'monotonic', lambda: 100.1)
+  values = {str(boot_status.STAGE): {'stage': 'data-check'},
+            '/run/carrot-storage.json': {'state': 'base-recovery'},
+            '/run/carrot-jetlink-boot-update.json': {'updated': 100., 'state': 'failed',
+                                                   'failure_reason': 'storage'}}
+  monkeypatch.setattr(boot_status, 'read_json', lambda path: values[str(path)])
+  status = boot_status.boot_progress()
+  title, rows, detail, error = boot_display.lines(status)
+  assert error and title[1] == 'BOOT NEEDS ATTENTION'
+  assert rows[0][2] == 'base-recovery' and rows[1][2] == 'data-check'
+  assert rows[6][2] == '업데이트 실패 · 이전 버전 보존'
+  assert detail == '저장 공간 또는 보호 상태 문제'
