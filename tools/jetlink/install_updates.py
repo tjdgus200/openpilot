@@ -75,13 +75,23 @@ def boot_display_override(runtime=Path('/opt/carrot-jetlink')):
                                  if re.fullmatch('[0-9a-f]{40}', commit) else '')
 
 
-def configure_runtime_boot_display(runtime=Path('/opt/carrot-jetlink')):
+def configure_runtime_boot_display(runtime=Path('/opt/carrot-jetlink'), *, early=False):
   BOOT_DISPLAY_DROPIN.parent.mkdir(parents=True, exist_ok=True)
   temporary = BOOT_DISPLAY_DROPIN.with_suffix('.new')
   temporary.write_text(boot_display_override(runtime))
   temporary.replace(BOOT_DISPLAY_DROPIN)
-  subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=10)
-  subprocess.run(['systemctl', 'restart', 'carrot-jetlink-boot-display'], check=True, timeout=15)
+  if early:
+    # The updater orders before the HUD. Never wait for another unit to
+    # start here, or let a stalled optional diagnostic delay that handoff.
+    try:
+      subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=2)
+      subprocess.run(['systemctl', '--no-block', 'try-restart', 'carrot-jetlink-boot-display'], check=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+      BOOT_DISPLAY_DROPIN.unlink(missing_ok=True)
+      raise
+  else:
+    subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=10)
+    subprocess.run(['systemctl', 'restart', 'carrot-jetlink-boot-display'], check=True, timeout=15)
 
 
 def bootstrap_files(source):
@@ -93,6 +103,8 @@ def bootstrap_files(source):
     names.insert(-2, 'usb_release.py')
   if (source / 'power_setup.py').is_file():
     names.insert(-2, 'power_setup.py')
+  if (source / 'hud_ar_road.py').is_file() and (source / 'install_updates.py').is_file():
+    names.insert(-2, 'install_updates.py')
   return names
 
 
