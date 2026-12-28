@@ -197,12 +197,14 @@ class TestArRoad(unittest.TestCase):
     matched, _ = self.source.scene(capture(), RECT, NOW)
     np.testing.assert_array_equal(road.lanes, matched.lanes)
 
-  def test_one_frame_reprojection_is_forward_only_and_drops_positioned_marks(self):
+  def test_one_frame_reprojection_is_forward_only_and_keeps_current_primary(self):
     self.source.update(self.sm, NOW)
     first, _ = self.source.scene(capture(), RECT, NOW)
     sync, _ = self.source.scene(capture(FID + 1, EOF_NS + 50_000_000, LOCAL_EOF + .05), RECT, NOW)
     self.assertAlmostEqual(first.length - sync.length, 1.0)
-    self.assertIsNone(sync.lead)
+    self.assertAlmostEqual(sync.lead[0], first.lead[0] - .15)
+    self.assertEqual(sync.lead_m, first.lead_m)
+    self.assertEqual(sync.lead_kph, first.lead_kph)
     self.assertEqual(sync.stop_alpha, 0.0)
     for bad in (capture(FID - 1, EOF_NS - 50_000_000, LOCAL_EOF - .05),
                 capture(FID + 2, EOF_NS + 50_000_000, LOCAL_EOF + .05),
@@ -361,13 +363,14 @@ class TestArRoad(unittest.TestCase):
     road, _ = self.source.scene(capture(), RECT, NOW)
     self.assertAlmostEqual(road.lead_kph, 61.2)
 
-  def test_forecast_and_fading_previous_lead_do_not_use_new_vehicle_labels(self):
+  def test_replacement_uses_new_geometry_speed_and_cutin_together_without_old_mark(self):
     self.sm['radarState'].leadsCutIn = (lead(41), lead(51, d=10., y=-2.9))
     self.source.update(self.sm, NOW)
     next_capture = capture(FID + 1, EOF_NS + 50_000_000, LOCAL_EOF + .05)
     road, _ = self.source.scene(next_capture, RECT, NOW)
     self.assertFalse(road.traffic)
-    self.assertIsNone(road.lead_kph)
+    self.assertEqual(road.lead_m, 22)
+    self.assertAlmostEqual(road.lead_kph, 61.2)
     self.assertFalse(road.lead_cutin)
     self.sm.publish(FID + 1, EOF_NS + 50_000_000)
     self.sm['radarState'].leadOne = lead(70, d=70., speed=30.)
@@ -375,10 +378,16 @@ class TestArRoad(unittest.TestCase):
     self.sm['radarState'].leadsLeft = (lead(41, d=22., y=.2),)
     self.source.update(self.sm, NOW)
     road, _ = self.source.scene(next_capture, RECT, NOW)
-    self.assertLess(road.lead_m, 30)
-    self.assertIsNone(road.lead_kph)
-    self.assertFalse(road.lead_cutin)
-    self.assertFalse(road.traffic)
+    self.assertEqual(road.lead_m, 70)
+    self.assertAlmostEqual(road.lead[0], 71.52)
+    self.assertEqual(road.lead_kph, 108.)
+    self.assertTrue(road.lead_cutin)
+    # Track 41 now appears only as the independently published adjacent car.
+    self.assertEqual([car.track_id for car in road.traffic], [41])
+    old, _ = self.source.scene(capture(), RECT, NOW)
+    self.assertIsNone(old.lead)
+    self.assertIsNone(old.lead_kph)
+    self.assertFalse(old.lead_cutin)
 
   def test_missing_odometry_preserves_exact_pair_but_blocks_reprojection(self):
     self.sm['cameraOdometry'].timestampEof -= 1

@@ -8,6 +8,48 @@ import pytest
 from hud_ar_road import ArRoadSource
 
 
+@pytest.mark.parametrize('wide', [False, True])
+def test_stationary_lead_labels_survive_skew_and_vanish_on_first_loss_draw(wide):
+  import hud_ar
+  from hud_ar_scene import draw_scene
+  from test_hud_ar_road import Snapshot, capture, lead, FID, WIDE_FID, EOF_NS, LOCAL_EOF, NOW, RECT
+
+  sm, source = Snapshot(), ArRoadSource()
+  sm['liveCalibration'].wideFromDeviceEuler = (0., 0., 0.)
+  sm['carState'].vEgo = 0.
+  sm['cameraOdometry'].trans = (0., 0., 0.)
+  state = SimpleNamespace(cruise_display_state='engaged', alert=None, left_signal=False, right_signal=False,
+                          left_blindspot=False, right_blindspot=False)
+  ui = SimpleNamespace(is_metric=True, _measure_text=lambda text, size: (len(text)*size*.56, size))
+
+  def labels(picture, now):
+    road, view = source.scene(picture, RECT, now, wide=wide)
+    marks = draw_scene(Mock(), view, road, state, None, now)
+    with patch.object(hud_ar, '_text') as text:
+      hud_ar._road_labels(ui, view, marks, bottom=390)
+    return [call.args[1] for call in text.call_args_list]
+
+  for i in range(32):
+    eof, now = EOF_NS + i * 50_000_000, NOW + i * .05
+    sm.publish(FID + i, eof)
+    sm.recv_time.update(dict.fromkeys(sm.data, now - .02))
+    sm['modelV2'].frameIdExtra = WIDE_FID + i
+    sm['radarState'].leadOne = lead(d=5., v=0., speed=0.)
+    sm['radarState'].carStateMonoTime -= 10_000_000
+    if i % 3:
+      sm['radarState'].mdMonoTime -= 50_000_000
+    source.update(sm, now)
+    picture = capture((WIDE_FID if wide else FID) + i, eof, LOCAL_EOF + i * .05)
+    assert labels(picture, now) == ['5 m', '0 km/h']
+    if not wide:
+      assert labels(capture(FID + i + 1, eof + 50_000_000, LOCAL_EOF + (i + 1) * .05), now) == ['5 m', '0 km/h']
+
+  sm['radarState'].leadOne.status = False
+  sm.generations['radarState'] += 10_000_000
+  source.update(sm, now + .01)
+  assert labels(picture, now + .01) == []
+
+
 @pytest.mark.parametrize('received', [45., 243.])
 def test_ar_remote_cereal_projection_and_stale_reset(received):
   import hud
