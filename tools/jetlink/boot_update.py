@@ -49,7 +49,7 @@ def runtime_ready():
 
 def wait_for_runtime():
   while enabled() and not runtime_ready():
-    time.sleep(.5)
+    time.sleep(.1)
 
 
 def receive_wifi(payload):
@@ -74,13 +74,17 @@ class Gate:
     self.done = False
     self.error = ''
     self.failure_stage = None
+    self.failure = {}
     self.internal = None
 
-  def report(self, state, fraction=None, *, failure_stage=None):
+  def report(self, state, fraction=None, *, failure_stage=None, failure=None):
+    self.failure = failure or {}
+    if state != 'failed':
+      self.error = ''
     self.state, self.fraction, self.failure_stage = state, fraction, failure_stage
 
   def telemetry(self):
-    return {'state': self.state, 'fraction': self.fraction, 'error': self.error, 'failure_stage': self.failure_stage,
+    return {**self.failure, 'state': self.state, 'fraction': self.fraction, 'error': self.error, 'failure_stage': self.failure_stage,
             'permission': 'internal_model' if self.internal is not None else 'park_or_offroad'}
 
   def select(self, manifest):
@@ -118,7 +122,7 @@ class Gate:
     return (update.ROOT / 'updates/wait-comma-boot.json').exists()
 
   def allowed(self):
-    return (self.selected is not None and 0 <= time.monotonic() - self.received <
+    return (self.selected is not None and self.received > 0. and 0 <= time.monotonic() - self.received <
             (1. if self.require_permission else 5.))
 
   def _install(self, manifest):
@@ -132,11 +136,13 @@ class Gate:
       # swapping files so their next process imports the complete new release.
       subprocess.run(['systemctl', 'stop', 'carrot-jetlink', 'carrot-jetlink-hud'], check=True, timeout=45)
       if self.require_permission:
-        update.activate(allowed=self.allowed)
+        rejected = update.activate(allowed=self.allowed)
       else:
-        update.activate()
+        rejected = update.activate()
       if (update.ROOT / 'current/SOURCE_COMMIT').read_text().strip() != update.selected_commit(manifest):
-        raise RuntimeError('Candidate validation failed; previous release retained')
+        self.error = 'Candidate validation failed; previous release retained'
+        self.report('failed', failure_stage=stage, failure=rejected or {'failure_reason': 'rollback'})
+        return
       self.report('checking')
       self.error = ''
     except update.ActivationDeferred:
@@ -147,11 +153,11 @@ class Gate:
         self.report('waiting_internet')
         self.error = 'Download unavailable; retrying'
       else:
-        self.report('failed', failure_stage=stage)
         self.error = 'Jetson update operation interrupted'
+        self.report('failed', failure_stage=stage, failure={'failure_reason': 'interrupted'})
     except Exception as exc:
-      self.report('failed', failure_stage=stage)
-      self.error = str(exc)[:160]
+      self.error = 'Jetson update failed'
+      self.report('failed', failure_stage=stage, failure=update.failure_details(exc))
     finally:
       self.next_try = time.monotonic() + (1 if self.state == 'waiting_park' else 30)
 
@@ -186,6 +192,17 @@ class BootstrapSession:
     self.transport = transport
     self.last_seq = -1
     self.usb_started = False
+
+  def display_status(self):
+    # Local screen only. Keep the USB protocol and the activation gate's
+    # permission state independent of display progress.
+    status = self.gate.telemetry()
+    receiver = self.usb_receiver
+    if (status['state'] in ('checking', 'waiting_park') and self.usb_started
+        and receiver is not None and receiver.value and receiver.directory is not None):
+      total = receiver.value['bundle']['size'] + receiver.value['model']['size']
+      status.update(state='transferring', fraction=sum(receiver.offsets) / total)
+    return status
 
   def close(self, *, reconnect=False):
     self.usb_started = False
@@ -239,8 +256,11 @@ class BootstrapSession:
             raise ValueError('USB manifest size invalid')
           value = json.loads(bytes(msg.payload))
           if msg.msg_type == usb.CHECK:
-            usb.trusted(update.ROOT, value)
-            result = {'complete': usb.registered(update.ROOT, value)}
+            if hasattr(usb, 'check_installed'):
+              result = {'complete': usb.check_installed(update.ROOT, value)}
+            else:  # A legacy receiver may still be installed after a partial refresh.
+              usb.trusted(update.ROOT, value)
+              result = {'complete': usb.registered(update.ROOT, value)}
           else:
             result = self.usb_receiver.begin(value, resume=msg.msg_type == usb.BEGIN_RESUME)
             self.usb_started = True
@@ -316,16 +336,16 @@ def boot(parked=False):
       else:
         session.handle(message)
       gate.tick()
-      update.atomic_json(STATUS, dict(gate.telemetry(), updated=time.monotonic()))
+      update.atomic_json(STATUS, dict(session.display_status(), updated=time.monotonic()))
       STATUS.chmod(0o644)  # Park worker's private umask must not hide diagnostics.
     except Exception:
+      # Revoke before cleanup, including the first second of a fresh boot.
+      gate.received = 0.
       if session is not None:
         session.close(reconnect=True)
       if transport is not None:
         transport.close()
       transport = None
-      # A disconnected USB link cannot approve starting on a remembered pin.
-      gate.received = 0.
       time.sleep(1)
   if transport is not None:
     transport.close()

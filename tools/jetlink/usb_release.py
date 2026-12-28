@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 SHA256_CAPABILITY = 'carrot_usb_sha256_v1'
@@ -88,16 +89,62 @@ def trusted(root, value):
   return value
 
 
-def registered(root, value, verify_files=True):
-  from local_release import resolve, verify_assets
+def _registered_record(root, value):
+  from local_release import resolve
   directory = Path(root) / 'local-releases' / value['profile']
   if not directory.exists() and not directory.is_symlink():
-    return False
+    return None
   existing = resolve(root, selection(value))
-  if {k: existing[k] for k in record(value)} != record(value):
+  expected = record(value)
+  if {k: existing[k] for k in expected} != expected:
     raise ValueError('USB profile already identifies another release')
+  return existing
+
+
+def registered(root, value, verify_files=True):
+  from local_release import verify_assets
+  existing = _registered_record(root, value)
+  if existing is None:
+    return False
   if verify_files:
     verify_assets(existing)
+  return True
+
+
+def check_installed(root, value):
+  """Read-only CHECK. Only skip hashing unused install media for the active PV5 build."""
+  from local_release import owned, verify_assets
+  from update_host import check_bundle
+  trusted(root, value)
+  existing = _registered_record(root, value)
+  if existing is None:
+    return False
+  active = Path(root) / 'releases' / value['source_commit']
+  marker = active / '.bundle-sha256'
+  if (value['profile'].startswith('jetson-pv5-hud-') and
+      (Path(root) / 'current').resolve() == active and marker.is_file()):
+    # local_release.stage writes this marker only after both digests and
+    # the extracted model contract have passed. Never use a peer's HELLO
+    # or the commit string alone as evidence of installed content.
+    owned(active, directory=True)
+    owned(marker)
+    if marker.stat().st_size > 128 or marker.read_text().strip() != value['bundle']['sha256']:
+      raise ValueError('Active PV5 bundle differs from registered release')
+    check_bundle(active, existing)
+    verified = marker.stat()
+    for name, kind in zip(NAMES, KINDS):
+      path = existing['directory'] / name
+      owned(path)
+      info = path.stat()
+      # ctime also changes on replacement or restoration of mtime. If
+      # chronology is ambiguous or storage changed, do a full verification.
+      if (info.st_size != value[kind]['size'] or info.st_dev != verified.st_dev or
+          verified.st_mtime_ns > time.time_ns() or
+          max(info.st_ctime_ns, info.st_mtime_ns) >= verified.st_mtime_ns):
+        break
+    else:
+      return True
+  verify_assets(existing)
   return True
 
 
