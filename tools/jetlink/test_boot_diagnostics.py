@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,7 @@ def test_no_remembered_approval_on_first_boot_tick(monkeypatch, parked):
   assert not gate.allowed()
 
 
+@pytest.mark.skipif(getattr(os, 'geteuid', lambda: -1)() != 0, reason='Requires a root-owned Linux bootstrap fixture')
 @pytest.mark.parametrize('fault', [None, 'recovery', 'pending', 'untrusted', 'mismatch', 'root_unit', 'timeout'])
 def test_early_display_requires_enrolled_runtime_and_recovers(tmp_path, monkeypatch, fault):
   import install_updates
