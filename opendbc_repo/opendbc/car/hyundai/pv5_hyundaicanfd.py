@@ -1,6 +1,7 @@
 import copy
 import math
 import os
+from typing import NamedTuple
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
 from opendbc.car import CanBusBase, DT_CTRL
@@ -468,6 +469,12 @@ def _display_lead_lateral(lead, model_v2):
   return lateral
 
 
+class DisplayLead(NamedTuple):
+  lead: object
+  raw_lateral: float
+  lateral: float
+
+
 class DisplayLeadLateralFilter:
   """HUD-only path-relative lateral smoothing, updated once per control tick."""
   def __init__(self):
@@ -476,11 +483,14 @@ class DisplayLeadLateralFilter:
     self.distance = None
 
   def update(self, radar_state, model_v2=None):
+    return self.update_display(radar_state, model_v2).lateral
+
+  def update_display(self, radar_state, model_v2=None):
     lead = _display_lead(radar_state)
     if lead is None:
       self.filter.initialized = False
       self.target = self.distance = None
-      return 0.0
+      return DisplayLead(None, 0.0, 0.0)
 
     # A leadOne/leadTwo role change must not reset the same radar target.
     target = (getattr(lead, "radar", False), getattr(lead, "radarTrackId", -1))
@@ -488,17 +498,20 @@ class DisplayLeadLateralFilter:
     if target != self.target or (self.distance is not None and abs(lead.dRel - self.distance) > 5.0):
       self.filter.initialized = False
     self.target, self.distance = target, lead.dRel
-    return self.filter.update(_display_lead_lateral(lead, model_v2))
+    lateral = _display_lead_lateral(lead, model_v2)
+    return DisplayLead(lead, lateral, self.filter.update(lateral))
 
 
-def _apply_scc_lead(values, radar_state, model_v2=None, hud_lateral=None):
-  lead = _display_lead(radar_state)
+def _apply_scc_lead(values, radar_state, model_v2=None, hud_lateral=None, *, hud_lead=None):
+  lead = _display_lead(radar_state) if hud_lead is None else hud_lead.lead
   # Match the stock no-object encoding; never retain an old camera target.
   values.update(ACC_ObjDist=204.6, ACC_ObjLatPos=0.0, ACC_ObjRelSpd=239.4, HUD_LEAD_INFO=0)
   if lead is not None:
     values["ACC_ObjDist"] = clip_float(lead.dRel, 0.1, 204.5)
     # Show the offset from the model path at the lead distance. Bound to
     # the signed 9-bit signal's representable range (0.1 scale, -20 offset).
+    if hud_lead is not None:
+      hud_lateral = hud_lead.lateral
     lateral = _display_lead_lateral(lead, model_v2) if hud_lateral is None else hud_lateral
     values["ACC_ObjLatPos"] = clip_float(lateral, -45.6, 5.5)
     values["ACC_ObjRelSpd"] = clip_float(lead.vRel, -170.0, 239.3)
@@ -508,7 +521,8 @@ def _apply_scc_lead(values, radar_state, model_v2=None, hud_lateral=None):
 
 
 def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopping, gas_override, set_speed, hud_control, hyundai_jerk, CS,
-                            stop_controller=None, hud_lateral=None, longitudinal_allowed=True, gas_override_allowed=False):
+                            stop_controller=None, hud_lateral=None, longitudinal_allowed=True, gas_override_allowed=False, *,
+                            hud_lead=None):
 
   if stop_controller is not None:
     stop_controller.stop_object_active = False
@@ -568,7 +582,7 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
   #values["SET_ME_3"] = 0x3  # objRelsped와 충돌
   values["DriveMode"] = 0 # 0: Default, 1: Comfort Mode, 2:Normal mode, 3:Dynamic mode, reserved
 
-  _apply_scc_lead(values, getattr(CS, "radarState", None), getattr(CS, "modelV2", None), hud_lateral)
+  _apply_scc_lead(values, getattr(CS, "radarState", None), getattr(CS, "modelV2", None), hud_lateral, hud_lead=hud_lead)
 
   values["DriverAlert"] = 0   # 1: SCC Disengaged, 2: No SCC Engage condition, 3: SCC Disenganed when the vehicle stops
 
@@ -800,19 +814,6 @@ def hkg_can_fd_checksum(address: int, sig, d: bytearray) -> int:
   return crc
 
 
-def _get_desire_and_lane_changing(md):
-  desire = 0
-  lane_changing = 0
-  if md is not None:
-    desire = md.meta.desire.raw
-    ds = md.meta.desireState
-    if len(ds) > 4:
-      if ds[1] > 0.9: lane_changing = 1
-      if ds[2] > 0.9: lane_changing = 2
-      if ds[3] > 0.9: lane_changing = 3
-      if ds[4] > 0.9: lane_changing = 4
-  return desire, lane_changing
-
 BLINK_HOLD_CROSS_NEAR_M = 1.0     # the target-side line came this close to the car centre ...
 BLINK_HOLD_CROSS_JUMP_M = 1.5     # ... then moved this far away again: the model relabelled it, the centre is across
 BLINK_HOLD_RELEASE_PROGRESS = 0.6  # release once the car centre has moved this fraction of a lane width into the new lane
@@ -977,8 +978,8 @@ def _convert_ccnc_front_box_to_car(values):
     values["FF_DETECT"] += 2
 
 
-def _apply_ccnc_lead(values, radar_state, enabled, model_v2=None, hud_lateral=None):
-  lead = _display_lead(radar_state)
+def _apply_ccnc_lead(values, radar_state, enabled, model_v2=None, hud_lateral=None, *, hud_lead=None):
+  lead = _display_lead(radar_state) if hud_lead is None else hud_lead.lead
   if lead is None:
     values.update(FF_DETECT=0, FF_DISTANCE=204.6, FF_LATERAL=0.0)
     return
@@ -988,7 +989,9 @@ def _apply_ccnc_lead(values, radar_state, enabled, model_v2=None, hud_lateral=No
   stock_lateral = values["FF_LATERAL"]
   if stock_lateral >= 6.4:
     stock_lateral -= 12.8
-  lateral = _display_lead_lateral(lead, model_v2)
+  lateral = _display_lead_lateral(lead, model_v2) if hud_lead is None else hud_lead.raw_lateral
+  if hud_lead is not None:
+    hud_lateral = hud_lead.lateral
   same_object = (values["FF_DETECT"] != 0
                  and abs(values["FF_DISTANCE"] - lead.dRel) <= 3.0
                  and abs(stock_lateral - lateral) <= 1.0)
@@ -1036,18 +1039,12 @@ def create_alt2_adas_button_request(packer, CAN, frame, CC, CS, stopping, *, kee
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
                          disp_angle, left_lane_warning, right_lane_warning,
                          enable_corner_radar, stopping, canfd_debug, paddle_mode, hud_lateral=None, *,
-                         pv5_display=None, now_ns=0):
+                         pv5_display=None, now_ns=0, hud_lead=None):
   ret = []
   interlock_active = longitudinal_interlock_active(CS)
-  display_lead = _display_lead(getattr(CS, "radarState", None))
-  lead_visible = display_lead is not None
-  lead_distance = clip_float(display_lead.dRel, 0.1, 204.5) if lead_visible else 0.0
-
-  md = CS.modelV2
   if not hasattr(create_ccnc_messages, '_lane_line_check') or frame % 100 == 0:
     create_ccnc_messages._lane_line_check = Params().get_int("LaneLineCheck")
   lane_line_check = create_ccnc_messages._lane_line_check
-  desire, _ = _get_desire_and_lane_changing(md)
 
   if CP.flags & HyundaiFlags.CAMERA_SCC.value:
     # The camera's SCC output is replaced only with openpilot longitudinal control.
@@ -1107,6 +1104,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
     # --- 0x161/0x200/0x1ea/0x162 (frame%5) ---
     if frame % 5 == 0:
       lat_active = CC.latActive
+      md = CS.modelV2
+      desire = md.meta.desire.raw if md is not None else 0
 
       pv5_cluster = getattr(CP, "carFingerprint", None) == CAR.KIA_PV5
       real_pv5 = pv5_cluster and not getattr(CP, "notCar", False)
@@ -1115,6 +1114,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
       collision_chime = (real_pv5 and pv5_display is not None and chime_stamp and pv5_ccnc_supported(CP)
                          and pv5_display.take_collision_chime(chime_stamp, now_ns))
       if CS.adrv_0x161 is not None:
+        display_lead = _display_lead(getattr(CS, "radarState", None)) if hud_lead is None else hud_lead.lead
+        lead_visible = display_lead is not None
+        lead_distance = clip_float(display_lead.dRel, 0.1, 204.5) if lead_visible else 0.0
         main_enabled = CS.out.cruiseState.available
         cruise_enabled = CC.enabled
         lat_enabled = CS.out.latEnabled
@@ -1307,7 +1309,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
         _normalize_cluster_corner_objects(values, ccnc=True)
         _convert_ccnc_front_box_to_car(values)
-        _apply_ccnc_lead(values, getattr(CS, "radarState", None), CC.enabled, getattr(CS, "modelV2", None), hud_lateral)
+        _apply_ccnc_lead(values, getattr(CS, "radarState", None), CC.enabled, md, hud_lateral, hud_lead=hud_lead)
 
         if (left_lane_warning and not CS.out.leftBlinker) or (right_lane_warning and not CS.out.rightBlinker):
           values["VIBRATE"] = 1

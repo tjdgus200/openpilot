@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import suppress
 import copy
@@ -29,6 +29,7 @@ PROTOCOL_VERSION = 2
 CATALOG_REVISION = 1
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 CONTROL_WEBSOCKET_HEARTBEAT_S = 5.0
+FIRST_ITEM_TIMEOUT_S = 15.0
 STREAM_WEBSOCKET_HEARTBEAT_S = 10.0
 BIND_RETRY_COUNT = 10
 BIND_RETRY_INTERVAL_S = 0.5
@@ -432,6 +433,10 @@ class ItemRecord:
     return result
 
 
+class StaleNavigationSession(ValueError):
+  """An item socket from a replaced manifest. Never forward its data."""
+
+
 class CarrotNaviReceiver:
   def __init__(
     self,
@@ -441,7 +446,9 @@ class CarrotNaviReceiver:
     map_hz: int = MAP_HZ_DEFAULT,
     map_bitrate_kbps: int = MAP_BITRATE_KBPS_DEFAULT,
     screen_center_y_ratio: float = MAP_SCREEN_CENTER_Y_RATIO_DEFAULT,
+    *, pv5_recovery: bool = False,
   ) -> None:
+    self.pv5_recovery = pv5_recovery
     self._lock = threading.RLock()
     self._port = port
     self._map_theme = str(map_theme).strip().lower()
@@ -483,7 +490,7 @@ class CarrotNaviReceiver:
     self._navigation_log_values: dict[str, str] = {}
     self._display_peer = None
 
-  def negotiate(self, requirements: dict[str, Any], app_version: str) -> dict[str, Any]:
+  def negotiate(self, requirements: dict[str, Any], app_version: str, *, low_rate: bool = False) -> dict[str, Any]:
     if requirements.get("type") != "requirements_query" \
         or requirements.get("protocol_version") != PROTOCOL_VERSION:
       raise ValueError("invalid v2 requirements query")
@@ -509,8 +516,8 @@ class CarrotNaviReceiver:
         session_id,
         map_theme=self._map_theme,
         map_type=self._map_type,
-        map_hz=self._map_hz,
-        map_bitrate_kbps=self._map_bitrate_kbps,
+        map_hz=min(self._map_hz, 5) if low_rate else self._map_hz,
+        map_bitrate_kbps=min(self._map_bitrate_kbps, 1500) if low_rate else self._map_bitrate_kbps,
         screen_center_y_ratio=self._screen_center_y_ratio,
       )
       self._session_id = session_id
@@ -570,6 +577,15 @@ class CarrotNaviReceiver:
       self._screen_center_y_ratio = normalized_screen_center_y_ratio
       self._mark_state_changed_locked()
       return True
+
+  def _session_started_locked(self) -> bool:
+    return self._control_connections > 0 and self._session_id is not None and (
+      not self.pv5_recovery or self._session_received_count > 0
+    )
+
+  def waiting_for_first_item(self, session_id: str) -> bool:
+    with self._lock:
+      return self._session_id == session_id and not self._session_received_count
 
   def control_connected(self) -> None:
     with self._lock:
@@ -747,7 +763,7 @@ class CarrotNaviReceiver:
 
   def health(self) -> dict[str, Any]:
     with self._lock:
-      return {
+      status = {
         "ok": True,
         "service": "carrot_navi_receiver",
         "port": self._port,
@@ -778,6 +794,10 @@ class CarrotNaviReceiver:
           for key, record in self._records.items()
         },
       }
+      if self.pv5_recovery:
+        status["session_map_hz"] = self._manifest_by_key.get("render:map_main", {}).get("params", {}).get("fps")
+        status["data_connected"] = self._session_started_locked()
+      return status
 
   def cereal_snapshot(self) -> dict[str, Any]:
     with self._lock:
@@ -796,6 +816,7 @@ class CarrotNaviReceiver:
       return {
         "generation": self._state_generation,
         "session_id": self._session_id or "",
+        # Keep route selection independent of dashboard and map media readiness.
         "connected": self._control_connections > 0 and self._session_id is not None,
         "items": items,
       }
@@ -858,7 +879,7 @@ class CarrotNaviReceiver:
     """
     with self._lock:
       return {
-        "connected": self._control_connections > 0 and self._session_id is not None,
+        "connected": self._session_started_locked(),
         "session_id": self._session_id or "",
         "app_version": self._app_version,
         "manifest_revision": int(self._manifest["revision"]) if self._manifest else 0,
@@ -875,6 +896,8 @@ class CarrotNaviReceiver:
   def _validate_stream_locked(self, session_id: str, kind: str, name: str,
                               identity: dict[str, Any]) -> dict[str, Any]:
     if session_id != self._session_id:
+      if self.pv5_recovery:
+        raise StaleNavigationSession("stale v2 session")
       raise ValueError("stale v2 session")
     stream = self._manifest_by_key.get(f"{kind}:{name}")
     if stream is None or not stream.get("enabled", False):
@@ -939,12 +962,33 @@ class CarrotNaviReceiver:
 
 RECEIVER_KEY = web.AppKey("carrot_navi_receiver", CarrotNaviReceiver)
 WEBSOCKETS_KEY = web.AppKey("carrot_navi_websockets", set)
+RETIRING = web.AppKey("navigation_retiring", set)
+ITEM_SOCKETS = web.AppKey("navigation_items", set)
+LINK_COUNTS = web.AppKey("navigation_totals", Counter)
 MAP_CONFIG_READER_KEY = web.AppKey("carrot_navi_map_config_reader", Callable)
 
 
 @dataclass
 class ControlOwner:
   socket: web.WebSocketResponse | None = None
+  # Limit only the next render negotiation for this app after repeated short
+  # transport failures. Never interrupt a working session to change quality.
+  source: tuple[str, str] | None = None
+  failures: int = 0
+  last_failure: float = 0.
+
+  def reduced(self, source: tuple[str, str], now: float) -> bool:
+    return self.source == source and self.failures >= 3 and 0 <= now - self.last_failure < 45.
+
+  def finished(self, source: tuple[str, str], now: float, elapsed: float, abnormal: bool) -> None:
+    if self.source != source or not 0 <= now - self.last_failure < 45.:
+      self.failures = 0
+    self.source = source
+    if abnormal and 0 <= elapsed < 8.:
+      self.failures = min(3, self.failures + 1)
+      self.last_failure = now
+    else:
+      self.failures = 0
 
 
 CONTROL_OWNER_KEY = web.AppKey("carrot_navi_control_owner", ControlOwner)
@@ -1086,11 +1130,42 @@ async def index(request: web.Request) -> web.Response:
 
 
 async def health(request: web.Request) -> web.Response:
-  return web.json_response(request.app[RECEIVER_KEY].health())
+  state = request.app[RECEIVER_KEY].health()
+  if request.app[RECEIVER_KEY].pv5_recovery:
+    state["stream_totals"] = dict(request.app[LINK_COUNTS])
+    state["item_connections"] = len(request.app[ITEM_SOCKETS])
+  return web.json_response(state)
 
 
 async def latest(request: web.Request) -> web.Response:
   return web.json_response(request.app[RECEIVER_KEY].latest())
+
+
+async def _check_first_item(receiver: CarrotNaviReceiver, ws: web.WebSocketResponse, session_id: str) -> None:
+  # A working control heartbeat does not guarantee that the phone opened any
+  # data streams. Only check startup: on-change streams may legitimately go quiet.
+  await asyncio.sleep(FIRST_ITEM_TIMEOUT_S)
+  if not ws.closed and receiver.waiting_for_first_item(session_id):
+    print("[carrot_navi][WS] no data after manifest; requesting reconnect", flush=True)
+    await _safe_close_websocket(ws, 1012, b"no navigation data after manifest")
+
+
+async def _retire_items(app: web.Application, obsolete: tuple) -> None:
+  # negotiate() has already invalidated the old session. Never block a
+  # fresh control PING behind an old peer's WebSocket close handshake.
+  try:
+    await asyncio.wait_for(asyncio.gather(*(
+      _safe_close_websocket(item, 1012, b"session replaced") for item in obsolete
+    ), return_exceptions=True), timeout=.5)
+  except asyncio.TimeoutError:
+    app[LINK_COUNTS]["retire_timeout"] += 1
+
+
+async def _stop_retiring(app: web.Application) -> None:
+  tasks = tuple(app[RETIRING])
+  for task in tasks:
+    task.cancel()
+  await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def ws_control(request: web.Request) -> web.WebSocketResponse:
@@ -1105,7 +1180,13 @@ async def ws_control(request: web.Request) -> web.WebSocketResponse:
   )
   await ws.prepare(request)
   _track_websocket(request, ws)
-  receiver.control_connected()
+  startup = None
+  recover = receiver.pv5_recovery
+  if recover:
+    source = (request.remote or "", app_version)
+    connected_at = time.monotonic()
+  else:
+    receiver.control_connected()
   print(f"[carrot_navi][WS] control connected peer={peer} app={app_version}", flush=True)
   try:
     async for message in ws:
@@ -1125,8 +1206,31 @@ async def ws_control(request: web.Request) -> web.WebSocketResponse:
             await _safe_send_json(ws, _protocol_error("receiver_busy", "another navigation control connection is active"))
             await _safe_close_websocket(ws, 1013, b"navigation receiver busy")
             break
-          manifest = receiver.negotiate(payload, app_version)
-          owner.socket = ws
+          if recover:
+            # A new manifest invalidates all old item IDs. Retire only those
+            # sockets, without racing new streams or closing the control owner.
+            obsolete = tuple(request.app[ITEM_SOCKETS])
+            reduced = owner.reduced(source, time.monotonic())
+            manifest = receiver.negotiate(payload, app_version, low_rate=reduced)
+            if reduced:
+              request.app[LINK_COUNTS]["render_low_rate"] += 1
+            request.app[LINK_COUNTS]["negotiations"] += 1
+            if startup is None:
+              receiver.control_connected()
+            else:
+              startup.cancel()
+            owner.socket = ws
+            startup = asyncio.create_task(_check_first_item(receiver, ws, manifest["session_id"]))
+            if obsolete:
+              request.app[ITEM_SOCKETS].difference_update(obsolete)
+              request.app[LINK_COUNTS]["retired"] += len(obsolete)
+              pending = request.app[RETIRING]
+              task = asyncio.create_task(_retire_items(request.app, obsolete))
+              pending.add(task)
+              task.add_done_callback(pending.discard)
+          else:
+            manifest = receiver.negotiate(payload, app_version)
+            owner.socket = ws
           if not await _safe_send_json(ws, manifest):
             break
         else:
@@ -1141,7 +1245,13 @@ async def ws_control(request: web.Request) -> web.WebSocketResponse:
   finally:
     if owner.socket is ws:
       owner.socket = None
-    receiver.control_disconnected()
+      if recover:
+        ended = time.monotonic()
+        owner.finished(source, ended, ended - connected_at, ws.close_code in (None, 1006) or ws.exception() is not None)
+    if not recover or startup is not None:
+      receiver.control_disconnected()
+    if startup is not None:
+      startup.cancel()
     _untrack_websocket(request, ws)
     print(f"[carrot_navi][WS] control disconnected peer={peer} app={app_version}", flush=True)
   return ws
@@ -1161,6 +1271,8 @@ async def ws_json(request: web.Request) -> web.WebSocketResponse:
   _track_websocket(request, ws)
   try:
     receiver.stream_config(session_id, "json", name)
+    if receiver.pv5_recovery:
+      request.app[ITEM_SOCKETS].add(ws)
     async for message in ws:
       if message.type != WSMsgType.TEXT:
         raise ValueError("v2 JSON item stream accepts text only")
@@ -1169,12 +1281,20 @@ async def ws_json(request: web.Request) -> web.WebSocketResponse:
         from openpilot.selfdrive.carrot.cluster.cluster_nav_traffic import remember_peer
         if remember_peer(session_id, request.remote):
           receiver._display_peer = (session_id, request.remote)
+  except StaleNavigationSession as exc:
+    # Android needs the v2 error to discard a cached session after a receiver
+    # restart. Do not mark the current owner's guidance as failed.
+    request.app[LINK_COUNTS]["obsolete_item"] += 1
+    await _safe_send_json(ws, _protocol_error("json_stream_error", str(exc), "json", name))
+    await _safe_close_websocket(ws, 1008, b"invalid JSON stream")
   except (TypeError, ValueError) as exc:
     receiver.fail(str(exc), peer)
     print(f"[carrot_navi][WS] json:{name} rejected peer={peer}: {exc}", flush=True)
     await _safe_send_json(ws, _protocol_error("json_stream_error", str(exc), "json", name))
     await _safe_close_websocket(ws, 1008, b"invalid JSON stream")
   finally:
+    if receiver.pv5_recovery:
+      request.app[ITEM_SOCKETS].discard(ws)
     _untrack_websocket(request, ws)
   return ws
 
@@ -1193,17 +1313,27 @@ async def _ws_binary(request: web.Request, kind: str) -> web.WebSocketResponse:
   _track_websocket(request, ws)
   try:
     receiver.stream_config(session_id, kind, name)
+    if receiver.pv5_recovery:
+      request.app[ITEM_SOCKETS].add(ws)
     async for message in ws:
       if message.type != WSMsgType.BINARY:
         raise ValueError("v2 binary item stream accepts binary messages only")
       metadata, payload = parse_binary_packet(message.data)
       receiver.record_binary(session_id, kind, name, metadata, payload, peer)
+  except StaleNavigationSession as exc:
+    # Android needs the v2 error to discard a cached session after a receiver
+    # restart. Do not mark the current owner's guidance as failed.
+    request.app[LINK_COUNTS]["obsolete_item"] += 1
+    await _safe_send_json(ws, _protocol_error("binary_stream_error", str(exc), kind, name))
+    await _safe_close_websocket(ws, 1008, b"invalid binary stream")
   except (KeyError, TypeError, ValueError) as exc:
     receiver.fail(str(exc), peer)
     print(f"[carrot_navi][WS] {kind}:{name} rejected peer={peer}: {exc}", flush=True)
     await _safe_send_json(ws, _protocol_error("binary_stream_error", str(exc), kind, name))
     await _safe_close_websocket(ws, 1008, b"invalid binary stream")
   finally:
+    if receiver.pv5_recovery:
+      request.app[ITEM_SOCKETS].discard(ws)
     _untrack_websocket(request, ws)
   return ws
 
@@ -1223,6 +1353,11 @@ def create_app(
   app = web.Application(client_max_size=MAX_MESSAGE_BYTES)
   app[RECEIVER_KEY] = receiver or CarrotNaviReceiver()
   app[WEBSOCKETS_KEY] = set()
+  if app[RECEIVER_KEY].pv5_recovery:
+    app[ITEM_SOCKETS] = set()
+    app[RETIRING] = set()
+    app.on_shutdown.append(_stop_retiring)
+    app[LINK_COUNTS] = Counter()
   app[CONTROL_OWNER_KEY] = ControlOwner()
   if map_config_reader is not None:
     app[MAP_CONFIG_READER_KEY] = map_config_reader
@@ -1268,6 +1403,14 @@ def run_receiver_app(
       time.sleep(retry_interval_s)
 
 
+def _pv5_receiver_enabled(params) -> bool:
+  try:
+    from openpilot.selfdrive.navigation.local_tiles import is_pv5
+    return is_pv5(params.get("CarParamsPersistent"))
+  except Exception:
+    return False
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description="Carrot Navi WebSocket receiver")
   parser.add_argument("--host", default=DEFAULT_HOST)
@@ -1299,6 +1442,7 @@ def main() -> None:
     map_hz=map_hz,
     map_bitrate_kbps=map_bitrate_kbps,
     screen_center_y_ratio=screen_center_y_ratio,
+    pv5_recovery=_pv5_receiver_enabled(param_reader.params),
   )
   advertise_ip = args.advertise_ip or (args.host if args.host not in ("", "0.0.0.0", "::") else None)
   beacon = None if args.no_beacon else CarrotNaviDiscoveryBeacon(advertise_ip)

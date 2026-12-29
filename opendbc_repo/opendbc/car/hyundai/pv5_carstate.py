@@ -33,7 +33,7 @@ from opendbc.car.pedal_interceptor import (PEDAL_INTERCEPTOR_BUS,
 
 from openpilot.common.params import Params
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 
@@ -355,6 +355,9 @@ class CarState(CarStateBase):
     self.cp_bsm = None
     self.pv5_bsd_display = EarlyBsdDisplay() if CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar and CP.enableBsm else None
     self.time_zone = "UTC"
+    if self.LOCAL_TIME and CP.flags & HyundaiFlags.CANFD and CP.carFingerprint == CAR.KIA_PV5 and not CP.notCar:
+      # Exercise the non-UTC conversion before processing the first CAN frame.
+      datetime(2000, 1, 1, tzinfo=timezone(timedelta(hours=1))).timestamp()
 
     self.cp = None
     self.cp_cam = None
