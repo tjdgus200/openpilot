@@ -131,6 +131,10 @@ class Car:
     else:
       self.CI, self.CP = CI, CI.CP
 
+    if self.CP.brand == "hyundai" and self.CP.carFingerprint == "KIA_PV5" and not self.CP.notCar:
+      # Exercise the controller's first reader-to-builder copy on a scratch message.
+      car.CarControl.Actuators.new_message().as_reader().as_builder()
+
     self.CP.alternativeExperience = get_alternative_experience(self.params.get_bool("DisengageOnAccelerator"))
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly

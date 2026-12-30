@@ -1,5 +1,8 @@
 # Driver monitoring
 
+> **When a communication warning also appears**
+> Delayed vehicle state or other messages can trigger a communication warning even when the driver camera is working. Check each warning separately. Once safely parked, note the wording and time so the warning can be compared with message arrival times in the log.
+
 Selecting Parallax steering in [Carrot Cruise Mode](cruise-gap.md#carrot-cruise) leaves the existing driver monitoring and disengagement rules in effect.
 
 In mode 3, toggling PX READY with the LFA button, adding deceleration for a curve or stopped vehicle, and returning to regular cruise all preserve monitoring alerts. Selecting Springbock NOO v8 leaves the driver monitoring model and settings unchanged. Keep watching the road and be ready to take control throughout each transition.

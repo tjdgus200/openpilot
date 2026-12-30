@@ -113,6 +113,10 @@ class SelfdriveD:
     self.excessive_actuation_check = ExcessiveActuationCheck()
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
 
+    if self.CP.brand == 'hyundai' and self.CP.carFingerprint == 'KIA_PV5' and not self.CP.notCar:
+      # Load model contracts before carState starts queuing. Read the fault live in update_events.
+      from openpilot.selfdrive.modeld.jetlink.link import fault_active  # noqa: F401
+
     # Setup sockets
     self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'])
 
