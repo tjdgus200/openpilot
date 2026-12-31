@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 from openpilot.selfdrive.modeld.jetlink.link import SPEC, validate_spec
-from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC
+from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, validate_model_spec
 from jetlink import protocol as V2, protocol_v3 as V3
 from jetlink.client import JetlinkClient, _as_bytes, _protocol3_packed
 from jetlink.transport.base import LinkError
@@ -50,11 +50,18 @@ class ProtocolAttempts:
 
 
 class V3Client(JetlinkClient):
+  def _protocol_version(self):
+    return V3.VERSION if self.pv5_app else super()._protocol_version()
+
   def infer_begin(self, warped, packed, frame_id=0, reset=False, want_state=False, deadline=None):
     if self.spec is None:
       raise LinkError('ensure_engine() first')
     if self.dead:
       raise LinkError('link previously failed')
+    if self.pv5_app and 'nav_map' in self.spec.input_shapes:
+      validate_model_spec(self.spec)
+      self._want_state = want_state
+      return super().infer_begin(warped, packed, frame_id, reset, want_state, deadline)
     validate_spec(self.spec, JETSON_SPEC if self.spec.sha256 == JETSON_SPEC.sha256 else SPEC)
     images = _as_bytes(warped, self.spec.warped_nbytes, 'warped')
     context = _as_bytes(packed, self.spec.packed_nbytes, 'packed')

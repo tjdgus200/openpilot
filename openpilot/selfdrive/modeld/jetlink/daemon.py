@@ -26,7 +26,7 @@ from openpilot.selfdrive.modeld.jetlink.mobile import transport_mode, setup_gadg
 from openpilot.selfdrive.modeld.jetlink.power import UsbInputPower
 from openpilot.selfdrive.modeld.jetlink.scheduling import UsbCompletionPriority
 from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, model_name
-from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, check_loaded
+from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, app_pick, check_loaded
 from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, wait_for_boot_update,
                                                       BootReceiverRequired, legacy_usb_receiver_required,
                                                        RuntimeHandoff, ConnectionStartup, same_signed_release,
@@ -1123,6 +1123,7 @@ def main():
             publish('loading', peer=current_peer, preparation={'stage': stage, 'fraction': fraction, 'message': str(message)[:160]})
             last_progress = time.monotonic()
 
+        client.pv5_app = pv5_app_session(peer, session_mode(), params)
         peer = wait_for_selection(client, peer, progress, wait_for_park_exit)
         if needs_setup:
           legacy_receiver = legacy_usb_receiver_required(peer)
@@ -1310,10 +1311,20 @@ def validate_speed(speed, mode, peer=None, selected=None):
     log.warning('Recognized %s App is using USB 2; real-time throughput is not guaranteed', selected)
 
 
+def pv5_app_session(peer, mode, params):
+  if peer.get('protocol') != 3 or not may_provision(peer, mode) or not callable(getattr(params, 'get', None)):
+    return False
+  from openpilot.selfdrive.navigation.local_tiles import is_pv5
+  try:
+    return is_pv5(params.get('CarParams') or params.get('CarParamsPersistent'))
+  except (OSError, RuntimeError, ValueError):
+    return False
+
+
 def wait_for_selection(client, peer, progress, wait_for_park_exit=None):
   if peer.get('protocol') != 3 or not may_provision(peer, session_mode()):
     return peer
-  while peer.get('loaded') is None:
+  while peer.get('loaded') is None and app_pick(client, peer) is None:
     if not host_attached():
       raise PreparationDeferred('Jetlink host disconnected before App model preparation')
     if wait_for_park_exit is not None:
@@ -1324,6 +1335,8 @@ def wait_for_selection(client, peer, progress, wait_for_park_exit=None):
     if not isinstance(current, dict) or 'loaded' not in current:
       raise ValueError('Jetlink App did not report its loaded model')
     peer = dict(peer, loaded=current['loaded'])
+    if app_pick(client, current) is not None:
+      peer['pick'] = current['pick']
   return peer
 
 

@@ -45,6 +45,7 @@ def test_planner_uses_current_mpc_or_model_stop_without_early_override(mode, mpc
   state = scope['LongitudinalPlanner']()
   state.mpc = SimpleNamespace(mode=mode)
   state.longitudinal_assist = None
+  state._pv5_lead_margin = None
   state.j_desired_trajectory = [0.]
   state.coasting_percent = 0
   state.coasting = CruiseCoastingPlan()

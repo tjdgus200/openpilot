@@ -1,6 +1,7 @@
 """Remember an offroad-approved App model; never adopt a new pick onroad."""
 import json
 import os
+import re
 from pathlib import Path
 
 from openpilot.selfdrive.modeld.jetlink.contracts import validate_model_spec
@@ -9,6 +10,21 @@ from jetlink.spec import ModelSpec
 
 class ModelChanged(RuntimeError):
   pass
+
+
+def app_pick(client, peer):
+  """Use an explicit PV5 App choice, never a host-supplied vehicle identity."""
+  if not getattr(client, 'pv5_app', False) or not isinstance(peer, dict):
+    return None
+  pick = peer.get('pick')
+  sha = pick.get('sha256') if isinstance(pick, dict) else None
+  return sha if isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha) else None
+
+
+def check_app_pick(client, peer, selected):
+  # Some App versions only advertise the choice in HELLO, not STATE.
+  if app_pick(client, peer) not in (None, selected):
+    raise ModelChanged('Jetlink App selection changed; reconnect to its current pick')
 
 
 def approved_spec(cache):
@@ -33,5 +49,7 @@ def remember_spec(cache, spec):
 
 
 def check_loaded(client, telemetry):
+  if getattr(client, 'pv5_app', False):
+    check_app_pick(client, telemetry, client.spec.sha256)
   if isinstance(telemetry, dict) and 'loaded' in telemetry and telemetry['loaded'] != client.spec.sha256:
     raise ModelChanged('Jetlink App model changed or unloaded; reconnect and prepare offroad')

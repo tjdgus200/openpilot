@@ -100,6 +100,7 @@ class Flag(IntEnum):
   WANT_HIDDEN = 1 << 2    # on INFER_REQ: keep hidden_state in the response, for
                           # a caller logging the whole output vector. 64 KB more
                           # on the big models; nothing else needs it.
+  NAV_MAP = 1 << 3        # append a 256x256 uint8 map after the current navigation scalars
   PADDED = 1 << 7         # one pad byte follows the payload; see PACKET_MULTIPLE
 
 

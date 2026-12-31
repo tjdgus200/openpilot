@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 from openpilot.common import pv5_park_ssh, pv5_parked_dashcam, pv5_steer_recovery_params
-from .settings import unavailable_camera_settings
+from .settings import current_is_pv5_on_c3, unavailable_camera_settings
 
 try:
   import brotli
@@ -408,13 +408,24 @@ BACKUP_EXCLUDED_PARAMS = frozenset({
   "CarrotResearchMode", "DriverMonitoringEnabled", "ModelVSignalDecel", pv5_parked_dashcam.PARAM, pv5_park_ssh.PARAM,
 })
 
+_PV5_DEVICE_COUNTERS = frozenset({
+  "RouteCount", "LastUpdateRouteCount", "UptimeOnroad", "UptimeOffroad", "LastUpdateUptimeOnroad",
+})
+
+
+def _backup_exclusions(params=None) -> frozenset[str]:
+  if current_is_pv5_on_c3(params):
+    return BACKUP_EXCLUDED_PARAMS | _PV5_DEVICE_COUNTERS
+  return BACKUP_EXCLUDED_PARAMS
+
 
 def filter_param_backup_values(values: dict[str, Any]) -> dict[str, Any]:
+  exclusions = _backup_exclusions()
   unavailable = unavailable_camera_settings(values)
   return {
     str(key): value
     for key, value in values.items()
-    if str(key) not in INTERNAL_SESSION_PARAMS and str(key) not in BACKUP_EXCLUDED_PARAMS and str(key) not in unavailable
+    if str(key) not in INTERNAL_SESSION_PARAMS and str(key) not in exclusions and str(key) not in unavailable
   }
 
 
@@ -506,6 +517,7 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     raise RuntimeError("Params/ParamKeyType not available")
 
   params = Params()
+  exclusions = _backup_exclusions(params)
   out: Dict[str, str] = {}
 
   for k in params.all_keys():
@@ -517,7 +529,7 @@ def get_all_param_values_for_backup() -> Dict[str, str]:
     else:
       key = str(k)
 
-    if key in INTERNAL_SESSION_PARAMS or key in BACKUP_EXCLUDED_PARAMS or key in _LEGACY_RECOVERY_KEYS:
+    if key in INTERNAL_SESSION_PARAMS or key in exclusions or key in _LEGACY_RECOVERY_KEYS:
       continue
 
     try:
@@ -619,11 +631,12 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
   fail_cnt = 0
   fails = []
 
+  exclusions = _backup_exclusions(params)
   unavailable = unavailable_camera_settings(values, params)
   for key, value in _migrate_recovery_backup(values).items():
     if key in INTERNAL_SESSION_PARAMS or key in unavailable:
       continue
-    if source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
+    if source != "reset_defaults" and key in exclusions:
       continue
     try:
       definition = definitions.get(key)
@@ -1391,6 +1404,7 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
     for key in _PV5_CHIME_VOLUME_KEYS
     if key in values and key in definitions and "default" in definitions[key]
   }
+  exclusions = _backup_exclusions(params)
   unavailable = unavailable_camera_settings(values, params)
   current_values = get_param_values([key for key in values if key not in unavailable], chime_defaults)
   entries = []
@@ -1412,7 +1426,7 @@ def preview_param_restore_values(values: Dict[str, Any], selected_keys: Optional
       status = "skipped"
       reason = "camera setting unavailable"
       can_apply = False
-    elif source != "reset_defaults" and key in BACKUP_EXCLUDED_PARAMS:
+    elif source != "reset_defaults" and key in exclusions:
       status = "skipped"
       reason = "excluded from backup restore"
       can_apply = False

@@ -12,7 +12,7 @@ from openpilot.common.jetlink_peer import may_provision
 from openpilot.common.jetson_model import is_jetson
 from openpilot.selfdrive.modeld.jetlink.link import SPEC, validate_spec
 from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, validate_model_spec
-from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, approved_spec, remember_spec
+from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, app_pick, approved_spec, check_app_pick, remember_spec
 from openpilot.selfdrive.modeld.jetlink.startup import BootReceiverRequired, legacy_usb_receiver_required
 from jetlink.client import EngineMissing
 from jetlink.transport.base import LinkTimeout
@@ -156,7 +156,8 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb',
     raise ValueError(f'Unsupported {mode} Jetlink peer identity: {peer}')
 
   app_selection = app_capable
-  selected = peer.get('loaded') if app_selection else SPEC.sha256
+  picked = app_pick(client, peer) if app_selection else None
+  selected = (picked or peer.get('loaded')) if app_selection else SPEC.sha256
   if app_selection and selected is None:
     raise PreparationDeferred('Jetlink requires ignition off: select and prepare a driving model in the App')
   if app_selection:
@@ -201,8 +202,13 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb',
       current = client.state()
       if not isinstance(current, dict) or 'loaded' not in current:
         raise ValueError('Jetlink App did not report its loaded model')
+      check_app_pick(client, current, selected)
       if current['loaded'] != selected:
-        raise ModelChanged('Jetlink App engine changed before approval; reconnect to its current pick')
+        if picked is None:
+          raise ModelChanged('Jetlink App engine changed before approval; reconnect to its current pick')
+        # A different resident preload is allowed only while setup remains offroad.
+        preloaded = False
+        require_setup(offroad, connected)
     args = {'frame_skip': SPEC.frame_skip, 'build_timeout': 900, 'should_stop': stopped, 'progress': report}
     try:
       result = client.ensure_engine(selected, SPEC.nbytes if selected == SPEC.sha256 else 0, **args)
@@ -219,7 +225,7 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb',
       validate_model_spec(result)
     if approved is not None and approved.sha256 == selected and approved.to_dict() != result.to_dict():
       raise ValueError('Previously approved Jetlink model contract changed')
-    if needs_approval:
+    if needs_approval or (picked is not None and not preloaded):
       require_setup(offroad, connected)
     if app_selection and offroad():
       remember_spec(cache, result)

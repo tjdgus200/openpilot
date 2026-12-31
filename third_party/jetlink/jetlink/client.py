@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from jetlink import protocol as P
+from jetlink import protocol_v3 as V3
 from jetlink import parallax_wire as px
 from jetlink import output_projection as projection
 from jetlink.spec import CHUNK, DEFAULT_FRAME_SKIP, ModelSpec
@@ -111,6 +112,8 @@ class JetlinkClient:
     self.last_color_review = None
     self.wide_yolo_preview_available = False
     self._nav_u8 = False
+    self.pv5_app = False
+    self._v3_map: bytes | None = None
     # Native comma measurements show LZ4 encoding costs more than USB savings.
     # Keep exact map packing; full-block compression requires an explicit trial.
     self._allow_block_compression = allow_block_compression
@@ -256,6 +259,7 @@ class JetlinkClient:
     self.last_color_review = None
     self.wide_yolo_preview_available = False
     self._nav_u8 = False
+    self._v3_map = None
     self._lz4 = False
     self._deferred_map = False
     self._n16_exact_map = False
@@ -388,6 +392,7 @@ class JetlinkClient:
     self.progress_cb = progress
     self._should_stop = should_stop or (lambda: False)
     self.spec = None
+    self._v3_map = None
     self._engine_state = None
 
     seq = self._next_seq()
@@ -526,8 +531,14 @@ class JetlinkClient:
       raise LinkError('Jetson Parallax profile mismatch. Update and restart both devices while parked.')
     warped = _as_bytes(warped, self.spec.warped_nbytes, 'warped')
     packed = _as_bytes(packed, self.spec.wire_packed_nbytes, 'packed')
+    nav_map = None
     if version == 3:
       packed = _protocol3_packed(self.spec, packed)
+      if self.pv5_app:
+        if 'nav_map' in self.spec.input_shapes or 'navigation' in self.spec.input_shapes:
+          packed, nav_map = _v3_navigation(self.spec, packed, None if reset else self._v3_map)
+        if not np.isfinite(np.frombuffer(packed, dtype=np.float32)).all():
+          raise LinkError('non-finite v3 scalar input')
     seq = self._next_seq()
     flags = (P.Flag.RESET_QUEUES if reset else 0) | (P.Flag.WANT_STATE if want_state else 0)
     if not reset and lane_color_side in (1, 2, 3) and self.lane_color_available and version == 2:
@@ -588,7 +599,10 @@ class JetlinkClient:
           except Exception:
             pass
       parts = (warped, packed)
-      if px.V8 and self.spec.sha256 == px.MODEL_SHA:
+      if nav_map is not None:
+        flags |= V3.Flag.NAV_MAP
+        parts = (warped, packed, nav_map)
+      elif px.V8 and self.spec.sha256 == px.MODEL_SHA:
         parts = (warped, *px.compact_noo(packed, self.spec))
         if getattr(self, '_views_negotiated', False):
           from jetlink import view_wire
@@ -603,6 +617,8 @@ class JetlinkClient:
       self.last_request_bytes = P.INFER_REQ_SIZE + sum(memoryview(p).nbytes for p in parts)
       self.t.send(P.Msg.INFER_REQ, seq, (P.pack_infer_req(frame_id, flags), *parts),
                   timeout=self.deadline if deadline is None else deadline)
+      if nav_map is not None:
+        self._v3_map = nav_map
     except LinkError:
       self.dead = True
       raise
@@ -733,6 +749,22 @@ def _as_bytes(buf, expect: int, name: str) -> memoryview:
   if mv.nbytes != expect:
     raise LinkError(f"{name} is {mv.nbytes} bytes, expected {expect}")
   return mv
+
+
+def _v3_navigation(spec: ModelSpec, packed: memoryview, previous: bytes | None) -> tuple[bytes, bytes | None]:
+  """Move the IPC float map behind the 59 scalars. An expired route sends a blank map."""
+  if (not spec.stateful or spec.input_shapes.get('nav_map') != (1, 1, 256, 256) or
+      spec.input_shapes.get('navigation') != (1, 47) or spec.packed_sizes != [8, 2, 2, 65536, 47]):
+    raise LinkError('unsupported protocol 3 navigation layout')
+  prefix = (8 + 2 + 2) * 4
+  pixels = np.frombuffer(packed, np.float32, count=65536, offset=prefix)
+  with np.errstate(invalid='ignore', over='ignore'):
+    compact = pixels.astype(np.uint8)
+  if not np.array_equal(pixels, compact):
+    raise LinkError('protocol 3 map pixels must be integers in [0, 255]')
+  image = compact.tobytes()
+  scalars = bytes(packed[:prefix]) + bytes(packed[prefix + pixels.nbytes:])
+  return scalars, None if image == previous else image
 
 
 def _protocol3_packed(spec: ModelSpec, packed: memoryview) -> memoryview:

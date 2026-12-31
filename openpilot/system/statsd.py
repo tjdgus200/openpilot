@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os
+import re
+import stat
 import zmq
 import time
 import uuid
@@ -58,6 +60,57 @@ class StatLog:
   # statistical properties will be logged (mean, count, percentiles, ...)
   def sample(self, name: str, value: float):
     self._send(f"{name}:{value}|{METRIC_TYPE.SAMPLE}")
+
+
+def _make_stats_space(stats_dir: str) -> bool:
+  if len(os.listdir(stats_dir)) < STATS_DIR_FILE_LIMIT:
+    return True
+  from openpilot.common.api import comma_connect_enabled
+  if comma_connect_enabled():
+    return False
+
+  from openpilot.selfdrive.carrot.server.services.settings import current_is_pv5_on_c3
+  if not current_is_pv5_on_c3():
+    return False
+
+  # Pin the directory and reject a symlink even if stats_root() has a trailing slash.
+  try:
+    directory = os.open(os.path.normpath(stats_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+  except OSError:
+    return False
+  try:
+    names = os.listdir(directory)
+    if len(names) < STATS_DIR_FILE_LIMIT:
+      return True
+
+    candidates = []
+    for name in names:
+      if not re.fullmatch(r"[0-9a-f]{8}_[0-9]+", name):
+        continue
+      try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+      except OSError:
+        continue
+      if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        candidates.append((info.st_mtime_ns, name, info.st_ino))
+
+    # Only completed regular stats files are eligible. Batch deletes amortize the scan.
+    remaining = max(1, STATS_DIR_FILE_LIMIT // 100)
+    for mtime, name, inode in sorted(candidates):
+      try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (info.st_mtime_ns, info.st_ino) != (mtime, inode)):
+          continue
+        os.unlink(name, dir_fd=directory)
+      except OSError:
+        continue
+      remaining -= 1
+      if remaining == 0:
+        break
+    return len(os.listdir(directory)) < STATS_DIR_FILE_LIMIT
+  finally:
+    os.close(directory)
 
 
 def main() -> NoReturn:
@@ -163,15 +216,20 @@ def main() -> NoReturn:
         samples.clear()
         last_flush_time = time.monotonic()
 
-        # check that we aren't filling up the drive
-        if len(os.listdir(STATS_DIR)) < STATS_DIR_FILE_LIMIT:
-          if len(result) > 0:
-            stats_path = os.path.join(STATS_DIR, f"{boot_uid}_{idx}")
-            with atomic_write(stats_path) as f:
-              f.write(result)
-            idx += 1
-        else:
-          cloudlog.error("stats dir full")
+        if not result:
+          continue
+        try:
+          if not _make_stats_space(STATS_DIR):
+            cloudlog.error("stats dir full")
+            continue
+        except OSError:
+          cloudlog.exception("failed to inspect stats directory")
+          continue
+
+        stats_path = os.path.join(STATS_DIR, f"{boot_uid}_{idx}")
+        with atomic_write(stats_path) as f:
+          f.write(result)
+        idx += 1
   finally:
     sock.close()
     ctx.term()
