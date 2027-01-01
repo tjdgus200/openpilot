@@ -4,6 +4,7 @@ Known horizontal lamp layout only. Frame state describes visually agreeing track
 not lane association or permission to move. Feed frames in timestamp order.
 """
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 import cv2
 import numpy as np
@@ -66,27 +67,33 @@ def illuminated_green(rgb, box):
   return False
 
 
-def lamp_evidence(rgb, box, *, conservative_green=False):
+@lru_cache(maxsize=64)
+def _lamp_regions(h, w):
+  # Cache only geometry. Neither camera pixels nor previous lamp colors survive.
+  yy, xx = np.ogrid[:h, :w]
+  return tuple(((xx >= (xc-.13)*w) & (xx <= (xc+.13)*w) & (yy >= .15*h) & (yy <= .85*h),
+                (xx+.5-xc*w)**2 + (yy+.5-.5*h)**2 <= max(1., .32*h)**2) for xc in (.125, .875))
+
+
+def lamp_evidence(rgb, box, *, conservative_green=False, require_color=False):
   x1, y1, x2, y2 = map(int, box)
   a = rgb[y1:y2, x1:x2]
   if a.size == 0:
     return 'unknown', 0., {}
   h, w = a.shape[:2]
   hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV)
-  hue, sat, val = cv2.split(hsv)
-  red = ((hue <= 12) | (hue >= 170)) & (sat >= 90) & (val >= 95)
-  # Offline opt-in: blue-dominant sky must not contribute to a green score.
-  # Hue 90 still includes cyan. This is color evidence, not proof of a housing.
-  green = (hue >= 38) & (hue <= (90 if conservative_green else 105)) & (sat >= 65) & (val >= 95)
-  yy, xx = np.mgrid[:h, :w]
-  # Use interior lamps, excluding housing borders and bright adjacent sky.
+  red = cv2.bitwise_or(cv2.inRange(hsv, (0, 90, 95), (12, 255, 255)),
+                       cv2.inRange(hsv, (170, 90, 95), (179, 255, 255)))
+  green = cv2.inRange(hsv, (38, 65, 95), (90 if conservative_green else 105, 255, 255))
+  val = hsv[:, :, 2]
   scores = []
-  peaks = []
-  gray = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)/255.
-  median = float(np.median(gray))
-  for mask, xc in [(red, .125), (green, .875)]:
-    valid = mask & (xx >= (xc-.13)*w) & (xx <= (xc+.13)*w) & (yy >= .15*h) & (yy <= .85*h)
-    count, ids, stats, centroids = cv2.connectedComponentsWithStats(valid.astype(np.uint8), 8)
+  regions = _lamp_regions(h, w)
+  for (mask, xc), (interior, _) in zip(((red, .125), (green, .875)), regions, strict=True):
+    valid = mask & interior
+    if cv2.countNonZero(valid) < 2:
+      scores.append(0.)
+      continue
+    count, ids, stats, centroids = cv2.connectedComponentsWithStats(valid, 8)
     best = 0.
     for k in range(1, count):
       bx, by, bw, bh, area = stats[k]
@@ -97,10 +104,15 @@ def lamp_evidence(rgb, box, *, conservative_green=False):
       strength = small_percentile(val[ids == k], 80)/255
       best = max(best, position*strength*min(1., area/max(2., h*h*.12)))
     scores.append(best)
-    disk = (xx+.5-xc*w)**2 + (yy+.5-.5*h)**2 <= max(1., .32*h)**2
-    peaks.append(max(0., small_percentile(gray[disk], 85)-median))
   r, g = scores
   state = 'red' if r >= .18 and g < .12 else 'green' if g >= .18 and r < .12 else 'unknown'
+  # Proposals discard unknowns. A tracked template still needs both peaks
+  # even when its current color is unknown.
+  if require_color and state == 'unknown':
+    return state, max(r, g), {}
+  gray = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)/255.
+  median = float(np.median(gray))
+  peaks = [max(0., small_percentile(gray[disk], 85)-median) for _, disk in regions]
   return state, max(r, g), dict(red_score=r, green_score=g, left_brightness=peaks[0], right_brightness=peaks[1])
 
 
@@ -131,7 +143,7 @@ def housing_proposals(rgb, *, forward_only=False, conservative_green=False, gray
       if fill < .5:
         continue
       box = [x, y, x+w, y+h]
-      state, strength, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green)
+      state, strength, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green, require_color=True)
       if state == 'unknown':
         continue
       # Dark horizontal housing with lit lamp at its expected end.
@@ -172,9 +184,9 @@ def night_proposals(rgb, *, conservative_green=False, gray=None, is_dark=None):
   mask = cv2.compare(gray[oy:ey, ox:ex], 180, cv2.CMP_GT)
   _, _, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
   seeds = []
-  for stat, center in zip(stats[1:], cents[1:], strict=True):
-    x, y, cw, ch, area = map(int, stat)
-    cx, cy = map(float, center)
+  for k in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 7) + 1:
+    x, y, cw, ch, area = map(int, stats[k])
+    cx, cy = map(float, cents[k])
     x, y, cx, cy = x + ox, y + oy, cx + ox, cy + oy
     diam = max(cw, ch)
     if not (3 <= cw <= 38 and 3 <= ch <= 22 and 7 <= area <= 350 and 0.4 <= cw / ch <= 3.5 and area / (cw * ch) >= 0.35):
@@ -228,7 +240,7 @@ def night_proposals(rgb, *, conservative_green=False, gray=None, is_dark=None):
     box = [int(cx - bw * xc), int(cy - bh / 2), int(cx + bw * (1 - xc)), int(cy + bh / 2)]
     if box[0] < 0 or box[1] < 0 or box[2] >= w or box[3] >= end:
       continue
-    raw, strength, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green)
+    raw, strength, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green, require_color=True)
     if raw != state:
       continue
     seeds.append(dict(box=box, raw=state, quality=max(0.25, strength), source='night_lamp_core', core_diameter=diam, **evidence))
@@ -261,18 +273,40 @@ def day_proposals(rgb, *, conservative_green=False, gray=None):
   """
   h, w = rgb.shape[:2]
   ox, oy, ex, ey = int(.25*w), int(.08*h), int(.80*w), int(.52*h)
-  hsv = cv2.cvtColor(rgb[oy:ey, ox:ex], cv2.COLOR_RGB2HSV)
-  val = cv2.extractChannel(hsv, 2)
-  bright = cv2.compare(cv2.morphologyEx(val, cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8)), 70, cv2.CMP_GE)
-  red = cv2.bitwise_and(cv2.bitwise_or(cv2.inRange(hsv, (0, 90, 140), (12, 255, 255)),
-                                     cv2.inRange(hsv, (170, 90, 140), (179, 255, 255))), bright)
-  green = cv2.bitwise_and(cv2.inRange(hsv, (38, 65, 140), (90 if conservative_green else 105, 255, 255)), bright)
-  _, ids, stats, centers = cv2.connectedComponentsWithStats(cv2.bitwise_or(red, green), 8)
+  roi = rgb[oy:ey, ox:ex]
+  r, g, b = cv2.split(roi)
+  val = cv2.max(cv2.max(r, g), b)  # Exact HSV V channel for 8-bit RGB.
+  top = cv2.morphologyEx(val, cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))
+  bright = cv2.bitwise_and(cv2.compare(top, 70, cv2.CMP_GE), cv2.compare(val, 140, cv2.CMP_GE))
+  count = cv2.countNonZero(bright)
+  if count == 0:
+    return []
+  # Only bright cores can contribute. At high density, contiguous HSV is cheaper
+  # than gathering and scattering pixels. Both paths use the same color masks.
+  sparse = count * 5 < bright.size * 2
+  if sparse:
+    points = cv2.findNonZero(bright)
+    xs, ys = points[:, 0, 0], points[:, 0, 1]
+    hsv = cv2.cvtColor(roi[ys, xs][None], cv2.COLOR_RGB2HSV)
+  else:
+    hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+  is_red = cv2.bitwise_or(cv2.inRange(hsv, (0, 90, 140), (12, 255, 255)),
+                          cv2.inRange(hsv, (170, 90, 140), (179, 255, 255)))
+  is_green = cv2.inRange(hsv, (38, 65, 140), (90 if conservative_green else 105, 255, 255))
+  if sparse:
+    red = np.zeros_like(val)
+    red[ys, xs] = is_red[0]
+    mask = np.zeros_like(val)
+    mask[ys, xs] = (is_red | is_green)[0]
+  else:
+    red = cv2.bitwise_and(is_red, bright)
+    mask = cv2.bitwise_and(cv2.bitwise_or(is_red, is_green), bright)
+  _, ids, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
   if gray is None:
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
   out = []
-  for k, stat in enumerate(stats[1:], 1):
-    x, y, cw, ch, area = map(int, stat)
+  for k in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 5) + 1:
+    x, y, cw, ch, area = map(int, stats[k])
     if not (3 <= cw <= 30 and 3 <= ch <= 25 and 5 <= area <= 400 and .55 <= cw/ch <= 1.7 and area/(cw*ch) >= .35):
       continue
     red_count = np.count_nonzero(red[y:y+ch, x:x+cw][ids[y:y+ch, x:x+cw] == k])
@@ -310,10 +344,11 @@ def day_proposals(rgb, *, conservative_green=False, gray=None):
     surround = np.r_[gray[y1-3:y1, ux1:ux2].ravel(), gray[y2:y2+3, ux1:ux2].ravel()]
     if not dark.size or not surround.size:
       continue
-    contrast = float(np.median(surround)) - float(np.median(dark))
-    if contrast < 8 or float(np.median(dark)) > 80:
+    interior = float(np.median(dark))
+    contrast = float(np.median(surround)) - interior
+    if contrast < 8 or interior > 80:
       continue
-    state, quality, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green)
+    state, quality, evidence = lamp_evidence(rgb, box, conservative_green=conservative_green, require_color=True)
     if state == color and quality >= .25:
       out.append(dict(box=box, raw=state, quality=float(quality), source='day_color_core', contrast=contrast, **evidence))
   return out

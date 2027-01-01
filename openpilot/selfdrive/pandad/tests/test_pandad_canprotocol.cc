@@ -170,6 +170,11 @@ void PandaTest::test_can_recv(uint32_t rx_chunk_size) {
   }
 }
 
+TEST_CASE("partial CAN header is retained until the payload is complete") {
+  PandaTest test(0, 5, cereal::PandaState::PandaType::RED_PANDA);
+  test.test_can_recv(1);
+}
+
 TEST_CASE("send/recv CAN 2.0 packets") {
   auto bus_offset = GENERATE(0, 4);
   auto can_list_size = GENERATE(1, 3, 5, 10, 30, 60, 100, 200);

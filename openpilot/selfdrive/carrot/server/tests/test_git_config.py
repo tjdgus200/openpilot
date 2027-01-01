@@ -513,7 +513,16 @@ def test_pull_refuses_divergence_without_merging_other_history(web_dispatcher, a
 
 @pytest.mark.parametrize("api", ["job", "sync"])
 @pytest.mark.parametrize("wildcard", [False, True])
-def test_shallow_picker_lists_heads_and_fetches_only_selected_branch(web_dispatcher, api, wildcard):
+def test_shallow_picker_lists_heads_and_fetches_only_selected_branch(web_dispatcher, api, wildcard, monkeypatch):
+  fetch_timeouts = []
+  run = git_config.run_git
+
+  def timed(args, *, cwd, timeout):
+    if 'fetch' in args:
+      fetch_timeouts.append(timeout)
+    return run(args, cwd=cwd, timeout=timeout)
+
+  monkeypatch.setattr(git_config, "run_git", timed)
   dispatcher, device, commands = web_dispatcher
   seed = device.parent / "seed"
   remote = device.parent / "origin.git"
@@ -577,7 +586,11 @@ def test_shallow_picker_lists_heads_and_fetches_only_selected_branch(web_dispatc
   assert (git_dir / "shallow").read_bytes() == shallow_before
   assert missing(other)
   assert git(device, "for-each-ref", "--format=%(refname)", "refs/tags") == ""
-  assert [argv[-1] for argv in commands if argv[1] == "fetch"] == [f"+refs/heads/{selected}:refs/remotes/origin/{selected}"]
+  assert fetch_timeouts == [900]
+  assert [argv for argv in commands if "fetch" in argv] == [
+    ["git", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=120", "fetch",
+     "--no-tags", "--no-recurse-submodules", "--refmap=", "--", "origin", f"+refs/heads/{selected}:refs/remotes/origin/{selected}"]
+  ]
 
   config_selected = (git_dir / "config").read_bytes()
   local = dispatch(dispatcher, api, "git_checkout", kind="local", branch="carrot-wip", name="carrot-wip")

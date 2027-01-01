@@ -210,4 +210,39 @@ class TestDayProposals(unittest.TestCase):
           self.assertAlmostEqual(small_percentile(a, percentile), float(np.percentile(a, percentile)), places=12)
 
 
+class TestSignalProcessing(unittest.TestCase):
+  def test_sparse_and_dense_cores_match_full_frame_hsv(self):
+    from unittest.mock import patch
+    rng = np.random.default_rng(142)
+    for density in (.02, .58):
+      rgb = np.zeros((120, 280, 3), np.uint8)[:, ::2]
+      roi = rgb[9:62, 35:112]
+      lit = rng.random(roi.shape[:2]) < density
+      roi[lit] = rng.integers(0, 256, (int(lit.sum()), 3), dtype=np.uint8)
+      roi[:, :, 1][lit] = 255
+      hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+      top = cv2.morphologyEx(hsv[:, :, 2], cv2.MORPH_TOPHAT, np.ones((15, 15), np.uint8))
+      for conservative in (False, True):
+        red = cv2.inRange(hsv, (0, 90, 140), (12, 255, 255)) | cv2.inRange(hsv, (170, 90, 140), (179, 255, 255))
+        green = cv2.inRange(hsv, (38, 65, 140), (90 if conservative else 105, 255, 255))
+        expected = (red | green) & cv2.compare(top, 70, cv2.CMP_GE)
+        with patch.object(cv2, 'connectedComponentsWithStats', wraps=cv2.connectedComponentsWithStats) as components:
+          day_proposals(rgb, conservative_green=conservative)
+        np.testing.assert_array_equal(components.call_args_list[0].args[0], expected)
+
+  def test_geometry_cache_never_reuses_pixels(self):
+    from signal_tracker import lamp_evidence
+    patch = np.zeros((20, 80, 3), np.uint8)
+    box = [0, 0, 80, 20]
+    for color, x, expected in [((255, 0, 0), 10, 'red'), ((0, 255, 0), 70, 'green'), ((0, 0, 0), 10, 'unknown')]:
+      patch.fill(0)
+      patch[6:14, x-4:x+4] = color
+      state, strength, evidence = lamp_evidence(patch, box)
+      self.assertEqual(state, expected)
+      self.assertIn('left_brightness', evidence)
+      proposal = lamp_evidence(patch, box, require_color=True)
+      self.assertEqual(proposal[:2], (state, strength))
+      self.assertEqual(proposal[2], evidence if state != 'unknown' else {})
+
+
 if __name__=='__main__':unittest.main()

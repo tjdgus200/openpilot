@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.common.jetlink_peer import is_mac_peer, may_provision
+from openpilot.common.jetlink_peer import classify_auto_peer, is_mac_peer, may_provision
 from openpilot.selfdrive.modeld.jetlink import link, mac
 from openpilot.selfdrive.modeld.jetlink import contracts
 from jetlink import protocol as P
@@ -37,6 +37,17 @@ def test_mac_recognition_is_transport_and_backend_specific(tag):
   dict(protocol=True), dict(carrot_host=[]), dict(device=None)])
 def test_unknown_or_conflicting_identity_is_not_mac(change):
   assert not is_mac_peer(dict(PEER, **change))
+
+
+@pytest.mark.parametrize('device', ['ane-both-Apple_A17_Pro', 'ane-both-Apple M4'])
+def test_ane_both_is_only_an_ios_tcp_peer(device):
+  peer = dict(PEER, device=device, protocol=3)
+  assert classify_auto_peer(peer, 'tcp') == 'ios'
+  assert classify_auto_peer(peer, 'usb') is None
+  assert not is_mac_peer(peer)
+  for change in (dict(protocol=2), dict(backend='trt'), dict(carrot_host='jetson'),
+                 dict(device=device + '_extra'), dict(device=device.replace('ane', 'coreml'))):
+    assert classify_auto_peer(dict(peer, **change), 'tcp') is None
 
 
 @pytest.mark.parametrize('version', [2, 3])

@@ -246,7 +246,10 @@ def switch_shallow_branch(repo_dir: str, *, kind: str, branch: str, name: str, r
   # An explicit refspec and empty refmap cannot pick up unrelated configured refs.
   # Keep the selected branch's ancestry so existing shallow boundaries stay intact.
   refspec = f"+{source}:{tracking}"
-  fetched = _branch_git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", remote, refspec, timeout=180)
+  # A new model branch may require a large transfer on a mobile connection.
+  # Limit stalls on this fetch without modifying the device's Git configuration.
+  fetched = _branch_git(repo_dir, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=120",
+                        "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", remote, refspec, timeout=900)
   # A normal depth-1 single-branch clone needs this mapping for Git to resolve the
   # new upstream. Keep the original mapping and extend it only for this selection.
   if not mapped:

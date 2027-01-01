@@ -5,6 +5,9 @@ import math
 from opendbc.car.carlog import carlog
 from opendbc.can.dbc import SignalType
 
+include "_parser_update.py"
+
+
 cdef object raw_value(object dat, object sig):
   cdef int i, bits, lsb, msb, size
   cdef int sig_lsb = sig.lsb, sig_msb = sig.msb
